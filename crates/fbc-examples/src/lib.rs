@@ -46,13 +46,23 @@
 //!   Before anything connects it refuses any origin but the environment's own (or, for a stub, all
 //!   loopback), so a production origin without `--production` and a pre-production one with it, an
 //!   account decision 0122 refuses, missing credentials and a proxied loopback origin. A production
-//!   run's registries carry no testnet declaration (decision 0067). It reads every account of the
-//!   provider user through the adapter's `account_reads` and starts a session only when each holds
-//!   no open order and a flat position; then one `ExecSession` per account, one after the other,
-//!   arms cancel-on-disconnect once and is stopped at the arm's outcome with no second attempt. It
-//!   places nothing. It writes a report, its evidence, its journal and a scrubbed fixture slice of
-//!   what answered the arm. Its credentials come from the environment through `src/auth_qfex.rs` (a
-//!   review path), which also hands each signed read to the connector.
+//!   run's registries carry no testnet declaration (decision 0067). It reads the accounts its
+//!   configuration names through the adapter's `account_reads` (decision 0144), never a subaccount
+//!   the configuration does not name, which a run admits only while that subaccount is empty and
+//!   idle from before the run until the owner's look after it (decision 0159: before the run the
+//!   owner stops every client of every account of the user, clears and checks every account of the
+//!   user in QFEX's app and waits at least 60 s after the app session of that check closed; a run
+//!   that arms goes through a SOCKS5 proxy whose connections to QFEX leave from a host the owner
+//!   controls, other than the probe's; after the run the owner restarts that proxy there, makes the
+//!   hand actions on the named accounts and the probe's read where decision 0159 asks for one, then
+//!   that look, except that after a run that armed with no such proxy no hand action follows and
+//!   each such subaccount stays empty and idle until a decision record decides), and starts a
+//!   session only when each account it reads holds no open order and a flat position; then one
+//!   `ExecSession` per account, one after the other, arms cancel-on-disconnect once and is stopped
+//!   at the arm's outcome with no second attempt. It places nothing. It writes a report, its
+//!   evidence, its journal and a scrubbed fixture slice of what answered the arm. Its credentials
+//!   come from the environment through `src/auth_qfex.rs` (a review path), which also hands each
+//!   signed read to the connector.
 //!
 //! The samples that trade, `qfex_preprod_probe` included, route their sessions into fbc-oms
 //! through `fbc_live::link`, the ExecHandler-to-Registry glue in fbc-live (decision 0155), each

@@ -5,17 +5,19 @@
 //! answers the arm, in a report, a machine-readable evidence file and a scrubbed slice of its
 //! journal. It places nothing and sends no command but each session's arm, its resync's reads
 //! (decision 0132 item 5) and its own reads, which cover the accounts its configuration names and
-//! never ask QFEX for a list of them (decision 0144): confirm in QFEX's app before each run that
-//! the user has no other subaccount. With `--hold-secs` it first holds one trade connection that
-//! never arms and records each ping, pong and close QFEX sends on it (the liveness hold, decision
-//! 0146), and a run may hold without arming. Ctrl-C from the hold's connection's opening until its
-//! close is over is the hold's ([`interrupt`]): one before the hold ended ends it as its duration
-//! does, its close, the reads after it and the report following, and one while it closes is read
-//! as it drops the interrupt; either stops a run that also arms, so no session starts. Ctrl-C at
-//! any other time ends the program at once, writing no report, as it always has, except in a
-//! place-stage run, which it stops with its report ([`interrupt::Presses`]). An owner-run
-//! program: CI builds it, and its wiring is tested against the conformance stub
-//! (`tests/qfex_preprod_probe.rs`), but nothing runs it against a venue.
+//! never ask QFEX for a list of them (decision 0144). It never reads, arms or places on a
+//! subaccount the configuration does not name: a run admits such a subaccount only while that
+//! subaccount is empty and idle from before the run until the owner's look after it, by the owner's
+//! steps of decision 0159 items 2 to 5, which the probe cannot check. With `--hold-secs` it first
+//! holds one trade connection that never arms and records each ping, pong and close QFEX sends on
+//! it (the liveness hold, decision 0146), and a run may hold without arming. Ctrl-C from the hold's
+//! connection's opening until its close is over is the hold's ([`interrupt`]): one before the hold
+//! ended ends it as its duration does, its close, the reads after it and the report following, and
+//! one while it closes is read as it drops the interrupt; either stops a run that also arms, so no
+//! session starts. Ctrl-C at any other time ends the program at once, writing no report, as it
+//! always has, except in a place-stage run, which it stops with its report
+//! ([`interrupt::Presses`]). An owner-run program: CI builds it, and its wiring is tested against
+//! the conformance stub (`tests/qfex_preprod_probe.rs`), but nothing runs it against a venue.
 //!
 //! With `--place-stages` (FBC-c6kw, FBC-23ch, FBC-77r8, FBC-su9i, FBC-ou9g and FBC-4plj, slices of
 //! FBC-9sk2; decisions 0148 and 0151) it runs the place stages on production (`--production`), on
@@ -57,7 +59,7 @@
 //! export QFEX_SECRET_KEY=...
 //! export QFEX_SUBACCOUNT_ID=...    # the subaccount to read, and to arm on
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- [--production] \
-//!     --evidence-dir /abs/new/dir --arm primary --arm subaccount \
+//!     --evidence-dir /abs/new/dir --arm primary --arm subaccount --socks5 <HOST:PORT> \
 //!     --registry-span <S> --ledger-max-age <S> --ledger-max-entries <N>
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- --production \
 //!     --evidence-dir /abs/new/dir --hold-secs <S> --socks5 <HOST:PORT>
@@ -66,7 +68,7 @@
 //!     --resting-cap-usd <USD> --inventory-cap-usd <USD> --away-bps <BPS> \
 //!     --flatten-cap-bps <BPS> --flatten-attempts <N> --namespace <N> --agree-wait-ms <MS> \
 //!     --read-interval-ms <MS> --touch-max-age-ms <MS> --registry-span <S> \
-//!     --ledger-max-age <S> --ledger-max-entries <N>
+//!     --ledger-max-age <S> --ledger-max-entries <N> --socks5 <HOST:PORT>
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- --help
 //! ```
 

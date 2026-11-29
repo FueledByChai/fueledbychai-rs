@@ -313,9 +313,10 @@ impl Stop {
                 "an order event or a fill of ours without our client id (decision 0132 item 7)"
             }
             Stop::StrayOrder => {
-                "an order_response naming no order of ours, on accounts --sole-trader declares \
-                 ours alone (0151 item 13), or one of ours that no frame had yet tied to us, \
-                 naming no client id of ours"
+                "an order_response naming no order of ours, on a named account, where \
+                 --sole-trader declares that no client but the probe connects (decision 0159 item \
+                 6, 0151 item 13), or one of ours that no frame had yet tied to us, naming no \
+                 client id of ours"
             }
             Stop::ReplayRefused(Replay::Untimed) => {
                 "a replayed fill the registry's fill ledger refused Untimed (decision 0132 item 7)"

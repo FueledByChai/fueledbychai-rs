@@ -14,9 +14,11 @@
 //!   codec's errs in every state. The limiter is user-scoped only (decision 0123,
 //!   `RateLimiter::for_user`), so its user count is every refusal it counted. Nothing else counts
 //!   on it meanwhile: the sessions and reads run one after the other, and the run's provider user
-//!   is its own. The one exception is a place stage's comparison, whose read socket runs beside
-//!   its session: its count is each refusal it held the budget for itself, and the session's is
-//!   the rise less those, so no refusal is counted twice (FBC-23ch);
+//!   is its own: no client but the probe connects to any account of the user through the run, by
+//!   decision 0159 item 2, which the probe cannot check. The one exception is a place stage's
+//!   comparison, whose read socket runs beside its session: its count is each refusal it held the
+//!   budget for itself, and the session's is the rise less those, so no refusal is counted twice
+//!   (FBC-23ch);
 //! - **the RateLimited errs**: frames in an `err` envelope whose `error_code` is `RateLimited`;
 //! - **the RATE_LIMITED order responses**: frames whose one member is an `order_response` with
 //!   `status` `RATE_LIMITED`, the state QFEX reports a rate-refused order in. A read socket
@@ -407,7 +409,12 @@ pub fn markdown(s: &mut String, ev: &Evidence, sessions: &[SessionRun]) {
                  {RECORD_UNDER} records the first refusal a session met from that session's \
                  journal (`journal/`), replays it to the effect the codec gave, and judges whether \
                  the user's charged traffic in the declared window before it was within the \
-                 declared budget (decision 0135 item 2)."
+                 declared budget (decision 0135 item 2). The run's session journals are every \
+                 journal of the user's sessions only by decision 0159 item 2, under which no \
+                 client but the probe connects to any account of the user, which the probe cannot \
+                 check; and the probe's read sockets and its hold are journaled nowhere, so where \
+                 either charged traffic in that window the verdict decision 0135 item 2 asks for \
+                 is \"not determinable\" (decision 0159 item 8)."
             );
             if written(ev, sessions) {
                 said.push_str(
