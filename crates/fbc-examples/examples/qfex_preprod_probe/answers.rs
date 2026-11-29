@@ -767,7 +767,10 @@ pub fn markdown(s: &mut String, ev: &Evidence, sessions: &[SessionRun]) {
          add_order's encoding are the run's, every named account's sessions together.\n\n\
          - The environment: QFEX {}, under the probe mode `{}`, against {}\n\
          - The accounts, as the run's configuration names them, never listed by QFEX (decision \
-           0144): {}\n\
+           0144): {}; a subaccount the configuration does not name is never read, so of it the \
+           items below show nothing, and since no read shows which account a fill of ours traded \
+           with, the probe cannot show that none traded with such a subaccount (decision 0159 \
+           item 8)\n\
          - The key, the declarations, the fences met, the owner's unchecked confirmations and \
            every hand action: the section on what the run declares, below\n",
         ev.environment,

@@ -19,9 +19,11 @@
 //!   origins with a SOCKS5 proxy are refused too: the proxy would reach its own host's loopback.
 //! - **The accounts** ([`named`], [`Run::check_accounts`]): the ones the run's configuration
 //!   names, the primary account and the subaccount `QFEX_SUBACCOUNT_ID` names when it is set
-//!   (decision 0144). The probe sends no `GET /user/subaccounts`: the owner must confirm in
-//!   QFEX's app before the run that the user has no other subaccount, which the probe neither
-//!   checks nor records, and the report says so. Before each session, for each of them,
+//!   (decision 0144). The probe sends no `GET /user/subaccounts`, and never reads, arms or places
+//!   on a subaccount the configuration does not name, which a run admits only while that subaccount
+//!   is empty and idle from before the run until the owner's look after it (decision 0159 items 2
+//!   to 5). The probe can check none of this, and the report states it as conditions of the run.
+//!   Before each session, for each of them,
 //!   `GET /user/positions` and one `get_user_orders` page on a trade socket of its own that
 //!   sends only its authentication and that read, and never arms. Every request takes its
 //!   origin from the guarded configuration, through the adapter's `account_reads`, and is
@@ -81,7 +83,8 @@
 //!   its registry's span bound (`--registry-span`), through the same control; the reconnect pacing
 //!   allows one attempt a day, so no second attempt starts meanwhile. The journal keeps every frame
 //!   as the codec names its spans, so the arm's window is kept as decision 0132 item 3 says. The
-//!   sessions run one after the other: no two arms are in flight across the user.
+//!   sessions run one after the other, so no two of the probe's arms are in flight at once, and no
+//!   other connection of the user arms meanwhile, since none connects (decision 0159 item 2).
 //! - **The registries** ([`crate::ledger`]): each session's own, since each arms its own account
 //!   (decision 0082), built as the session starts: as decision 0132 item 7 says on
 //!   pre-production, and with no testnet declaration on production (decisions 0067 and 0143

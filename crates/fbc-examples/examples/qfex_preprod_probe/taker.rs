@@ -326,12 +326,22 @@ pub const FENCES: &str = "the caps set, positive and each admitting three of the
      touch at least 20 bps (--away-bps); the flatten cap below the distance (--flatten-cap-bps); \
      the flatten attempts 1 to 3 (--flatten-attempts)";
 
-/// What the report says is not checked by the probe (decisions 0144 and 0148 items 7 and 10).
-pub const UNCHECKED: &str = "--sole-trader, the owner's declaration that no other process, Java \
-     or Rust, trades any named account (decision 0148 item 7), and the owner's confirmations \
-     before the run that the user has no subaccount the configuration does not name (decision \
-     0144) and that nothing was traded by hand from the first read to the last: each recorded as \
-     given and unchecked; the probe cannot check them";
+/// What the report says is not checked by the probe (decisions 0148 items 7 and 10 and 0159 items
+/// 5, 6 and 8).
+pub const UNCHECKED: &str = "--sole-trader, the owner's declaration of any deposit, withdrawal or \
+     transfer pending into or out of a subaccount the configuration does not name let settle, then \
+     every client of every account of the user stopped, every account of the user cleared and \
+     checked in QFEX's app to hold no position and no open order, TWAP or stop order, with nothing \
+     pending into or out of such a subaccount at that check, the app session of that check closed, \
+     and the run started at least one declared rate window after it closed; and, from that \
+     stopping until the owner's look after the run, each such subaccount idle and, from that check \
+     on, empty, no client but the probe connected to any account of the user, named or not, and \
+     app sessions opened only for the owner's steps before and after the run, as decision 0159 \
+     item 6 reads the flag (decision 0148 item 7), recorded as given; and the owner's steps after \
+     the run, the restart of the proxy the run went through, the hand actions, the probe's read \
+     and the look at each subaccount the configuration does not name (decision 0159 item 5), not \
+     recorded: the probe cannot check them, nor show that no fill of ours traded with such a \
+     subaccount, since no read shows which account a fill traded with (decision 0159 item 8)";
 
 /// The key the place stages' sessions carry, as the report says it.
 pub fn key() -> String {

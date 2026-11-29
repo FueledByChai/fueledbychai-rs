@@ -1028,23 +1028,34 @@ holds two of them for one pull request. The rules after the three roles bind all
     `--ledger-max-age` longer than it and a `--ledger-max-entries` above the fill ceiling, every
     order a registry's sessions may place at its largest size in size steps, zero in stage one);
     before each session it reads the accounts its configuration names, the primary and the
-    subaccount `QFEX_SUBACCOUNT_ID` names, and sends no `GET /user/subaccounts`, the owner
-    confirming before each run that no other subaccount exists (0144): each one's REST positions
-    and one `get_user_orders` page on a socket that never arms (the adapter's `account_reads`),
-    starting a session only when each is flat with no open order on the page and none counted by
-    REST; one unchanged `ExecSession` per `--arm`, one after the other, with the
-    `AccountWideCodAuthority` (0121) and a registry of its own whose one fill ledger it keeps
-    (`ledger.rs`), its arm answered by the codec (Accepted on its ack, FBC-jxau) and its resync's
-    reads sent (one `GET /user/positions` and the `get_user_orders` pages; no `get_user_trades`,
-    since nothing places), stopped once its arm has its outcome and its resync has ended, at the
-    connection's end or at the span bound, its pacing allowing no second attempt; it writes a
-    report, evidence (each registry's ledger bounds, and its horizon and replay counts at each
-    session's end; the provider rate refusals each read socket and session met, at least, 0135 item
-    2, FBC-m9rj: the shared limiter's `counts().rejected`, the `RateLimited` errs and `RATE_LIMITED`
-    order responses among its frames as a journal keeps them, and its frames unread (kept whole by
-    0134 item 2, or not JSON), a read socket's read once more in memory for a refusal kept whole, a
-    count above zero named as evidence for FBC-s5ox; `refusals.rs`; and each full
-    `get_user_orders` page each session's resync read, by its page size and offset, none for a
+    subaccount `QFEX_SUBACCOUNT_ID` names, and sends no `GET /user/subaccounts` (0144) and never
+    reads, arms or places on a subaccount the configuration does not name, every run resting on the
+    owner's steps of 0159 items 2 to 5, which the probe cannot check and its report and evidence
+    state as conditions of the run (every client of every account of the user stopped, every account
+    cleared and checked in QFEX's app to hold no position and no open order, TWAP or stop order, and
+    a wait of at least 60 s after the app session of that check closed before the run; from that
+    stopping until the owner's look after the run, each such subaccount idle, and empty from the
+    check on, and no client but the probe connected to any account of the user; a run that arms
+    going through a SOCKS5 proxy whose connections to QFEX leave from a host the owner controls
+    other than the probe's; after the run, that proxy restarted there, then the hand actions on the
+    named accounts, the probe's read where 0159 item 5 asks for one, by a run that only holds once
+    their cancels are seen ended, and the look at each such subaccount's history since the check's
+    time, but after a run that armed with no such proxy no hand action and the window staying open
+    until a record decides): each one's REST positions and one `get_user_orders` page on a socket
+    that never arms (the adapter's `account_reads`), starting a session only when each is flat with
+    no open order on the page and none counted by REST; one unchanged `ExecSession` per `--arm`, one
+    after the other, with the `AccountWideCodAuthority` (0121) and a registry of its own whose one
+    fill ledger it keeps (`ledger.rs`), its arm answered by the codec (Accepted on its ack,
+    FBC-jxau) and its resync's reads sent (one `GET /user/positions` and the `get_user_orders`
+    pages; no `get_user_trades`, since nothing places), stopped once its arm has its outcome and its
+    resync has ended, at the connection's end or at the span bound, its pacing allowing no second
+    attempt; it writes a report, evidence (each registry's ledger bounds, and its horizon and replay
+    counts at each session's end; the provider rate refusals each read socket and session met, at
+    least, 0135 item 2, FBC-m9rj: the shared limiter's `counts().rejected`, the `RateLimited` errs
+    and `RATE_LIMITED` order responses among its frames as a journal keeps them, and its frames
+    unread (kept whole by 0134 item 2, or not JSON), a read socket's read once more in memory for a
+    refusal kept whole, a count above zero named as evidence for FBC-s5ox; `refusals.rs`; and each
+    full `get_user_orders` page each session's resync read, by its page size and offset, none for a
     session whose pages were all short, read from the session's journal, each request paired with
     the page answering it, since the codec's own count is not reachable outside an `ExecSession`,
     0132 item 5, FBC-4h1p, `pages.rs`), its journal and a scrubbed fixture slice for
@@ -1070,7 +1081,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     run, whose `interrupt::Presses` take it), a server close, the
     connection's end or a refusal, with no reconnection, then reads every named account again,
     whatever ended it; the report gives both reads, states the owner's two unchecked conditions
-    (no subaccount left out, 0144 item 2; nothing traded from the first read to the last) and
+    (0159 items 2 to 5; and, in place of 0146 item 3's assertion, nothing but the probe connected to
+    or traded on any account of the user from the first read to the last, 0159 item 8) and
     reports whether any ping came before authentication, the intervals after it, each server
     close and that a lifetime longer than the hold was not measured; a hold that fails, an order
     or fill frame on it, an account read after it that is not clean, or Ctrl-C on the hold in a

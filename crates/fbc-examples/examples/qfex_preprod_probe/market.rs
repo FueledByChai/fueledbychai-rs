@@ -711,10 +711,10 @@ pub struct Preflight {
 
 /// The fences the command line met before anything connected, as the report names them: met,
 /// never a value (0151 item 10).
-const FENCES: &str = "--production; --sole-trader (decision 0148 item 7); --resting-cap-usd and \
-     --inventory-cap-usd set and positive (decision 0113); --away-bps at least 20; \
-     --flatten-cap-bps at least 1 and below --away-bps; --flatten-attempts 1 to 3; \
-     --registry-span at most 3600 s and above the drop test's floor; at most 10 reads per \
+const FENCES: &str = "--production; --sole-trader (decision 0148 item 7, as decision 0159 item 6 \
+     reads it); --resting-cap-usd and --inventory-cap-usd set and positive (decision 0113); \
+     --away-bps at least 20; --flatten-cap-bps at least 1 and below --away-bps; --flatten-attempts \
+     1 to 3; --registry-span at most 3600 s and above the drop test's floor; at most 10 reads per \
      comparison; and every origin one the adapter's probe guard admits for production (QFEX \
      production's three, or all three loopback)";
 

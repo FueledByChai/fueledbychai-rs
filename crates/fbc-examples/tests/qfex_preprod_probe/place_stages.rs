@@ -615,6 +615,14 @@ fn place_stage_flags_are_refused_naming_the_flag() {
     }
     let err = refusal(&without(parse_only(), "--sole-trader"));
     assert!(err.contains("(decision 0148 item 7)"), "{err}");
+    assert!(
+        err.contains(&format!(
+            "it is the owner's declaration of {DECLARED}, as decision 0159 item 6 reads the flag \
+             (decision 0148 item 7)"
+        )),
+        "{err}"
+    );
+    assert!(OLD.iter().all(|old| !one_line(&err).contains(old)), "{err}");
 
     // Every place stage's flag is refused without --place-stages, naming it.
     let stage_one: Argv = vec![
@@ -14005,6 +14013,10 @@ async fn the_report_names_the_key_declarations_fences_and_fee_sign_and_no_value(
         "item 4",
         "item 7",
         "item 9",
+        "0159",
+        "item 5",
+        "item 6",
+        "item 8",
         "at least 20 bps",
         "1 to 3",
     ] {
@@ -14018,6 +14030,29 @@ async fn the_report_names_the_key_declarations_fences_and_fee_sign_and_no_value(
     for value in ["424242", "373737", "47", "13"] {
         assert!(!text.contains(value), "{value}: {text}");
     }
+    assert!(report.contains(report::PLACES_NOT_MEASURED), "{report}");
+    assert!(
+        report.contains(&format!(
+            "The probe never reads, arms or places on a subaccount the configuration does not \
+             name. Every run rests on conditions the probe cannot check, whether or not such a \
+             subaccount exists: {CONDITION}."
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "a subaccount the configuration does not name is never read, so of it the items \
+             below show nothing, and since no read shows which account a fill of ours traded \
+             with, the probe cannot show that none traded with such a subaccount (decision 0159 \
+             item 8)"
+        ),
+        "{report}"
+    );
+    assert!(taker::UNCHECKED.contains(DECLARED));
+    assert!(report::PLACES_NOT_MEASURED.contains(DECLARED));
+    assert_eq!(json["accounts"]["note"], report::ACCOUNTS_NOTE);
+    assert_eq!(json["declared"]["unchecked"], taker::UNCHECKED);
+    assert_old_text_gone(&report, &json);
     fn numbers(v: &Value) -> bool {
         match v {
             Value::Number(_) => true,

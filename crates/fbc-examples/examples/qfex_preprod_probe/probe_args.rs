@@ -211,13 +211,45 @@ sessions and fills (decision 0132 item 5). Then, before each session, it reads t
 configuration names: the primary account, and the subaccount {SUB_ID_VAR} names when it is set
 (GET /user/positions, and get_user_orders on a trade socket that never arms). A session starts
 only when every one of them holds no open order (none on the page, none counted by REST) and a
-flat position. It sends no GET /user/subaccounts (decision 0144): before each run, confirm in
-QFEX's app that the user has no subaccount the configuration does not name, which the probe
-cannot check. {SUB_ID_VAR} must name a subaccount, never the primary account. Each session
-arms once and resyncs. Once the arm has its outcome (its answer, or Unknown at its deadline)
-and the resync has ended, or at the connection's end, --session-wait or its registry's span
-bound, the program stops it, through its stop control, with no second connection attempt. The
-sessions run one after the other, so no two arms are ever in flight across the user.
+flat position. It sends no GET /user/subaccounts (decision 0144), and never reads, arms or
+places on a subaccount the configuration does not name. Every run, whether or not such a
+subaccount exists, rests on the owner's steps of decision 0159 items 2 to 5, which the probe
+cannot check and the examples' README gives in full. Before the run the owner lets any deposit,
+withdrawal or transfer pending into or out of such a subaccount settle, then stops every client
+of every account of the user, a read-only one included, and anything that would start one; in
+QFEX's app cancels every open order, TWAP and stop order (take-profit and stop-loss included) on
+every account of the user, and only then closes every position; checks there that no account
+shows any of them and that nothing is pending into or out of such a subaccount, anything shown
+but a position the app will not close sending the owner back to the first step, and a position
+the app will not close keeping every run from starting until it is gone; then closes that
+session, noting when it closed (the check's time), and starts the run at least 60 s after the
+check's time. From that stopping until the owner's look after the run (the window) each such
+subaccount stays idle: no program or API client connects to it, a read-only one included, no
+transfer, deposit or withdrawal moves funds into or out of it, and no app session acts on it but
+that clearing; from the check on it also stays empty, holding no position and no open order,
+TWAP or stop order; and no client but the probe connects to any account of the user. A run that
+arms (stage one with --arm, or the place stages) goes through a SOCKS5 proxy (--socks5) whose
+connections to QFEX leave from a host the owner controls, other than the probe's; after the run,
+once that host can reach QFEX, the owner stops the proxy there (for an SSH tunnel, whose SOCKS
+port is on the probe's host, the tunnel's session on the far host, not only its client) and
+starts it again, before the hand actions. After a run that armed with no such proxy, no hand
+action follows, and the window stays open, each such subaccount empty and idle, until a decision
+record decides. The hand actions, on the named accounts alone, cancel every open order, TWAP or
+stop order they show, then close their positions; once those cancels are seen ended and at least
+60 s after the last app session since the run closed, where decision 0159 item 5 asks for it,
+the owner makes the probe's read, one run that only holds (--hold-secs 5, with neither --arm nor
+--place-stages) on the same configuration, for which the window's first step holds and the hand
+actions stand for its clearing and check, and which is no run for the hand actions or for what
+would show decision 0159 wrong; a position decision 0159 item 5 holds back for that read is
+closed only after it; last, the owner looks in QFEX's app at each such subaccount's history
+since the check's time. If that look shows an order, TWAP or stop order placed, triggered or
+cancelled, a trade, a position, or a transfer, deposit or withdrawal, no further run is made
+until a decision record decides. {SUB_ID_VAR} must name a subaccount, never the primary account.
+Each session arms once and resyncs. Once the arm has its outcome (its answer, or Unknown at its
+deadline) and the resync has ended, or at the connection's end, --session-wait or its registry's
+span bound, the program stops it, through its stop control, with no second connection attempt.
+The sessions run one after the other, so no two of the probe's arms are ever in flight at once,
+and no other connection of the user arms meanwhile, since none connects (decision 0159 item 2).
 
 The liveness hold (decision 0146), before any session and while no other connection of the
 probe is open, reads the named accounts as before a session, then opens one trade connection on
@@ -246,11 +278,13 @@ To hold on QFEX production (decision 0146 item 1), with no session:
   cargo run -p fbc-examples --example qfex_preprod_probe -- --production \\
       --evidence-dir /abs/new/dir --hold-secs <S> --socks5 <HOST:PORT>
 
-Two conditions of such a run, which the probe cannot check and its report states (decision
-0146 item 3): confirm in QFEX's app before the run that the user has no subaccount the
-configuration does not name, and let nothing trade on any account of the user from the first
-read to the last. Read report.md before committing it, beside a README of your own, under
-fixtures/qfex/exec-recorded/hold-production/ (hold/ for pre-production); no frame is committed.
+Two conditions of such a run, which the probe cannot check and its report states (decision 0146
+item 3, as decision 0159 item 8 reads it): the owner's steps of decision 0159 items 2 to 5
+above, and, in place of decision 0146 item 3's assertion, that nothing but the probe connects to
+or trades on any account of the user from the first read to the last. Read report.md before
+committing it, beside a README of your own, under fixtures/qfex/exec-recorded/hold-production/
+(hold/ for pre-production); no frame is committed. A run that only holds made as decision 0159
+item 5's read measures no liveness, and its report is not committed.
 
 Usage: cargo run -p fbc-examples --example qfex_preprod_probe -- [OPTIONS]
 
@@ -321,8 +355,19 @@ Options:
                            fixture
   --side <SIDE>            required, buy or sell, no default: the side of every place but a
                            flatten's, which takes the other
-  --sole-trader            required: no other process, Java or Rust, trades any account of the
-                           user (decision 0148 item 7)
+  --sole-trader            required: the owner's declaration of any deposit, withdrawal or
+                           transfer pending into or out of a subaccount the configuration does
+                           not name let settle, then every client of every account of the user
+                           stopped, every account of the user cleared and checked in QFEX's app
+                           to hold no position and no open order, TWAP or stop order, with
+                           nothing pending into or out of such a subaccount at that check, the
+                           app session of that check closed, and the run started at least one
+                           declared rate window after it closed; and, from that stopping until
+                           the owner's look after the run, each such subaccount idle and, from
+                           that check on, empty, no client but the probe connected to any
+                           account of the user, named or not, and app sessions opened only for
+                           the owner's steps before and after the run, as decision 0159 item 6
+                           reads the flag (decision 0148 item 7)
   --resting-cap-usd <USD>  required, positive, no default: the resting cap (decision 0113)
   --inventory-cap-usd <USD>
                            required, positive, no default: the inventory cap; both caps are
@@ -352,7 +397,9 @@ Options:
   --trade-url <URL>        default {PREPROD_TRADE}, or {PRODUCTION_TRADE} with --production
   --rest-url <URL>         default {PREPROD_REST}, or {PRODUCTION_REST} with --production
   --mds-url <URL>          default {PREPROD_MDS}, or {PRODUCTION_MDS} with --production
-  --socks5 <HOST:PORT>     connect through this SOCKS5 proxy (default: directly)
+  --socks5 <HOST:PORT>     connect through this SOCKS5 proxy (default: directly); a run that
+                           arms goes through one whose connections to QFEX leave from a host the
+                           owner controls, other than the probe's (decision 0159 item 5)
   --help                   print this help, and run nothing
 
 Credentials, from the environment only:
@@ -735,8 +782,16 @@ fn places(
     let need = |flag: &str| format!("{flag} is required with --place-stages: it has no default");
     if !args.sole_trader {
         return Err(format!(
-            "{}: no other process, Java or Rust, may trade any account of the user while the place \
-             stages run (decision 0148 item 7)",
+            "{}: it is the owner's declaration of any deposit, withdrawal or transfer pending into \
+             or out of a subaccount the configuration does not name let settle, then every client \
+             of every account of the user stopped, every account of the user cleared and checked \
+             in QFEX's app to hold no position and no open order, TWAP or stop order, with nothing \
+             pending into or out of such a subaccount at that check, the app session of that check \
+             closed, and the run started at least one declared rate window after it closed; and, \
+             from that stopping until the owner's look after the run, each such subaccount idle \
+             and, from that check on, empty, no client but the probe connected to any account of \
+             the user, named or not, and app sessions opened only for the owner's steps before and \
+             after the run, as decision 0159 item 6 reads the flag (decision 0148 item 7)",
             need("--sole-trader")
         ));
     }

@@ -451,12 +451,29 @@ fn read_after(hold: &HoldRun) -> String {
     }
 }
 
-/// The two conditions of a run that holds, which the probe cannot check (decision 0146 item 3).
+/// The two conditions of a run that holds, which the probe cannot check (decision 0146 item 3, as
+/// decision 0159 item 8 reads it).
 pub const CONDITIONS: [&str; 2] = [
-    "the owner confirmed before the run that the user has no subaccount the configuration \
-     leaves out (decision 0144 item 2)",
-    "the owner asserts that nothing traded on any account of the user from the first read \
-     before the hold to the last read after it",
+    "that before the run the owner stops every client of every account of the user, clears every \
+     account of the user and checks in QFEX's app that none holds a position or an open order, \
+     TWAP or stop order on any market and that nothing is pending into or out of a subaccount the \
+     configuration does not name, then closes the app session of that check and starts the run at \
+     least one declared rate window after it closed (the check's time); that from that stopping \
+     until the owner's look after the run, each such subaccount holds no position and no open \
+     order, TWAP or stop order from the check on, no program or API client connects to it, a \
+     read-only one included, no transfer, deposit or withdrawal moves funds into or out of it, and \
+     no app session acts on it but that clearing, while no client but the probe connects to any \
+     account of the user and the owner opens app sessions only for these steps; that a run that \
+     arms goes through a SOCKS5 proxy whose connections to QFEX leave from a host the owner \
+     controls, other than the probe's, and which the owner restarts there after the run, before \
+     the hand actions, no hand action following a run that armed with no such proxy, after which \
+     each such subaccount stays empty and idle until a decision record decides; and that after any \
+     other run the owner makes the hand actions, the probe's read where decision 0159 item 5 asks \
+     for one, and that look at each such subaccount's history since the check's time (decision \
+     0159 items 2 to 5)",
+    "that from the first read before the hold to the last read after it nothing but the probe \
+     connects to or trades on any account of the user (decision 0159 item 8, in place of decision \
+     0146 item 3's assertion)",
 ];
 
 /// The report's section on the hold, run on QFEX `environment`.
@@ -477,7 +494,7 @@ pub fn markdown(s: &mut String, hold: &HoldRun, environment: &str) {
          Every account the run's configuration names was read before the hold opened and again \
          after it ended, whatever ended it (the accounts table's rows `before the hold` and \
          `after the hold`). **Conditions of the run, which the probe cannot check** (decision \
-         0146 item 3): {}; and {}.\n",
+         0146 item 3, as decision 0159 item 8 reads it): {}; and {}.\n",
         hold.account,
         hold.duration.as_secs(),
         wrote(hold),
