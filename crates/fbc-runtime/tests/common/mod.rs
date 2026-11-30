@@ -16,7 +16,7 @@ pub mod toy;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
@@ -445,11 +445,12 @@ pub fn heard_binary(bytes: &[u8]) -> String {
 
 /// One accepted connection: the text frames (and pings) the client sent, in order, each with
 /// the (tokio) instant the server read it, the opening handshake's request ([`Peer::upgrade`]),
-/// and a way to answer.
+/// whether the client sent a close frame ([`Peer::client_closed`]), and a way to answer.
 pub struct Peer {
     from_client: mpsc::UnboundedReceiver<(Instant, String)>,
     to_client: mpsc::UnboundedSender<Out>,
     upgrade: Option<oneshot::Receiver<Upgrade>>,
+    closed: Arc<AtomicBool>,
 }
 
 /// The opening handshake's request as the server read it: its request target (path and query)
@@ -491,18 +492,20 @@ impl ScriptedWs {
                 let (heard, from_client) = mpsc::unbounded_channel();
                 let (to_client, out) = mpsc::unbounded_channel();
                 let (seen, upgrade) = oneshot::channel();
+                let closed = Arc::new(AtomicBool::new(false));
                 let _ = tx.send(Peer {
                     from_client,
                     to_client,
                     upgrade: Some(upgrade),
+                    closed: Arc::clone(&closed),
                 });
                 let tls = tls.clone();
                 tokio::spawn(async move {
                     match tls {
-                        None => script_ws(stream, heard, out, seen).await,
+                        None => script_ws(stream, heard, out, seen, closed).await,
                         Some(tls) => {
                             if let Some(stream) = tls.accept(stream).await {
-                                script_ws(stream, heard, out, seen).await;
+                                script_ws(stream, heard, out, seen, closed).await;
                             }
                         }
                     }
@@ -534,12 +537,14 @@ impl ScriptedWs {
 }
 
 /// Plays one scripted connection: reports its opening handshake's request on `seen`, each text
-/// or binary frame the client sends on `heard`, and does what the test asks on `out`.
+/// or binary frame the client sends on `heard`, and a close frame from the client on `closed`,
+/// set before `heard` drops; and does what the test asks on `out`.
 async fn script_ws<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     heard: mpsc::UnboundedSender<(Instant, String)>,
     mut out: mpsc::UnboundedReceiver<Out>,
     seen: oneshot::Sender<Upgrade>,
+    closed: Arc<AtomicBool>,
 ) {
     // No size limit: a test may stall the reads under a frame larger than the socket buffers
     // hold, then resume them.
@@ -577,6 +582,8 @@ async fn script_ws<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(Ok(Message::Binary(bytes))) => {
                     let _ = heard.send((Instant::now(), heard_binary(&bytes)));
                 }
+                // A graceful close (decision 0160 asks which ends send one).
+                Some(Ok(Message::Close(_))) => closed.store(true, Ordering::SeqCst),
                 Some(Ok(_)) => {}
                 _ => break,
             },
@@ -705,6 +712,12 @@ impl Peer {
     /// Closes the connection.
     pub fn drop_conn(&self) {
         let _ = self.to_client.send(Out::Drop);
+    }
+
+    /// Whether the client sent a WebSocket close frame: a graceful close. Settled once
+    /// [`Peer::next`] has returned `None`.
+    pub fn client_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 }
 

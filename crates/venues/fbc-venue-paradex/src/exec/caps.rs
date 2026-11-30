@@ -222,5 +222,10 @@ pub fn exec_caps() -> ExecCaps {
             // duplicate its fill id drops (0005's I3).
             replays_fills_on_reconnect: false,
         },
+        // The WebSocket introduction (`/ws/general-information/introduction`): "The server sends a
+        // ping message every 55 seconds", a pong is owed within 5 seconds, and each pong renews the
+        // connection for 60 seconds. It states no maximum lifetime, as `MdCaps` cites
+        // (`factory.rs`): no rotation (decision 0160).
+        max_conn_lifetime: None,
     }
 }

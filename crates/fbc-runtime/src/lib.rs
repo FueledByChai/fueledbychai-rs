@@ -71,6 +71,10 @@
 //! out at the declared interval, its connection rotates to the next epoch the consumer's
 //! [`Liveness`] margin before the venue's `max_conn_lifetime`, and a stream that hears nothing
 //! within the consumer's silence window is reported stale and reconnected under a new epoch.
+//! Each connection of an order-entry session ends its epoch as a drop when it hears nothing
+//! within the consumer's silence window, and rotates before a lifetime the venue declares for
+//! order entry (`ExecCaps::max_conn_lifetime`), sending the cancels waiting first (FBC-ai32,
+//! decision 0160).
 //!
 //! A session's socket write waits on a peer that stopped reading for at most the consumer's
 //! [`WriteStall`] window, then ends the epoch as a drop and reconnects through the pacing; the

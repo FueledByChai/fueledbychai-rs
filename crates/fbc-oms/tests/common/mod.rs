@@ -155,6 +155,7 @@ fn decode_caps() -> VenueCaps {
                 fill_id: true,
                 replays_fills_on_reconnect: true,
             },
+            max_conn_lifetime: None,
         }),
         matching: MatchingCaps {
             speed_bump: None,

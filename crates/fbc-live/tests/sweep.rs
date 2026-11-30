@@ -406,6 +406,7 @@ fn session_bounded<H: ExecHandler>(
         limiter: RateLimiter::new(&limits, SafetyReserve::percent(0).unwrap()).unwrap(),
         write_stall: WriteStall::new(Duration::from_secs(3_600)).unwrap(),
         resync_deadline: ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1 << 20,
         outbound: ReservedBound::new(outbound.0, outbound.1).unwrap(),
         in_flight: InFlight::new(ReservedBound::new(64, 64).unwrap()),

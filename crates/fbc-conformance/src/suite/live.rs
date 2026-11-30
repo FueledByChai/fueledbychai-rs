@@ -253,6 +253,9 @@ impl<'s> Live<'s> {
                 write_stall: WriteStall::new(Duration::from_secs(3_600)).expect("a window"),
                 resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600))
                     .expect("an hour"),
+                // A window that never runs out, so the checks end no epoch as silent (0160).
+                liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1))
+                    .expect("a window"),
                 http_max_body: 1 << 20,
                 outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
                 in_flight: fbc_runtime::InFlight::new(

@@ -344,6 +344,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     `PxExact` price the venue states; 0120).
     `VenueCaps` keeps order and fill capabilities together in `exec: Option<ExecCaps>`,
     `None` for a market-data-only venue, which declares no fill source or fee sign (0015).
+    An `ExecCaps` also states `max_conn_lifetime`, the longest the venue keeps an order-entry
+    connection, `None` where it states none (0160).
     Each `CancelOnDisconnect` variant that takes an arm (`PerConnection`,
     `AccountWide { offers_disarm }`, `DeadMan`) states `offers_disarm`, whether the venue
     offers a disarm, `ArmCancelOnDisconnect(false)`; `None` takes neither (0141).
@@ -486,6 +488,17 @@ holds two of them for one pull request. The rules after the three roles bind all
     reconnects through the pacing; its firing calls no codec, so the journal holds only the
     epoch's `Closed`, where decoder replay ends it (FBC-nwpr, 0013, 0053, 0058;
     `tests/exec_ready.rs`, `tests/exec_held.rs`, `tests/exec_replay.rs`);
+    each connection it drives hears the consumer's `Liveness` (no default, zeros refused):
+    one that receives nothing, pings, pongs and close frames included, within the silence
+    window from its epoch's open or its last message ends that epoch as a drop, with no close
+    frame, before it arms, resyncs or sends a waiting command there, no codec timer firing on
+    it between writes meanwhile, counted (`ExecCounters::silences`), the commands waiting
+    `NotSent(Disconnected)`; where the venue declares `ExecCaps::max_conn_lifetime` each
+    connection rotates the margin before it: that turn holds every place and amend, sends the
+    cancels and control commands waiting and lets the socket go with no close frame, counted
+    (`ExecCounters::rotations`), the next epoch opening without the floor, within the budget;
+    neither firing calls a codec or has a record of its own, and an in-process stream has
+    neither (FBC-ai32, 0160; `tests/exec_liveness.rs`);
     an account-wide cancel-on-disconnect cap requires explicit authority for that account
     before a session plans or opens its endpoints; once armed, a disconnect cancels that
     account's orders across connections, including orders placed after the arm, and each new

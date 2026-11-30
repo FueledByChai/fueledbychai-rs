@@ -6,11 +6,12 @@
 //! Each declared value cites a venue document or a recorded fixture (design §6, step 2).
 //!
 //! Nothing outside the venue crates and the registry branches on a venue name; behaviour that
-//! differs by venue is read from here. The runtime reads market data, rate limits, nonce scope
-//! and cancel-on-disconnect; [`DecodeScope`](crate::DecodeScope) the fee sign and client-id
-//! format; the OMS's planner and permits the order and fill capabilities; the consumer reads
-//! them as numbers and flags. A behaviour these types cannot express grows them with a new
-//! mandatory field and a decision record.
+//! differs by venue is read from here. The runtime reads market data, rate limits, nonce scope,
+//! cancel-on-disconnect and how long an order-entry connection lives;
+//! [`DecodeScope`](crate::DecodeScope) the fee sign and client-id format; the OMS's planner and
+//! permits the order and fill capabilities; the consumer reads them as numbers and flags. A
+//! behaviour these types cannot express grows them with a new mandatory field and a decision
+//! record.
 //!
 //! Order and fill capabilities come together in one [`ExecCaps`] block, `None` for a
 //! market-data-only venue (decision 0015, amending design §4.5's separate `order` and `fills`):
@@ -59,6 +60,10 @@ pub struct ExecCaps {
     pub order: OrderCaps,
     /// What the venue reports about fills.
     pub fills: FillCaps,
+    /// The longest the venue keeps an order-entry connection open before it closes it, the same
+    /// for every connection `plan_exec` plans, so the runtime rotates each first; `None` where
+    /// the venue states no limit (decision 0160).
+    pub max_conn_lifetime: Option<Duration>,
 }
 
 /// What order entry a venue offers.
@@ -1029,6 +1034,7 @@ pub(crate) mod testing {
                     fill_id: true,
                     replays_fills_on_reconnect: false,
                 },
+                max_conn_lifetime: None,
             }),
             matching: MatchingCaps {
                 speed_bump: None,

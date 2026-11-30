@@ -161,6 +161,7 @@ fn caps(fee_sign: VenueFeeSign) -> VenueCaps {
                 fill_id: true,
                 replays_fills_on_reconnect: false,
             },
+            max_conn_lifetime: None,
         }),
         matching: MatchingCaps {
             speed_bump: None,

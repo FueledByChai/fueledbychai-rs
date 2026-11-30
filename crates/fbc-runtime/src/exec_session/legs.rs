@@ -11,6 +11,7 @@ use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use fbc_core::{ConnKey, CtxCall, Effects, ExecCodec, Inbound, KernelRxNs, Stamp, StreamId};
 use fbc_journal::ControlEvent;
@@ -21,6 +22,7 @@ use super::{Decoding, ExecHandler, ExecSessionError, Feed, Sink, context, togeth
 use crate::auth::HandshakeHeaders;
 use crate::in_process::Link;
 use crate::journal::Journal;
+use crate::liveness::Alive;
 use crate::session_core::{
     Answered, Core, EpochInputs, Wire, WsError, close, next_frame, sleep_or_never, stream_of,
 };
@@ -59,6 +61,13 @@ pub(super) struct Leg {
     turn: u8,
     /// The epoch journaled closed as the control dropped, so it is not journaled closed again.
     closed_early: Option<ConnKey>,
+    /// The consumer's silence window (decision 0160).
+    silence: Duration,
+    /// How long after its open each epoch rotates: `None` where the venue declares no
+    /// order-entry lifetime (decision 0160).
+    rotate_after: Option<Duration>,
+    /// The open epoch's window and rotation, while the leg is [`State::Open`].
+    alive: Option<Alive>,
 }
 
 /// What woke a leg.
@@ -78,6 +87,19 @@ pub(super) enum LegWake {
     Timer,
     /// An HTTP request the leg's codec calls asked for came back.
     Http(Answered),
+    /// The open epoch's silence window ran out with no frame waiting (decision 0160 item 3).
+    Silent,
+    /// Epoch `key`'s rotation fell due (decision 0160 item 6).
+    Rotate(ConnKey),
+}
+
+/// What follows a leg's end: nothing (a stop or a session error), the pacing told of a drop,
+/// or a rotation's next epoch, opened without the floor (decision 0160 item 6).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Then {
+    Stop,
+    Drop,
+    Rotate,
 }
 
 /// The session's other endpoints, in plan order.
@@ -97,7 +119,14 @@ pub(super) struct Primary<'a> {
 }
 
 impl Leg {
-    pub(super) fn new(core: Core, stream: StreamId, url: String, headers: HandshakeHeaders) -> Leg {
+    pub(super) fn new(
+        core: Core,
+        stream: StreamId,
+        url: String,
+        headers: HandshakeHeaders,
+        silence: Duration,
+        rotate_after: Option<Duration>,
+    ) -> Leg {
         Leg {
             core,
             stream,
@@ -107,6 +136,9 @@ impl Leg {
             ws: None,
             turn: 0,
             closed_early: None,
+            silence,
+            rotate_after,
+            alive: None,
         }
     }
 
@@ -128,11 +160,15 @@ impl Leg {
         let http = &mut self.core.http;
         // No result waits: none can be added while the leg waits.
         let mut no_http = false;
-        let mut conn = pin!(connection(&mut self.state, &mut self.ws));
+        let alive = self.alive.as_ref();
+        let deadlines = alive.map(|a| (a.silent_at, a.rotate_at));
+        let mut conn = pin!(connection(&mut self.state, &mut self.ws, deadlines));
         poll_fn(|cx| {
             for n in 0..LEG_WAKES {
                 let wake = match (first + n) % LEG_WAKES {
                     0 => conn.as_mut().poll(cx),
+                    // No codec timer fires once the window has run out (decision 0160 item 3).
+                    1 if alive.is_some_and(|a| a.silent_by(Instant::now())) => Poll::Pending,
                     1 => timer.as_mut().poll(cx).map(|()| LegWake::Timer),
                     _ if no_http => Poll::Pending,
                     _ => match http.poll_next_unpin(cx) {
@@ -219,25 +255,29 @@ impl Leg {
 
     /// Ends epoch `key`: its buckets forgotten, its HTTP requests' deadlines standing, its close
     /// journaled (unless it was as the control dropped) and the handler told. A drop also tells
-    /// the pacing and opens the next epoch, to be connected as the pacing allows; a stop or a
+    /// the pacing and opens the next epoch, to be connected as the pacing allows; a rotation
+    /// opens the next with no floor to wait, within the budget (decision 0160); a stop or a
     /// session error leaves no attempt to come.
     fn end(
         &mut self,
         feed: &mut Feed<'_>,
         key: ConnKey,
-        dropped: bool,
+        then: Then,
     ) -> Result<(), ExecSessionError> {
         self.state = State::Waiting(None);
         self.ws = None;
+        self.alive = None;
         feed.rpcs.ended(key);
         self.core.rates.closed(key);
         if self.closed_early.take() != Some(key) {
             self.core.control(|| ControlEvent::Closed(key));
         }
         feed.handler.on_epoch_end(key);
-        if dropped {
+        if then != Then::Stop {
             let now = Instant::now();
-            self.core.pacer.dropped(now);
+            if then == Then::Drop {
+                self.core.pacer.dropped(now);
+            }
             self.core.epochs.advance()?;
             self.state = State::Waiting(self.core.pacer.next_attempt(now));
         }
@@ -245,9 +285,15 @@ impl Leg {
     }
 }
 
-/// What the leg's connection has next: its attempt due, its dial done or out of time, or a frame
-/// read off `ws`.
-async fn connection(state: &mut State, ws: &mut Option<Link>) -> LegWake {
+/// What the leg's connection has next: its attempt due, its dial done or out of time, or, while
+/// open, a frame read off `ws`, its silence window run out or its rotation due, by `deadlines`,
+/// in that order, so a frame already waiting is heard and a window run out beats a rotation
+/// (decisions 0033, 0160).
+async fn connection(
+    state: &mut State,
+    ws: &mut Option<Link>,
+    deadlines: Option<(Option<Instant>, Option<Instant>)>,
+) -> LegWake {
     match state {
         State::Waiting(at) => {
             sleep_or_never(*at).await;
@@ -264,8 +310,30 @@ async fn connection(state: &mut State, ws: &mut Option<Link>) -> LegWake {
             .await
         }
         State::Open(key) => {
-            let frame = next_frame(ws).await;
-            LegWake::Frame(frame, *key, ws.as_ref().and_then(Wire::kernel_rx))
+            let key = *key;
+            let (silent_at, rotate_at) = deadlines.unwrap_or((None, None));
+            let wake = {
+                let mut frame = pin!(next_frame(ws));
+                let mut silent = pin!(sleep_or_never(silent_at));
+                let mut rotate = pin!(sleep_or_never(rotate_at));
+                poll_fn(|cx: &mut Context<'_>| {
+                    if let Poll::Ready(frame) = frame.as_mut().poll(cx) {
+                        return Poll::Ready(LegWake::Frame(frame, key, None));
+                    }
+                    if silent.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(LegWake::Silent);
+                    }
+                    rotate.as_mut().poll(cx).map(|()| LegWake::Rotate(key))
+                })
+                .await
+            };
+            // The kernel receive time of the frame read, once its read no longer borrows `ws`.
+            match wake {
+                LegWake::Frame(frame, key, _) => {
+                    LegWake::Frame(frame, key, ws.as_ref().and_then(Wire::kernel_rx))
+                }
+                wake => wake,
+            }
         }
     }
 }
@@ -361,7 +429,8 @@ impl Legs {
                 if let Some(socket) = leg.ws.as_mut().filter(|_| stopped) {
                     close(socket, &leg.core.rates, key);
                 }
-                leg.end(feed, key, !stopped)?;
+                let then = if stopped { Then::Stop } else { Then::Drop };
+                leg.end(feed, key, then)?;
             }
             leg.state = State::Waiting(None);
         }
@@ -377,7 +446,7 @@ impl Legs {
         let unwinding = handler.is_none();
         for leg in &mut self.legs {
             if let Some(key) = leg.open_key() {
-                (leg.state, leg.ws) = (State::Waiting(None), None);
+                (leg.state, leg.ws, leg.alive) = (State::Waiting(None), None, None);
                 leg.core.rates.closed(key);
                 let journaled = leg.closed_early.take() == Some(key);
                 if !journaled && unwinding {
@@ -398,9 +467,10 @@ impl Legs {
 /// charged together as the order connection's are) or an attempt failed; a frame decoded, a
 /// timer fired or an HTTP result answered, of the leg's current epoch, its effects executed
 /// (those of an ended epoch dropped and counted). A leg whose epoch ended by a drop, a reconnect
-/// it asked for or a failed write reconnects through its own pacing while every other
-/// connection's epoch stays open. What the codec asked for on another stream is then executed
-/// there ([`route`]). Whether the order connection's epoch is still open, when it is given.
+/// it asked for, a failed write or its silence reconnects through its own pacing, and one that
+/// rotated with no floor to wait (decision 0160), while every other connection's epoch stays
+/// open. What the codec asked for on another stream is then executed there ([`route`]). Whether
+/// the order connection's epoch is still open, when it is given.
 pub(super) async fn take(
     feed: &mut Feed<'_>,
     primary: Option<Primary<'_>>,
@@ -428,6 +498,8 @@ pub(super) async fn take(
             let key = leg.core.current();
             leg.core.control(|| ControlEvent::Opened(key));
             (leg.state, leg.ws) = (State::Open(key), Some(link));
+            // The window and the rotation run from the open, before `on_open` (decision 0160).
+            leg.alive = Some(Alive::open(true, None, leg.silence, leg.rotate_after).0);
             // A control that dropped as the connection opened stops the session before the
             // codec is told of it, so nothing is reserved or sent.
             !stopped(feed) && {
@@ -441,11 +513,30 @@ pub(super) async fn take(
             }
         }
         LegWake::Frame(Some(Ok(message)), key, rx) => {
+            // A message heard starts the window again (decision 0160 item 2).
+            if leg.open_key() == Some(key)
+                && let Some(alive) = leg.alive.as_mut()
+            {
+                alive.heard();
+            }
             let mut fx = Effects::new();
             let origin = leg.decode(feed, key, rx, &message, &mut fx);
             execute(leg, feed, fx, origin).await?
         }
         LegWake::Frame(..) => false,
+        // A silence ends the epoch as a drop below, the socket let go with no close frame
+        // (decision 0160 item 3).
+        LegWake::Silent => {
+            leg.core.counters.silences += 1;
+            false
+        }
+        // A rotation takes no command, since a leg carries none (decision 0115 item 1), and lets
+        // the socket go with no close frame, as a silence (decision 0160 item 6).
+        LegWake::Rotate(key) => {
+            leg.core.counters.rotations += 1;
+            leg.end(feed, key, Then::Rotate)?;
+            return route(feed, primary, legs).await;
+        }
         LegWake::Timer => match leg.core.take_timer()? {
             Some((stamp, tag)) => {
                 let mut fx = Effects::new();
@@ -470,7 +561,7 @@ pub(super) async fn take(
         }
     };
     if let Some(key) = leg.open_key().filter(|_| !open && !stopped(feed)) {
-        leg.end(feed, key, true)?;
+        leg.end(feed, key, Then::Drop)?;
     }
     route(feed, primary, legs).await
 }
@@ -554,7 +645,7 @@ pub(super) async fn route(
                 let leg = &mut legs.legs[j];
                 let open = execute(leg, feed, fx, origin).await?;
                 if let Some(key) = leg.open_key().filter(|_| !open && !stopped(feed)) {
-                    leg.end(feed, key, true)?;
+                    leg.end(feed, key, Then::Drop)?;
                 }
                 false
             }
