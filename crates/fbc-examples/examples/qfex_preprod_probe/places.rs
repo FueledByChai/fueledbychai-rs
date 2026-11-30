@@ -1208,7 +1208,9 @@ impl Cancels {
 /// and the `get_user_trades` rows since its send, counts and status names alone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct XAfter {
-    /// The trades rows read since X's send, and those naming X by its venue or client id.
+    /// The trades rows read since X's send, and those naming X by its venue or client id: a row
+    /// counts only when it names X or the read of the account's trades before drop session one
+    /// did not list its trade id (FBC-qc6y), so the account's earlier trades are never counted.
     pub trades: usize,
     pub trades_naming_x: usize,
     /// Whether every `get_user_trades` page since X's send was read, to a short page: what
@@ -1229,6 +1231,9 @@ pub struct XAfter {
     pub trade_ids: TradeIds,
     pub sides: Sides,
     pub foreign: usize,
+    /// Whether the pages listed a row the read before the session had listed, as [`Traded`]
+    /// keeps it: a yes or no alone.
+    pub earlier: bool,
 }
 
 /// The reads of the drop test's orders after a session (FBC-be57, FBC-77r8): the
@@ -1236,7 +1241,9 @@ pub struct XAfter {
 /// session one and for X then Y after the drop, counts and status names alone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Traded {
-    /// The trades rows read since X's send.
+    /// The trades rows read since X's send: those naming one of the orders read, and those whose
+    /// trade id the read of the account's trades before the session did not list, a row with no
+    /// trade id among them (FBC-qc6y). The account's earlier trades are never counted.
     pub trades: usize,
     /// The rows naming each order read, in order, by its venue or client id.
     pub naming: Vec<usize>,
@@ -1261,6 +1268,56 @@ pub struct Traded {
     /// The rows naming none of the orders read for: orders the codec did not place (decision
     /// 0132 item 5: such a row is reported in the evidence).
     pub foreign: usize,
+    /// Whether the pages listed a row naming none of the orders read whose trade id the read of
+    /// the account's trades before the session had listed: QFEX answering `start_ts` with
+    /// earlier trades (FBC-qc6y). A yes or no alone, never a count of those rows.
+    pub earlier: bool,
+}
+
+/// What a refused `GET /user/historic-orders` answer's problem body says (FBC-qc6y), for
+/// standard output alone, never the report, the evidence or a slice: its `title` and its `detail`,
+/// the members QFEX answers a refusal with (`application/problem+json`), each with its ids
+/// blanked ([`blank_ids`]), or that it gave neither.
+pub fn problem(body: &[u8]) -> String {
+    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    let member = |name: &str| {
+        let text = parsed
+            .as_ref()
+            .and_then(|v| v.get(name))
+            .and_then(Value::as_str);
+        text.map(blank_ids)
+    };
+    match (member("title"), member("detail")) {
+        (None, None) => "no problem title or detail".to_owned(),
+        (title, detail) => format!(
+            "title: {}; detail: {}",
+            title.as_deref().unwrap_or("none"),
+            detail.as_deref().unwrap_or("none")
+        ),
+    }
+}
+
+/// `text` with every run of hex digits and hyphens holding 16 hex digits or more, a UUID or a
+/// long hex id, written `<id>`, and every control character a space, so a line it is printed on
+/// stays one line and names no id.
+pub fn blank_ids(text: &str) -> String {
+    let mut shown = String::new();
+    let mut run = String::new();
+    let end_run = |run: &mut String, shown: &mut String| {
+        let digits = run.chars().filter(char::is_ascii_hexdigit).count();
+        shown.push_str(if digits >= 16 { "<id>" } else { run.as_str() });
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_hexdigit() || c == '-' {
+            run.push(c);
+            continue;
+        }
+        end_run(&mut run, &mut shown);
+        shown.push(if c.is_control() { ' ' } else { c });
+    }
+    end_run(&mut run, &mut shown);
+    shown
 }
 
 /// Of the `get_user_trades` rows naming an order of ours: those whose `trade_id` is exactly one a
@@ -1383,6 +1440,7 @@ impl Traded {
             trade_ids: self.trade_ids,
             sides: self.sides,
             foreign: self.foreign,
+            earlier: self.earlier,
         }
     }
 }

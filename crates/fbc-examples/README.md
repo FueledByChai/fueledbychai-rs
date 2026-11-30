@@ -746,7 +746,13 @@ QFEX PRODUCTION alone, with production keys. In order:
    the touch.
 4. Each named account's drop test in turn (decision 0132 item 4): drop session one rests X and
    closes gracefully; drop session two rests Y and drops its connection abruptly; the reads after
-   the drop give that account's verdict, judged in this run alone.
+   the drop give that account's verdict, judged in this run alone. QFEX production answers
+   `get_user_trades` with an account's earlier trades whatever its `start_ts` says, so the
+   account's read before drop session one (and before the taker IOC session) reads its trades
+   too, and the reads after a session judge only a trade new since then, or one naming an order
+   of the session (FBC-qc6y). `GET /user/historic-orders`, which keeps an account's latest 1000
+   ended orders, is read from 600 s before the first order judged was sent and never past those
+   1000; a refused read's title and detail reach standard output alone, ids blanked.
 5. With the run's exact-echo gate open (an `ACK` in this run echoed one of our client ids byte for
    byte), on each account whose drop test passed, in turn: a crossing post-only; a taker IOC whose
    fill is flattened through Exit before its session stops, its trades and historic orders read

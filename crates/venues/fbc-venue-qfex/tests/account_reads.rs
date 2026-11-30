@@ -51,9 +51,9 @@ use fbc_core::{
 };
 use fbc_venue_qfex::Qfex;
 use fbc_venue_qfex::account_reads::{
-    self, AnswerError, BuildError, HistoricAsk, HistoricOrder, HistoricOrders, MAX_PAGE, NotAPage,
-    NotATradesPage, OrdersPage, PAGE_WEIGHT, PageAsk, Positions, RateHold, SocketErr, Subaccounts,
-    TradeRow, TradesAsk, TradesEnvelope, TradesPage,
+    self, AnswerError, BuildError, HISTORIC_LATEST, HistoricAsk, HistoricOrder, HistoricOrders,
+    LATEST_START, MAX_PAGE, NotAPage, NotATradesPage, OrdersPage, PAGE_WEIGHT, PageAsk, Positions,
+    RateHold, SocketErr, Subaccounts, TradeRow, TradesAsk, TradesEnvelope, TradesPage,
 };
 use fbc_venue_qfex::auth::{self, AccountSelection, ReadAuth, TradeAuth};
 use fbc_venue_qfex::exec::{CLIENT_ID_FORMAT, ErrCode, QfexExec, TRADE, TRADES_WEIGHT};
@@ -2141,7 +2141,7 @@ fn historic_orders_are_built_only_under_the_guard() {
             "a historic-orders page size outside 1 to 1000"
         );
     }
-    for (limit, offset) in [(1, 0), (1000, 4_294_967_295)] {
+    for (limit, offset) in [(1, 0), (10, 990)] {
         let ask = HistoricAsk::new(limit, offset).unwrap();
         assert_eq!((ask.limit(), ask.offset()), (limit, offset));
         let read = account_reads::historic_orders(&cfg, &reader, &ctx(1), ask).unwrap();
@@ -2151,6 +2151,70 @@ fn historic_orders_are_built_only_under_the_guard() {
         );
     }
     assert_eq!(account_reads::HISTORIC_ORDERS_PATH, "/user/historic-orders");
+}
+
+#[test]
+fn historic_orders_ask_from_a_start_and_never_past_the_latest_1000() {
+    // FBC-qc6y: QFEX production keeps an account's latest 1000 ended orders and refuses a page
+    // at offset 1000 or beyond, HTTP 400, and honours the documented `start`, an RFC 3339 time
+    // (the owner's read-only check of 2026-11-30). A page reaching past the latest 1000 is
+    // refused with nothing built, the owner's answered pages (offset 990 at 10, offset 500)
+    // built; a start is written in UTC, its colons percent-encoded as that check sent them, and
+    // refused past the year 9999.
+    assert_eq!(HISTORIC_LATEST, 1000);
+    for (limit, offset) in [(10, 990), (10, 500), (1, 999), (MAX_PAGE, 0)] {
+        let ask = HistoricAsk::new(limit, offset).unwrap();
+        assert_eq!(
+            (ask.limit(), ask.offset(), ask.start()),
+            (limit, offset, None)
+        );
+    }
+    for (limit, offset) in [
+        (1, 1000),
+        (MAX_PAGE, 1000),
+        (11, 990),
+        (MAX_PAGE, 1),
+        (1, u32::MAX),
+    ] {
+        let refused = HistoricAsk::new(limit, offset);
+        assert_eq!(refused, Err(BuildError::PastLatest), "{limit} {offset}");
+    }
+    assert_eq!(
+        BuildError::PastLatest.to_string(),
+        "a historic-orders page past QFEX's latest 1000 orders"
+    );
+    let cfg = preprod(SUB);
+    let reader = reader(SUB);
+    let ask = HistoricAsk::new(MAX_PAGE, 0).unwrap();
+    let from = ask.since(1_709_251_199).unwrap();
+    assert_eq!((from.limit(), from.offset()), (MAX_PAGE, 0));
+    assert_eq!(from.start(), Some(1_709_251_199));
+    let read = account_reads::historic_orders(&cfg, &reader, &ctx(1), from).unwrap();
+    assert_eq!(
+        read.req.url.as_str(),
+        format!(
+            "{PREPROD_REST}/user/historic-orders?limit=1000&offset=0&start=2024-02-29T23%3A59%3A59Z"
+        )
+    );
+    // A start changes only the query: the headers are those of the same read with none.
+    let plain = account_reads::historic_orders(&cfg, &reader, &ctx(1), ask).unwrap();
+    assert_eq!(read.req.headers, plain.req.headers);
+    let last = HistoricAsk::new(10, 990)
+        .unwrap()
+        .since(LATEST_START)
+        .unwrap();
+    let read = account_reads::historic_orders(&cfg, &reader, &ctx(1), last).unwrap();
+    assert_eq!(
+        read.req.url.as_str(),
+        format!(
+            "{PREPROD_REST}/user/historic-orders?limit=10&offset=990&start=9999-12-31T23%3A59%3A59Z"
+        )
+    );
+    assert_eq!(ask.since(LATEST_START + 1), Err(BuildError::Start));
+    assert_eq!(
+        BuildError::Start.to_string(),
+        "a historic-orders start after the year 9999"
+    );
 }
 
 #[test]

@@ -825,3 +825,45 @@ fn the_client_ids_full_length_is_the_formats_and_ack_latency_is_judged_against_t
     );
     assert_eq!(stage_two::SPEED_BUMP, ms(500));
 }
+
+#[test]
+fn rows_a_read_listed_from_before_its_session_are_said_and_never_counted() {
+    // FBC-qc6y (the checker's P2): QFEX production lists an account's earlier trades whatever
+    // start_ts says. The rows counted as naming an order the codec did not place are those new
+    // since the read before the session; that a read also listed earlier ones is said, with no
+    // count, on every reading of the item, and not said when no read listed one.
+    let name = "get_user_trades rows naming";
+    let earlier = Traded {
+        earlier: true,
+        ..whole()
+    };
+    let ev = with_trades(None, Some(earlier.clone()));
+    assert_eq!(
+        said(&ev, "primary", name),
+        format!("none{}", answers::EARLIER_LISTED)
+    );
+    // Drop session one's read alone says it too, through what it keeps of X.
+    let ev = with_trades(Some(earlier.x_after()), None);
+    assert!(earlier.x_after().earlier);
+    assert_eq!(
+        said(&ev, "primary", name),
+        format!("none{}", answers::EARLIER_LISTED)
+    );
+    // A row new since the read before, beside earlier ones.
+    let one = Traded {
+        earlier: true,
+        ..traded(Sides::default(), 1, &["trade_id"])
+    };
+    let ev = with_trades(Some(whole().x_after()), Some(one));
+    assert_eq!(
+        said(&ev, "primary", name),
+        format!(
+            "1 row: an order of another's, or one this run did not name, traded on the account \
+             (none is pushed as a fill){}",
+            answers::EARLIER_LISTED
+        )
+    );
+    // No read listed one: nothing added.
+    let ev = with_trades(Some(whole().x_after()), Some(whole()));
+    assert_eq!(said(&ev, "primary", name), "none");
+}

@@ -280,7 +280,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   but its `count`, refused, as an err or an ack is, and a signed
   `GET /user/historic-orders` page, the requested account named only for a subaccount, its
   `client_order_id` and `terminal_status` decoded exactly, both only under the guard (0132 items
-  4 and 5, FBC-be57); and, for the probe's liveness hold, the three
+  4 and 5, FBC-be57), the page asked from a `start` written in RFC 3339 UTC when its caller sets
+  one and never reaching past the latest 1000 orders QFEX keeps, `BuildError::PastLatest`
+  (FBC-qc6y); and, for the probe's liveness hold, the three
   subscriptions a session sends, built and charged by the codec's own `exec::subscription` and
   only under the guard, a `{"subscribed":…}` confirmation read where the codec reads one
   (`exec::channel_reply`) and an err read as a page reads one, `SocketErr`, each from the bytes
@@ -1224,7 +1226,20 @@ holds two of them for one pull request. The rules after the three roles bind all
     X and its trades (`account_reads`' trades and historic-orders reads, FBC-be57; a full page
     repeating the one before it, as a venue ignoring the offset answers, failing the read, and the
     whole read cut `AFTER_PATIENCE` after it began, its pages not all read (`stage::HISTORY_CUT`,
-    FBC-8o7a), and so in every such read after a session), waiting out a rate hold rather than
+    FBC-8o7a), and so in every such read after a session; FBC-qc6y: since QFEX production answers
+    an account's earlier trades whatever `start_ts` says, a trades row counted only when it names
+    one of the orders read or its trade id is not among those the account's read before drop
+    session one, and before the taker IOC session, listed on its socket (`Run::listed_trades`,
+    `stage::judged_rows`), a row with none counted, and that a read after a session also listed
+    rows that read had listed said in the report's answer on rows naming an order the codec did
+    not place, never counted (`answers::EARLIER_LISTED`); that read failing or cut at
+    `AFTER_PATIENCE` (`stage::TRADES_BEFORE_CUT`) failing the account's read before the session,
+    so no session starts, a provider refusal in it a stop as in any read before a session;
+    historic orders
+    read from `stage::CLOCK_SKEW` before the earliest send judged and never past the latest 1000,
+    a full page reaching them leaving the read not whole (`stage::HISTORIC_PAST_LATEST`), and a
+    refused page's problem title and detail printed, ids blanked, to standard output alone,
+    `places::problem`), waiting out a rate hold rather than
     skipping, a provider refusal (one kept whole included) or a Ctrl-C during them a stop, a trade
     naming X in them
     `NotFlat` (a fill seen with no session open, 0151 item 9), then X's own account not read for a
@@ -1664,7 +1679,13 @@ holds two of them for one pull request. The rules after the three roles bind all
     a connection whose ping goes unanswered too long) and `hold_page` (the next read socket's page
     held for the test's release, set as the probe prints a line), and, for FBC-8o7a, `endless`
     (every read socket's `get_user_trades` page, or every historic-orders page, full of rows made
-    up from its own offset and limit, without end), all declared by path; eleven paths
+    up from its own offset and limit, without end), and, for FBC-qc6y, historic orders as QFEX
+    production keeps them (the latest 1000, a page at offset 1000 or beyond answered HTTP 400 with
+    QFEX's problem body, `start` honoured), `earlier_trades` (trades of orders no run placed on
+    every page whatever `start_ts` says, with no `timestamp`; `earlier_unnumbered`, the last with
+    no `trade_id`), `earlier_historic`, `historic_problem` and `before_trades` (the read of an
+    account's trades before a session, asked from `start_ts` 0 and logged apart, answered a
+    `RateLimited` err or without end), all declared by path; eleven paths
     no flag or answer reaches, X spent from its list, X not priced, Y not priced (FBC-gisx), a
     session failing after its order's answer,
     the journal past its soft limit, another order of ours held in a cross registry before a

@@ -141,6 +141,20 @@
 //!   closes a connection whose pings go unanswered too long.
 //! - **A held read** ([`QfexModel::hold_page`], FBC-kllr): the next read socket's page held
 //!   until the test releases it, so a test can hold the run between two sessions.
+//! - **History as QFEX production keeps it** (FBC-qc6y, the owner's read-only check of
+//!   2026-11-30): `GET /user/historic-orders` lists only an account's latest 1000 ended orders,
+//!   answers a page at offset 1000 or beyond HTTP 400 with QFEX's problem body and honours
+//!   `start` (an RFC 3339 time; the orders at or after it alone), its `count` the rows on the
+//!   page; below offset 1000 it answers every row whole, whatever `limit` and `offset` say.
+//!   [`QfexModel::earlier_historic`] adds ended orders no run placed, older than the model, and
+//!   [`QfexModel::historic_problem`] refuses the first read with a problem naming ids.
+//!   [`QfexModel::earlier_trades`] answers every `get_user_trades` page with trades of orders no
+//!   run placed, whatever its `start_ts` says, as production did on FBC-9sk2's first place-stage
+//!   run, their rows carrying no `timestamp` and no `client_order_id`
+//!   ([`QfexModel::earlier_unnumbered`]: the last with no `trade_id` either). A page asked from
+//!   `start_ts` 0 is the probe's read of an account's trades before a session: logged
+//!   `trades before`, answered with no other knob but [`QfexModel::before_trades`]
+//!   ([`BeforeTrades`]), and not counted among the run's pages.
 //!
 //! Every symbol, key, id and value is made up.
 
@@ -164,6 +178,20 @@ pub const LONG: &str =
 
 /// No ended order: `GET /user/historic-orders`'s documented members, empty.
 pub const NO_HISTORIC: &str = r#"{"count":0,"data":[]}"#;
+
+/// QFEX production's answer to a `GET /user/historic-orders` page at offset 1000 or beyond, HTTP
+/// 400, as the owner's read-only check of 2026-11-30 read it (FBC-qc6y).
+pub const PAST_LATEST: &str = concat!(
+    r#"{"title":"Bad Request","status":400,"#,
+    r#""detail":"historic orders are limited to the latest 1000 rows"}"#
+);
+
+/// [`QfexModel::historic_problem`]'s answer, HTTP 400: QFEX's problem body, its detail naming a
+/// made-up order UUID and a made-up long hex id, which the probe prints blanked.
+pub const PROBLEM_WITH_IDS: &str = concat!(
+    r#"{"title":"Bad Request","status":400,"detail":"synthetic refusal of order "#,
+    r#"66666666-6666-4666-8666-666666666666 under 0x0123456789abcdef0123"}"#
+);
 
 /// The made-up `user_id` every private frame names, which `src/auth` spans.
 pub const USER_ID: &str = "5a5a5a5a-0000-4000-8000-0000000000a1";
@@ -224,8 +252,9 @@ pub struct Filled {
 /// The read [`QfexModel::endless`] answers without end (FBC-8o7a).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Endless {
-    /// Every `get_user_trades` page on a socket that never armed: rows of trades of orders the
-    /// model never had, each naming its made-up order by `order_id` and `client_order_id`.
+    /// Every `get_user_trades` page on a socket that never armed, but the probe's read of an
+    /// account's trades before a session ([`BeforeTrades`]): rows of trades of orders the model
+    /// never had, each naming its made-up order by `order_id` and `client_order_id`.
     Trades,
     /// Every `GET /user/historic-orders` page: rows of ended orders the model never had.
     Historic,
@@ -434,6 +463,17 @@ pub enum Reach {
     Own,
     /// Only the orders placed on earlier connections: the order placed on it outlives it.
     Earlier,
+}
+
+/// How the model answers the probe's read of an account's trades before a session, its pages
+/// asked from `start_ts` 0 ([`QfexModel::before_trades`], FBC-qc6y).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BeforeTrades {
+    /// Its first page answered a `RateLimited` err echoing it: a provider rate refusal.
+    Limited,
+    /// Every page full, of rows made up from its offset and limit, without end, as
+    /// [`Endless::Trades`] answers.
+    Endless,
 }
 
 /// A provider rate refusal the model answers in place of one request ([`QfexModel::rate_limit`]).
@@ -874,6 +914,22 @@ pub struct QfexModel {
     /// up from the page's own offset and limit, so no two pages are alike and none is short, as
     /// a venue answering new rows for ever would.
     pub endless: Option<Endless>,
+    /// How many trades of orders no run placed, earlier than the run, every `get_user_trades`
+    /// page of every account lists after the account's own fills, whatever its `start_ts` says,
+    /// each with its own `trade_id` and, as QFEX production's rows on FBC-9sk2's first
+    /// place-stage run, no `timestamp` and no `client_order_id`; with any, every page leaves its
+    /// `start_ts` unread (FBC-qc6y).
+    pub earlier_trades: usize,
+    /// With [`QfexModel::earlier_trades`], the last of them carries no `trade_id`.
+    pub earlier_unnumbered: bool,
+    /// How many ended orders no run placed, a day older than the model, `GET /user/historic-orders`
+    /// lists on every account after the account's own (FBC-qc6y).
+    pub earlier_historic: usize,
+    /// The run's first `GET /user/historic-orders` answered HTTP 400, [`PROBLEM_WITH_IDS`].
+    pub historic_problem: bool,
+    /// How the probe's read of an account's trades before a session is answered, when not as
+    /// every other page is (FBC-qc6y).
+    pub before_trades: Option<BeforeTrades>,
     /// The first `cancel_order`'s answer is pushed this long after it, instead of at once.
     pub cancel_delay: Option<Duration>,
     /// Once an armed connection ended, its account's positions show a position on [`SYMBOL`]
@@ -1077,6 +1133,12 @@ pub struct QfexModel {
     pub(super) held_closes: Vec<usize>,
     /// The connection each order was placed on, by its id ([`Reach::Own`]).
     pub(super) placed_on: HashMap<String, usize>,
+    /// When each order was placed, in Unix seconds, by its id, which `start` reads
+    /// (FBC-qc6y): an order the model made itself, with none, is listed whatever `start` says.
+    pub(super) placed_at: HashMap<String, i64>,
+    /// When the model was made, in Unix seconds: [`QfexModel::earlier_historic`]'s orders are a
+    /// day older.
+    pub(super) started: i64,
     /// The connection the first `add_order` came on.
     pub(super) first_placed_on: Option<usize>,
     /// The connection [`OnAck::MakerFill`]'s fill came on, or [`QfexModel::maker_fill`]'s with
@@ -1215,6 +1277,11 @@ impl Default for QfexModel {
             silent_sub_after_drop_reads: false,
             stop_order_after_drop_reads: false,
             endless: None,
+            earlier_trades: 0,
+            earlier_unnumbered: false,
+            earlier_historic: 0,
+            historic_problem: false,
+            before_trades: None,
             historic_after_drop: false,
             historic_asked: false,
             cancel_delay: None,
@@ -1277,6 +1344,8 @@ impl Default for QfexModel {
             held: Vec::new(),
             held_closes: Vec::new(),
             placed_on: HashMap::new(),
+            placed_at: HashMap::new(),
+            started: now_secs(),
             first_placed_on: None,
             fill_after_ack_on: None,
             held_pages: Vec::new(),
@@ -1381,7 +1450,9 @@ impl QfexModel {
                 ok(&self.positions_of(account))
             }
             "/user/subaccounts" => listing_refused(),
+            _ if query_number(req, "offset").unwrap_or(0) >= 1000 => status(400, PAST_LATEST),
             _ if self.endless == Some(Endless::Historic) => ok(&endless_historic(req)),
+            _ if std::mem::take(&mut self.historic_problem) => status(400, PROBLEM_WITH_IDS),
             _ if std::mem::take(&mut self.historic_fails) => {
                 status(500, r#"{"error":"synthetic failure"}"#)
             }
@@ -1390,7 +1461,7 @@ impl QfexModel {
                 status(429, r#"{"error":"Too Many Requests"}"#)
             }
             _ => {
-                let body = self.historic(account.clone());
+                let body = self.historic(account.clone(), req);
                 let dropped = self.dropped();
                 if let Some(change) = self.after_drop_historic.take_if(|_| dropped) {
                     self.after_historic(account, change);
@@ -1436,12 +1507,27 @@ impl QfexModel {
         self.orders.extend(foreign);
     }
 
-    /// `account`'s ended orders, as `GET /user/historic-orders` lists them.
-    fn historic(&self, account: Option<String>) -> String {
+    /// `account`'s ended orders, as `GET /user/historic-orders` lists them for `req`: those at or
+    /// after its `start`, then [`QfexModel::earlier_historic`]'s when it is no later than they
+    /// are, the latest 1000 alone, whole whatever its `limit` and `offset` say below offset 1000,
+    /// as a venue paging no further would answer (the history reads' repeated-page tests rest on
+    /// it).
+    fn historic(&self, account: Option<String>, req: &HttpRequest) -> String {
+        let start = query_value(req, "start").map_or(i64::MIN, start_secs);
         let last = (self.orders.last()).filter(|_| self.historic_omits_last);
         let shown = |o: &&Order| last.is_none_or(|last| last.id != o.id);
+        let since = |o: &&Order| self.placed_at.get(&o.id).is_none_or(|at| *at >= start);
         let ended = (self.orders.iter()).filter(|o| o.account == account && o.state != State::Open);
-        let ended = ended.filter(shown);
+        let ended = ended.filter(shown).filter(since);
+        let earlier = (self.started - 86_400 >= start).then_some(self.earlier_historic);
+        let earlier = (0..earlier.unwrap_or(0)).map(|n| {
+            serde_json::json!({
+                "order_id": format!("55555555-5555-4555-8555-{n:012x}"),
+                "client_order_id": format!("earlier-{n}"), "terminal_status": "CANCELLED",
+                "symbol": SYMBOL, "side": "BUY", "type": "LIMIT", "time_in_force": "GTC",
+                "quantity": 1, "price": "100.00", "filled_qty": 0
+            })
+        });
         let data: Vec<Value> = ended
             .map(|o| {
                 let terminal = match o.state {
@@ -1454,6 +1540,8 @@ impl QfexModel {
                     "quantity": number(o.quantity), "price": o.price, "filled_qty": number(o.filled)
                 })
             })
+            .chain(earlier)
+            .take(1000)
             .collect();
         match data.is_empty() {
             true => NO_HISTORIC.to_owned(),
@@ -1579,7 +1667,15 @@ impl QfexModel {
         let v = parsed(frame)?;
         let kind = kind_of(&v);
         let alone = (kind == "auth").then(|| self.alone(conn));
-        self.event(format!("trade {conn} {kind}"), alone);
+        // The probe's read of an account's trades before a session asks from start_ts 0
+        // (FBC-qc6y): logged apart, so no count of the run's pages counts it.
+        let before = kind == "get_user_trades" && v["params"]["start_ts"] == 0;
+        let logged = if before {
+            "trades before"
+        } else {
+            kind.as_str()
+        };
+        self.event(format!("trade {conn} {logged}"), alone);
         let Frame::Text(text) = frame else {
             unreachable!("parsed")
         };
@@ -1717,6 +1813,7 @@ impl QfexModel {
                     None => Ok(vec![page]),
                 }
             }
+            "get_user_trades" if before => Ok(vec![Frame::text(self.trades_before(conn, &v))]),
             "get_user_trades" if self.trades_err => Ok(vec![Frame::text(format!(
                 r#"{{"type":"Err","error_code":"InvalidRequest","message":"synthetic","incoming_message":{text}}}"#
             ))]),
@@ -2117,6 +2214,7 @@ impl QfexModel {
         let quantity = Decimal::from_str(&params["quantity"].to_string()).unwrap_or_default();
         let id = self.mint_id();
         self.placed_on.insert(id.clone(), conn);
+        self.placed_at.insert(id.clone(), now_secs());
         let order = Order {
             id,
             account: account.clone(),
@@ -2856,16 +2954,47 @@ impl QfexModel {
     fn trades_page(&self, conn: usize, v: &Value) -> String {
         let account = self.account_of(conn);
         let start = v["params"]["start_ts"].as_i64().unwrap_or(0);
-        let fills: Vec<&Filled> = (self.fills.iter())
-            .filter(|f| f.account == account && f.at >= start)
-            .collect();
+        // With earlier trades, start_ts is left unread, as QFEX production left it (FBC-qc6y).
+        let start = if self.earlier_trades > 0 {
+            i64::MIN
+        } else {
+            start
+        };
+        let fills = (self.fills.iter()).filter(|f| f.account == account && f.at >= start);
         let mut asked = v.clone();
         if self.stuck_trades {
             asked["params"]["offset"] = serde_json::json!(0);
         }
-        let row = |f: &&Filled| trade_row(f, self.unnamed.contains(&f.trade_id));
-        let rows: Vec<Value> = paged(&fills, &asked).iter().map(row).collect();
+        let row = |f: &Filled| trade_row(f, self.unnamed.contains(&f.trade_id));
+        let earlier = (0..self.earlier_trades).map(|n| {
+            let mut row = serde_json::json!({
+                "trade_id": format!("earlier-{n}"), "symbol": SYMBOL, "price": "100.00",
+                "quantity": 1, "side": "BUY", "aggressor_side": "BUY",
+                "order_id": format!("22222222-2222-4222-8222-{n:012x}"), "fee": 0.001,
+                "order_type": "LIMIT", "tif": "GTC"
+            });
+            if self.earlier_unnumbered && n + 1 == self.earlier_trades {
+                row.as_object_mut().expect("an object").remove("trade_id");
+            }
+            row
+        });
+        let rows: Vec<Value> = fills.map(row).chain(earlier).collect();
+        let rows = paged(&rows, &asked);
         serde_json::json!({"user_trades_response": rows}).to_string()
+    }
+
+    /// The answer to a page of the probe's read of an account's trades before a session, asked
+    /// from `start_ts` 0 (FBC-qc6y): as [`QfexModel::before_trades`] says, or as every page is.
+    fn trades_before(&mut self, conn: usize, v: &Value) -> String {
+        match self.before_trades {
+            Some(BeforeTrades::Limited) => {
+                self.before_trades = None;
+                let echo = serde_json::json!({"type": "get_user_trades", "params": v["params"]});
+                limited(&echo.to_string(), 1)
+            }
+            Some(BeforeTrades::Endless) => endless_trades(v),
+            None => self.trades_page(conn, v),
+        }
     }
 
     /// A made-up order UUID, unique in the run.
@@ -2948,16 +3077,9 @@ fn endless_trades(v: &Value) -> String {
 /// ([`Endless::Historic`]): one ended order for each place on the page, its ids made up from
 /// that place, so every page differs from every other.
 fn endless_historic(req: &HttpRequest) -> String {
-    let member = |name: &str| {
-        let query = req.query.as_deref().unwrap_or_default();
-        let found = query.split('&').find_map(|kv| kv.strip_prefix(name));
-        found
-            .and_then(|v| v.strip_prefix('='))
-            .and_then(|v| v.parse::<u64>().ok())
-    };
     let (offset, limit) = (
-        member("offset").unwrap_or(0),
-        member("limit").unwrap_or(1000),
+        query_number(req, "offset").unwrap_or(0),
+        query_number(req, "limit").unwrap_or(1000),
     );
     let data: Vec<Value> = (offset..offset + limit)
         .map(|n| {
@@ -2970,6 +3092,34 @@ fn endless_historic(req: &HttpRequest) -> String {
         })
         .collect();
     serde_json::json!({"count": data.len(), "data": data}).to_string()
+}
+
+/// The value of `req`'s query member `name`, as written.
+fn query_value<'r>(req: &'r HttpRequest, name: &str) -> Option<&'r str> {
+    let query = req.query.as_deref().unwrap_or_default();
+    let found = query.split('&').find_map(|kv| kv.strip_prefix(name));
+    found.and_then(|v| v.strip_prefix('='))
+}
+
+/// The whole number `req`'s query member `name` holds.
+fn query_number(req: &HttpRequest, name: &str) -> Option<u64> {
+    query_value(req, name).and_then(|v| v.parse::<u64>().ok())
+}
+
+/// A `GET /user/historic-orders` `start`, `YYYY-MM-DDTHH%3AMM%3ASSZ` as the probe writes it, in
+/// Unix seconds, read with integer civil-date arithmetic of the model's own (Howard Hinnant's
+/// `days_from_civil`), so the probe's writing of it is checked against another reading.
+pub fn start_secs(text: &str) -> i64 {
+    let text = text.replace("%3A", ":");
+    assert_eq!((text.len(), &text[19..]), (20, "Z"), "{text}");
+    let n = |at: usize, len: usize| text[at..at + len].parse::<i64>().expect("a start's digits");
+    let (month, day) = (n(5, 2), n(8, 2));
+    let year = n(0, 4) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    days * 86_400 + n(11, 2) * 3600 + n(14, 2) * 60 + n(17, 2)
 }
 
 /// The items of `all` the page `v` asks for: from its `offset`, at most its `limit`.
