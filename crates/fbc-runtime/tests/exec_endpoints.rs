@@ -197,7 +197,9 @@ impl VenueFactory for Two {
 /// stream; `ask|path=<p>` asks for a GET of `p` under the
 /// configured base URL, tagged with its stream, whose result pushes an account `Halted` mode
 /// and sends `got|on=<stream>` there; `ready` pushes the order stream authenticated, wherever
-/// it is read.
+/// it is read; `note|to=<n>` pushes an account `PostOnly` mode and asks to send
+/// `said|from=<stream>` on stream `n`; `quit` pushes an account `CancelOnly` mode and asks to
+/// reconnect its own stream.
 struct Split {
     inner: ToyExec,
     opens: Opens,
@@ -349,6 +351,15 @@ impl ExecCodec for Split {
                 let state = ConnState::Authenticated;
                 let stream = EXEC_STREAM;
                 sink.push(VenueMeta::NONE, ExecEvent::Conn { stream, state });
+            }
+            RawFrame::Text(text) if text.starts_with("note|") => {
+                sink.push(VenueMeta::NONE, mode(VenueMode::PostOnly));
+                fx.push(send(to(text), format!("said|from={}", stream.0)));
+            }
+            RawFrame::Text("quit") => {
+                sink.push(VenueMeta::NONE, mode(VenueMode::CancelOnly));
+                let reason = "quit";
+                fx.push(Effect::Reconnect { stream, reason });
             }
             _ => return self.inner.on_frame(stream, f, scope, specs, sink, fx),
         }
@@ -1717,6 +1728,262 @@ async fn each_endpoint_rotates_alone_before_the_venues_lifetime() {
     assert_eq!((counters.rotations, counters.silences), (2, 0));
     assert_eq!(session.current(), key(1));
     assert_eq!(session.current_on(ACCOUNT), Some(acct(2)));
+}
+
+/// What the handler heard of epoch `key`, its events and the frames it could not decode: how
+/// many before it was told `key` ended, and how many after.
+fn heard_around_its_end(log: &Log, key: ConnKey) -> (usize, usize) {
+    let (mut before, mut after, mut over) = (0, 0, false);
+    for h in log.borrow().iter() {
+        let of_it = match h {
+            Heard::Event(env) => env.stamp.conn == key,
+            Heard::Undecoded(k) => *k == key,
+            Heard::End(k) => {
+                over |= *k == key;
+                false
+            }
+        };
+        match (of_it, over) {
+            (true, false) => before += 1,
+            (true, true) => after += 1,
+            (false, _) => {}
+        }
+    }
+    (before, after)
+}
+
+/// A handler that keeps what it hears, as [`Keep`] does, and moves the paused clock by `by` as
+/// it first hears epoch `on`, an event or a frame it cannot decode, so the session takes the
+/// rest of that input, and every input after it, with the clock moved, whatever its socket
+/// already holds.
+struct MovesTheClock {
+    keep: Keep,
+    on: ConnKey,
+    by: Option<Duration>,
+}
+
+impl MovesTheClock {
+    fn new(log: &Log, on: ConnKey, by: Duration) -> MovesTheClock {
+        MovesTheClock {
+            keep: Keep::new(log),
+            on,
+            by: Some(by),
+        }
+    }
+
+    /// Moves the clock, once, when `key` is the epoch it waits to hear.
+    fn heard(&mut self, key: ConnKey) {
+        if key == self.on
+            && let Some(by) = self.by.take()
+        {
+            // `advance` moves the clock as it is first polled, then yields; the yield is not
+            // waited for here.
+            let _ = advance(by).now_or_never();
+        }
+    }
+}
+
+impl ExecHandler for MovesTheClock {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        let key = env.stamp.conn;
+        self.keep.on_exec(env);
+        self.heard(key);
+    }
+
+    fn on_epoch_end(&mut self, key: ConnKey) {
+        self.keep.on_epoch_end(key);
+    }
+
+    fn on_decode_error(&mut self, key: ConnKey) {
+        self.keep.on_decode_error(key);
+        self.heard(key);
+    }
+}
+
+/// The order connection `t`, dropped 1 s in, then its next epoch, opened after its 10 ms floor
+/// and authenticating, so it rotates after the account stream does.
+async fn the_order_connection_reopened(
+    trade: &mut ScriptedWs,
+    t: common::Peer,
+    log: &Log,
+) -> common::Peer {
+    advance(ms(1_000)).await;
+    t.drop_conn();
+    settle(|| ended(log) == [key(0)]).await;
+    let mut t2 = after_the_floor(trade).await;
+    assert!(t2.recv().await.starts_with("auth|ts="));
+    t2
+}
+
+/// An account stream whose frames are still waiting as its rotation falls due rotates on the
+/// turn that finds it due, after the one frame that turn read, and not only once its socket is
+/// empty (decision 0160 items 6 and 8; Codex P2 r4734784268 on PR #310): counted, let go with no
+/// close frame and reopened at once, while the order connection, reopened later, stays open.
+/// The burst goes out in one flushed write, so the frames after its first are as good as
+/// certain to be waiting when the handler moves the clock to the rotation as it hears that
+/// first frame's event. Whatever is waiting, the account stream rotates after that one frame:
+/// the frame is heard before the epoch's end (item 4), what it asked for on the order
+/// connection goes out there before anything later, as an order connection's input's effects
+/// go out before it rotates (item 6), and nothing after it is heard.
+#[tokio::test(start_paused = true)]
+async fn an_account_stream_whose_frames_keep_arriving_rotates_as_its_rotation_falls_due() {
+    /// The frames of the burst, about 7 KiB in all.
+    const BURST: usize = 1_000;
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let liveness = fbc_runtime::Liveness::new(ms(3_600_000), ms(2_000)).unwrap();
+    let config = living(&trade, &account, liveness, Some("10000"));
+    let log = Log::default();
+    let handler = MovesTheClock::new(&log, acct(0), ms(1));
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let opened = Instant::now();
+        let _ = (t.recv().await, a.recv().await);
+        let mut t2 = the_order_connection_reopened(&mut trade, t, &watch).await;
+        advance(opened + ms(8_000) - ms(1) - Instant::now()).await;
+        churn().await;
+        assert_eq!(ended(&watch), [key(0)]);
+
+        // A frame whose event moves the clock to the rotation and which asks for a frame on the
+        // order connection, then frames the codec cannot decode, each asking for nothing.
+        let first = std::iter::once("note|to=1".to_owned());
+        a.send_all(first.chain(std::iter::repeat_n("noise".to_owned(), BURST - 1)));
+        settle(|| ended(&watch).contains(&acct(0))).await;
+        let heard = heard_around_its_end(&watch, acct(0));
+        assert_eq!(
+            heard,
+            (1, 0),
+            "of the {BURST} frames, those the account stream heard before and after its end"
+        );
+        assert_eq!(a.next().await, None);
+        assert!(!a.client_closed());
+        let mut a2 = accepted(&mut account).await;
+        assert!(a2.recv().await.starts_with("auth|ts="));
+        // What the first frame asked for went out on the order connection before anything
+        // after it, and that connection's epoch stayed open throughout.
+        t2.ping();
+        assert_eq!(t2.recv().await, "said|from=2");
+        assert_eq!(t2.recv().await, common::PONG);
+        assert_eq!(ended(&watch), [key(0), acct(0)]);
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let counters = session.counters();
+    assert_eq!((counters.rotations, counters.silences), (1, 0));
+    assert_eq!(session.current(), key(1));
+    assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
+}
+
+/// An input of the account stream that ends its epoch on the turn its rotation falls due ends
+/// it as a drop, not a rotation (decision 0160 items 6 and 8): its epoch ended once, counted as
+/// neither a rotation nor a silence, and its next opened only after the pacing's floor, while
+/// the order connection, reopened later, stays open.
+#[tokio::test(start_paused = true)]
+async fn an_account_input_that_ends_its_epoch_as_its_rotation_falls_due_is_a_drop() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let liveness = fbc_runtime::Liveness::new(ms(3_600_000), ms(2_000)).unwrap();
+    let config = living(&trade, &account, liveness, Some("10000"));
+    let log = Log::default();
+    let handler = MovesTheClock::new(&log, acct(0), ms(1));
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let opened = Instant::now();
+        let _ = (t.recv().await, a.recv().await);
+        let mut t2 = the_order_connection_reopened(&mut trade, t, &watch).await;
+        advance(opened + ms(8_000) - ms(1) - Instant::now()).await;
+        churn().await;
+        assert_eq!(ended(&watch), [key(0)]);
+
+        // A frame whose event moves the clock to the rotation and which asks to reconnect its
+        // own stream.
+        a.send("quit");
+        settle(|| ended(&watch).contains(&acct(0))).await;
+        assert_eq!(a.next().await, None);
+        let mut a2 = after_the_floor(&mut account).await;
+        assert!(a2.recv().await.starts_with("auth|ts="));
+        // The order connection's epoch stayed open throughout.
+        t2.ping();
+        assert_eq!(t2.recv().await, common::PONG);
+        assert_eq!(ended(&watch), [key(0), acct(0)]);
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let counters = session.counters();
+    assert_eq!((counters.rotations, counters.silences), (0, 0));
+    assert_eq!(heard_around_its_end(&log, acct(0)), (1, 0));
+    assert_eq!(session.current(), key(1));
+    assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
+}
+
+/// On the account stream, a window that runs out during an input, on the turn its rotation
+/// falls due, is a silence and not a rotation (decision 0160 items 3, 6 and 8): its next epoch
+/// waits the pacing's floor, while the order connection, heard since and reopened later, stays
+/// open. The input is an HTTP result, which starts no window again (item 2), and the handler
+/// moves the clock onto both deadlines as it hears that result's event.
+#[tokio::test(start_paused = true)]
+async fn an_account_window_run_out_by_an_input_on_its_rotations_turn_is_a_silence() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let mut http = ScriptedHttp::start().await;
+    // A 6 s window; each connection rotates 8 s after it opened.
+    let liveness = fbc_runtime::Liveness::new(ms(6_000), ms(2_000)).unwrap();
+    let mut config = living(&trade, &account, liveness, Some("10000"));
+    config.cfg.insert(HTTP, &http.url(""));
+    let log = Log::default();
+    let handler = MovesTheClock::new(&log, acct(0), ms(2_000));
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let opened = Instant::now();
+        let _ = (t.recv().await, a.recv().await);
+        let mut t2 = the_order_connection_reopened(&mut trade, t, &watch).await;
+        // The account stream last hears a frame 2 s in, which asks for a request, so its window
+        // runs out 8 s in, as its rotation falls due.
+        advance(opened + ms(2_000) - Instant::now()).await;
+        a.send("ask|path=/x");
+        let asked = http.request().await;
+        // The order connection is heard 4 s in, so its window outlasts the account stream's.
+        advance(ms(2_000)).await;
+        t2.ping();
+        assert_eq!(t2.recv().await, common::PONG);
+        // The answer comes 6 s in; the handler moves the clock 2 s as it hears its event.
+        advance(opened + ms(6_000) - Instant::now()).await;
+        churn().await;
+        assert_eq!(ended(&watch), [key(0)]);
+        asked.answer("HTTP/1.1 200 OK", "now").await;
+        settle(|| ended(&watch).contains(&acct(0))).await;
+        // What the result asked for went out, then the socket was let go with no close frame.
+        assert_eq!(a.recv().await, "got|on=2");
+        assert_eq!(a.next().await, None);
+        assert!(!a.client_closed());
+        let mut a2 = after_the_floor(&mut account).await;
+        assert!(a2.recv().await.starts_with("auth|ts="));
+        // The order connection's epoch stayed open throughout.
+        t2.ping();
+        assert_eq!(t2.recv().await, common::PONG);
+        assert_eq!(ended(&watch), [key(0), acct(0)]);
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let counters = session.counters();
+    assert_eq!((counters.rotations, counters.silences), (0, 1));
+    assert_eq!(session.current(), key(1));
+    assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
 }
 
 /// An account stream that hears nothing from its open ends one window after it, its window
