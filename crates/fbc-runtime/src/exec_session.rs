@@ -101,7 +101,8 @@
 //! `NotSent(StaleAuthorization)` with no nonce reserved and nothing written: a place, a batch
 //! or an amend whose market's state changed since it was built (the kill switch, a disarm, an
 //! arming call) or whose market's position a fill the handler applied moved since it was
-//! authorized (decision 0153), or an instrument cancel-all whose I7 guard moved; a cancel and a
+//! authorized (decision 0153), or an instrument cancel-all whose I7 guard moved, an order-entry
+//! epoch end its registry was told of since its build included (decision 0161); a cancel and a
 //! cancel-many always pass (FBC-j5bw, decision 0062). Otherwise it is encoded with an [`EncodeCtx`]
 //! holding exactly [`VenueCommand::items`](fbc_core::VenueCommand::items) nonces reserved from
 //! the consumer's [`NonceSource`] and the shard clock's time. What the codec refuses is
@@ -349,7 +350,8 @@ pub trait ExecHandler {
     /// stamp of its own (0039), and that value is the same in replay. Until a trustworthy resync
     /// requested after it, the registry builds no instrument cancel-all, since an order of
     /// another engine placed while the connection was down is in no earlier snapshot
-    /// (FBC-9svb).
+    /// (FBC-9svb). An instrument cancel-all built before the end, authorized or not, is refused
+    /// at submit from then on, `NotSent(StaleAuthorization)` (decision 0161).
     fn on_epoch_end(&mut self, key: ConnKey) {
         let _ = key;
     }

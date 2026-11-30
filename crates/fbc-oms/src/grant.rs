@@ -62,10 +62,13 @@
 //! - an instrument cancel-all goes through only while 0005's I7 guard it was built under still
 //!   holds ([`Registry::cancel_everything`]): the registry's hold of the market's exclusive
 //!   lease has not changed since (no disarm, no arming of the disarmed market, no lease names
-//!   given again that cover its held leases differently) and no event has shown an order not
-//!   ours on the market since. A change of the market's state that leaves those as they were
-//!   (the kill switch, its lift, Flatten or Wind-down on the armed market) does not hold it
-//!   back: the kill switch must not keep our orders resting (0012; Reviewer B's RB94-1);
+//!   given again that cover its held leases differently), no event has shown an order not
+//!   ours on the market since, and the consumer reported no order-entry epoch end of the
+//!   registry's account since ([`Registry::order_entry_epoch_ended`]: an order not ours placed
+//!   while the stream was down is in no view it was built under; decision 0161). A change of
+//!   the market's state that leaves those as they were (the kill switch, its lift, Flatten or
+//!   Wind-down on the armed market) does not hold it back: the kill switch must not keep our
+//!   orders resting (0012; Reviewer B's RB94-1);
 //! - a cancel or a cancel-many always goes through: cancels are built in every state, within
 //!   0005's I4 (they name our orders only) and I7 (no account cancel-all is ever built), and
 //!   the kill switch must never hold one back (0012).
@@ -204,8 +207,9 @@ impl Generations {
 /// an orphan cooldown (decision 0108) or while an order not ours was shown resting on the
 /// market (decision 0158) and else at its authorization (decision 0153), and 0005's I7 inputs
 /// for an instrument cancel-all: the changes of the registry's hold of the market's exclusive
-/// lease and the foreign orders seen. The authorization adds what only it watches: the trips to
-/// Cancel-only (decision 0139) and the sightings of orders not ours (decision 0158 item 7).
+/// lease, the foreign orders seen and the order-entry epoch ends reported (decision 0161). The
+/// authorization adds what only it watches: the trips to Cancel-only (decision 0139) and the
+/// sightings of orders not ours (decision 0158 item 7).
 #[derive(Default, Eq, PartialEq, Debug)]
 pub(crate) struct Guard {
     /// The market's state generation at build: a place, a batch or an amend.
@@ -223,6 +227,10 @@ pub(crate) struct Guard {
     /// The count of events that showed an order not ours on the market, at build: an
     /// instrument cancel-all.
     pub(crate) foreign: Option<Watch>,
+    /// The count of order-entry epoch ends the consumer reported for the registry's account
+    /// ([`Registry::order_entry_epoch_ended`]), at build: an instrument cancel-all (decision
+    /// 0161).
+    pub(crate) ends: Option<Watch>,
 }
 
 impl Guard {
@@ -237,13 +245,15 @@ impl Guard {
         }
     }
 
-    /// An instrument cancel-all's guard: 0005's I7 inputs.
-    pub(crate) fn exclusive(lease: Watch, foreign: Watch) -> Guard {
+    /// An instrument cancel-all's guard: 0005's I7 inputs, the order-entry epoch ends among
+    /// them (decision 0161).
+    pub(crate) fn exclusive(lease: Watch, foreign: Watch, ends: Watch) -> Guard {
         Guard {
             state: None,
             position: None,
             lease: Some(lease),
             foreign: Some(foreign),
+            ends: Some(ends),
         }
     }
 }
@@ -357,6 +367,16 @@ pub enum StaleAuthorization {
     /// it was built: the market was disarmed (its lease dropped), armed again (a lease taken
     /// since), or lease names given again cover its held leases differently (0005's I7).
     ExclusiveLeaseChanged(InstrumentId),
+    /// An order-entry connection epoch of the registry's account ended since an instrument
+    /// cancel-all was built, as the consumer reported it
+    /// ([`Registry::order_entry_epoch_ended`]): an order not ours placed while the account's
+    /// private stream was down is in no view the cancel-all was built under, and it would
+    /// reach it (0005's I4 and I7, decision 0161). Authorized before the end or after it, it
+    /// stays refused once a trustworthy resync restores the view. One built after that resync
+    /// goes through unless, since its build, the registry's hold of the market's exclusive lease
+    /// changed, an order not ours was seen on its market or another end was reported (decision
+    /// 0161 item 4).
+    EpochEnded(InstrumentId),
     /// A fill or a resync moved the market's inventory since a place, a batch or an amend was
     /// built in Exit, which Exit sized against the market's position then (decision 0066),
     /// while an orphan cooldown suppressed the market's adding side, which sized it too
@@ -398,6 +418,12 @@ impl fmt::Display for StaleAuthorization {
             StaleAuthorization::ExclusiveLeaseChanged(market) => write!(
                 f,
                 "the exclusive lease on market {} was dropped, taken again or uncovered since the cancel-all was built",
+                market.get()
+            ),
+            StaleAuthorization::EpochEnded(market) => write!(
+                f,
+                "an order-entry connection of the account ended since the cancel-all of market {} \
+                 was built: an order not ours placed while it was down may rest there",
                 market.get()
             ),
             StaleAuthorization::PositionMoved(market) => write!(
@@ -693,13 +719,14 @@ impl Handed {
     /// cancel-all once the registry's
     /// hold of its market's exclusive lease changed since
     /// ([`StaleAuthorization::ExclusiveLeaseChanged`]) or an order not ours was seen on its
-    /// market since ([`StaleAuthorization::ForeignSeen`]), and not for any other change of
-    /// state; a cancel or a cancel-many always goes through. It reads the market's live
-    /// counters without the registry, from any thread. A place, a batch or an amend authorized
-    /// while its market was in Quoting is refused first once its registry was tripped to
-    /// Cancel-only since ([`StaleAuthorization::CancelOnly`], decision 0139); one authorized in
-    /// Exit is not, as a trip leaves Exit as it is. A command that needs a guard and
-    /// carries none is refused: it was not built here.
+    /// market since ([`StaleAuthorization::ForeignSeen`]), or an order-entry epoch end was
+    /// reported since ([`StaleAuthorization::EpochEnded`], decision 0161), and not for any
+    /// other change of state; a cancel or a cancel-many always goes through. It reads the
+    /// market's live counters without the registry, from any thread. A place, a batch or an
+    /// amend authorized while its market was in Quoting is refused first once its registry was
+    /// tripped to Cancel-only since ([`StaleAuthorization::CancelOnly`], decision 0139); one
+    /// authorized in Exit is not, as a trip leaves Exit as it is. A command that needs a guard
+    /// and carries none is refused: it was not built here.
     ///
     /// It runs on the handed form alone, so no gateway checks a command while its authorization
     /// could still release its orders, and one that keeps 0060 writes none then (decision
@@ -755,6 +782,10 @@ impl Grant {
                     Err(StaleAuthorization::ExclusiveLeaseChanged(self.market))
                 } else if moved(&self.guard.foreign) {
                     Err(StaleAuthorization::ForeignSeen(self.market))
+                } else if moved(&self.guard.ends) {
+                    // An order not ours placed while the stream was down is in no view it was
+                    // built under (decision 0161).
+                    Err(StaleAuthorization::EpochEnded(self.market))
                 } else {
                     Ok(())
                 }
@@ -873,18 +904,20 @@ mod tests {
     }
 
     /// The counters a registry keeps per market: its state generation, the changes of its
-    /// exclusive lease's hold, and the foreign orders seen.
+    /// exclusive lease's hold, and the foreign orders seen; and the one it keeps for its account.
     #[derive(Default)]
     struct Counts {
         generations: Generations,
         lease: Counters,
         seen: Counters,
+        /// The order-entry epoch ends reported (decision 0161).
+        ends: Arc<AtomicU64>,
     }
 
     /// Issues `cmd` as this crate builds it: a place, a batch or an amend guarded by the
     /// market's generation, an instrument cancel-all by 0005's I7 inputs (the exclusive lease's
-    /// changes and the foreign orders seen), a cancel or a cancel-many unguarded, carrying the
-    /// generation now.
+    /// changes, the foreign orders seen and the order-entry epoch ends), a cancel or a
+    /// cancel-many unguarded, carrying the generation now.
     fn issue(cmd: VenueCommand, c: &mut Counts) -> Result<Authorization, IssueRefusal> {
         let market = market_of(&cmd).ok();
         let current = market.map_or(StateGeneration(0), |m| c.generations.of(m));
@@ -893,7 +926,7 @@ mod tests {
                 Guard::default()
             }
             (VenueCommand::CancelAll(_), Some(m)) => {
-                Guard::exclusive(c.lease.watch(m), c.seen.watch(m))
+                Guard::exclusive(c.lease.watch(m), c.seen.watch(m), Watch::on(&c.ends))
             }
             (_, Some(m)) => Guard::state(c.generations.watch(m), None),
         };
@@ -1031,6 +1064,67 @@ mod tests {
     }
 
     #[test]
+    fn at_submit_an_instrument_cancel_all_is_refused_once_an_order_entry_epoch_end_was_reported() {
+        let btc = InstrumentId::new(1);
+        let mut c = Counts::default();
+        let auths: Vec<Handed> = order_commands(btc)
+            .into_iter()
+            .map(|cmd| issue(cmd, &mut c).unwrap().hand_over())
+            .collect();
+        c.ends.fetch_add(1, Ordering::SeqCst);
+        // Only the cancel-all reaches orders not ours, which an end leaves out of view: every
+        // other command goes through (decision 0161 item 5).
+        for auth in &auths {
+            let checked = auth.check_at_submit();
+            match auth.command() {
+                VenueCommand::CancelAll(_) => assert_eq!(
+                    checked,
+                    Err(StaleAuthorization::EpochEnded(btc)),
+                    "{auth:?}"
+                ),
+                _ => assert_eq!(checked, Ok(()), "{auth:?}"),
+            }
+        }
+        // One built after the end carries the count as it then stands.
+        let after = issue(
+            VenueCommand::CancelAll(CancelScope::Instrument(btc)),
+            &mut c,
+        )
+        .unwrap()
+        .hand_over();
+        assert_eq!(after.check_at_submit(), Ok(()));
+    }
+
+    #[test]
+    fn a_cancel_alls_refusals_name_its_lease_then_an_order_not_ours_then_an_epoch_end() {
+        // Decision 0161 item 3: the end is checked after 0060's two, so the more specific cause
+        // is named.
+        let btc = InstrumentId::new(1);
+        let mut c = Counts::default();
+        let cancel_all = issue(
+            VenueCommand::CancelAll(CancelScope::Instrument(btc)),
+            &mut c,
+        )
+        .unwrap()
+        .hand_over();
+        c.ends.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            cancel_all.check_at_submit(),
+            Err(StaleAuthorization::EpochEnded(btc))
+        );
+        c.seen.advance(btc);
+        assert_eq!(
+            cancel_all.check_at_submit(),
+            Err(StaleAuthorization::ForeignSeen(btc))
+        );
+        c.lease.advance(btc);
+        assert_eq!(
+            cancel_all.check_at_submit(),
+            Err(StaleAuthorization::ExclusiveLeaseChanged(btc))
+        );
+    }
+
+    #[test]
     fn at_submit_a_command_that_needs_a_guard_and_carries_none_is_refused() {
         // Fail closed: every place, batch, amend and cancel-all this crate builds is guarded.
         let btc = InstrumentId::new(1);
@@ -1088,7 +1182,17 @@ mod tests {
             with(cancel_all(), state_only).check_at_submit(),
             Err(StaleAuthorization::ExclusiveLeaseChanged(btc))
         );
-        let exclusive = Guard::exclusive(c.lease.watch(btc), c.seen.watch(btc));
+        // Guarded by 0060's two inputs and not the order-entry epoch ends (decision 0161).
+        let no_ends = Guard {
+            lease: Some(c.lease.watch(btc)),
+            foreign: Some(c.seen.watch(btc)),
+            ..Guard::default()
+        };
+        assert_eq!(
+            with(cancel_all(), no_ends).check_at_submit(),
+            Err(StaleAuthorization::EpochEnded(btc))
+        );
+        let exclusive = Guard::exclusive(c.lease.watch(btc), c.seen.watch(btc), Watch::on(&c.ends));
         assert_eq!(
             with(
                 VenueCommand::Place(on(btc, placement(cid(), 100, 1))),
@@ -1198,6 +1302,11 @@ mod tests {
         assert_eq!(
             StaleAuthorization::ExclusiveLeaseChanged(btc).to_string(),
             "the exclusive lease on market 1 was dropped, taken again or uncovered since the cancel-all was built"
+        );
+        assert_eq!(
+            StaleAuthorization::EpochEnded(btc).to_string(),
+            "an order-entry connection of the account ended since the cancel-all of market 1 was \
+             built: an order not ours placed while it was down may rest there"
         );
         assert_eq!(
             StaleAuthorization::PositionMoved(btc).to_string(),

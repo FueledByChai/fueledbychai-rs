@@ -5,8 +5,10 @@
 //! epoch, in ingest order, then the epoch's end, then the next epoch's envelopes. On a market
 //! the link's registry holds armed, the kill switch's cancel everything is then explicit from
 //! the end until the next epoch's resync. On a session of several connections, the end reported
-//! is the last envelope of any of them. Moved from fbc-examples with the link (decision 0155
-//! item 9), on the conformance toy's caps in place of Paradex's.
+//! is the last envelope of any of them. An instrument cancel-all built before the end the glue
+//! reports is refused at submit after it, and one built after the next epoch's resync passes
+//! (decision 0161). Moved from fbc-examples with the link (decision 0155 item 9), on the
+//! conformance toy's caps in place of Paradex's.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -15,14 +17,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fbc_core::{
-    AccountLease, CancelScope, ConnKey, ConnState, Envelope, ExchTsKind, ExecEvent, InstrumentId,
-    Lots, MarketLease, MonoNs, OrderCaps, Stamp, StreamId, VenueCommand, WallNs,
+    AccountKey, AccountLease, CancelScope, ConnKey, ConnState, Envelope, ExchTsKind, ExecEvent,
+    InstrumentId, Lots, MarketLease, MonoNs, OrderCaps, Stamp, StreamId, VenueCommand, WallNs,
     dispatch_market_data,
 };
 use fbc_live::link::{Link, LinkHandler, Note};
 use fbc_oms::{
     CancelAllRefusal, CancelEverything, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig,
-    MarketCapsConfig, PreTradeCaps, Registry,
+    MarketCapsConfig, PermittedCommand, PreTradeCaps, Registry, StaleAuthorization,
 };
 use fbc_runtime::ExecHandler;
 
@@ -178,6 +180,10 @@ fn the_glue_reports_each_order_entry_epoch_end_to_the_registry_at_the_ended_epoc
 /// The market the armed case holds.
 const INST: InstrumentId = InstrumentId::new(1);
 
+/// The account the armed case's authorizations are for: the link's registry is bound to none,
+/// so it authorizes for any.
+const ACCT: AccountKey = AccountKey::new(1);
+
 /// A lease directory of this test's own, removed when it is dropped.
 struct LeaseDir(PathBuf);
 
@@ -216,8 +222,23 @@ fn refusal(h: &LinkHandler) -> Option<CancelAllRefusal> {
     }
 }
 
-#[test]
-fn on_an_armed_market_the_glues_epoch_end_keeps_the_cancel_everything_explicit_until_a_resync() {
+/// The kill switch's cancel everything for `INST`, under the toy's caps: its instrument
+/// cancel-all, or why none was built.
+fn built(h: &LinkHandler) -> Result<PermittedCommand, CancelAllRefusal> {
+    match h
+        .link
+        .borrow_mut()
+        .reg()
+        .cancel_everything(INST, &order_caps())
+    {
+        CancelEverything::CancelAll { command, .. } => Ok(command),
+        CancelEverything::Explicit { why, .. } => Err(why),
+    }
+}
+
+/// The glue over a registry named for a test account on the toy, `INST` armed after the first
+/// epoch with its leases taken in `dir`, and the kill switch's cancel everything a cancel-all.
+fn armed(dir: &LeaseDir) -> LinkHandler {
     // A registry named for a test account on the toy, `INST` its one market under test caps,
     // whose nonces need the account lease too.
     let caps = order_caps();
@@ -231,7 +252,6 @@ fn on_an_armed_market_the_glues_epoch_end_keeps_the_cancel_everything_explicit_u
     };
     let market = PreTradeCaps::new().with_market(INST, config).unwrap();
     let mut h = handler_over(Registry::with_caps(market).with_lease_keys(keys));
-    let dir = LeaseDir::new();
 
     // The first epoch's trustworthy resync seeds `INST` flat and views the account's open
     // orders; the owner's Start arms it under its market lease and the account lease.
@@ -244,6 +264,13 @@ fn on_an_armed_market_the_glues_epoch_end_keeps_the_cancel_everything_explicit_u
         .start(INST, Leases::market(lease).with_account(acct))
         .unwrap();
     assert_eq!(refusal(&h), None);
+    h
+}
+
+#[test]
+fn on_an_armed_market_the_glues_epoch_end_keeps_the_cancel_everything_explicit_until_a_resync() {
+    let dir = LeaseDir::new();
+    let mut h = armed(&dir);
 
     // The connection ends: an order of another engine may have been placed while it was down,
     // so the cancel everything is explicit, and stays so until the next epoch's resync.
@@ -266,6 +293,30 @@ fn on_an_armed_market_the_glues_epoch_end_keeps_the_cancel_everything_explicit_u
     // The next end takes it away again.
     h.on_epoch_end(key(1));
     assert_eq!(refusal(&h), Some(CancelAllRefusal::NotViewed));
+}
+
+#[test]
+fn the_glues_epoch_end_refuses_at_submit_a_cancel_all_authorized_before_it() {
+    let dir = LeaseDir::new();
+    let mut h = armed(&dir);
+    let held = built(&h).unwrap();
+    let held = h.link.borrow_mut().reg().authorize(ACCT, held).unwrap();
+
+    // The end the glue reports voids it, and the cancel everything is explicit until the next
+    // epoch's resync (decision 0161).
+    h.on_epoch_end(key(0));
+    assert_eq!(
+        held.hand_over().check_at_submit(),
+        Err(StaleAuthorization::EpochEnded(INST))
+    );
+    assert_eq!(built(&h).err(), Some(CancelAllRefusal::NotViewed));
+
+    // The next epoch's resync is requested at 2 020, after the end at 1 040: one built after it
+    // passes.
+    epoch(&mut h, 5, 1, 2_000);
+    let after = built(&h).unwrap();
+    let after = h.link.borrow_mut().reg().authorize(ACCT, after).unwrap();
+    assert_eq!(after.hand_over().check_at_submit(), Ok(()));
 }
 
 #[test]

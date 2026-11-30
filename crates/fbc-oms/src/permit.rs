@@ -423,6 +423,9 @@ impl Eq for Names {}
 
 /// What a [`Cancellable`] permit built.
 #[derive(Eq, PartialEq, Debug)]
+// The command is kept whole, as the consumer reads it, not boxed: a command's guard carries
+// an instrument cancel-all's I7 inputs, the order-entry epoch ends among them (decision 0161).
+#[allow(clippy::large_enum_variant)]
 pub enum CancelChoice {
     /// A cancel naming the order by the reference chosen.
     Send(PermittedCommand),

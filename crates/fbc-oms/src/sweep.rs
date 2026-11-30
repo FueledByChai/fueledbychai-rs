@@ -64,10 +64,17 @@
 //! reported restores nothing, even one answered after it, and a resync from an untrustworthy
 //! source never does. Until a resync restores it, the cancel everything is explicit
 //! ([`CancelAllRefusal::NotViewed`]), and so is the orphan escalation (`src/orphans.rs`). An
-//! instrument cancel-all authorized before an end is not voided by it (FBC-vkju).
+//! instrument cancel-all built before an end is refused at submit once the end is reported,
+//! authorized before it or after, and stays refused after the view is restored
+//! ([`StaleAuthorization::EpochEnded`](crate::StaleAuthorization::EpochEnded), decision 0161). One
+//! built after that resync goes through unless, since its build, the registry's hold of the
+//! market's exclusive lease changed, an order not ours was seen on its market or another end was
+//! reported (decision 0161 item 4).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fbc_core::{
@@ -84,6 +91,9 @@ use crate::retain::reached;
 /// What the kill switch's cancel everything built for one market
 /// ([`Registry::cancel_everything`]).
 #[derive(Eq, PartialEq, Debug)]
+// The command is kept whole, as the consumer reads it, not boxed: a command's guard carries
+// an instrument cancel-all's I7 inputs, the order-entry epoch ends among them (decision 0161).
+#[allow(clippy::large_enum_variant)]
 pub enum CancelEverything {
     /// An instrument cancel-all of the market, built under 0005's I7 guard.
     CancelAll {
@@ -140,14 +150,18 @@ impl fmt::Display for CancelAllRefusal {
 
 impl std::error::Error for CancelAllRefusal {}
 
-/// The orders not ours in view, per market, and whether a trustworthy resync has shown the
-/// account's open orders since the latest order-entry epoch end.
+/// The orders not ours in view, per market, whether a trustworthy resync has shown the
+/// account's open orders since the latest order-entry epoch end, and how many ends the consumer
+/// reported.
 #[derive(Debug, Default)]
 pub(crate) struct ForeignView {
     viewed: bool,
     /// The latest order-entry epoch end the consumer reported: only a trustworthy resync
     /// requested after it views the account's open orders.
     ended: Option<MonoNs>,
+    /// How many order-entry epoch ends the consumer reported, every call counted: an
+    /// instrument cancel-all built before one is refused at submit (decision 0161).
+    ends: Arc<AtomicU64>,
     by_market: HashMap<InstrumentId, HashSet<VenueOrderId>>,
     /// Markets on which an order not ours was seen with no venue id.
     nameless: HashSet<InstrumentId>,
@@ -228,9 +242,13 @@ impl ForeignView {
     }
 
     /// An order-entry epoch ended at `at`: the account's open orders are not viewed until a
-    /// trustworthy resync requested after the latest end reported.
+    /// trustworthy resync requested after the latest end reported; every instrument cancel-all
+    /// built before it is refused at submit (decision 0161).
     fn epoch_ended(&mut self, at: MonoNs) {
         self.viewed = false;
+        // Every instrument cancel-all built before it is refused at submit, a late end
+        // included (decision 0161).
+        self.ends.fetch_add(1, Ordering::SeqCst);
         let latest = self.ended.map_or(at, |end| end.max(at));
         self.ended = Some(latest);
         // Every sighting not yet stamped, at the latest end reported (decision 0158 item 5).
@@ -278,6 +296,12 @@ impl ForeignView {
     /// instrument cancel-all about to be built.
     pub(crate) fn watch(&mut self, market: InstrumentId) -> Watch {
         self.seen.watch(market)
+    }
+
+    /// How many order-entry epoch ends were reported so far, watched for an instrument
+    /// cancel-all about to be built (decision 0161).
+    pub(crate) fn watch_ends(&self) -> Watch {
+        Watch::on(&self.ends)
     }
 
     pub(crate) fn in_view(&self, market: InstrumentId) -> bool {
@@ -516,6 +540,14 @@ impl Registry {
     /// yet stamped with the latest end reported (decision 0158 item 5). The consumer reports
     /// `at` on the shard's clock, no earlier than the arrival of every order event and snapshot
     /// it has applied to the registry before the call, from any session on the account.
+    ///
+    /// It counts the end too, every call counted, a late one included: an instrument cancel-all
+    /// built before it, the kill switch's or the orphan escalation's, authorized or not, is
+    /// refused at submit
+    /// ([`StaleAuthorization::EpochEnded`](crate::StaleAuthorization::EpochEnded), decision
+    /// 0161). The consumer reports to the registry each end of every order-entry session that
+    /// carries its commands or feeds it the account's events, before it submits anything on that
+    /// session's next epoch, as `ExecHandler::on_epoch_end` places it.
     pub fn order_entry_epoch_ended(&mut self, at: MonoNs) {
         self.reap_dropped();
         self.foreign.epoch_ended(at);
@@ -537,7 +569,8 @@ impl Registry {
     /// otherwise the cancels of our orders on the market that are not terminal, in client id
     /// order, each by explicit reference as [`Registry::cancel_many`] builds them, a cancel in
     /// flight included. Never an account cancel-all. Built again after each resync for every
-    /// market it names ([`ResyncReport::cancel_everything`](crate::ResyncReport)).
+    /// market it names ([`ResyncReport::cancel_everything`](crate::ResyncReport)). One built
+    /// before a later order-entry epoch end is refused at submit (decision 0161).
     pub fn cancel_everything(
         &mut self,
         market: InstrumentId,
@@ -594,12 +627,14 @@ impl Registry {
             matches!(state, OrdState::PendingNew | OrdState::Unknown)
         });
         // Checked at submit against I7's inputs as they are now: the registry's hold of the
-        // market's exclusive lease and the foreign orders seen. Either moving may undo the
-        // guard it was built under; a change of state that leaves both (the kill switch, its
-        // lift) must not hold it back (0060; RB94-1).
+        // market's exclusive lease, the foreign orders seen and the order-entry epoch ends
+        // reported (decision 0161). Any of them moving may undo the guard it was built under;
+        // a change of state that leaves them (the kill switch, its lift) must not hold it back
+        // (0060; RB94-1).
         let guard = Guard::exclusive(
             self.entries.watch_exclusive(market),
             self.foreign.watch(market),
+            self.foreign.watch_ends(),
         );
         (
             PermittedCommand::guarded(

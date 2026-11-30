@@ -58,11 +58,11 @@
 //!   the session handed the link before it, of any of its connections (the clock's origin,
 //!   `MonoNs(0)`, before the first), never earlier than the ended epoch's own last envelope and
 //!   that envelope's on a session of one connection, so no instrument cancel-all is built until
-//!   a trustworthy resync requested after it. That instant is also no earlier than the arrival of
-//!   every order event and snapshot the link has applied to the registry before the call, on its
-//!   one session, so it stamps the orders not ours shown resting as decision 0158 item 5 asks.
-//!   A resync's request time is the latest
-//!   authentication of any connection, so the link serves sessions of one order-entry
+//!   a trustworthy resync requested after it, and one built before it is refused at submit
+//!   (decision 0161). That instant is also no earlier than the arrival of every order event and
+//!   snapshot the link has applied to the registry before the call, on its one session, so it
+//!   stamps the orders not ours shown resting as decision 0158 item 5 asks. A resync's request time
+//!   is the latest authentication of any connection, so the link serves sessions of one order-entry
 //!   connection, which is what every venue here plans.
 //! - **Unprotected orders** ([`ExecHandler::on_unprotected`], decision 0080): the orders of
 //!   ours a connection's resync showed resting from an earlier connection or run, which its
