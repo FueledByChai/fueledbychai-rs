@@ -1971,6 +1971,9 @@ impl Run<'_> {
             // Longer than any run, so a session ends as before: the codec's resync bounds its
             // own pages (FBC-nwpr, decision 0132 item 5).
             resync_deadline: fbc_runtime::ResyncDeadline::new(DAY).expect("a day"),
+            // Longer than any run, so a session ends as before: its own records decide what ends
+            // it (decisions 0148 item 7 and 0160, as the resync deadline).
+            liveness: fbc_runtime::Liveness::new(DAY, Duration::from_secs(1)).expect("a day"),
             http_max_body: 1 << 20,
             outbound: bound,
             in_flight: InFlight::new(bound),
@@ -3311,6 +3314,9 @@ impl Run<'_> {
             // Longer than any run, so a session ends as before: the codec's resync bounds its
             // own pages (FBC-nwpr, decision 0132 item 5).
             resync_deadline: fbc_runtime::ResyncDeadline::new(DAY).expect("a day"),
+            // Longer than any run, so a session ends as before: its own records decide what ends
+            // it (decisions 0148 item 7 and 0160, as the resync deadline).
+            liveness: fbc_runtime::Liveness::new(DAY, Duration::from_secs(1)).expect("a day"),
             http_max_body: 1 << 20,
             outbound: bound,
             in_flight: InFlight::new(bound),

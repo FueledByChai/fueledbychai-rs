@@ -414,6 +414,11 @@ pub(crate) struct Counters {
     pub(crate) keepalives: u64,
     /// Epochs ended because a write did not complete within the write-stall window.
     pub(crate) write_stalls: u64,
+    /// Epochs ended because their connection heard nothing within the consumer's silence window
+    /// (an order-entry session's; decision 0160).
+    pub(crate) silences: u64,
+    /// Epochs ended to rotate their connection before the venue's order-entry lifetime.
+    pub(crate) rotations: u64,
 }
 
 /// What a session needs for each epoch whatever its codec; see the module docs.

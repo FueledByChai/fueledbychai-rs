@@ -14,6 +14,9 @@
 //! accepted arm covers every later epoch, which still resyncs. A resync asked for whose
 //! `ResyncEnd` has not reached the handler is [pending](Gate::resync_pending), and the session
 //! ends an epoch whose resync is still pending when its resync deadline passes (FBC-nwpr).
+//! From the turn that finds its connection's rotation due ([`Gate::closing`], decision 0160
+//! item 6) an epoch places nothing more: every place, batch of places and amend is held as
+//! before its arm and resync, while cancels and control commands go through.
 //!
 //! **Orders resting from an earlier epoch (FBC-nvxn, decision 0080).** An arm may protect only
 //! the orders placed on its connection after it. Unless the venue declares that an accepted arm
@@ -91,6 +94,8 @@ struct Epoch {
     checks: bool,
     /// The consumer was told the unprotected orders.
     told: bool,
+    /// Its rotation fell due: it places nothing more (decision 0160 item 6).
+    closing: bool,
 }
 
 /// Why [`Gate::admits`] holds a command.
@@ -251,6 +256,7 @@ impl Gate {
             resync: Resync::Due,
             checks: arm == Arm::Due && !self.covers_open,
             told: false,
+            closing: false,
         });
         // What an earlier epoch found unprotected stays so until events or query answers end
         // it: no later arm covers it, and a later snapshot may omit an order still resting
@@ -286,6 +292,12 @@ impl Gate {
     /// so its deadline stands (FBC-nwpr).
     pub(crate) fn resync_pending(&self, epoch: u32) -> bool {
         self.of(epoch).is_some_and(|e| e.resync == Resync::Asked)
+    }
+
+    /// `epoch`'s connection rotates (decision 0160 item 6): it places and amends nothing more,
+    /// as before its arm and resync, while cancels and control commands go through.
+    pub(crate) fn closing(&mut self, epoch: u32) {
+        self.update(epoch, |e| e.closing = true);
     }
 
     /// What `ev`, of `epoch`, settles as it is handed to the handler: the answer to the epoch's
@@ -355,10 +367,11 @@ impl Gate {
         self.of(epoch).is_some_and(|e| e.arm == Arm::Failed)
     }
 
-    /// Whether `epoch` takes places and amends: its arm accepted and its resync ended.
+    /// Whether `epoch` takes places and amends: its arm accepted and its resync ended, and its
+    /// rotation not yet due (decision 0160 item 6).
     pub(crate) fn placing(&self, epoch: u32) -> bool {
         self.of(epoch)
-            .is_some_and(|e| e.arm == Arm::Accepted && e.resync == Resync::Ended)
+            .is_some_and(|e| e.arm == Arm::Accepted && e.resync == Resync::Ended && !e.closing)
     }
 
     /// Whether an order of ours on `inst` rests unprotected from an earlier epoch.
@@ -702,6 +715,33 @@ mod tests {
         assert!(gate.arm_due(1) && gate.resync_due(1));
         assert_eq!(admits_all(&gate, 0), Some(false));
         assert_eq!(admits_all(&gate, 1), Some(false));
+    }
+
+    /// From its rotation an epoch places and amends nothing more, while cancels and control
+    /// commands still go; the next epoch, armed and resynced, places again (decision 0160 item 6).
+    #[test]
+    fn a_rotating_epoch_takes_cancels_and_control_commands_and_holds_every_place_and_amend() {
+        let mut gate = Gate::new(true, false, false);
+        gate.authenticated(0);
+        gate.arm_sent(0, RpcId(1));
+        gate.resync_asked(0);
+        gate.heard(0, &accepted(1));
+        gate.heard(0, &ExecEvent::ResyncEnd);
+        assert!(gate.placing(0));
+        assert_eq!(admits_all(&gate, 0), Some(true));
+        // An epoch the gate does not hold changes nothing.
+        gate.closing(1);
+        assert_eq!(admits_all(&gate, 0), Some(true));
+        gate.closing(0);
+        assert!(!gate.placing(0));
+        assert_eq!(admits_all(&gate, 0), Some(false));
+        gate.authenticated(1);
+        gate.arm_sent(1, RpcId(2));
+        gate.resync_asked(1);
+        gate.heard(1, &accepted(2));
+        gate.heard(1, &ExecEvent::ResyncEnd);
+        assert!(gate.placing(1));
+        assert_eq!(admits_all(&gate, 1), Some(true));
     }
 
     /// The resync may end before the venue answers the arm (the order PR #119's CI run saw):

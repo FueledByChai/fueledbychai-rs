@@ -219,6 +219,23 @@
 //! journaled as any encode is. Decoder replay so needs no deadline of its own to hand the
 //! handler what the live session handed it (0006).
 //!
+//! **Silence and rotation (FBC-ai32, decision 0160).** Each connection the session drives has
+//! the consumer's silence window ([`ExecSessionConfig::liveness`]). It runs from its epoch's
+//! open and from each WebSocket message read on it, pings, pongs and close frames included;
+//! nothing else restarts it. It is judged between writes: once it has run out, no codec timer
+//! fires on that connection, and the turn that finds it so, once it has taken its input, reads
+//! a frame already waiting as heard. With none, it ends the epoch as a drop, counted
+//! ([`ExecCounters::silences`]), before it arms, resyncs or sends a waiting command there, and
+//! lets the socket go with no close frame: each command still waiting is
+//! `NotSent(Disconnected)`, and each request written keeps its deadline. Where the venue
+//! declares an order-entry lifetime, each connection rotates the consumer's margin before it.
+//! From the turn that finds the rotation due, the epoch arms, resyncs and places nothing more,
+//! a place or an amend `NotSent(Disconnected)` as before its arm and resync; that turn sends
+//! the cancels and control commands waiting, then ends the epoch with no close frame, counted
+//! ([`ExecCounters::rotations`]), and the next opens without the floor, within the attempt
+//! budget. Neither firing calls a codec, takes a stamp or has a journal record: the journal
+//! holds the epoch's `Closed`, where decoder replay ends it. An in-process stream has neither.
+//!
 //! **Orders resting from an earlier epoch (FBC-nvxn, decision 0080).** An arm may cover only
 //! the orders placed after it. On a venue that does not declare that it covers the orders
 //! already open (`CancelOnDisconnect::PerConnection::covers_open_orders`), every order of ours
@@ -234,7 +251,9 @@
 //! **An in-process stream (FBC-6mf, decision 0104).** [`ExecSession::in_process`] builds the
 //! same session over an [`InProcessStream`] with a codec of the consumer's: each epoch opens the
 //! stream in place of the planned URL, writes go to its peer, and the peer's answers are read
-//! at their due instants as frames off a socket are; everything above is unchanged.
+//! at their due instants as frames off a socket are; everything above is unchanged but the
+//! silence window and the rotation, which it has not, since its peer may stay quiet for as long
+//! as the simulation gives it nothing to answer (decision 0160 item 9).
 //!
 //! **Several connections (FBC-tnsf, decision 0115).** A venue whose order entry and account
 //! events arrive on separate connections (Hibachi's trade and account sockets) plans more than
@@ -249,9 +268,10 @@
 //! asked for it. A frame or reconnect the codec asks for on another endpoint's stream is written
 //! on, or ends the epoch of, that endpoint, charged there as its turn comes, once the effects
 //! for the endpoint that asked have run; while that endpoint has no open epoch it is refused and
-//! counted. An endpoint that drops, asks to reconnect, or fails a write reconnects through its
-//! own pacing while every other endpoint's epoch stays open, and the order connection's other
-//! endpoints keep being read while it waits to reconnect. Every event is stamped from the one
+//! counted. An endpoint that drops, asks to reconnect, fails a write, falls silent or rotates
+//! (decision 0160) reconnects through its own pacing while every other endpoint's epoch stays
+//! open, and the order connection's other endpoints keep being read while it waits to
+//! reconnect. Every event is stamped from the one
 //! [`IngestClock`], so the endpoints' events share one ingest order. An event of another
 //! endpoint's input counts for the order connection's authenticated epoch, if one is, as the
 //! answer to its arm, the end of its resync or what it shows of the orders held unprotected, but
@@ -297,6 +317,7 @@ use crate::exec_gate::Hold;
 use crate::exec_orders::{ExecOrders, Queued, RpcIds, Rpcs, Shared, Taken};
 use crate::in_process::{InProcessStream, Link};
 use crate::journal::Journal;
+use crate::liveness::{Alive, Liveness};
 use crate::pacing::ReconnectPacing;
 use crate::ratelimit::{RateError, RateLimiter, Refused, Request};
 use crate::resync_deadline::ResyncDeadline;
@@ -316,8 +337,9 @@ pub trait ExecHandler {
     fn on_exec(&mut self, env: Envelope<ExecEvent>);
 
     /// Connection epoch `key` ended (a drop, a reconnect the codec asked for, a stalled write,
-    /// an error or a stop): called once per epoch, after every event of it the handler is given
-    /// and before any of the next (as 0039 for market data). Nothing by default.
+    /// a silence or a rotation (decision 0160), an error or a stop): called once per epoch,
+    /// after every event of it the handler is given and before any of the next (as 0039 for
+    /// market data). Nothing by default.
     ///
     /// A consumer whose fbc-oms [`Registry`](fbc_oms::Registry) holds the account's orders
     /// calls [`Registry::order_entry_epoch_ended`](fbc_oms::Registry::order_entry_epoch_ended)
@@ -458,6 +480,13 @@ pub struct ExecSessionConfig {
     /// reached the handler this long after the session asked the codec's resync ends as a drop,
     /// counted ([`ExecCounters::resync_timeouts`]), and reconnects through `pacing`.
     pub resync_deadline: ResyncDeadline,
+    /// The consumer's silence window and rotation margin (FBC-ai32, decision 0160). A connection
+    /// that hears nothing, pings included, within the window ends its epoch as a drop, counted
+    /// ([`ExecCounters::silences`]). One whose venue declares an order-entry lifetime
+    /// (`ExecCaps::max_conn_lifetime`) rotates the margin before it, counted
+    /// ([`ExecCounters::rotations`]). No default (0009); a socket session refuses a margin not
+    /// below the declared lifetime; an in-process session has neither.
+    pub liveness: Liveness,
     /// The most response-body bytes an HTTP request the codec asks for may read; a longer
     /// body is [`HttpFailure::Lost`](fbc_core::HttpFailure::Lost) (0027).
     pub http_max_body: usize,
@@ -659,6 +688,12 @@ pub struct ExecCounters {
     /// Epochs ended because their resync's `ResyncEnd` had not reached the handler by the
     /// consumer's resync deadline ([`ExecSessionConfig::resync_deadline`], FBC-nwpr).
     pub resync_timeouts: u64,
+    /// Epochs ended because their connection heard nothing within the consumer's silence window
+    /// ([`ExecSessionConfig::liveness`], decision 0160), on every planned endpoint together.
+    pub silences: u64,
+    /// Epochs ended to rotate their connection the consumer's margin before the venue's
+    /// order-entry lifetime (decision 0160), on every planned endpoint together.
+    pub rotations: u64,
     /// Places, batches of places and amends refused because their epoch was not yet armed and
     /// resynced.
     pub unready_refusals: u64,
@@ -699,6 +734,11 @@ pub struct ExecSession<H: ExecHandler> {
     arm_failures: u64,
     /// The consumer's resync deadline (FBC-nwpr).
     resync_deadline: Duration,
+    /// The consumer's silence window, on each epoch of the order connection (decision 0160).
+    silence: Duration,
+    /// How long after its open each epoch of the order connection rotates: `None` where the
+    /// venue declares no order-entry lifetime, and on an in-process stream (decision 0160).
+    rotate_after: Option<Duration>,
     /// The epoch whose resync was asked for last, and when its deadline falls due: `None` when
     /// none was asked for on the open epoch, or its deadline is past the end of the clock.
     resync_by: Option<(u32, Instant)>,
@@ -798,6 +838,8 @@ impl Dial for ExecDial<'_> {
 enum End {
     Stop,
     Dropped,
+    /// Ended to rotate before the venue's order-entry lifetime (decision 0160).
+    Rotated,
 }
 
 /// What woke a connected epoch.
@@ -844,7 +886,8 @@ macro_rules! feed {
 impl<H: ExecHandler> ExecSession<H> {
     /// A session for the account `config.creds` reach, handing events to `handler`, and its
     /// control. Refused when the venue takes no orders, plans other than one order-entry
-    /// connection, or that connection's URL cannot be opened.
+    /// connection, or that connection's URL cannot be opened, and when the consumer's rotation
+    /// margin is not below the venue's order-entry lifetime (decision 0160).
     pub fn new(
         config: ExecSessionConfig,
         handler: H,
@@ -893,6 +936,8 @@ impl<H: ExecHandler> ExecSession<H> {
             conn,
             legs,
             resync_deadline,
+            silence,
+            rotate_after,
             control,
         } = parts(config, entry)?;
         let session = ExecSession {
@@ -910,6 +955,8 @@ impl<H: ExecHandler> ExecSession<H> {
             decode_errors: 0,
             arm_failures: 0,
             resync_deadline,
+            silence,
+            rotate_after,
             resync_by: None,
             resync_timeouts: 0,
             unready_refusals: 0,
@@ -991,6 +1038,8 @@ impl<H: ExecHandler> ExecSession<H> {
             core.failed_attempts += c.failed_attempts;
             core.refused_effects += c.refused_effects;
             core.write_stalls += c.write_stalls;
+            core.silences += c.silences;
+            core.rotations += c.rotations;
             refused_redactions += leg.core.refused_redactions();
         }
         ExecCounters {
@@ -1001,6 +1050,8 @@ impl<H: ExecHandler> ExecSession<H> {
             write_stalls: core.write_stalls,
             arm_failures: self.arm_failures,
             resync_timeouts: self.resync_timeouts,
+            silences: core.silences,
+            rotations: core.rotations,
             unready_refusals: self.unready_refusals,
             unprotected_refusals: self.unprotected_refusals,
             refused_redactions,
@@ -1090,6 +1141,7 @@ impl<H: ExecHandler> ExecSession<H> {
                 // `connected` forgot the epoch's buckets.
                 Ok(End::Stop) => return Ok(()),
                 Ok(End::Dropped) => self.retire(key)?,
+                Ok(End::Rotated) => self.rotated(key)?,
                 // The run's own error, not one retiring the epoch might add.
                 Err(e) => {
                     let _ = self.retire(key);
@@ -1128,6 +1180,15 @@ impl<H: ExecHandler> ExecSession<H> {
         Ok(())
     }
 
+    /// Ends connected epoch `key` at a rotation (decision 0160 item 6): its buckets forgotten
+    /// and the next epoch opened, with no floor to wait, since a planned end is not a drop and
+    /// its attempt counts against the budget as any other (0033).
+    fn rotated(&mut self, key: ConnKey) -> Result<(), ExecSessionError> {
+        self.core.rates.closed(key);
+        self.core.epochs.advance()?;
+        Ok(())
+    }
+
     /// Whether the control has dropped.
     fn stopped(&self) -> bool {
         self.core.stop.has_changed().is_err()
@@ -1154,7 +1215,7 @@ impl<H: ExecHandler> ExecSession<H> {
         // An epoch that dropped is followed by the one the session waits to open: what the
         // handler submits as it is told of the end, and is refused, is journaled under that
         // one, not the epoch journaled closed (0105; Codex P2 r4312949575 on PR #174).
-        if matches!(end, Ok(End::Dropped))
+        if matches!(end, Ok(End::Dropped | End::Rotated))
             && let Some(epoch) = key.epoch.checked_add(1)
         {
             self.orders.set_conn(ConnKey { epoch, ..key });
@@ -1166,6 +1227,11 @@ impl<H: ExecHandler> ExecSession<H> {
     /// The epoch `key`, opened on `ws`.
     async fn epoch(&mut self, ws: Link, key: ConnKey) -> Result<End, ExecSessionError> {
         let mut ws = Some(ws);
+        // The window and the rotation run from the open, before `on_open`, on a socket alone;
+        // the keepalive is the codec's own timer (decision 0160 items 2, 6 and 9; 0056).
+        let socket = self.in_process.is_none();
+        let (mut alive, _) = Alive::open(socket, None, self.silence, self.rotate_after);
+        let mut rotated = false;
         // A control that dropped as the connection opened stops the session before the codec
         // is told of it, so nothing is reserved or sent.
         let mut open = !self.stopped() && {
@@ -1180,9 +1246,13 @@ impl<H: ExecHandler> ExecSession<H> {
             // won. A rotation rather than tokio's random start, so two closed-loop replays of
             // one journal take what is ready on one tick in the same order (decision 0107 item
             // 6; Reviewer B's RB-066n-1 on PR #178).
-            // A request's deadline and the epoch's resync deadline wake the turn alike, so the
-            // ways it can wake, and the order it polls them in, stay as they were (FBC-nwpr).
-            let rpc_due = earliest(self.rpcs.next_deadline(), self.resync_due(key));
+            // A request's deadline, the epoch's resync deadline, its silence window and its
+            // rotation wake the turn alike, so the ways it can wake, and the order it polls them
+            // in, stay as they were (FBC-nwpr, decision 0160).
+            let rpc_due = earliest(
+                earliest(self.rpcs.next_deadline(), self.resync_due(key)),
+                earliest(alive.silent_at, alive.rotate_at),
+            );
             // The other endpoints wake the turn too, when there are any (decision 0115).
             let wakes = WAKES + u8::from(!self.legs.is_empty());
             let first = self.turn % wakes;
@@ -1205,6 +1275,10 @@ impl<H: ExecHandler> ExecSession<H> {
                     for n in 0..wakes {
                         let wake = match (first + n) % wakes {
                             0 => frame.as_mut().poll(cx).map(Wake::Frame),
+                            // No codec timer fires once the window has run out (decision
+                            // 0160 item 3): it stays due, and fires into nothing once the
+                            // epoch has ended (0056).
+                            1 if alive.silent_by(Instant::now()) => Poll::Pending,
                             1 => timer.as_mut().poll(cx).map(|()| Wake::Timer),
                             2 if !no_http => match http.poll_next_unpin(cx) {
                                 Poll::Ready(Some(done)) => Poll::Ready(Wake::Http(done)),
@@ -1245,12 +1319,8 @@ impl<H: ExecHandler> ExecSession<H> {
                     self.take_stopped(&mut ws, key, rx, wake)?;
                     false
                 }
-                Wake::Frame(Some(Ok(message))) => {
-                    let mut fx = Effects::new();
-                    let origin = self.decode(key, rx, &message, &mut fx);
-                    self.execute(&mut ws, fx, false, origin).await?
-                }
-                Wake::Frame(_) | Wake::Stop => false,
+                Wake::Frame(frame) => self.take_read(&mut ws, &mut alive, key, rx, frame).await?,
+                Wake::Stop => false,
                 Wake::Timer => self.fire(&mut ws).await?,
                 Wake::Http(done) => self.answer(&mut ws, done).await?,
                 Wake::Orders => true,
@@ -1260,8 +1330,29 @@ impl<H: ExecHandler> ExecSession<H> {
                 }
                 Wake::Leg(i, wake) => self.take_leg(&mut ws, i, wake).await?,
             };
+            // The window (decision 0160 item 3): once it has run out, a frame already waiting (a
+            // write held the session) is heard; with none, the epoch ends as a drop before
+            // anything more is written on it.
+            if open && !self.stopped() && alive.silent_by(Instant::now()) {
+                open = match next_frame(&mut ws).now_or_never() {
+                    Some(read) => {
+                        let rx = ws.as_ref().and_then(Wire::kernel_rx);
+                        self.take_read(&mut ws, &mut alive, key, rx, read).await?
+                    }
+                    None => {
+                        self.core.counters.silences += 1;
+                        false
+                    }
+                };
+            }
+            // The rotation (item 6): from the turn that finds it due, the epoch arms, resyncs
+            // and places nothing more, and ends once the commands waiting are taken.
+            let rotating = open && !self.stopped() && alive.rotates_by(Instant::now());
+            if rotating {
+                self.orders.gate.borrow_mut().closing(key.epoch);
+            }
             // An epoch just authenticated arms its protection and resyncs, before what waits.
-            if open {
+            if open && !rotating {
                 open = self.prepare(&mut ws, key).await?;
             }
             // What was submitted, by the handler as it took the input or meanwhile, goes out
@@ -1281,16 +1372,46 @@ impl<H: ExecHandler> ExecSession<H> {
                 self.resync_timeouts += 1;
                 open = false;
             }
+            // A rotation ends the epoch once what waited is taken (item 6), unless the arm failed
+            // or the resync's deadline passed in the same turn, which end it as a drop.
+            if open && rotating {
+                rotated = true;
+                open = false;
+            }
         }
-        // A stop closes the connection; a drop, a reconnect the codec asked for (which the
-        // core closed) or a failed write leaves it to be dropped.
+        // A stop closes the connection; a drop, a rotation (decision 0160), a reconnect the
+        // codec asked for (which the core closed) or a failed write leaves it to be dropped.
         if !self.stopped() {
+            if rotated {
+                self.core.counters.rotations += 1;
+                return Ok(End::Rotated);
+            }
             return Ok(End::Dropped);
         }
         if let Some(socket) = ws.as_mut() {
             close(socket, &self.core.rates, key);
         }
         Ok(End::Stop)
+    }
+
+    /// Takes one read off epoch `key`'s connection, which the kernel received at `rx`: a message
+    /// heard, which starts the window again on a socket (decision 0160 items 2 and 9) and is
+    /// decoded and its effects executed, or the connection's end. False when the epoch ended.
+    async fn take_read(
+        &mut self,
+        ws: &mut Option<Link>,
+        alive: &mut Alive,
+        key: ConnKey,
+        rx: Option<KernelRxNs>,
+        read: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    ) -> Result<bool, ExecSessionError> {
+        let Some(Ok(message)) = read else {
+            return Ok(false);
+        };
+        alive.heard();
+        let mut fx = Effects::new();
+        let origin = self.decode(key, rx, &message, &mut fx);
+        self.execute(ws, fx, false, origin).await
     }
 
     /// Calls the codec's `on_open` for the session's stream with exactly the nonces it asks
@@ -1819,6 +1940,10 @@ struct Parts {
     conn: u16,
     legs: Legs,
     resync_deadline: Duration,
+    /// The consumer's silence window, on every connection (decision 0160).
+    silence: Duration,
+    /// How long after its open a socket session's connection rotates (decision 0160).
+    rotate_after: Option<Duration>,
     control: ExecControl,
 }
 
@@ -1849,6 +1974,16 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
     config
         .limiter
         .check(caps.exec_limits.as_deref().unwrap_or(&caps.limits))?;
+    // The consumer's liveness (decision 0160 items 1 and 9): a socket session refuses a margin
+    // not below the venue's order-entry lifetime; an in-process one rotates nothing.
+    let rotate_after = match &entry {
+        Entry::Socket => config
+            .liveness
+            .rotate_after(exec.max_conn_lifetime)
+            .map_err(SessionError::Liveness)?,
+        Entry::InProcess(..) => None,
+    };
+    let silence = config.liveness.silence();
     let plan = venue.plan_exec(cfg).map_err(ExecSessionError::Venue)?;
     // The first endpoint carries the orders; an in-process stream stands in for exactly one
     // (decisions 0104, 0115).
@@ -1910,7 +2045,14 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
     for (i, ep) in plan.iter().enumerate().skip(1) {
         let core = core_of(i, ep.stream)?;
         let url = ep.url.as_str().to_owned();
-        legs.push(Leg::new(core, ep.stream, url, headers_of(i)));
+        legs.push(Leg::new(
+            core,
+            ep.stream,
+            url,
+            headers_of(i),
+            silence,
+            rotate_after,
+        ));
     }
     let rec = Recorder {
         journal: None,
@@ -1943,6 +2085,8 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         conn: config.conn,
         legs: Legs::new(legs),
         resync_deadline: config.resync_deadline.after(),
+        silence,
+        rotate_after,
         control,
     })
 }

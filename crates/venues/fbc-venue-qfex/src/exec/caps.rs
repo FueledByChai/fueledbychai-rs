@@ -152,5 +152,11 @@ pub fn probe_exec_caps() -> ExecCaps {
             // The order page: "Live updates are not a replay of missed events".
             replays_fills_on_reconnect: false,
         },
+        // The `authenticate` page states only the one-minute authentication deadline and that the
+        // server keeps an authenticated connection alive with periodic WebSocket pings, with no
+        // lifetime. The hour-long production hold saw no server close; the earlier run's close came
+        // during a QFEX outage (`fixtures/qfex/exec-recorded/hold-production/README.md`, decision
+        // 0146). A longer lifetime was not measured: no rotation (decision 0160).
+        max_conn_lifetime: None,
     }
 }

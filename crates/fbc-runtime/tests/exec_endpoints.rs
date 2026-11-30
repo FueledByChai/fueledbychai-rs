@@ -45,9 +45,9 @@ use fbc_runtime::{
     ExecSessionError, InProcessStream, IngestClock, Input, Journal, OrderEntryPeer, ProxyConfig,
     RateLimiter, ReconnectPacing, SafetyReserve, SessionError, WriteStall,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::net::TcpListener;
-use tokio::time::Instant;
+use tokio::time::{Instant, advance};
 
 // ---------------------------------------------------------------------------------------------
 // The venue: the conformance toy's order entry, planned on two endpoints.
@@ -65,6 +65,9 @@ const HEAVY: &str = "two.heavy";
 const HTTP: &str = "two.http";
 /// A count: the venue also declares a limit of that many connections a minute.
 const CONNECTS: &str = "two.connects";
+/// Milliseconds: the venue declares that it closes an order-entry connection this long after it
+/// opened (decision 0160).
+const LIFETIME_MS: &str = "two.lifetime_ms";
 
 /// The second endpoint's stream: an account stream, as Hibachi's.
 const ACCOUNT: StreamId = StreamId(2);
@@ -114,6 +117,8 @@ impl VenueFactory for Two {
         if let Some(n) = cfg.get(CONNECTS) {
             caps.limits.push(connects(n.parse().unwrap()));
         }
+        let lifetime = cfg.get(LIFETIME_MS).map(|n| ms(n.parse().unwrap()));
+        caps.exec.as_mut().unwrap().max_conn_lifetime = lifetime;
         Ok(caps)
     }
 
@@ -188,7 +193,8 @@ impl VenueFactory for Two {
 /// asks to reconnect stream `n`; `arm|ms=<t>` sets a timer, tagged with the stream it came
 /// on, which sends `rang|on=<stream>` there; `bin|to=<n>` asks to send the binary frame
 /// `ff <stream>` on stream `n`; `both|kb=<n>` asks to send an `n` KiB frame on the account
-/// stream, then to reconnect its own; `ask|path=<p>` asks for a GET of `p` under the
+/// stream, then to reconnect its own; `big|kb=<n>` asks to send an `n` KiB frame on its own
+/// stream; `ask|path=<p>` asks for a GET of `p` under the
 /// configured base URL, tagged with its stream, whose result pushes an account `Halted` mode
 /// and sends `got|on=<stream>` there; `ready` pushes the order stream authenticated, wherever
 /// it is read.
@@ -290,6 +296,16 @@ impl ExecCodec for Split {
                 });
                 let reason = "both";
                 fx.push(Effect::Reconnect { stream, reason });
+            }
+            RawFrame::Text(text) if text.starts_with("big|") => {
+                let kb: usize = field(text, "kb").parse().unwrap();
+                fx.push(Effect::Send {
+                    stream,
+                    frame: WireSlice::plain(vec![b'x'; kb * 1024]),
+                    rpc: None,
+                    class: TrafficClass::Normal,
+                    charge: RateCharge::one(OpKind::Control, None),
+                });
             }
             RawFrame::Text(text) if text.starts_with("bin|") => {
                 fx.push(Effect::Send {
@@ -475,6 +491,7 @@ fn setup(
         limiter: RateLimiter::new(&limits, SafetyReserve::percent(0).unwrap()).unwrap(),
         write_stall: WriteStall::new(Duration::from_secs(3_600)).unwrap(),
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 4096,
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),
@@ -1465,4 +1482,401 @@ async fn commands_submitted_without_end_while_the_order_connection_is_down_starv
     let (run, ()) = tokio::join!(session.run(), script);
     run.unwrap();
     assert_eq!(events(&log)[0].stamp.conn, acct(0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Each endpoint's silence window and rotation (FBC-ai32, decisions 0115 and 0160), on the
+// paused clock.
+// ---------------------------------------------------------------------------------------------
+
+/// Stops tokio's paused clock from jumping while socket I/O is under way: it moves only by
+/// `advance`, until the returned sender drops.
+fn freeze() -> std::sync::mpsc::Sender<()> {
+    let (thaw, frozen) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || frozen.recv());
+    thaw
+}
+
+/// Lets every task run a while without moving the clock.
+async fn churn() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Lets the session run, without moving the clock, until `done`.
+async fn settle(done: impl Fn() -> bool) {
+    for _ in 0..100_000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("not settled");
+}
+
+/// The epochs the handler was told ended, in order.
+fn ended(log: &Log) -> Vec<ConnKey> {
+    ends(log).into_iter().map(|(_, key)| key).collect()
+}
+
+/// The connection `server` accepts next, the clock held still.
+async fn accepted(server: &mut ScriptedWs) -> common::Peer {
+    for _ in 0..100_000 {
+        if let Some(peer) = server.try_accept() {
+            return peer;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("not accepted");
+}
+
+/// The next connection `server` accepts, not before a 10 ms floor and as soon as it.
+async fn after_the_floor(server: &mut ScriptedWs) -> common::Peer {
+    advance(ms(9)).await;
+    churn().await;
+    assert!(
+        server.try_accept().is_none(),
+        "reconnected before the floor"
+    );
+    advance(ms(1)).await;
+    accepted(server).await
+}
+
+/// A session of the two endpoints under `liveness`, a drop reconnecting after 10 ms; with
+/// `lifetime_ms`, the venue declares that order-entry lifetime.
+fn living(
+    trade: &ScriptedWs,
+    account: &ScriptedWs,
+    liveness: fbc_runtime::Liveness,
+    lifetime_ms: Option<&str>,
+) -> ExecSessionConfig {
+    let (mut config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    config.liveness = liveness;
+    if let Some(lifetime) = lifetime_ms {
+        config.cfg.insert(LIFETIME_MS, lifetime);
+    }
+    config
+}
+
+/// The account stream hears nothing within the window while the order connection hears the
+/// venue's pings: the account's epoch alone ends, at the window, with no close frame and before
+/// a codec timer due then fires on it, and it reconnects through its own pacing while the order
+/// connection's epoch stays open. Which of the two deadlines due at once the session sees first
+/// turns on the polling order, so it is tried on four epochs, each reached by another number of
+/// turns.
+#[tokio::test(start_paused = true)]
+async fn a_silent_account_stream_ends_only_its_own_epoch_and_fires_no_timer_due_then() {
+    const EPOCHS: u32 = 4;
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let liveness = fbc_runtime::Liveness::new(ms(5_000), ms(1)).unwrap();
+    let config = living(&trade, &account, liveness, None);
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        assert!(t.recv().await.starts_with("auth|ts="));
+        for epoch in 0..EPOCHS {
+            assert!(a.recv().await.starts_with("auth|ts="));
+            // The order connection hears a ping each time the account stream reopens.
+            t.ping();
+            assert_eq!(t.recv().await, common::PONG);
+            // A timer due as the account's window runs out, then `epoch` frames more; each
+            // relay shows the frames before it heard.
+            a.send("arm|ms=5000");
+            for _ in 0..=epoch {
+                a.send("relay|to=1");
+                assert_eq!(t.recv().await, "said|from=2");
+            }
+            let heard = Instant::now();
+            advance(ms(4_000)).await;
+            t.ping();
+            assert_eq!(t.recv().await, common::PONG);
+            advance(heard + ms(5_000) - ms(1) - Instant::now()).await;
+            churn().await;
+            let before: Vec<_> = (0..epoch).map(acct).collect();
+            assert_eq!(ended(&watch), before);
+            advance(ms(1)).await;
+            let after: Vec<_> = (0..=epoch).map(acct).collect();
+            settle(|| ended(&watch) == after).await;
+            // Let go with no timer's frame and no close frame written first.
+            assert_eq!(a.next().await, None);
+            assert!(!a.client_closed());
+            a = after_the_floor(&mut account).await;
+        }
+        assert!(a.recv().await.starts_with("auth|ts="));
+        // The order connection's epoch stayed open throughout.
+        t.ping();
+        assert_eq!(t.recv().await, common::PONG);
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    assert_eq!(session.counters().silences, u64::from(EPOCHS));
+    assert_eq!(session.current(), key(0));
+    assert_eq!(session.current_on(ACCOUNT), Some(acct(EPOCHS)));
+}
+
+/// The reverse: the order connection hears nothing within the window while the account stream
+/// hears the venue's pings. The order connection's epoch alone ends, and the account stream's
+/// stays open through its reconnect.
+#[tokio::test(start_paused = true)]
+async fn a_silent_order_connection_leaves_the_account_stream_open() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let liveness = fbc_runtime::Liveness::new(ms(5_000), ms(1)).unwrap();
+    let config = living(&trade, &account, liveness, None);
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        advance(ms(4_000)).await;
+        a.ping();
+        assert_eq!(a.recv().await, common::PONG);
+        advance(ms(999)).await;
+        churn().await;
+        assert!(ended(&watch).is_empty());
+        advance(ms(1)).await;
+        settle(|| ended(&watch) == [key(0)]).await;
+        assert_eq!(t.next().await, None);
+        assert!(!t.client_closed());
+        let mut t2 = after_the_floor(&mut trade).await;
+        assert!(t2.recv().await.starts_with("auth|ts="));
+        // The account stream's epoch stayed open through the reconnect.
+        advance(ms(3_000)).await;
+        a.ping();
+        assert_eq!(a.recv().await, common::PONG);
+        assert_eq!(ended(&watch), [key(0)]);
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    assert_eq!(session.counters().silences, 1);
+    assert_eq!(session.current(), key(1));
+}
+
+/// A venue that declares a 10 s order-entry lifetime, under a 2 s margin: each endpoint rotates
+/// 8 s after its own epoch opened, alone, with no close frame, and reopens at once. The account
+/// stream, dropped 3 s in and reopened after its floor, rotates 8 s after that reopening.
+#[tokio::test(start_paused = true)]
+async fn each_endpoint_rotates_alone_before_the_venues_lifetime() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let liveness = fbc_runtime::Liveness::new(ms(3_600_000), ms(2_000)).unwrap();
+    let config = living(&trade, &account, liveness, Some("10000"));
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let opened = Instant::now();
+        let _ = (t.recv().await, a.recv().await);
+        advance(ms(3_000)).await;
+        a.drop_conn();
+        settle(|| ended(&watch) == [acct(0)]).await;
+        let mut a2 = after_the_floor(&mut account).await;
+        let reopened = Instant::now();
+        assert!(a2.recv().await.starts_with("auth|ts="));
+
+        // The order connection alone rotates 8 s after it opened, and reopens at once.
+        advance(opened + ms(8_000) - ms(1) - Instant::now()).await;
+        churn().await;
+        assert_eq!(ended(&watch), [acct(0)]);
+        advance(ms(1)).await;
+        settle(|| ended(&watch) == [acct(0), key(0)]).await;
+        assert_eq!(t.next().await, None);
+        assert!(!t.client_closed());
+        let mut t2 = accepted(&mut trade).await;
+        assert!(t2.recv().await.starts_with("auth|ts="));
+
+        // The account stream rotates 8 s after its own reopening, and reopens at once.
+        advance(reopened + ms(8_000) - ms(1) - Instant::now()).await;
+        churn().await;
+        assert_eq!(ended(&watch), [acct(0), key(0)]);
+        advance(ms(1)).await;
+        settle(|| ended(&watch) == [acct(0), key(0), acct(1)]).await;
+        assert_eq!(a2.next().await, None);
+        assert!(!a2.client_closed());
+        let mut a3 = accepted(&mut account).await;
+        assert!(a3.recv().await.starts_with("auth|ts="));
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let counters = session.counters();
+    assert_eq!((counters.rotations, counters.silences), (2, 0));
+    assert_eq!(session.current(), key(1));
+    assert_eq!(session.current_on(ACCOUNT), Some(acct(2)));
+}
+
+/// An account stream that hears nothing from its open ends one window after it, its window
+/// running from the open as the order connection's does (decision 0160 items 2 and 8), with no
+/// close frame, and reconnects after its floor, while the order connection, which hears the
+/// venue's ping, stays open.
+#[tokio::test(start_paused = true)]
+async fn an_account_stream_that_hears_nothing_ends_one_window_after_its_open() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let liveness = fbc_runtime::Liveness::new(ms(5_000), ms(1)).unwrap();
+    let config = living(&trade, &account, liveness, None);
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let opened = Instant::now();
+        let _ = (t.recv().await, a.recv().await);
+        advance(ms(4_000)).await;
+        t.ping();
+        assert_eq!(t.recv().await, common::PONG);
+        advance(opened + ms(5_000) - ms(1) - Instant::now()).await;
+        churn().await;
+        assert!(ended(&watch).is_empty());
+        advance(ms(1)).await;
+        settle(|| ended(&watch) == [acct(0)]).await;
+        assert_eq!(a.next().await, None);
+        assert!(!a.client_closed());
+        let mut a2 = after_the_floor(&mut account).await;
+        assert!(a2.recv().await.starts_with("auth|ts="));
+        t.ping();
+        assert_eq!(t.recv().await, common::PONG);
+        assert_eq!(ended(&watch), [acct(0)]);
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    assert_eq!(session.counters().silences, 1);
+    assert_eq!(session.current(), key(0));
+    assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
+}
+
+/// On the account stream, a window that runs out as the rotation falls due is a silence
+/// (decision 0160 items 3 and 8): its next epoch waits the pacing's floor, while the order
+/// connection, heard meanwhile, rotates at the same instant and reopens at once.
+#[tokio::test(start_paused = true)]
+async fn an_account_window_that_runs_out_as_its_rotation_falls_due_is_a_silence() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    // Both fall due 5 s after the open, where the account stream heard nothing.
+    let liveness = fbc_runtime::Liveness::new(ms(5_000), ms(5_000)).unwrap();
+    let config = living(&trade, &account, liveness, Some("10000"));
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let opened = Instant::now();
+        let _ = (t.recv().await, a.recv().await);
+        advance(ms(4_000)).await;
+        t.ping();
+        assert_eq!(t.recv().await, common::PONG);
+        advance(opened + ms(5_000) - ms(1) - Instant::now()).await;
+        churn().await;
+        assert!(ended(&watch).is_empty());
+        advance(ms(1)).await;
+        settle(|| ended(&watch).len() == 2).await;
+        let seen = ended(&watch);
+        assert!(
+            seen.contains(&key(0)) && seen.contains(&acct(0)),
+            "{seen:?}"
+        );
+        assert_eq!((t.next().await, a.next().await), (None, None));
+        assert!(!t.client_closed() && !a.client_closed());
+        let mut t2 = accepted(&mut trade).await;
+        let mut a2 = after_the_floor(&mut account).await;
+        assert!(t2.recv().await.starts_with("auth|ts="));
+        assert!(a2.recv().await.starts_with("auth|ts="));
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let counters = session.counters();
+    assert_eq!((counters.silences, counters.rotations), (1, 1));
+    assert_eq!(session.current(), key(1));
+    assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
+}
+
+/// A frame that arrives on the account stream while a write there holds the session past the
+/// window is heard once the write is done (decision 0160 items 2 and 8): the account's epoch
+/// stays open, the frame is decoded, and no silence is counted. The order connection's window
+/// runs out meanwhile too, behind the venue's ping, which is heard as well.
+#[tokio::test(start_paused = true)]
+async fn a_frame_that_waited_behind_a_held_account_write_is_heard_not_silence() {
+    // A play the kernel refused its 64 MiB write is played again, at most three times (the
+    // kernel's refusal of such a write, as exec_session.rs's `replayed` says).
+    let mut plays = 0;
+    let (said, silences, ends) = loop {
+        plays += 1;
+        let (seen, refused) = play_a_frame_behind_a_held_account_write().await;
+        if !refused || plays == 3 {
+            break seen;
+        }
+    };
+    assert!(said, "the relay was not heard");
+    assert_eq!(silences, 0);
+    assert!(ends.is_empty(), "{ends:?}");
+}
+
+/// One play of the test above: whether the relay behind the write was heard, the silences
+/// counted and the epochs ended before the stop; and whether the kernel refused the write.
+async fn play_a_frame_behind_a_held_account_write() -> ((bool, u64, Vec<ConnKey>), bool) {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let liveness = fbc_runtime::Liveness::new(ms(5_000), ms(1)).unwrap();
+    let config = living(&trade, &account, liveness, None);
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        // A 64 MiB frame on the account stream, which its peer holds back, and a relay behind
+        // it; the venue pings the order connection meanwhile, and both windows run out.
+        a.send("big|kb=65536");
+        a.send("relay|to=1");
+        let release = a.hold();
+        churn().await;
+        t.ping();
+        churn().await;
+        advance(ms(6_000)).await;
+        churn().await;
+        release.send(()).unwrap();
+        let big = a.next().await;
+        let mut said = false;
+        if big.is_some() {
+            assert_eq!(big.map(|text| text.len()), Some(65_536 * 1024));
+            // Read what the order connection's peer heard as it comes, without waiting for a
+            // relay that may never come.
+            for _ in 0..50 {
+                churn().await;
+                while let Some(Some(text)) = t.next().now_or_never() {
+                    said |= text == "said|from=2";
+                }
+            }
+        }
+        let early = ended(&watch);
+        drop(control);
+        (said, early)
+    };
+    let (run, (said, early)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let counters = session.counters();
+    let refused = !said && counters.silences == 0 && counters.write_stalls == 0;
+    ((said, counters.silences, early), refused)
 }

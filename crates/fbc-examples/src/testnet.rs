@@ -802,7 +802,9 @@ impl NonceSource for Counting {
 /// write a peer stopped reading ends its connection after 10 s; a resync not ended a minute
 /// after it was asked ends its connection too (FBC-nwpr); 16 commands waiting for the
 /// connection and 16 requests in flight for places, amends and queries, each with 16 more for
-/// cancels and reducing orders (decision 0105).
+/// cancels and reducing orders (decision 0105); a connection that hears nothing, Paradex's pings
+/// included, for 90 s ends as a drop and reconnects as paced, its margin 1 s (decision 0160):
+/// above the 55 s between Paradex's pings and the 60 s a pong renews it for.
 pub fn session_config(
     venue: &'static dyn VenueFactory,
     cfg: VenueConfig,
@@ -845,6 +847,8 @@ pub fn session_config(
         write_stall: WriteStall::new(Duration::from_secs(10)).expect("a non-zero window"),
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(60))
             .expect("a minute"),
+        liveness: fbc_runtime::Liveness::new(Duration::from_secs(90), Duration::from_secs(1))
+            .expect("a window and a margin"),
         http_max_body: 1 << 20,
         outbound: fbc_runtime::ReservedBound::new(16, 16).expect("a valid bound"),
         in_flight: fbc_runtime::InFlight::new(

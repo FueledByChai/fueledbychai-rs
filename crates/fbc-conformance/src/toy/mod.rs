@@ -268,6 +268,8 @@ pub fn caps_for(fill_ids: FillIds) -> VenueCaps {
                 fill_id: fill_ids == FillIds::Venue,
                 replays_fills_on_reconnect: true,
             },
+            // The stub closes no connection on a schedule (decision 0160).
+            max_conn_lifetime: None,
         }),
         matching: MatchingCaps {
             speed_bump: None,

@@ -195,6 +195,7 @@ fn session_config(cfg: VenueConfig) -> ExecSessionConfig {
         limiter: RateLimiter::new(&limits, SafetyReserve::percent(0).unwrap()).unwrap(),
         write_stall: WriteStall::new(Duration::from_secs(3_600)).unwrap(),
         resync_deadline: ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 4096,
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),
@@ -816,6 +817,277 @@ async fn an_epoch_its_resync_deadline_ended_replays_to_what_the_live_handler_hea
             ..ExecReplayCounters::default()
         }
     );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Epochs a silence or a rotation ended (FBC-ai32, decision 0160).
+// ---------------------------------------------------------------------------------------------
+
+/// The records of the journal at `root`, in order.
+fn journaled(root: &Path) -> Vec<Record> {
+    let reader = JournalReader::open(root, SHARD).unwrap();
+    reader.map(Result::unwrap).collect()
+}
+
+/// The record just before `key`'s `Closed` in `records`.
+fn before_closed(records: &[Record], key: ConnKey) -> &Record {
+    let is_closed =
+        |r: &Record| matches!(r, Record::Control { ev, .. } if *ev == ControlEvent::Closed(key));
+    let at = records.iter().position(is_closed).unwrap();
+    &records[at - 1]
+}
+
+/// Runs the toy's session, journaled at `root`, under a 2 s silence window, through two epochs:
+/// on the first, the venue accepts the arm and answers the resync over REST, then sends nothing,
+/// so the window ends the epoch as a drop; on the second, it accepts the arm and answers the
+/// resync, and the consumer stops the session. What the handler heard, and the silences
+/// counted.
+async fn silence_live(root: &Path) -> (Vec<Heard>, u64) {
+    let (journal, writer) = journal_at(root);
+    let (mut server, mut http) = (ScriptedWs::start().await, ScriptedHttp::start().await);
+    let mut config = session_config(toy_cfg(&server.url(), &http.url("")));
+    config.liveness = fbc_runtime::Liveness::new(ms(2_000), ms(1)).unwrap();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, log.clone()).unwrap();
+    session.set_journal(journal);
+    let watch = log.clone();
+    let script = async move {
+        for (epoch, arm) in [(0, 1), (1, 2)] {
+            let mut peer = match epoch {
+                0 => server.accept().await,
+                _ => reconnected(&mut server).await,
+            };
+            assert!(peer.recv().await.starts_with("auth|ts="));
+            peer.send(AUTH_ACK);
+            assert_eq!(peer.recv().await, format!("cod|rpc={arm}|on=1"));
+            let resync = requested(&mut http).await;
+            let wm = watermark(&resync.line);
+            peer.send(&format!("item|rpc={arm}|i=0|res=ok"));
+            settle(|| watch.any(outcome(RpcId(arm)))).await;
+            let body = format!("rsbegin|wm={wm}\nrspos|sym=TOYA-PERP|qty=0\nrsend");
+            resync.answer(OK, &body).await;
+            let ends = epoch + 1;
+            let resynced = |w: &Log| w.events().iter().filter(|e| resync_ended(e)).count();
+            settle(|| resynced(&watch) == ends).await;
+            if epoch == 0 {
+                advance(ms(2_000)).await;
+                settle(|| watch.any(|h| *h == Heard::Ended(key(0)))).await;
+                assert_eq!(peer.next().await, None);
+            } else {
+                churn().await;
+                drop(control);
+                while peer.next().await.is_some() {}
+                break;
+            }
+        }
+    };
+    let (thaw, frozen) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || frozen.recv());
+    let (ran, ()) = tokio::join!(session.run(), script);
+    drop(thaw);
+    ran.unwrap();
+    let silences = session.counters().silences;
+    drop(session);
+    writer.close().unwrap();
+    (log.heard(), silences)
+}
+
+/// An epoch its silence ended is journaled as any drop is: the alarm took no stamp and has no
+/// record, and the epoch's `Closed` follows its last input. Its replay ends the epoch there and
+/// hands the handler exactly what the live one heard, on every replay (decisions 0138, 0160 item
+/// 10).
+#[tokio::test(start_paused = true)]
+async fn an_epoch_its_silence_ended_replays_to_what_the_live_handler_heard() {
+    let root = fresh_dir("exec_replay_silence");
+    let (live, silences) = silence_live(&root).await;
+    assert_eq!(silences, 1);
+    let ended: Vec<&Heard> = live
+        .iter()
+        .filter(|h| matches!(h, Heard::Ended(_)))
+        .collect();
+    assert_eq!(ended, [&Heard::Ended(key(0)), &Heard::Ended(key(1))]);
+
+    // The first epoch's last input, the resync's answer, is followed by its `Closed`.
+    let records = journaled(&root);
+    let last_input = before_closed(&records, key(0));
+    assert!(
+        matches!(last_input, Record::HttpResult { stamp, .. } if stamp.conn == key(0)),
+        "{last_input:?}"
+    );
+
+    let ws = "ws://127.0.0.1:1/replayed";
+    let rest = "http://127.0.0.1:1";
+    let none = RpcId(u64::MAX);
+    let (first, counters) = replay(&root, toy_cfg(ws, rest), none, none);
+    assert_eq!(first, live);
+    let (second, again) = replay(&root, toy_cfg(ws, rest), none, none);
+    assert_eq!(second, live);
+    assert_eq!(counters, again);
+    assert_eq!(counters.epochs, 2);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Runs a session of the toy's order entry, journaled at `root`, on a venue declaring a 10 s
+/// order-entry lifetime under a 2 s margin, through two epochs: the first, armed and resynced in
+/// frames, rotates 8 s after it opened, its last turn writing a cancel submitted as the rotation
+/// falls due; the second, armed and resynced, is stopped by the consumer. What the handler
+/// heard, the cancel's request id and command, and the rotations counted.
+async fn rotation_live(root: &Path, venue: &'static armed_oms::Held) -> RotationLive {
+    let (journal, writer) = journal_at(root);
+    let mut server = ScriptedWs::start().await;
+    let reserve = SafetyReserve::percent(0).unwrap();
+    let reserved = armed_oms::Reserved::default();
+    let mut config = armed_oms::session_config_for(venue, reserve, &server.url(), &reserved);
+    config.liveness = fbc_runtime::Liveness::new(ms(3_600_000), ms(2_000)).unwrap();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, log.clone()).unwrap();
+    session.set_journal(journal);
+    let orders = session.orders();
+    let watch = log.clone();
+    let script = async move {
+        let mut oms = armed_oms::Oms::armed();
+        let mut peer = server.accept().await;
+        let opened = tokio::time::Instant::now();
+        let mut cancelled = None;
+        for (epoch, arm) in [(0, 1), (1, 3)] {
+            assert!(peer.recv().await.starts_with("auth|ts="));
+            peer.send(AUTH_ACK);
+            assert_eq!(peer.recv().await, format!("cod|rpc={arm}|on=1"));
+            let wm = armed_oms::watermark(&peer.recv().await);
+            peer.send(&format!("item|rpc={arm}|i=0|res=ok"));
+            peer.send(&format!("rsbegin|wm={wm}"));
+            peer.send("rsend");
+            let resynced = |w: &Log| w.events().iter().filter(|e| resync_ended(e)).count();
+            settle(|| resynced(&watch) == epoch + 1).await;
+            if epoch == 1 {
+                churn().await;
+                drop(control);
+                while peer.next().await.is_some() {}
+                break;
+            }
+            advance(ms(8_000) - ms(1)).await;
+            churn().await;
+            // A cancel waiting as the rotation falls due: the rotation's turn writes it.
+            let auth = oms.cancel();
+            let cmd = auth.command().clone();
+            let rpc = orders.submit(auth).unwrap();
+            advance(ms(1)).await;
+            let written = peer.recv().await;
+            assert!(
+                written.starts_with(&format!("cancel|rpc={}|", rpc.0)),
+                "{written}"
+            );
+            settle(|| watch.any(|h| *h == Heard::Ended(key(0)))).await;
+            assert_eq!(peer.next().await, None);
+            assert!(!peer.client_closed());
+            // The next epoch opens with the clock still: a rotation waits no floor.
+            let mut reopened = None;
+            for _ in 0..100_000 {
+                reopened = server.try_accept();
+                if reopened.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            peer = reopened.expect("reopened at once");
+            assert_eq!(tokio::time::Instant::now(), opened + ms(8_000));
+            cancelled = Some((rpc, cmd));
+        }
+        cancelled.unwrap()
+    };
+    let (thaw, frozen) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || frozen.recv());
+    let (ran, (rpc, cmd)) = tokio::join!(session.run(), script);
+    drop(thaw);
+    ran.unwrap();
+    let rotations = session.counters().rotations;
+    drop(session);
+    writer.close().unwrap();
+    RotationLive {
+        heard: log.heard(),
+        rpc,
+        cmd,
+        rotations,
+    }
+}
+
+/// What [`rotation_live`]'s session did.
+struct RotationLive {
+    heard: Vec<Heard>,
+    rpc: RpcId,
+    cmd: VenueCommand,
+    rotations: u64,
+}
+
+/// An epoch its rotation ended is journaled as any drop is, with what its last turn encoded:
+/// the cancel's encode is replayed where the journal places it, and the replay ends the epoch at
+/// its `Closed` and hands the handler exactly what the live one heard, on every replay
+/// (decisions 0138, 0160 item 10).
+#[tokio::test(start_paused = true)]
+async fn an_epoch_its_rotation_ended_replays_to_what_the_live_handler_heard() {
+    let root = fresh_dir("exec_replay_rotation");
+    let venue = armed_oms::Held::living(ms(10_000));
+    let RotationLive {
+        heard: live,
+        rpc,
+        cmd,
+        rotations,
+    } = rotation_live(&root, venue).await;
+    assert_eq!(rotations, 1);
+    let ended: Vec<&Heard> = live
+        .iter()
+        .filter(|h| matches!(h, Heard::Ended(_)))
+        .collect();
+    assert_eq!(ended, [&Heard::Ended(key(0)), &Heard::Ended(key(1))]);
+
+    // The cancel the rotation's turn wrote is journaled on the first epoch, before its `Closed`,
+    // and no input of it follows the cancel.
+    let records = journaled(&root);
+    let is_cancel = |r: &Record| match r {
+        Record::Outbound {
+            conn, rpc: sent, ..
+        } => *conn == key(0) && *sent == Some(rpc),
+        _ => false,
+    };
+    let is_closed =
+        |r: &Record| matches!(r, Record::Control { ev, .. } if *ev == ControlEvent::Closed(key(0)));
+    let sent = records.iter().position(is_cancel).unwrap();
+    let closed = records.iter().position(is_closed).unwrap();
+    assert!(sent < closed);
+    let input = |r: &&Record| matches!(r, Record::Inbound { .. } | Record::HttpResult { .. });
+    assert_eq!(records[sent..closed].iter().filter(input).count(), 0);
+
+    let replayed = || {
+        let log = Log::default();
+        // A replay opens nothing, so any URL will do.
+        let mut cfg = VenueConfig::new();
+        cfg.insert("held.url", "ws://127.0.0.1:1/replayed");
+        let config = ExecReplayConfig {
+            venue,
+            cfg,
+            creds: Secrets::new(),
+            ns: OWN_NS,
+            specs: exec_toy::specs(),
+            conn: CONN,
+            compare_outbound: false,
+        };
+        let (mut replay, _control) = ExecReplay::new(config, log.clone()).unwrap();
+        let cancel = cmd.clone();
+        replay.set_commands(move |asked| (asked == rpc).then(|| cancel.clone()));
+        replay
+            .run(JournalReader::open(&root, SHARD).unwrap())
+            .unwrap();
+        let counters = replay.counters();
+        drop(replay);
+        (log.heard(), counters)
+    };
+    let (first, counters) = replayed();
+    assert_eq!(first, live);
+    let (second, again) = replayed();
+    assert_eq!(second, live);
+    assert_eq!(counters, again);
+    assert_eq!((counters.epochs, counters.encodes), (2, 3));
     fs::remove_dir_all(&root).unwrap();
 }
 

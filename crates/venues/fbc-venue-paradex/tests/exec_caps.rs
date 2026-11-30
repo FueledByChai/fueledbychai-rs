@@ -192,6 +192,8 @@ fn every_order_and_fill_capability_is_the_value_the_record_states() {
     // FillEvent.feeCurrency exists only at schema version 2, which the order socket negotiates.
     assert!(f.fee_asset_reported && f.fill_id);
     assert!(!f.replays_fills_on_reconnect);
+    // The WebSocket introduction states no maximum lifetime: no rotation (decision 0160).
+    assert_eq!(exec.max_conn_lifetime, None);
 }
 
 #[test]

@@ -38,12 +38,14 @@ pub const ACCT: AccountKey = AccountKey::new(4);
 const CAP: i64 = 1_000;
 
 /// The conformance toy's order entry at the configured URL, declaring the toy's own rate limits
-/// or, built [`Held::with_limits`], others, and, built [`Held::covering`], an arm that covers
-/// the orders already open (FBC-nvxn).
+/// or, built [`Held::with_limits`], others, built [`Held::covering`], an arm that covers the
+/// orders already open (FBC-nvxn), and, built [`Held::living`], an order-entry connection
+/// lifetime (decision 0160).
 pub struct Held {
     limits: Option<Vec<RateLimit>>,
     exec_limits: Option<Vec<RateLimit>>,
     covers_open_orders: bool,
+    lifetime: Option<Duration>,
 }
 
 /// The toy as it declares itself.
@@ -51,6 +53,7 @@ pub static HELD: Held = Held {
     limits: None,
     exec_limits: None,
     covers_open_orders: false,
+    lifetime: None,
 };
 
 /// The toy declaring that an accepted cancel-on-disconnect arm covers the orders already open.
@@ -58,6 +61,7 @@ pub static COVERING: Held = Held {
     limits: None,
     exec_limits: None,
     covers_open_orders: true,
+    lifetime: None,
 };
 
 impl Held {
@@ -67,6 +71,7 @@ impl Held {
             limits: Some(limits),
             exec_limits: None,
             covers_open_orders: false,
+            lifetime: None,
         }))
     }
 
@@ -76,6 +81,18 @@ impl Held {
             limits: Some(public),
             exec_limits: Some(private),
             covers_open_orders: false,
+            lifetime: None,
+        }))
+    }
+
+    /// A venue of the test's own: the toy declaring that it closes an order-entry connection
+    /// `lifetime` after it opened (decision 0160).
+    pub fn living(lifetime: Duration) -> &'static Held {
+        Box::leak(Box::new(Held {
+            limits: None,
+            exec_limits: None,
+            covers_open_orders: false,
+            lifetime: Some(lifetime),
         }))
     }
 }
@@ -95,6 +112,7 @@ impl VenueFactory for Held {
             caps.limits.clone_from(limits);
         }
         caps.exec_limits.clone_from(&self.exec_limits);
+        caps.exec.as_mut().unwrap().max_conn_lifetime = self.lifetime;
         if self.covers_open_orders {
             let order = &mut caps.exec.as_mut().unwrap().order;
             order.cancel_on_disconnect = CancelOnDisconnect::PerConnection {
@@ -339,6 +357,15 @@ impl Oms {
         self.reg.authorize(ACCT, cmd).unwrap()
     }
 
+    /// A cancel of the resting `V-2`, built and authorized.
+    pub fn cancel_amendable(&mut self) -> Authorization {
+        let permit = self.reg.cancellable(self.amendable).unwrap();
+        let CancelChoice::Send(cmd) = permit.cancel(&order_caps()) else {
+            panic!("a cancel of an acknowledged order is sent");
+        };
+        self.reg.authorize(ACCT, cmd).unwrap()
+    }
+
     /// The kill switch's instrument cancel-all of the toy's market, built and authorized: the
     /// toy has one, the registry holds the market's exclusive lease, a resync showed the
     /// account's open orders and no order not ours is in view (0005's I7), and every order of
@@ -446,6 +473,7 @@ pub fn session_config_for(
         limiter: RateLimiter::new(&limits, reserve).unwrap(),
         write_stall: WriteStall::new(Duration::from_secs(3_600)).unwrap(),
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 4096,
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),

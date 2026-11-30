@@ -1096,6 +1096,7 @@ fn a_capability_the_toy_comes_to_declare_has_no_entry_and_fails_the_audit() {
         };
         order.snapshot_lag_bound = Duration::from_millis(250);
         order.sign_cost_hint_us = 40;
+        exec.max_conn_lifetime = Some(Duration::from_secs(3_600));
         // A parameter that changes declares nothing new.
         order.batch_place.as_mut().unwrap().max_items = 7;
         caps.md.ts_precision = Duration::from_millis(1);
@@ -1122,6 +1123,7 @@ fn a_capability_the_toy_comes_to_declare_has_no_entry_and_fails_the_audit() {
         "exec.order.cancel_on_disconnect=AccountWide: declared, with no entry",
         "exec.order.snapshot_lag_bound: declared, with no entry",
         "exec.order.sign_cost_hint_us: declared, with no entry",
+        "exec.max_conn_lifetime: declared, with no entry",
         "matching.speed_bump: declared, with no entry",
         "matching.speed_bump.applies_to=TakersOnly: declared, with no entry",
         "md.status=Poll: declared, with no entry",
@@ -1372,6 +1374,7 @@ fn what_the_toy_declares_is_read_from_its_caps_by_kind_and_nothing_absent_is_rea
         "limits[0].units",
         "exec.order.client_id.max_len",
         "md.max_conn_lifetime",
+        "exec.max_conn_lifetime",
         "exec_limits",
     ] {
         let prefixed = declared.keys().find(|k| k.starts_with(absent));

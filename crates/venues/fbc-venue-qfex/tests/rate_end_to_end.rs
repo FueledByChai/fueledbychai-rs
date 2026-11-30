@@ -1176,6 +1176,7 @@ impl Account {
             limiter,
             write_stall: WriteStall::new(Duration::from_secs(3600)).unwrap(),
             resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+            liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
             http_max_body: 1 << 20,
             outbound: bound,
             in_flight: InFlight::new(bound),

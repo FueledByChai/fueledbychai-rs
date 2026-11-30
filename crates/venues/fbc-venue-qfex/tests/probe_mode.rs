@@ -1357,6 +1357,8 @@ fn under_the_mode_the_factory_declares_item_6s_exec_caps_and_one_order_entry_end
         let caps = Qfex.caps(&cfg).unwrap();
         let exec = caps.exec.clone().expect("the probe declares order entry");
         assert_eq!(exec, probe_exec_caps());
+        // No order-entry lifetime is stated or measured: no rotation (decision 0160).
+        assert_eq!(exec.max_conn_lifetime, None);
         // Everything else is market data's, readiness `Record` included.
         let mut md = VenueConfig::new();
         md.insert(KEY_MDS_URL, "wss://mds.qfex.com");

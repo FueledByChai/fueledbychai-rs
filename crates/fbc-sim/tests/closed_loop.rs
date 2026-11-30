@@ -170,6 +170,7 @@ fn stood_caps() -> VenueCaps {
                 fill_id: true,
                 replays_fills_on_reconnect: false,
             },
+            max_conn_lifetime: None,
         }),
         matching: MatchingCaps {
             speed_bump: None,
@@ -355,6 +356,7 @@ fn exec_config(i: usize, clock: &IngestClock) -> ExecSessionConfig {
         limiter: RateLimiter::new(&[], SafetyReserve::percent(0).unwrap()).unwrap(),
         write_stall: WriteStall::new(Duration::from_secs(3_600)).unwrap(),
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1024,
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),
