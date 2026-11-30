@@ -56,6 +56,15 @@
 //! (`user_trades_response`, an array of `TradePayload` rows carrying `side` and none of those
 //! three).
 //!
+//! What QFEX production does beside those pages (FBC-9sk2's first place-stage run and the owner's
+//! read-only check of 2026-11-30, FBC-qc6y): `GET /user/historic-orders` keeps only an account's
+//! latest 1000 ended orders, refusing a page at offset 1000 or beyond with HTTP 400, so no
+//! [`HistoricAsk`] reaches past [`HISTORIC_LATEST`]; it honours its documented `start`, an RFC
+//! 3339 date-time, which [`HistoricAsk::since`] sets; and its `count` is the rows on the page,
+//! not a total. `get_user_trades` answered the account's earlier trades whatever its `start_ts`
+//! said, its rows carrying no `timestamp` and no `client_order_id`, so a caller cannot take a
+//! page's rows as those since `start_ts`.
+//!
 //! FBC-l931 sends these but the listing (decision 0144) through fbc-runtime, charged to the
 //! run's shared limiter, and judges the answers. The order-entry codec's resync (FBC-jxau,
 //! decision 0132 item 5), inside this crate, reuses the positions request with its handle's
@@ -96,6 +105,15 @@ pub const MAX_PAGE: u16 = 1000;
 /// What one `get_user_orders` costs, in tenths of QFEX's weight unit: the rate page's 5.0.
 pub const PAGE_WEIGHT: NonZeroU32 = NonZeroU32::new(50).expect("fifty is not zero");
 
+/// How many of an account's latest ended orders `GET /user/historic-orders` keeps: QFEX
+/// production refuses a page at offset 1000 or beyond, HTTP 400, "historic orders are limited
+/// to the latest 1000 rows" (the owner's read-only check of 2026-11-30, FBC-qc6y), so no
+/// [`HistoricAsk`] reaches past it.
+pub const HISTORIC_LATEST: u32 = 1000;
+/// The latest `start` a [`HistoricAsk`] takes, 9999-12-31T23:59:59Z in Unix seconds: the last
+/// instant RFC 3339's four-digit year writes.
+pub const LATEST_START: u64 = 253_402_300_799;
+
 /// What a frame that is not one JSON object is refused as.
 const NOT_AN_OBJECT: &str = "not a JSON object";
 
@@ -131,6 +149,11 @@ pub enum BuildError {
     /// A page size outside 1 to [`MAX_PAGE`] for the read it names: `get_user_trades` or
     /// `GET /user/historic-orders`.
     PageLimit(&'static str),
+    /// A `GET /user/historic-orders` page reaching past the latest [`HISTORIC_LATEST`] orders,
+    /// which QFEX refuses.
+    PastLatest,
+    /// A `GET /user/historic-orders` start after [`LATEST_START`].
+    Start,
 }
 
 impl fmt::Display for BuildError {
@@ -140,6 +163,10 @@ impl fmt::Display for BuildError {
             BuildError::Sign(err) => write!(f, "QFEX account read not signed: {err}"),
             BuildError::PageSize => f.write_str("a get_user_orders page size outside 1 to 1000"),
             BuildError::PageLimit(read) => write!(f, "a {read} page size outside 1 to 1000"),
+            BuildError::PastLatest => {
+                f.write_str("a historic-orders page past QFEX's latest 1000 orders")
+            }
+            BuildError::Start => f.write_str("a historic-orders start after the year 9999"),
         }
     }
 }
@@ -350,20 +377,43 @@ pub(crate) fn positions_request(rest: &str, headers: Vec<fbc_core::Header>) -> R
     rest_read(rest, POSITIONS_PATH, headers)
 }
 
-/// One `GET /user/historic-orders` page asked for: its page size, 1 to [`MAX_PAGE`], and its
-/// offset.
+/// One `GET /user/historic-orders` page asked for: its page size, 1 to [`MAX_PAGE`], its
+/// offset, the page ending within the latest [`HISTORIC_LATEST`] orders, and, when set, its
+/// `start`, in Unix seconds.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct HistoricAsk {
     limit: u16,
     offset: u32,
+    start: Option<u64>,
 }
 
 impl HistoricAsk {
-    /// The page of `limit` ended orders from `offset`; refused, with nothing built, for a
-    /// `limit` of zero or above [`MAX_PAGE`].
+    /// The page of `limit` ended orders from `offset`, with no start; refused, with nothing
+    /// built, for a `limit` of zero or above [`MAX_PAGE`], and for a page reaching past the
+    /// latest [`HISTORIC_LATEST`] orders, `offset` plus `limit` above it, since QFEX refuses a
+    /// page at offset 1000 or beyond (FBC-qc6y).
     pub fn new(limit: u16, offset: u32) -> Result<HistoricAsk, BuildError> {
         page_limit(limit, "historic-orders")?;
-        Ok(HistoricAsk { limit, offset })
+        if u64::from(offset) + u64::from(limit) > u64::from(HISTORIC_LATEST) {
+            return Err(BuildError::PastLatest);
+        }
+        Ok(HistoricAsk {
+            limit,
+            offset,
+            start: None,
+        })
+    }
+
+    /// The same page of the ended orders at or after `start`, in Unix seconds, which QFEX's
+    /// documented `start` filter honours (FBC-qc6y); refused after [`LATEST_START`].
+    pub fn since(self, start: u64) -> Result<HistoricAsk, BuildError> {
+        if start > LATEST_START {
+            return Err(BuildError::Start);
+        }
+        Ok(HistoricAsk {
+            start: Some(start),
+            ..self
+        })
     }
 
     pub fn limit(&self) -> u16 {
@@ -373,12 +423,18 @@ impl HistoricAsk {
     pub fn offset(&self) -> u32 {
         self.offset
     }
+
+    /// Its start, in Unix seconds, when set.
+    pub fn start(&self) -> Option<u64> {
+        self.start
+    }
 }
 
-/// `GET /user/historic-orders?limit=N&offset=M` of `reader`'s account, every order it lists
-/// (no filter named), signed from the nonces and time `ctx` gives, as [`positions`] is: the
-/// four signed headers, each `redact: true`, and `x-qfex-requested-account-id`, `redact: true`,
-/// only for a subaccount.
+/// `GET /user/historic-orders?limit=N&offset=M` of `reader`'s account, and `&start=T` when `ask`
+/// sets one, `T` its RFC 3339 UTC time, `YYYY-MM-DDTHH%3AMM%3ASSZ`, its colons percent-encoded
+/// as the owner's check of 2026-11-30 sent them (no other filter named), signed from the nonces
+/// and time `ctx` gives, as [`positions`] is: the four signed headers, each `redact: true`, and
+/// `x-qfex-requested-account-id`, `redact: true`, only for a subaccount.
 pub fn historic_orders(
     cfg: &VenueConfig,
     reader: &ReadAuth,
@@ -386,11 +442,33 @@ pub fn historic_orders(
     ask: HistoricAsk,
 ) -> Result<RestRead, BuildError> {
     let rest = probe::connections(cfg)?.rest;
-    let path = format!(
+    let mut path = format!(
         "{HISTORIC_ORDERS_PATH}?limit={}&offset={}",
         ask.limit, ask.offset
     );
+    if let Some(start) = ask.start {
+        path.push_str("&start=");
+        path.push_str(&rfc3339(start).replace(':', "%3A"));
+    }
     Ok(rest_read(rest, &path, reader.rest_headers(ctx)?))
+}
+
+/// `secs`, Unix seconds at most [`LATEST_START`], as an RFC 3339 UTC time,
+/// `YYYY-MM-DDTHH:MM:SSZ`, by integer civil-date arithmetic (Howard Hinnant's
+/// `civil_from_days`, for days since 1970-01-01, which are never negative here).
+fn rfc3339(secs: u64) -> String {
+    let (days, of_day) = (secs / 86_400, secs % 86_400);
+    let (hour, minute, second) = (of_day / 3600, of_day % 3600 / 60, of_day % 60);
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let of_era = shifted - era * 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = (shifted_month + 2) % 12 + 1;
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn rest_read(rest: &str, path: &str, headers: Vec<fbc_core::Header>) -> RestRead {
@@ -1242,5 +1320,26 @@ fn trade_row(row: &[Member<'_>]) -> TradeRow {
         timestamp: amount("timestamp"),
         fee: amount("fee"),
         members: row.iter().map(|(name, _)| name.to_string()).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_is_written_in_rfc_3339_utc_across_a_leap_day_and_a_years_end() {
+        for (secs, written) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_827_696, "2000-02-29T12:34:56Z"),
+            (1_704_067_199, "2023-12-31T23:59:59Z"),
+            (1_704_067_200, "2024-01-01T00:00:00Z"),
+            (1_709_251_199, "2024-02-29T23:59:59Z"),
+            (1_709_251_200, "2024-03-01T00:00:00Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+            (LATEST_START, "9999-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(rfc3339(secs), written, "{secs}");
+        }
     }
 }

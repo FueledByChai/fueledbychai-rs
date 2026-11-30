@@ -62,28 +62,31 @@ locked one, or one from before the MDS connection's current epoch;
 and refuses either cap below three of the instrument's minimum size at the touch.
 
 Each account's drop test starts only once the one before ended with no stop. Drop session one:
-every named account read clean, the account's drop registry built
-(CodProbeRun::owner_supervised_places on its one market, its CancelOnlyTrip given to the journal
-before any market arms, decision 0139) and seeded flat (decision 0148 item 3); one session that
-arms cancel-on-disconnect, its arm accepted and its resync applied; Start under the market lease;
-X, one post-only GTC at the instrument's minimum size --away-bps behind the touch, its client id
-minted under the run's namespace lease, as an fbc-oms authorization (until an ACK echoes our
-client id, a session places at most one post-only GTC far from the touch, decision 0132 item 7);
-X's ACK or its deadline; the streams compared with never-arming reads at --read-interval-ms, at
-most 10 within --agree-wait-ms, every frame charged to the shared limiter first; a graceful
-close; then the read of every named account and of X and its trades. Drop session two: every
-named account read again, X alone admitted, as one open order on its symbol (decision 0132 item
-7, 0144 item 4); a session on the same registry, seeded nothing, its arm accepted (a CANCELLED of
-X in the arm's window recorded); Y, placed as X was; Y's ACK or its deadline; one never-arming
-read before the drop; then the abrupt drop of its connection, with no WebSocket close. From the
-first arm to the last read nothing cancels X or Y, nothing reconnects and no later arm is sent.
-After the drop: reads of the account at --read-interval-ms until X and Y are absent or
---agree-wait-ms ends, then the trades since X's send and GET /user/historic-orders; the
-account's verdict, judged in this run and never carried to another, passes only when X and Y
-are absent, named by no trades row and listed by historic-orders (decision 0132 item 4, 0151
-item 13); then the read of every named account. A failed verdict, an arm-time cancel of X QFEX
-did not report, or a fill of X or Y the reads show (the position yours, 0151 item 9) stops the
-run, so nothing more is placed on that account or any other. With no stop, stage two follows.
+every named account read clean, the account's own read also reading its trades, whose trade ids the
+reads after the session leave out (QFEX answers an account's earlier trades whatever start_ts
+says), the account's drop registry built (CodProbeRun::owner_supervised_places on its one market,
+its CancelOnlyTrip given to the journal before any market arms, decision 0139) and seeded flat
+(decision 0148 item 3); one session that arms cancel-on-disconnect, its arm accepted and its resync
+applied; Start under the market lease; X, one post-only GTC at the instrument's minimum size
+--away-bps behind the touch, its client id minted under the run's namespace lease, as an fbc-oms
+authorization (until an ACK echoes our client id, a session places at most one post-only GTC far
+from the touch, decision 0132 item 7); X's ACK or its deadline; the streams compared with
+never-arming reads at --read-interval-ms, at most 10 within --agree-wait-ms, every frame charged to
+the shared limiter first; a graceful close; then the read of every named account and of X and its
+trades. Drop session two: every named account read again, X alone admitted, as one open order on
+its symbol (decision 0132 item 7, 0144 item 4); a session on the same registry, seeded nothing, its
+arm accepted (a CANCELLED of X in the arm's window recorded); Y, placed as X was; Y's ACK or its
+deadline; one never-arming read before the drop; then the abrupt drop of its connection, with no
+WebSocket close. From the first arm to the last read nothing cancels X or Y, nothing reconnects and
+no later arm is sent. After the drop: reads of the account at --read-interval-ms until X and Y are
+absent or --agree-wait-ms ends, then the trades since X's send (each row naming X or Y, or new
+since the read before drop session one) and GET /user/historic-orders from 600 s before X's send,
+never past the latest 1000 orders QFEX keeps (a refused page's title and detail printed, ids
+blanked); the account's verdict, judged in this run and never carried to another, passes only when
+X and Y are absent, named by no trades row and listed by historic-orders (decision 0132 item 4,
+0151 item 13); then the read of every named account. A failed verdict, an arm-time cancel of X QFEX
+did not report, or a fill of X or Y the reads show (the position yours, 0151 item 9) stops the run,
+so nothing more is placed on that account or any other. With no stop, stage two follows.
 
 Stage two (FBC-su9i) is judged on this run alone, in memory: its exact-echo gate opens only once an
 order_response ACK in this run echoed one of our client ids byte for byte (decision 0148 item 2; an
@@ -127,25 +130,27 @@ the pager stops the run (RateRefused(Pager)); a fill of a stage-three order is f
 stops it (UnexpectedFill). Then every order of ours cancelled by venue id before the session stops,
 and the read of every named account. After a taker IOC session that did not stop the run, the taker
 IOC's and its flatten IOCs' get_user_trades rows since its send and GET /user/historic-orders are
-read on a socket that never arms, for the trade items below. With no stop the run ends after the
-last account's stage three. The report answers decision 0132's list for each named account, each
-item in words or as fences met, from what the run showed, and not measured where it did not: what
-answers an arm, whether enabling cancels open orders and whether QFEX reports it, the drop test,
-whether a graceful close cancels, whether the other named accounts stayed clean, the client ids'
-full length, how long ACK takes for post-only and other places against the speed bump's hold, what
-historic-orders shows of each order of ours that ended, what kind of time a trade's timestamp is and
-whether its trade_id is the fills channel's, which side field a trades row carries, how the pages
-behave at their boundaries, what open_orders counts, the lag between the streams and the reads, each
-resync against REST's open_orders and its full pages, any trades row naming an order the codec did
-not place, the refusals by session and read socket, and the fill ledgers. It also gives the
-characters our client ids exercised (the rest not measured), whether QFEX accepted add_order as
-encoded, whether ACK, rejects and fills echo our client id exactly, which statuses are rejects and
-ends, how each crossing post-only was refused, and, of each taker IOC, how it came back, the taker
-fee's sign (paid, zero or received; no amount) and the order of its final order_response and its
-fill_response (FBC-tfxk); and what the run declares and leaves you: the key
-qfex.exec.production_places = probe_place_stages, the CodProbeRun declarations, the fences met
-(never their values), --sole-trader and your confirmations as unchecked, and every hand action (the
---reconciled declaration, and any hand cancel or hand close the run leaves).
+read on a socket that never arms, for the trade items below, the rows judged being those naming one
+of them or new since the account's read before the session, which reads its trades too. With no
+stop the run ends after the last account's stage three. The report answers decision 0132's list for
+each named account, each item in words or as fences met, from what the run showed, and not measured
+where it did not: what answers an arm, whether enabling cancels open orders and whether QFEX
+reports it, the drop test, whether a graceful close cancels, whether the other named accounts
+stayed clean, the client ids' full length, how long ACK takes for post-only and other places
+against the speed bump's hold, what historic-orders shows of each order of ours that ended, what
+kind of time a trade's timestamp is and whether its trade_id is the fills channel's, which side
+field a trades row carries, how the pages behave at their boundaries, what open_orders counts, the
+lag between the streams and the reads, each resync against REST's open_orders and its full pages,
+any trades row naming an order the codec did not place, the refusals by session and read socket,
+and the fill ledgers. It also gives the characters our client ids exercised (the rest not
+measured), whether QFEX accepted add_order as encoded, whether ACK, rejects and fills echo our
+client id exactly, which statuses are rejects and ends, how each crossing post-only was refused,
+and, of each taker IOC, how it came back, the taker fee's sign (paid, zero or received; no amount)
+and the order of its final order_response and its fill_response (FBC-tfxk); and what the run
+declares and leaves you: the key qfex.exec.production_places = probe_place_stages, the CodProbeRun
+declarations, the fences met (never their values), --sole-trader and your confirmations as
+unchecked, and every hand action (the --reconciled declaration, and any hand cancel or hand close
+the run leaves).
 
 Each stop decisions 0132 item 7 and 0148 item 8 name stops the run by name, with the read of every
 named account after it, the report and the stop marker: an order event or fill of ours without our

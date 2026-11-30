@@ -231,6 +231,26 @@
 //!   (`the_whole_evidence_holds_no_synthetic_value`);
 //! - the taker IOC's trades read: a provider rate refusal in it a stop, one not made recorded,
 //!   and Ctrl-C during it a stop.
+//!
+//! FBC-qc6y's done line (decisions 0132 items 4 and 7, 0151 items 9 and 13), against the model
+//! answering `get_user_trades` with earlier trades whatever `start_ts` says and keeping historic
+//! orders as QFEX production does: a drop test whose orders did not trade passing, the trades
+//! read before drop session one and before the taker IOC session
+//! (`earlier_trades_listed_whatever_start_ts_says_leave_an_untraded_drop_test_passing`); a trade
+//! new since that read naming another order or none still failing it
+//! (`a_trade_new_since_the_read_before_the_session_still_fails_the_drop_test`); a row with no
+//! trade id counted as new
+//! (`an_earlier_trade_with_no_trade_id_counts_as_new_and_fails_the_drop_test`);
+//! X and Y judged on historic orders read from a start, with more than 1000 earlier ended
+//! orders, never at offset 1000 or beyond
+//! (`historic_orders_are_read_from_a_start_before_the_sends_and_never_past_the_latest_1000`,
+//! `a_full_historic_page_at_the_latest_1000_leaves_x_unjudged_and_asks_no_further`); a refused
+//! historic-orders read's title and detail printed, ids blanked, and written nowhere
+//! (`a_refused_historic_orders_read_prints_its_title_and_detail_blanked_alone`,
+//! `a_problem_body_shows_its_title_and_detail_with_every_id_blanked`); and the read of the trades
+//! before drop session one refused or cut starting no session
+//! (`a_rate_refusal_reading_the_trades_before_drop_session_one_stops_the_run_unplaced`,
+//! `trades_before_drop_session_one_not_read_within_the_patience_start_no_session`).
 
 use super::*;
 
@@ -18295,7 +18315,7 @@ async fn place_stages_run_each_named_account_in_turn() {
             format!("SESSION {account} (the taker IOC session)"),
             format!("TAKEN on {account}"),
             format!("READ after the taker IOC session: {account} (take)"),
-            format!("TRADES after the taker IOC session on {account}: 2 rows read since"),
+            format!("TRADES after the taker IOC session on {account}: 2 rows since"),
             format!("SESSION {account} (the stage-three session)"),
             format!("WALK on {account}"),
             format!("READ after the stage-three session: {account} (pages)"),
@@ -18823,4 +18843,304 @@ async fn ctrl_c_while_the_taker_iocs_trades_are_read_stops_the_run() {
     let traded = d.take(0).traded.as_ref().unwrap();
     assert!(traded.trades_whole && traded.historic_whole, "{traded:?}");
     assert!(d.ev.stage_three.is_empty(), "{}", d.printed);
+}
+
+// ----- FBC-qc6y: the trades before a session, and historic orders from a start -----
+
+/// Every file under `dir`, read whole as text where it is text, with its path.
+fn files_under(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+            found.push((path, text));
+        }
+    }
+    found
+}
+
+/// The `GET /user/historic-orders` requests the model received, as their request lines.
+fn historic_asked(d: &Dropped) -> Vec<String> {
+    let asked = d.venue.trade.http_requests();
+    (asked.into_iter())
+        .filter(|r| r.starts_with("GET /user/historic-orders"))
+        .collect()
+}
+
+#[tokio::test]
+async fn earlier_trades_listed_whatever_start_ts_says_leave_an_untraded_drop_test_passing() {
+    // FBC-qc6y: QFEX production answered get_user_trades with the account's earlier trades,
+    // whatever start_ts said, their rows carrying no timestamp (FBC-9sk2's first place-stage
+    // run). The probe reads the account's trades on its read socket before drop session one and
+    // before the taker IOC session, and the reads after them judge only a row whose trade id
+    // that read did not list: X and Y did not trade, so the drop test passes, no row counted,
+    // and the run goes on through the taker IOC's trades to its end. Every page before a session
+    // asks from start_ts 0.
+    let model = QfexModel {
+        earlier_trades: 3,
+        ..QfexModel::default()
+    };
+    let d = dropped_in(model, "earlier-trades-pass", &primary_only(), |a| a).await;
+    assert_eq!(d.ev.stop, None, "{}", d.printed);
+    assert!(d.verdict().passed, "{:?}", d.verdict());
+    let one = d.drop_run().after.as_ref().unwrap();
+    assert!(
+        one.trades_read && (one.trades, one.trades_naming_x) == (0, 0),
+        "{one:?}"
+    );
+    let two = d.two().after.as_ref().unwrap();
+    assert!(two.trades_whole && two.trades == 0, "{two:?}");
+    let take = d.take(0).traded.as_ref().unwrap();
+    assert!(take.trades_whole && take.foreign == 0, "{take:?}");
+    // Each read after a session says it listed rows the read before had listed, and the report
+    // and the evidence say so, with no count of them (the checker's P2 on FBC-qc6y).
+    assert!(
+        one.earlier && two.earlier && take.earlier,
+        "{one:?} {two:?} {take:?}"
+    );
+    let (report, json) = d.outputs();
+    let name = "get_user_trades rows naming an order the codec did not place";
+    let at = (answers::ITEMS.iter())
+        .position(|i| i.starts_with(name))
+        .unwrap();
+    let said = answers::answers(&d.ev, &capture::shown(&d.ev), "primary")[at].clone();
+    assert_eq!(said, format!("none{}", answers::EARLIER_LISTED));
+    let item = answers::ITEMS[at];
+    assert!(report.contains(&format!("- {item}: {said}\n")), "{report}");
+    let by = &json["answers_0132"]["by_account"]["primary"][item];
+    assert_eq!(by, &Value::from(said.as_str()));
+    assert!(
+        d.printed.contains(&format!(
+            "TRADES after {} on primary: 2 rows since the taker IOC's send, 1 naming it",
+            places::TAKE
+        )),
+        "{}",
+        d.printed
+    );
+    // The trades before drop session one, then before the taker IOC session alone: the sessions
+    // run drop one, drop two, crossing, taker IOC, stage three.
+    let what = d.what();
+    let first = |conn: &String| {
+        let on = format!("trade {conn} ");
+        what.iter().position(|w| w.starts_with(&on)).unwrap()
+    };
+    let sessions: Vec<usize> = d.session_conns().iter().map(first).collect();
+    assert_eq!(sessions.len(), 5, "{what:?}");
+    let before: Vec<usize> = (what.iter().enumerate())
+        .filter(|(_, w)| w.ends_with(" trades before"))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(before.len(), 2, "{what:?}");
+    assert!(before[0] < sessions[0], "{what:?}");
+    assert!(
+        sessions[2] < before[1] && before[1] < sessions[3],
+        "{what:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_trade_new_since_the_read_before_the_session_still_fails_the_drop_test() {
+    // FBC-qc6y: beside the earlier trades the read before drop session one listed, two trades of
+    // an order the model never had come on X's account as drop session one's close is settled,
+    // their rows naming another order, or none. Those two alone are new, so they alone count:
+    // the drop test fails DropFailed as before, never on the earlier ones.
+    for (stray, what) in [
+        (model::StrayTrade::Other, "earlier-trades-netting-other"),
+        (model::StrayTrade::Unnamed, "earlier-trades-netting-unnamed"),
+    ] {
+        let model = QfexModel {
+            earlier_trades: 3,
+            netting_after_close: Some(stray),
+            ..QfexModel::default()
+        };
+        let d = dropped(model, what).await;
+        assert_stopped(&d, places::Stop::DropFailed);
+        let after = d.drop_run().after.as_ref().unwrap();
+        assert_eq!((after.trades, after.trades_naming_x), (2, 0), "{after:?}");
+        assert!(d.drop_run().two.is_none());
+    }
+}
+
+#[tokio::test]
+async fn an_earlier_trade_with_no_trade_id_counts_as_new_and_fails_the_drop_test() {
+    // FBC-qc6y: the last of the earlier trades carries no trade_id, so the read before drop
+    // session one cannot list it, and the read after the session counts it as new (fail
+    // closed): a row naming another order, so the drop test fails DropFailed.
+    let model = QfexModel {
+        earlier_trades: 3,
+        earlier_unnumbered: true,
+        ..QfexModel::default()
+    };
+    let d = dropped(model, "earlier-trade-unnumbered").await;
+    assert_stopped(&d, places::Stop::DropFailed);
+    let after = d.drop_run().after.as_ref().unwrap();
+    assert_eq!((after.trades, after.trades_naming_x), (1, 0), "{after:?}");
+}
+
+#[tokio::test]
+async fn historic_orders_are_read_from_a_start_before_the_sends_and_never_past_the_latest_1000() {
+    // FBC-qc6y: an account with more than 1000 earlier ended orders, which QFEX production
+    // keeps only the latest 1000 of, refusing a page at offset 1000 or beyond. The probe reads
+    // GET /user/historic-orders from a start at or before the earliest send among the orders it
+    // judges, less the clock skew, so its pages hold the run's orders alone: X and Y are judged
+    // on them and the drop test passes. No page asked for reaches offset 1000.
+    let model = QfexModel {
+        earlier_historic: 1001,
+        ..QfexModel::default()
+    };
+    let d = dropped_in(model, "earlier-historic-pass", &primary_only(), |a| a).await;
+    assert!(d.verdict().passed, "{:?}", d.verdict());
+    let cancelled = Some("CANCELLED".to_owned());
+    assert_eq!(d.verdict().terminal, [cancelled.clone(), cancelled]);
+    let asked = historic_asked(&d);
+    assert!(asked.len() >= 3, "{asked:?}");
+    let now = model::now_secs();
+    for request in &asked {
+        let (_, query) = request.split_once('?').unwrap();
+        assert!(query.starts_with("limit=1000&offset=0&start="), "{request}");
+        let start = model::start_secs(query.rsplit_once('=').unwrap().1);
+        let before = now - start;
+        assert!((600..900).contains(&before), "{request}: {before}");
+    }
+}
+
+#[tokio::test]
+async fn a_full_historic_page_at_the_latest_1000_leaves_x_unjudged_and_asks_no_further() {
+    // FBC-qc6y: every GET /user/historic-orders page answered full. The first page, 1000 orders
+    // from offset 0, reaches the latest 1000 QFEX keeps, so the next, at offset 1000, which QFEX
+    // refuses, is never asked for: the read is not whole, X left unjudged, as a read cut short
+    // leaves it, and the run stops LeftResting.
+    let model = QfexModel {
+        endless: Some(model::Endless::Historic),
+        ..QfexModel::default()
+    };
+    let d = dropped(model, "historic-latest-1000").await;
+    let run = d.drop_run();
+    let after = run.after.as_ref().unwrap();
+    assert_eq!(after.error.as_deref(), Some(stage::HISTORIC_PAST_LATEST));
+    assert_eq!(run.x_unseen, Some(places::Unseen::History), "{run:?}");
+    assert_stopped(&d, places::Stop::LeftResting);
+    let asked = historic_asked(&d);
+    assert!(!asked.is_empty(), "{asked:?}");
+    assert!(asked.iter().all(|r| r.contains("&offset=0&")), "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_refused_historic_orders_read_prints_its_title_and_detail_blanked_alone() {
+    // FBC-qc6y: X's GET /user/historic-orders answered HTTP 400 with QFEX's problem body, its
+    // detail naming an order's UUID and a long hex id. The probe prints the title and the detail
+    // to standard output, each id blanked; the read's error in the evidence names the status
+    // alone, and no file the run wrote, report, evidence, slice or marker, holds the problem.
+    let model = QfexModel {
+        historic_problem: true,
+        ..QfexModel::default()
+    };
+    let d = dropped(model, "historic-problem").await;
+    let line = "HISTORIC primary: GET /user/historic-orders answered HTTP 400: title: Bad \
+                Request; detail: synthetic refusal of order <id> under 0x<id>";
+    assert!(d.printed.contains(line), "{}", d.printed);
+    for id in ["66666666", "0123456789abcdef0123"] {
+        assert!(!d.printed.contains(id), "{}", d.printed);
+    }
+    let after = d.drop_run().after.as_ref().unwrap();
+    let error = "GET /user/historic-orders: QFEX answered HTTP 400";
+    assert_eq!(after.error.as_deref(), Some(error), "{after:?}");
+    assert_stopped(&d, places::Stop::LeftResting);
+    let written = files_under(&d.dir);
+    assert!(written.len() > 2, "{written:?}");
+    for (path, text) in written {
+        for shown in [
+            "Bad Request",
+            "synthetic refusal",
+            "66666666",
+            "0123456789abcdef0123",
+        ] {
+            assert!(!text.contains(shown), "{}: {shown}", path.display());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rate_refusal_reading_the_trades_before_drop_session_one_stops_the_run_unplaced() {
+    // FBC-qc6y: the read of the account's trades before drop session one is answered a
+    // RateLimited err: the account's read before the session is not made, the refusal is the
+    // run's stop, marked, and no session starts, so nothing is placed.
+    let model = QfexModel {
+        before_trades: Some(model::BeforeTrades::Limited),
+        ..QfexModel::default()
+    };
+    let (dir, _removed) = temp_dir("trades-before-limited");
+    let venue = Venue::start(model).await;
+    let asked = drop_argv(&dir, &venue);
+    let (ran, printed) = place_run(&venue, &asked, &environment()).await;
+    let ev = stopped(ran, &printed);
+    let on = places::RefusedOn::ReadSocket;
+    let name = places::Stop::RateRefused { on }.name();
+    assert_eq!(ev.stop, Some(name), "{printed}");
+    let said = ev.stopped.as_deref().unwrap();
+    let when = format!("{name} in the reads before drop session one");
+    assert!(said.starts_with(&when), "{said}");
+    assert!(ev.drops.is_empty(), "{printed}");
+    let what: Vec<String> = venue.log().iter().map(|e| e.what.clone()).collect();
+    assert!(
+        what.iter().any(|w| w.ends_with(" trades before")),
+        "{what:?}"
+    );
+    assert!(!what.iter().any(|w| w.ends_with(" add_order")), "{what:?}");
+    let marker = fs::read_to_string(leases_of(&dir).join(places::MARKER)).unwrap();
+    assert!(marker.starts_with(&format!("stop: {name}\n")), "{marker}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn trades_before_drop_session_one_not_read_within_the_patience_start_no_session() {
+    // FBC-qc6y: every page of the read of the account's trades before drop session one answered
+    // full, without end, at one page a second of the paused clock. The read is cut at
+    // AFTER_PATIENCE, the account's read before the session is not made, and no session starts:
+    // the run ends on that failure, as a read before a session that cannot be made ends it,
+    // with no stop and nothing placed.
+    let model = QfexModel {
+        before_trades: Some(model::BeforeTrades::Endless),
+        ..QfexModel::default()
+    };
+    let (d, took) = endless_run(model, "trades-before-endless", " trades before", None).await;
+    assert_eq!(took, stage::AFTER_PATIENCE, "{}", d.printed);
+    assert_eq!(d.ev.stop, None, "{}", d.printed);
+    let said = d.ev.stopped.as_deref().unwrap_or_default();
+    assert!(said.contains(stage::TRADES_BEFORE_CUT), "{said}");
+    assert!(d.ev.drops.is_empty(), "{}", d.printed);
+    assert_eq!(d.count("add_order"), 0);
+}
+
+#[test]
+fn a_problem_body_shows_its_title_and_detail_with_every_id_blanked() {
+    // FBC-qc6y: what the probe prints of a refused GET /user/historic-orders.
+    let cases = [
+        (
+            model::PAST_LATEST.as_bytes(),
+            "title: Bad Request; detail: historic orders are limited to the latest 1000 rows",
+        ),
+        (
+            br#"{"detail":"order 66666666-6666-4666-8666-666666666666 at 0xABCDEF0123456789ab"}"#,
+            "title: none; detail: order <id> at 0x<id>",
+        ),
+        (br#"{"title":"a\nb\tc"}"#, "title: a b c; detail: none"),
+        (
+            br#"{"error":"synthetic failure"}"#,
+            "no problem title or detail",
+        ),
+        (b"not json", "no problem title or detail"),
+    ];
+    for (body, shown) in cases {
+        assert_eq!(places::problem(body), shown);
+    }
+    // Fifteen hex digits stay; sixteen, with hyphens or none, are blanked.
+    assert_eq!(places::blank_ids("0123456789abcde-1"), "<id>");
+    assert_eq!(
+        places::blank_ids("x 0123456789abcde y"),
+        "x 0123456789abcde y"
+    );
+    assert_eq!(places::blank_ids("ff-ff 1000 rows"), "ff-ff 1000 rows");
 }
