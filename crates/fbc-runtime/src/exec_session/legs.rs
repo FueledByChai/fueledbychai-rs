@@ -209,6 +209,21 @@ impl Leg {
         self.state = State::Dialing(Box::pin(dial), deadline);
     }
 
+    /// Whether the open epoch's rotation has fallen due by now with its window not run out
+    /// (decision 0160 item 6): a window run out is left to the next wait, which hears a frame
+    /// already waiting before it finds the silence (item 3).
+    fn rotation_due(&self) -> bool {
+        let now = Instant::now();
+        let due = |alive: &Alive| alive.rotates_by(now) && !alive.silent_by(now);
+        self.alive.as_ref().is_some_and(due)
+    }
+
+    /// Rotates epoch `key`: counted, and ended with no floor to wait (decision 0160 item 6).
+    fn rotate(&mut self, feed: &mut Feed<'_>, key: ConnKey) -> Result<(), ExecSessionError> {
+        self.core.counters.rotations += 1;
+        self.end(feed, key, Then::Rotate)
+    }
+
     /// An attempt that did not open, by its deadline or at all: the next waits on the pacing.
     fn failed(&mut self) {
         let now = Instant::now();
@@ -288,7 +303,8 @@ impl Leg {
 /// What the leg's connection has next: its attempt due, its dial done or out of time, or, while
 /// open, a frame read off `ws`, its silence window run out or its rotation due, by `deadlines`,
 /// in that order, so a frame already waiting is heard and a window run out beats a rotation
-/// (decisions 0033, 0160).
+/// (decisions 0033, 0160). A rotation due while frames keep arriving is taken after the input
+/// instead ([`take`]), so they starve none (Codex P2 r4734784268 on PR #310).
 async fn connection(
     state: &mut State,
     ws: &mut Option<Link>,
@@ -469,8 +485,11 @@ impl Legs {
 /// (those of an ended epoch dropped and counted). A leg whose epoch ended by a drop, a reconnect
 /// it asked for, a failed write or its silence reconnects through its own pacing, and one that
 /// rotated with no floor to wait (decision 0160), while every other connection's epoch stays
-/// open. What the codec asked for on another stream is then executed there ([`route`]). Whether
-/// the order connection's epoch is still open, when it is given.
+/// open. A leg still open whose rotation has fallen due, its window not run out, rotates on the
+/// turn that finds it due, whatever input that turn took, as the order connection does, so
+/// frames that keep arriving starve no rotation (decision 0160 item 6; Codex P2 r4734784268 on
+/// PR #310). What the codec asked for on another stream is then executed there ([`route`]).
+/// Whether the order connection's epoch is still open, when it is given.
 pub(super) async fn take(
     feed: &mut Feed<'_>,
     primary: Option<Primary<'_>>,
@@ -533,8 +552,7 @@ pub(super) async fn take(
         // A rotation takes no command, since a leg carries none (decision 0115 item 1), and lets
         // the socket go with no close frame, as a silence (decision 0160 item 6).
         LegWake::Rotate(key) => {
-            leg.core.counters.rotations += 1;
-            leg.end(feed, key, Then::Rotate)?;
+            leg.rotate(feed, key)?;
             return route(feed, primary, legs).await;
         }
         LegWake::Timer => match leg.core.take_timer()? {
@@ -560,8 +578,17 @@ pub(super) async fn take(
             }
         }
     };
-    if let Some(key) = leg.open_key().filter(|_| !open && !stopped(feed)) {
-        leg.end(feed, key, Then::Drop)?;
+    // Once the control has dropped, nothing here ends or rotates the epoch: the run's end
+    // closes it (`Legs::finish`), as the order connection rotates nothing once stopped.
+    if let Some(key) = leg.open_key().filter(|_| !stopped(feed)) {
+        if !open {
+            leg.end(feed, key, Then::Drop)?;
+        } else if leg.rotation_due() {
+            // Found due after the input, whatever it was: `connection` hears a frame waiting
+            // before the rotation, so a leg whose frames never stop would otherwise never rotate
+            // (Codex P2 r4734784268 on PR #310).
+            leg.rotate(feed, key)?;
+        }
     }
     route(feed, primary, legs).await
 }
