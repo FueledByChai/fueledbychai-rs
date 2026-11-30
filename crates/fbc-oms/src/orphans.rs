@@ -44,9 +44,11 @@
 //! market's exclusive lease, a trustworthy resync requested after the latest order-entry epoch
 //! end the consumer reported has shown the account's open orders, FBC-9svb, and no order not
 //! ours is in view on the market, a snapshot's included); otherwise it says why and
-//! builds the explicit cancels. Each resync names the markets that still hold orphans
-//! ([`ResyncReport::orphans`](crate::ResyncReport)), so the consumer builds them again: the
-//! explicit cancels repeat on each resync. An account cancel-all is never built.
+//! builds the explicit cancels. Its cancel-all built before an order-entry epoch end the consumer
+//! reports is refused at submit after it, as the kill switch's is (decision 0161). Each resync
+//! names the markets that still hold orphans ([`ResyncReport::orphans`](crate::ResyncReport)), so
+//! the consumer builds them again: the explicit cancels repeat on each resync. An account
+//! cancel-all is never built.
 //!
 //! The OMS reads no clock: every time here is the consumer's, on the shard's monotonic clock.
 
@@ -142,6 +144,9 @@ pub struct OrphanPlan {
 
 /// The cancels of a market's orphans.
 #[derive(Eq, PartialEq, Debug)]
+// The command is kept whole, as the consumer reads it, not boxed: a command's guard carries
+// an instrument cancel-all's I7 inputs, the order-entry epoch ends among them (decision 0161).
+#[allow(clippy::large_enum_variant)]
 pub enum OrphanCancels {
     /// The orphans by explicit reference, as [`Registry::cancel_many`] built them; with
     /// `escalation`, why no instrument cancel-all was built for orphans above the level limit
@@ -308,6 +313,8 @@ impl Registry {
     /// reported ([`Registry::order_entry_epoch_ended`]) has shown the account's open orders, and
     /// no order not ours is in view on the market), with the explicit cancels of our orders on
     /// it the venue may not hold yet. Never an account cancel-all, and never an order not ours.
+    /// Its cancel-all built before an order-entry epoch end the consumer reports is refused at
+    /// submit after it, as the kill switch's is (decision 0161).
     ///
     /// Starts the market's cooldown when it waits for this call, or holds orphans: until `now`
     /// plus `cfg`'s cooldown, or later if it already ran later.

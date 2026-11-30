@@ -15,7 +15,10 @@
 //! again that uncover it; no order not ours seen on the market since), whatever else of the
 //! market's state changed: built before the kill switch went on, or under it and then the
 //! switch lifted, it is still written (Reviewer B's RB94-1). No authorization is ever issued
-//! for an account-scope cancel-all, in any state, though the venue declares one.
+//! for an account-scope cancel-all, in any state, though the venue declares one. An order-entry
+//! epoch end the consumer reports voids every instrument cancel-all built before it, authorized
+//! before the end or after: it is refused at submit, and one built after a trustworthy resync
+//! requested after the end is written (decision 0161).
 //!
 //! The values are the owner's first test values: a $50 inventory cap on a synthetic market
 //! where one lot is worth $1, so 50 lots; the resting cap is $11 per side, 11 lots.
@@ -33,13 +36,13 @@ use fbc_core::{
     ClientOrderId, EncodeCtx, EncodeReceipt, InstrumentId, ItemRef, MonoNs, Namespace, NewOrder,
     NonceBlock, NonceScope, NotSentReason, OrderCaps, OrderKind, OrderUpdate, PathStamps, RefKind,
     RpcId, Side, SignedLots, SubmitHandle, SubmitOutcome, Support, TagSet, Ticks, VenueCommand,
-    VenueOrderState, WallNs,
+    VenueOrderSnapshot, VenueOrderState, WallNs,
 };
 use fbc_oms::{
-    AmendRefusal, Authorization, CancelChoice, CancelEverything, CapRefusal, ControlCommand,
-    EntryState, ExitKind, LadderConfig, Leases, MarketCapsConfig, OmsError, OrderGateway, OrderKey,
-    OrderOp, PermittedCommand, PreTradeCaps, Registry, ResyncSnapshot, StaleAuthorization,
-    StateRefusal,
+    AmendRefusal, Authorization, CancelAllRefusal, CancelChoice, CancelEverything, CancelPlan,
+    CapRefusal, ControlCommand, EntryState, ExitKind, LadderConfig, Leases, MarketCapsConfig,
+    OmsError, OrderGateway, OrderKey, OrderOp, PermittedCommand, PreTradeCaps, Registry,
+    ResyncSnapshot, StaleAuthorization, StateRefusal,
 };
 
 const INST: InstrumentId = InstrumentId::new(1);
@@ -68,6 +71,8 @@ enum Why {
     Foreign(InstrumentId),
     /// The registry's hold of the cancel-all's market's exclusive lease changed.
     Lease(InstrumentId),
+    /// An order-entry epoch end was reported since the cancel-all was built (decision 0161).
+    EpochEnded(InstrumentId),
     /// An Exit command's market's position moved (tests/exit_submit.rs).
     Position(InstrumentId),
     /// The registry was tripped to Cancel-only (tests/cancel_only_trip.rs).
@@ -85,6 +90,7 @@ impl From<StaleAuthorization> for Why {
             }
             StaleAuthorization::ForeignSeen(market) => Why::Foreign(market),
             StaleAuthorization::ExclusiveLeaseChanged(market) => Why::Lease(market),
+            StaleAuthorization::EpochEnded(market) => Why::EpochEnded(market),
             StaleAuthorization::PositionMoved(market) => Why::Position(market),
             StaleAuthorization::CancelOnly(market) => Why::CancelOnly(market),
             StaleAuthorization::NotOursResting(market) => Why::NotOursResting(market),
@@ -300,6 +306,55 @@ fn cancel_of(reg: &mut Registry, c: ClientOrderId) -> PermittedCommand {
 
 fn stale(market: InstrumentId, built: u64, now: u64) -> Why {
     Why::State(market, built, now)
+}
+
+/// The cancel everything `out` built: its instrument cancel-all, or why none was built, and the
+/// explicit cancels that come with either.
+fn split(
+    out: CancelEverything,
+) -> (
+    Option<PermittedCommand>,
+    Option<CancelAllRefusal>,
+    CancelPlan,
+) {
+    match out {
+        CancelEverything::CancelAll {
+            command,
+            unanswered,
+        } => (Some(command), None, unanswered),
+        CancelEverything::Explicit { plan, why } => (None, Some(why), plan),
+    }
+}
+
+/// An open buy on `INST` under `v` as a resync's snapshot shows it, with client id `cid`.
+fn row(cid: Option<CidMatch>, v: &str, px: i64, qty: i64) -> VenueOrderSnapshot {
+    VenueOrderSnapshot {
+        cid,
+        vid: vid(v),
+        inst: INST,
+        side: Side::Buy,
+        state: VenueOrderState::Open,
+        px: Some(Ticks(px)),
+        qty: lots(qty),
+        cum_filled: lots(0),
+        post_only: None,
+        reduce_only: None,
+    }
+}
+
+/// Applies a trustworthy resync requested at `at` showing `orders`, both markets flat.
+fn resynced(reg: &mut Registry, at: u64, orders: Vec<VenueOrderSnapshot>) {
+    let snap = ResyncSnapshot {
+        watermark: WallNs(i64::try_from(at).unwrap()),
+        requested_at: MonoNs(at),
+        orders,
+        positions: vec![(INST, SignedLots(0)), (OTHER, SignedLots(0))],
+    };
+    let key = OrderKey {
+        venue: None,
+        ingest: at,
+    };
+    reg.resync(&ladder_cfg(), &venue(), &snap, key).unwrap();
 }
 
 #[test]
@@ -777,4 +832,211 @@ fn no_authorization_is_ever_issued_for_an_account_scope_cancel_all() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn a_cancel_all_authorized_before_an_epoch_end_is_refused_and_one_after_the_resync_passes() {
+    // Decision 0161: the kill switch's cancel everything for a market the registry holds the
+    // exclusive lease of, viewed since the first resync at 1 000.
+    let mut reg = quoting();
+    let mut gw = Recording::default();
+    let a = open(&mut reg, &mut gw, bid(100, 1), "v-a");
+    reg.kill(INST);
+    let build = |reg: &mut Registry| split(reg.cancel_everything(INST, &venue())).0.unwrap();
+    let before = build(&mut reg);
+    let kept = build(&mut reg);
+    let built_before = build(&mut reg);
+    let late = build(&mut reg);
+    let before = reg.authorize(ACCT, before).unwrap();
+    let kept = reg.authorize(ACCT, kept).unwrap();
+
+    // The connection ends: the market stays armed and Killed, its lease held.
+    reg.order_entry_epoch_ended(MonoNs(2_000));
+    assert!(reg.entry(INST).armed());
+    assert_eq!(reg.entry(INST).state(), EntryState::Killed);
+
+    // Authorized before the end, or built before it and authorized after: refused at submit,
+    // nothing written (the acceptance's first case).
+    gw.send(before);
+    gw.send(reg.authorize(ACCT, built_before).unwrap());
+    assert_eq!(gw.refused(), vec![Why::EpochEnded(INST); 2]);
+    assert_eq!(gw.written().len(), 1);
+
+    // Until a resync restores the view, the cancel everything is explicit (the lease is held,
+    // or the refusal would be NoExclusiveLease), and it goes out.
+    let (none, why, plan) = split(reg.cancel_everything(INST, &venue()));
+    assert_eq!((none, why), (None, Some(CancelAllRefusal::NotViewed)));
+    for cmd in plan.commands {
+        gw.send(reg.authorize(ACCT, cmd).unwrap());
+    }
+    assert!(matches!(
+        gw.written().last(),
+        Some(VenueCommand::CancelMany(_))
+    ));
+
+    // A trustworthy resync requested after the end restores the view. One built before the
+    // end and authorized only now stays refused (decision 0161 item 3).
+    resynced(
+        &mut reg,
+        3_000,
+        vec![row(Some(CidMatch::Ours(a)), "v-a", 100, 1)],
+    );
+    gw.send(reg.authorize(ACCT, late).unwrap());
+    assert_eq!(gw.refused(), vec![Why::EpochEnded(INST); 3]);
+    // One built after it is written (the acceptance's second case).
+    let (after, why, unanswered) = split(reg.cancel_everything(INST, &venue()));
+    assert_eq!(why, None);
+    assert!(unanswered.commands.is_empty());
+    gw.send(reg.authorize(ACCT, after.unwrap()).unwrap());
+    assert_eq!(
+        gw.written().last(),
+        Some(&&VenueCommand::CancelAll(CancelScope::Instrument(INST)))
+    );
+
+    // The one authorized before the end is still refused.
+    gw.send(kept);
+    assert_eq!(gw.refused(), vec![Why::EpochEnded(INST); 4]);
+    assert_eq!(gw.written().len(), 3);
+}
+
+#[test]
+fn one_epoch_end_refuses_the_cancel_alls_built_before_it_on_every_market() {
+    // The count is the registry's, not a market's: one end refuses every instrument cancel-all
+    // built before it, on each market it holds the exclusive lease of (decision 0161 item 3).
+    let mut reg = quoting();
+    let mut gw = Recording::default();
+    open(&mut reg, &mut gw, bid(100, 1), "v-a");
+    open(&mut reg, &mut gw, on(OTHER, bid(100, 1)), "v-o");
+    reg.kill(INST);
+    reg.kill(OTHER);
+    let first = split(reg.cancel_everything(INST, &venue())).0.unwrap();
+    let other = split(reg.cancel_everything(OTHER, &venue())).0.unwrap();
+    let first = reg.authorize(ACCT, first).unwrap();
+
+    // One end, on the account's one connection: authorized before it or after, each refused.
+    reg.order_entry_epoch_ended(MonoNs(2_000));
+    gw.send(first);
+    gw.send(reg.authorize(ACCT, other).unwrap());
+    assert_eq!(
+        gw.refused(),
+        vec![Why::EpochEnded(INST), Why::EpochEnded(OTHER)]
+    );
+    assert_eq!(gw.written().len(), 2);
+    assert!(
+        gw.written()
+            .iter()
+            .all(|c| !matches!(c, VenueCommand::CancelAll(_)))
+    );
+}
+
+#[test]
+fn an_order_not_ours_the_restoring_snapshot_lists_is_reached_by_no_cancel_all() {
+    // An order not ours placed while the account's private stream was down, which the
+    // restoring snapshot lists: the venue's lag bound here is zero (decision 0161).
+    let mut reg = quoting();
+    let mut gw = Recording::default();
+    let a = open(&mut reg, &mut gw, bid(100, 1), "v-a");
+    reg.kill(INST);
+    let held = split(reg.cancel_everything(INST, &venue())).0.unwrap();
+    let kept = split(reg.cancel_everything(INST, &venue())).0.unwrap();
+    let held = reg.authorize(ACCT, held).unwrap();
+    let kept = reg.authorize(ACCT, kept).unwrap();
+
+    // Sent in the window before the next epoch's resync: refused.
+    reg.order_entry_epoch_ended(MonoNs(2_000));
+    gw.send(held);
+    assert_eq!(gw.refused(), vec![Why::EpochEnded(INST)]);
+
+    let rows = vec![
+        row(Some(CidMatch::Ours(a)), "v-a", 100, 1),
+        row(
+            Some(CidMatch::Foreign(Namespace::new(8))),
+            "v-theirs",
+            99,
+            3,
+        ),
+    ];
+    resynced(&mut reg, 3_000, rows);
+    // The order not ours in view keeps the cancel everything explicit (0005's I7): ours alone,
+    // by venue id.
+    let (none, why, plan) = split(reg.cancel_everything(INST, &venue()));
+    assert_eq!((none, why), (None, Some(CancelAllRefusal::ForeignInView)));
+    assert_eq!(plan.commands.len(), 1);
+    assert!(matches!(
+        plan.commands[0].command(),
+        VenueCommand::CancelMany(items)
+            if items.len() == 1 && items[0].target.venue() == Some(&vid("v-a"))
+    ));
+    for cmd in plan.commands {
+        gw.send(reg.authorize(ACCT, cmd).unwrap());
+    }
+
+    // The one authorized before the end is refused for the order seen, checked first.
+    gw.send(kept);
+    assert_eq!(
+        gw.refused(),
+        vec![Why::EpochEnded(INST), Why::Foreign(INST)]
+    );
+    assert!(
+        gw.written()
+            .iter()
+            .all(|c| !matches!(c, VenueCommand::CancelAll(_)))
+    );
+}
+
+#[test]
+fn a_late_epoch_end_still_refuses_a_cancel_all_built_before_it() {
+    // Every end reported counts, one earlier than the latest included (decision 0161 item 1).
+    let mut reg = quoting();
+    let mut gw = Recording::default();
+    let a = open(&mut reg, &mut gw, bid(100, 1), "v-a");
+    reg.order_entry_epoch_ended(MonoNs(2_000));
+    resynced(
+        &mut reg,
+        3_000,
+        vec![row(Some(CidMatch::Ours(a)), "v-a", 100, 1)],
+    );
+    let cancel_all = split(reg.cancel_everything(INST, &venue())).0.unwrap();
+    let cancel_all = reg.authorize(ACCT, cancel_all).unwrap();
+    reg.order_entry_epoch_ended(MonoNs(1_800));
+    assert_eq!(reg.order_entry_epoch_end(), Some(MonoNs(2_000)));
+    gw.send(cancel_all);
+    assert_eq!(gw.refused(), vec![Why::EpochEnded(INST)]);
+    assert_eq!(gw.written().len(), 1);
+}
+
+#[test]
+fn an_epoch_end_holds_back_no_place_batch_amend_cancel_or_cancel_many_authorized_before_it() {
+    // A guard against an over-broad fix: an end moves no state generation, position revision
+    // or count of orders not ours resting (decision 0161 item 5).
+    let mut reg = quoting();
+    let mut gw = Recording::default();
+    let ask = open(&mut reg, &mut gw, sell(3, 101), "v-ask");
+    let b = open(&mut reg, &mut gw, bid(99, 1), "v-b");
+    let c = open(&mut reg, &mut gw, bid(98, 1), "v-c");
+    let place = reg.place(bid(100, 1)).unwrap();
+    let batch = reg
+        .place_batch(vec![bid(97, 1), bid(96, 1)])
+        .unwrap()
+        .command
+        .unwrap();
+    let amend = reg
+        .live(ask)
+        .unwrap()
+        .amend(&venue(), Ticks(102), lots(3), false)
+        .unwrap();
+    let cancel = cancel_of(&mut reg, b);
+    let many = reg.cancel_many(&[c], &venue()).commands.remove(0);
+    let mut cmds = vec![];
+    let mut auths = vec![];
+    for cmd in [place, batch, amend, cancel, many] {
+        cmds.push(cmd.command().clone());
+        auths.push(reg.authorize(ACCT, cmd).unwrap());
+    }
+    reg.order_entry_epoch_ended(MonoNs(2_000));
+    for auth in auths {
+        gw.send(auth);
+    }
+    assert!(gw.refused().is_empty(), "{:?}", gw.refused());
+    assert_eq!(gw.written()[3..].to_vec(), cmds.iter().collect::<Vec<_>>());
 }

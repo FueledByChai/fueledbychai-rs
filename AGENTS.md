@@ -651,7 +651,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     reports (`Registry::order_entry_epoch_ended`, at the `recv_mono` of the last envelope
     before it, as fbc-live's link does; the orphan escalation alike; FBC-9svb),
     otherwise our orders cancelled by explicit reference, named again on each
-    resync while Killed, never an account cancel-all, and own fills counted once in every state
+    resync while Killed, an instrument cancel-all built before an end reported since refused at
+    submit (`StaleAuthorization::EpochEnded`, 0161, `tests/authorization.rs`), never an account
+    cancel-all, and own fills counted once in every state
     while foreign ones are flagged; venue-initiated fills (0120; `tests/venue_fills.rs`): a
     `Venue`-origin fill counted once on the inventory through the `FillLedger` in every state
     (`FillRouted::Venue`), on no order, putting nothing in view and arming nothing, placed

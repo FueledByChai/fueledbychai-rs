@@ -154,12 +154,13 @@
 //! FBC-9svb), and no order not ours is in view on the market ([`Registry::foreign_in_view`]);
 //! otherwise our orders on it are cancelled by explicit reference in a cancel-many
 //! ([`CancelEverything`], [`CancelAllRefusal`]), and no foreign-namespace order is ever
-//! cancelled. Each resync names the Killed markets, whose
-//! cancel everything goes out again ([`ResyncReport::cancel_everything`]). No account cancel-all
-//! is ever built, and an instrument one is authorized only as built here. An own-namespace
-//! fill moves the inventory once in every state, Killed included, as does a change the venue
-//! made itself (decision 0120, `tests/venue_fills.rs`); a foreign one is flagged and moves
-//! nothing.
+//! cancelled. An instrument cancel-all built before an order-entry epoch end the consumer reports
+//! is refused at submit after it ([`StaleAuthorization::EpochEnded`], decision 0161). Each resync
+//! names the Killed markets, whose cancel everything goes out again
+//! ([`ResyncReport::cancel_everything`]). No account cancel-all is ever built, and an instrument
+//! one is authorized only as built here. An own-namespace fill moves the inventory once in every
+//! state, Killed included, as does a change the venue made itself (decision 0120,
+//! `tests/venue_fills.rs`); a foreign one is flagged and moves nothing.
 //!
 //! Orphans (0005's I7, decision 0108; `tests/orphans.rs`): open orders under our namespace that
 //! the registry does not hold, which a resync finds on a market seeded before it, are

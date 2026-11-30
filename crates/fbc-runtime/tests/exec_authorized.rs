@@ -9,6 +9,8 @@
 //! every cancel. The kill switch's instrument cancel-all is checked against 0005's I7 guard it
 //! was built under: one queued before a disarm, which gives up the market's exclusive lease, is
 //! not sent, and one queued before the kill switch went on is still written (the Stop path).
+//! One queued before an order-entry epoch end is reported to its registry is not sent either
+//! (decision 0161).
 //!
 //! Every order command is one fbc-oms built and authorized through its public path,
 //! `Registry::authorize` (FBC-afd): a registry armed on the toy's market (`armed_oms`). The
@@ -26,7 +28,9 @@ use std::rc::Rc;
 use armed_oms::{Oms, Reserved, churn, session_config, settle, watermark};
 use common::{Peer, ScriptedWs};
 use exec_toy::INST_A;
-use fbc_core::{Envelope, ExecEvent, NotSentReason, RpcId, SubmitHandle, TrafficClass, WallNs};
+use fbc_core::{
+    Envelope, ExecEvent, MonoNs, NotSentReason, RpcId, SubmitHandle, TrafficClass, WallNs,
+};
 use fbc_journal::{JournalSink, Record, Recorded};
 use fbc_oms::{Leases, Registry};
 use fbc_runtime::{ExecHandler, ExecOrders, Journal, SubmitRefusal};
@@ -340,7 +344,8 @@ async fn an_authorization_queued_before_a_state_change_is_not_sent_with_no_nonce
 
 /// On an epoch armed and resynced, the kill switch's instrument cancel-all of the market and a
 /// cancel are built and authorized and submitted in that order, then `change` moves the
-/// market's state while both still wait in the session's queue. The cancel-all is checked at
+/// market's state or reports an order-entry epoch end to the registry (decision 0161) while
+/// both still wait in the session's queue. The cancel-all is checked at
 /// encode against 0005's I7 guard it was built under, not the market's state generation
 /// (decision 0060): when `sent`, the change left that guard as it was and the cancel-all is
 /// written first, its one nonce reserved after the arm's, then the cancel; otherwise the guard
@@ -439,4 +444,11 @@ async fn an_instrument_cancel_all_queued_before_the_kill_switch_went_on_is_still
         true,
     )
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_instrument_cancel_all_queued_before_an_order_entry_epoch_end_is_not_sent() {
+    // An end reported while the cancel-all waits, as another connection of the account ending
+    // would be: refused at encode, with no nonce reserved (decision 0161).
+    cancel_all_queued(|reg| reg.order_entry_epoch_ended(MonoNs(2_000)), false).await;
 }

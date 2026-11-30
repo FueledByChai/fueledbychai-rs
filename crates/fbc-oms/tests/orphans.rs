@@ -7,7 +7,8 @@
 //! consumer reported has shown the account's open orders (FBC-9svb) and no order not ours is in
 //! view (the snapshot's included); otherwise the explicit cancels repeat on each resync. No
 //! foreign-namespace order is ever cancelled. From an untrustworthy snapshot source it acts
-//! only on the orders a live account event also showed.
+//! only on the orders a live account event also showed. An escalation's cancel-all built before
+//! an order-entry epoch end is refused at submit after it (decision 0161).
 //!
 //! The values are the owner's first test values: a $50 inventory cap on a synthetic market
 //! where one lot is worth $1, so 50 lots; the resting cap is set past any order here.
@@ -30,7 +31,7 @@ use fbc_oms::{
     Admission, AmendRefusal, CancelAllRefusal, CapRefusal, Cooldown, EntryState, FillLedger,
     FillRouted, FillTime, IssueRefusal, LadderConfig, LedgerConfig, MarketCapsConfig, OmsError,
     OrdState, OrderKey, OrderOp, OrphanCancels, OrphanConfig, OrphanConfigError, OrphanPlan,
-    PositionCheck, PreTradeCaps, Registry, ResyncReport, ResyncSnapshot, Routed,
+    PermittedCommand, PositionCheck, PreTradeCaps, Registry, ResyncReport, ResyncSnapshot, Routed,
     StaleAuthorization, TerminalKind,
 };
 
@@ -238,6 +239,14 @@ fn assert_explicit(plan: &OrphanPlan, vids: &[&str], escalation: Option<CancelAl
     assert!(cancels.awaiting_ack.is_empty(), "{cancels:?}");
     assert_eq!(cancels.commands.len(), 1, "one cancel-many: {cancels:?}");
     assert_eq!(cancelled(cancels.commands[0].command()), vids);
+}
+
+/// The escalation's instrument cancel-all `plan` built, if it built one.
+fn escalated(plan: OrphanPlan) -> Option<PermittedCommand> {
+    match plan.cancels {
+        OrphanCancels::CancelAll { command, .. } => Some(command),
+        OrphanCancels::Explicit { .. } => None,
+    }
 }
 
 /// A live fill of our order `c` under `v`, its `qty` lots on `side` taking it to `cum` filled,
@@ -658,6 +667,40 @@ fn after_an_epoch_end_the_escalation_waits_for_a_trustworthy_resync_requested_af
         command.command(),
         &VenueCommand::CancelAll(CancelScope::Instrument(INST))
     );
+}
+
+#[test]
+fn an_escalated_cancel_all_built_before_an_epoch_end_is_refused_at_submit_after_it() {
+    // Armed, viewed, nothing not ours: four orphans above the limit escalate to a cancel-all,
+    // authorized and taken over by a gateway before the end (decision 0161).
+    let mut reg = seeded(0);
+    arm::start(&mut reg, INST);
+    let orphans: Vec<ClientOrderId> = (0..4).map(|_| cid()).collect();
+    let shown = || -> Vec<VenueOrderSnapshot> {
+        orphans
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| ours(c, &format!("o{i}"), Side::Buy))
+            .collect()
+    };
+    resync_at(&mut reg, SnapshotSource::Trustworthy, 2_000, shown(), 0);
+    let built = escalated(reg.cancel_orphans(INST, &cfg(), &venue(), MonoNs(2_100))).unwrap();
+    let held = reg.authorize(arm::TEST_ACCT, built).unwrap().hand_over();
+
+    reg.order_entry_epoch_ended(MonoNs(2_500));
+    assert_eq!(
+        held.check_at_submit(),
+        Err(StaleAuthorization::EpochEnded(INST))
+    );
+    // Until a resync restores the view, the escalation builds none.
+    let explicit = escalated(reg.cancel_orphans(INST, &cfg(), &venue(), MonoNs(2_600)));
+    assert!(explicit.is_none());
+
+    // One built after a trustworthy resync requested after the end goes through.
+    resync_at(&mut reg, SnapshotSource::Trustworthy, 3_000, shown(), 0);
+    let after = escalated(reg.cancel_orphans(INST, &cfg(), &venue(), MonoNs(3_100))).unwrap();
+    let after = reg.authorize(arm::TEST_ACCT, after).unwrap().hand_over();
+    assert_eq!(after.check_at_submit(), Ok(()));
 }
 
 #[test]
