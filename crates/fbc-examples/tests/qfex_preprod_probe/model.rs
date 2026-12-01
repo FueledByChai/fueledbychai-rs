@@ -151,7 +151,8 @@
 //!   [`QfexModel::historic_lag`] lists an ended order only a set time after the model saw it
 //!   end, as production's history lagged its cancels on FBC-9sk2's third place-stage run
 //!   (FBC-wwoo), and [`Limited::HistoricAgainAfterDrop`] refuses the read after the drop's first
-//!   read again.
+//!   read again. [`QfexModel::historic_delay`] answers each read only a set time after it came,
+//!   through [`DelayedRest`], a relay in front of the REST stub.
 //!   [`QfexModel::earlier_trades`] answers every `get_user_trades` page with trades of orders no
 //!   run placed, whatever its `start_ts` says, as production did on FBC-9sk2's first place-stage
 //!   run, their rows carrying no `timestamp` and no `client_order_id`
@@ -774,6 +775,11 @@ pub struct QfexModel {
     /// history lagged its cancels on FBC-9sk2's third place-stage run. The model sees an end at
     /// the first request or trade-socket frame it answers after it ([`QfexModel::settle`]).
     pub historic_lag: Option<Duration>,
+    /// With `Some(delay)` (FBC-wwoo), every `GET /user/historic-orders` reaches the model only
+    /// `delay` after it came, on the clock the test runs on, as a slow history answers: the probe
+    /// reaches REST through [`DelayedRest`], which holds each such request back for that long and
+    /// hands every other one on at once ([`Venue::rest_url`]).
+    pub historic_delay: Option<Duration>,
     /// How every place's `ACK` writes its client id (FBC-su9i).
     pub ack_echo: Echo,
     /// How a post-only order priced through the touch is answered, when set: `CANCELLED` by
@@ -1192,6 +1198,9 @@ pub struct QfexModel {
     pub(super) historic_reads_after_drop: usize,
     /// When the model first saw each order ended, by its id ([`QfexModel::historic_lag`]).
     pub(super) ended_at: HashMap<String, tokio::time::Instant>,
+    /// When each `GET /user/historic-orders` came to [`DelayedRest`], before its delay, and
+    /// whether an armed connection's drop had been seen by then ([`QfexModel::historic_delay`]).
+    pub(super) historic_came: Vec<(tokio::time::Instant, bool)>,
     /// Trade-socket authentications answered since the first `add_order`, a session's included
     /// ([`Limited::ReadAuth`]).
     pub(super) auths_after: usize,
@@ -1254,6 +1263,7 @@ impl Default for QfexModel {
             historic_omits_last: false,
             historic_fails: false,
             historic_lag: None,
+            historic_delay: None,
             ack_echo: Echo::Exact,
             alo_cross: Some(AloCross::Cancelled),
             cancel_misses: false,
@@ -1306,6 +1316,7 @@ impl Default for QfexModel {
             historic_asked: false,
             historic_reads_after_drop: 0,
             ended_at: HashMap::new(),
+            historic_came: Vec::new(),
             cancel_delay: None,
             position_after_close: false,
             position_on_place: false,
@@ -3321,6 +3332,7 @@ pub struct Venue {
     pub trade: StubServer,
     pub mds: StubServer,
     pub relay: Option<super::mds_pings::Relay>,
+    pub rest: Option<DelayedRest>,
     pub model: Arc<Mutex<QfexModel>>,
 }
 
@@ -3364,12 +3376,33 @@ impl Venue {
             }
             None => None,
         };
+        let delay = model.lock().unwrap().historic_delay;
+        let rest = match delay {
+            Some(delay) => Some(DelayedRest::start(&trade, delay, Arc::clone(&model)).await),
+            None => None,
+        };
         Venue {
             trade,
             mds,
             relay,
+            rest,
             model,
         }
+    }
+
+    /// The REST origin the probe reads: [`DelayedRest`]'s with [`QfexModel::historic_delay`], the
+    /// trade stub's otherwise.
+    pub fn rest_url(&self) -> String {
+        match &self.rest {
+            Some(rest) => format!("http://{}", rest.addr),
+            None => self.trade.http_url(""),
+        }
+    }
+
+    /// When each `GET /user/historic-orders` came, before [`QfexModel::historic_delay`]'s delay,
+    /// and whether an armed connection's drop had been seen by then.
+    pub fn historic_came(&self) -> Vec<(tokio::time::Instant, bool)> {
+        self.model.lock().unwrap().historic_came.clone()
     }
 
     /// The MDS origin the probe connects to: the relay's with [`QfexModel::mds_pings`], the MDS
@@ -3431,5 +3464,72 @@ impl Venue {
             self.trade.failures()
         );
         assert!(self.mds.failures().is_empty(), "{:?}", self.mds.failures());
+    }
+}
+
+/// [`QfexModel::historic_delay`]'s relay (FBC-wwoo): on a loopback port of its own in front of
+/// the trade stub's REST, it reads each request's head, holds a `GET /user/historic-orders` back
+/// for the delay, recording when it came, and then hands the request and everything after it on
+/// to the stub byte for byte, and the stub's answer back. fbc-conformance's REST rules answer at
+/// once, and it stays as it is, so the delay is this relay's. It listens and connects on
+/// 127.0.0.1 alone.
+pub struct DelayedRest {
+    addr: std::net::SocketAddr,
+    accepting: tokio::task::JoinHandle<()>,
+}
+
+impl DelayedRest {
+    /// The relay in front of `trade`'s REST, delaying each historic-orders read by `delay`.
+    async fn start(trade: &StubServer, delay: Duration, model: Arc<Mutex<QfexModel>>) -> Self {
+        let upstream = trade.http_url("");
+        let upstream = upstream.trim_start_matches("http://").trim_end_matches('/');
+        let upstream: std::net::SocketAddr = upstream.parse().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepting = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let model = Arc::clone(&model);
+                tokio::spawn(DelayedRest::relay(client, upstream, delay, model));
+            }
+        });
+        DelayedRest { addr, accepting }
+    }
+
+    /// One connection: its head read, held back when it asks for historic orders, then relayed.
+    async fn relay(
+        mut client: tokio::net::TcpStream,
+        upstream: std::net::SocketAddr,
+        delay: Duration,
+        model: Arc<Mutex<QfexModel>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut head = Vec::new();
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut chunk = [0u8; 1024];
+            match client.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => head.extend_from_slice(&chunk[..n]),
+            }
+        }
+        if head.starts_with(b"GET /user/historic-orders") {
+            {
+                let mut m = model.lock().unwrap();
+                let dropped = m.dropped();
+                m.historic_came.push((tokio::time::Instant::now(), dropped));
+            }
+            tokio::time::sleep(delay).await;
+        }
+        let Ok(mut stub) = tokio::net::TcpStream::connect(upstream).await else {
+            return;
+        };
+        if stub.write_all(&head).await.is_ok() {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut stub).await;
+        }
+    }
+}
+
+impl Drop for DelayedRest {
+    fn drop(&mut self) {
+        self.accepting.abort();
     }
 }
