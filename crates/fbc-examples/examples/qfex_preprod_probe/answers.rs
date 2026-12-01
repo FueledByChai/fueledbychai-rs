@@ -228,13 +228,14 @@ fn statuses(of: &Of<'_>) -> String {
     format!("{run}; this account's crossing post-only: {crossed}")
 }
 
-/// The `terminal_status` of each order read on historic-orders.
+/// The `terminal_status` of each order read on historic-orders, and, for a read that waited for
+/// its orders to be listed, how long each took (FBC-wwoo): QFEX's history lags its cancels.
 fn historic(of: &Of<'_>) -> String {
     let mut each: Vec<String> = Vec::new();
     if let Some(d) = of.drop {
-        each.push(format!("X {}", crate::places::terminal_said(d, 0)));
+        each.push(format!("X {}", crate::places::historic_said(d, 0)));
         if d.two.as_ref().is_some_and(|t| t.y.submitted) {
-            each.push(format!("Y {}", crate::places::terminal_said(d, 1)));
+            each.push(format!("Y {}", crate::places::historic_said(d, 1)));
         }
     }
     if let Some(traded) = of.take.and_then(|t| t.traded.as_ref()) {
@@ -243,14 +244,21 @@ fn historic(of: &Of<'_>) -> String {
             true => "not listed".to_owned(),
             false => "not read".to_owned(),
         });
-        each.push(format!("the taker IOC {status}"));
+        let lag = crate::places::listed_said(traded, 0);
+        let lag = lag.map_or(String::new(), |lag| format!(" ({lag})"));
+        each.push(format!("the taker IOC {status}{lag}"));
         let flattens = traded.terminal.iter().skip(1);
         let listed = flattens.clone().filter(|t| t.is_some()).count();
+        // The longest lag among the flatten IOCs listed, once the read waited for them.
+        let longest = traded.listed.iter().skip(1).flatten().max();
+        let longest = (longest.filter(|_| traded.wait.is_some())).map_or(String::new(), |s| {
+            format!(", the last within {s} s of the read's start")
+        });
         // A flatten IOC not listed on pages not all read is not shown unlisted (PR #284's
         // review).
         if traded.terminal.len() > 1 {
             each.push(format!(
-                "its flatten IOCs {listed} of {} listed{}",
+                "its flatten IOCs {listed} of {} listed{longest}{}",
                 traded.terminal.len() - 1,
                 match traded.historic_whole {
                     true => "",

@@ -82,11 +82,14 @@ no later arm is sent. After the drop: reads of the account at --read-interval-ms
 absent or --agree-wait-ms ends, then the trades since X's send (each row naming X or Y, or new
 since the read before drop session one) and GET /user/historic-orders from 600 s before X's send,
 never past the latest 1000 orders QFEX keeps (a refused page's title and detail printed, ids
-blanked); the account's verdict, judged in this run and never carried to another, passes only when
-X and Y are absent, named by no trades row and listed by historic-orders (decision 0132 item 4,
-0151 item 13); then the read of every named account. A failed verdict, an arm-time cancel of X QFEX
-did not report, or a fill of X or Y the reads show (the position yours, 0151 item 9) stops the run,
-so nothing more is placed on that account or any other. With no stop, stage two follows.
+blanked), and, once those reads show X and Y absent, the account flat and no other order, read
+again every 5 s until it lists X and Y or --history-wait-ms from its start ends, since QFEX's
+history lags its cancels, each order's lag kept as a fence met; the account's verdict, judged in
+this run and never carried to another, passes only when X and Y are absent, named by no trades row
+and listed by historic-orders (decision 0132 item 4, 0151 item 13); then the read of every named
+account. A failed verdict, an arm-time cancel of X QFEX did not report, or a fill of X or Y the
+reads show (the position yours, 0151 item 9) stops the run, so nothing more is placed on that
+account or any other. With no stop, stage two follows.
 
 Stage two (FBC-su9i) is judged on this run alone, in memory: its exact-echo gate opens only once an
 order_response ACK in this run echoed one of our client ids byte for byte (decision 0148 item 2; an
@@ -399,6 +402,12 @@ Options:
                            at most {MAX_READS} in all (0151 item 4)
   --touch-max-age-ms <MS>  required, 1 to 60000: a touch older than this is not priced from,
                            in the preflight and when X and Y are priced
+  --history-wait-ms <MS>   1 to 600000 (default {HISTORY_WAIT_MS}): how long the read after the
+                           drop, once the reads after it show X and Y absent, the account flat
+                           and no other order, and the taker IOC's read GET /user/historic-orders
+                           again, every 5 s, until it lists every order they are read for, since
+                           QFEX's history lags its cancels; an order not listed by then fails the
+                           drop test as before (FBC-wwoo)
   --trade-url <URL>        default {PREPROD_TRADE}, or {PRODUCTION_TRADE} with --production
   --rest-url <URL>         default {PREPROD_REST}, or {PRODUCTION_REST} with --production
   --mds-url <URL>          default {PREPROD_MDS}, or {PRODUCTION_MDS} with --production
@@ -495,6 +504,11 @@ pub const MAX_READS: u64 = 10;
 /// The longest `--registry-span` a place-stage run takes: an hour (decision 0148 item 7).
 pub const MAX_PLACE_SPAN_S: u64 = 3600;
 
+/// `--history-wait-ms`'s default: five minutes (FBC-wwoo). On FBC-9sk2's third place-stage run
+/// QFEX production's history listed neither of the drop test's orders on the read after the drop,
+/// and listed both within about 160 s of that read's start; the true lag is not known.
+pub const HISTORY_WAIT_MS: u64 = 300_000;
+
 /// The longest venue symbol `--symbol` takes.
 pub const MAX_SYMBOL: usize = 32;
 
@@ -539,6 +553,10 @@ pub struct Places {
     pub read_interval: Duration,
     /// `--touch-max-age-ms`: a touch older than this is not priced from.
     pub touch_max_age: Duration,
+    /// `--history-wait-ms`, or [`HISTORY_WAIT_MS`]: how long the reads that judge or report the
+    /// ends of orders of ours on `GET /user/historic-orders` wait for it to list them, from each
+    /// read's start (FBC-wwoo). The report names it only as the bound the owner set.
+    pub history_wait: Duration,
     /// What a test asks of the run beyond its flags ([`TestHooks`]): never in the program.
     #[cfg(test)]
     pub test: TestHooks,
@@ -672,6 +690,7 @@ struct PlaceArgs {
     agree_wait: Option<Duration>,
     read_interval: Option<Duration>,
     touch_max_age: Option<Duration>,
+    history_wait: Option<Duration>,
 }
 
 impl PlaceArgs {
@@ -750,6 +769,11 @@ impl PlaceArgs {
                 let ms = number(flag, &value()?, 1, 60_000)?;
                 self.touch_max_age = Some(Duration::from_millis(ms));
                 "--touch-max-age-ms"
+            }
+            "--history-wait-ms" => {
+                let ms = number(flag, &value()?, 1, 600_000)?;
+                self.history_wait = Some(Duration::from_millis(ms));
+                "--history-wait-ms"
             }
             _ => return Ok(false),
         };
@@ -866,6 +890,7 @@ fn places(
         touch_max_age: args
             .touch_max_age
             .ok_or_else(|| need("--touch-max-age-ms"))?,
+        history_wait: (args.history_wait).unwrap_or(Duration::from_millis(HISTORY_WAIT_MS)),
         #[cfg(test)]
         test: TestHooks::default(),
     })
