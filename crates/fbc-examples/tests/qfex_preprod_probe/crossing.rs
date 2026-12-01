@@ -741,7 +741,10 @@ fn the_crossing_post_only_is_classified_by_each_answer() {
             Some(AloCross::AckedCancelled),
             Crossed::AckedThenEnded("CANCELLED".to_owned()),
         ),
-        (Some(AloCross::Fills), Crossed::Filled),
+        (
+            Some(AloCross::Fills),
+            Crossed::Filled(stage_two::FilledAs::Taker),
+        ),
         (None, Crossed::Rested),
     ];
     for (knob, want) in cases {
@@ -893,8 +896,9 @@ fn the_crossing_post_only_is_classified_by_each_answer() {
              ended it, and it did not fill, a status the adapter does not map (FBC-jdj7)",
         ),
         (
-            Crossed::Filled,
-            "filled: it crossed and traded, a stop (UnexpectedFill",
+            Crossed::Filled(stage_two::FilledAs::Taker),
+            "filled as a taker: it crossed and traded, its fill's aggressor_side its own side, so \
+             QFEX let a crossing post-only take; a stop (UnexpectedFill",
         ),
         (
             Crossed::Rested,
@@ -911,6 +915,101 @@ fn the_crossing_post_only_is_classified_by_each_answer() {
             "{crossed:?}: {}",
             crossed.says()
         );
+    }
+}
+
+#[test]
+fn a_crossing_fill_is_told_taker_or_maker_by_its_aggressor_side() {
+    use stage_two::FilledAs;
+    // FBC-erp4. QFEX fills a crossing post-only as a taker, its fill's aggressor_side our own
+    // side; or acknowledges it, not crossing on arrival, and an order on the other side fills it
+    // as a maker, its aggressor_side the other side, as on FBC-9sk2's fourth place-stage run
+    // (the model's alo_rests_and_is_hit, which takes alo_cross's place).
+    let cids: Vec<String> = minted(2).into_iter().map(text_of).collect();
+    for (side, price) in [("BUY", "100.10"), ("SELL", "100.00")] {
+        for (hit, want) in [(false, FilledAs::Taker), (true, FilledAs::Maker)] {
+            let mut model = QfexModel {
+                alo_cross: Some(AloCross::Fills),
+                alo_rests_and_is_hit: hit,
+                ..QfexModel::default()
+            };
+            session(&mut model, 0);
+            let (mut tee, tap) = teed();
+            let answered = exchange(&mut model, &mut tee, &add_order(&cids[0], side, price));
+            let frames: Vec<Value> = (0..answered.len())
+                .map(|n| json(text_at(&answered, n)))
+                .collect();
+            let fill = (frames.iter())
+                .find(|v| v.get("fill_response").is_some())
+                .expect("a fill");
+            let other = if side == "BUY" { "SELL" } else { "BUY" };
+            let (aggressor, first) = match hit {
+                false => (side, "fill_response"),
+                true => (other, "order_response"),
+            };
+            assert_eq!(fill["fill_response"]["aggressor_side"], aggressor);
+            assert!(text_at(&answered, 0).contains(first), "{hit}");
+            let crossed = Crossed::of(&tap.kept(), 0, &cids[0], None);
+            assert_eq!(crossed, Crossed::Filled(want), "{side} {hit}");
+            let logged = model.log.iter().any(|e| e.what == "cross rests and is hit");
+            assert_eq!(logged, hit);
+        }
+    }
+    // A fill_response with no aggressor_side, or one that is neither BUY nor SELL, and an
+    // add_order whose side is neither: which it was is not known.
+    let fill = |aggressor: &str| {
+        format!(
+            concat!(
+                r#"{{"fill_response":{{"trade_id":"t-1","order_id":"o-1","side":"BUY","#,
+                r#""fee":0.001,"client_order_id":"{}"{}}}}}"#,
+            ),
+            cids[1], aggressor
+        )
+    };
+    for (side, aggressor) in [
+        ("BUY", ""),
+        ("BUY", r#","aggressor_side":"sideways""#),
+        ("BUY", r#","aggressor_side":7"#),
+        ("NEITHER", r#","aggressor_side":"BUY""#),
+    ] {
+        let (mut tee, tap) = teed();
+        sent(&mut tee, &add_order(&cids[1], side, "100.10"));
+        heard(&mut tee, &[Frame::text(fill(aggressor))]);
+        let crossed = Crossed::of(&tap.kept(), 0, &cids[1], None);
+        assert_eq!(crossed, Crossed::Filled(FilledAs::NotKnown), "{aggressor}");
+    }
+    assert_eq!(
+        FilledAs::of(Some(Side::Buy), Some(Side::Buy)),
+        FilledAs::Taker
+    );
+    assert_eq!(
+        FilledAs::of(Some(Side::Sell), Some(Side::Buy)),
+        FilledAs::Maker
+    );
+    assert_eq!(FilledAs::of(None, Some(Side::Buy)), FilledAs::NotKnown);
+    assert_eq!(FilledAs::of(Some(Side::Sell), None), FilledAs::NotKnown);
+    // Each says which it was, and only a taker's fill says it crossed and traded; each is a stop.
+    for (as_, said) in [
+        (
+            FilledAs::Taker,
+            "filled as a taker: it crossed and traded, its fill's aggressor_side its own side, so \
+             QFEX let a crossing post-only take; a stop (UnexpectedFill, 0151 item 9)",
+        ),
+        (
+            FilledAs::Maker,
+            "filled as a maker: it rested, not crossing on arrival, and an order on the other \
+             side filled it, its fill's aggressor_side the other side; a stop (UnexpectedFill, \
+             0151 item 9)",
+        ),
+        (
+            FilledAs::NotKnown,
+            "filled, as a taker or a maker not known: its fill's aggressor_side, or the side its \
+             add_order carried, is absent or unreadable; a stop (UnexpectedFill, 0151 item 9)",
+        ),
+    ] {
+        let says = Crossed::Filled(as_).says();
+        assert_eq!(says, said);
+        assert_eq!(says.contains("crossed and traded"), as_ == FilledAs::Taker);
     }
 }
 
@@ -1835,7 +1934,7 @@ fn stage_twos_report_and_evidence_say_each_crossing_with_no_id_or_value() {
         },
         // Filled, its cancels held by a rate refusal, the span bound's lead, left resting.
         stage_two::CrossRun {
-            crossed: Some(Crossed::Filled),
+            crossed: Some(Crossed::Filled(stage_two::FilledAs::Taker)),
             cancels: Some(cancels(true, true, false)),
             cancels_lead: Some(Duration::from_millis(300)),
             resting: true,
@@ -1889,7 +1988,8 @@ fn stage_twos_report_and_evidence_say_each_crossing_with_no_id_or_value() {
         &format!("- What followed: {}", taker::THEN_TAKE),
         "every order they named was seen to end; 1 press of Ctrl-C while they ran",
         &format!(
-            "filled: it crossed and traded, a stop (UnexpectedFill, 0151 item 9); {}",
+            "filled as a taker: it crossed and traded, its fill's aggressor_side its own side, so \
+             QFEX let a crossing post-only take; a stop (UnexpectedFill, 0151 item 9); {}",
             stage_two::CROSS_FILLED
         ),
         "refused locally or met by a provider rate refusal, so not every order was seen to end \

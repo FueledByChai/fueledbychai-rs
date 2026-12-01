@@ -188,8 +188,9 @@
 //!   the market lease; no other order of ours ([`crate::stage_two::no_other_order`]: every registry
 //!   of the run, X and Y counted ended only on 0151 item 5's three reads, and every named account's
 //!   read before the session), else no crossing order and a stop; the crossing post-only, a
-//!   post-only GTC at the minimum size at the far touch, as an fbc-oms authorization spent from the
-//!   cross registry's list; its first answer (its ACK timed), then its end or its deadline,
+//!   post-only GTC at the minimum size `--cross-through-bps` through the far touch
+//!   ([`market::cross_price`], FBC-erp4), as an fbc-oms authorization spent from the cross
+//!   registry's list; its first answer (its ACK timed), then its end or its deadline,
 //!   `--rpc-timeout-ms` from its send, a place never answered ending `Unknown`, never resent; how
 //!   it came back ([`crate::stage_two::Crossed`]), read before any cancel of ours; the streams
 //!   compared with the reads; then the session machinery's Stop: every order of ours cancelled by
@@ -729,19 +730,19 @@ async fn run_with(
              session two places Y and drops abruptly; the reads after the drop judge the account's \
              verdict; then stage two (FBC-su9i): with the run's exact-echo gate open, each named \
              account in turn places its crossing post-only, one post-only GTC at the minimum size \
-             at the far touch, and cancels every order of ours by venue id before its session \
-             stops, then, in a session of its own (FBC-ou9g), one limit IOC at the minimum size at \
-             the far touch, whose fill is flattened through Exit before that session stops; with \
-             the exact-echo gate shut the run ends NoEcho; then stage three (FBC-4plj), in a \
-             session of its own on each account after its taker IOC: P1 and P2, each one post-only \
-             GTC at the minimum size behind the touch, P3, then their cancels by venue id, while a \
-             pager that never arms asks for get_user_orders at a page size of 1 between them; the \
-             run ends after the last account's stage three, its report answering decision 0132's \
-             list for each named account; a fill of ours other than the taker IOC's and a flatten \
-             IOC's is flattened while its session is open: every other order of ours cancelled by \
-             venue id, the owner's Flatten into Exit, then reducing limit IOCs at the minimum size \
-             within --flatten-cap-bps under the account's one budget of --flatten-attempts, then \
-             the run stops{held}",
+             --cross-through-bps through the far touch, and cancels every order of ours by venue \
+             id before its session stops, then, in a session of its own (FBC-ou9g), one limit IOC \
+             at the minimum size at the far touch, whose fill is flattened through Exit before \
+             that session stops; with the exact-echo gate shut the run ends NoEcho; then stage \
+             three (FBC-4plj), in a session of its own on each account after its taker IOC: P1 and \
+             P2, each one post-only GTC at the minimum size behind the touch, P3, then their \
+             cancels by venue id, while a pager that never arms asks for get_user_orders at a page \
+             size of 1 between them; the run ends after the last account's stage three, its report \
+             answering decision 0132's list for each named account; a fill of ours other than the \
+             taker IOC's and a flatten IOC's is flattened while its session is open: every other \
+             order of ours cancelled by venue id, the owner's Flatten into Exit, then reducing \
+             limit IOCs at the minimum size within --flatten-cap-bps under the account's one \
+             budget of --flatten-attempts, then the run stops{held}",
             environment(env),
             env.mode(),
         )),
@@ -7307,17 +7308,19 @@ impl Run<'_> {
     }
 
     /// Places the crossing post-only on `d`'s session: a post-only GTC at the instrument's
-    /// minimum size at the far touch (the ask for a buy, the bid for a sell), through it, spent
-    /// from the cross registry's list first ([`Allowance`]), its client id minted under the
+    /// minimum size `--cross-through-bps` through the far touch (above the ask for a buy, below
+    /// the bid for a sell; [`market::cross_price`], FBC-erp4; a margin that moves it no whole
+    /// tick through is the session's error, [`market::NOT_THROUGH`], nothing placed), spent from
+    /// the cross registry's list first ([`Allowance`]), its client id minted under the
     /// run's namespace lease, as an fbc-oms authorization (decision 0132 item 7). Then its first
     /// answer, its time to an `ACK` timed, and then its end or its deadline (`--rpc-timeout-ms`
     /// from its send): an order that rests is waited on to its deadline, and one never answered
     /// ends `Unknown` there unless an echoed `ACK` already routed it, never resent (decision
     /// 0005). Before it is built into a command, both USD caps are asked again at the touch it
-    /// is priced at ([`market::caps_admit`]); an order either would not admit is not sent, and
-    /// never resized, the run's stop [`Stop::BeyondCaps`] (decision 0113). Gives it, as placed,
-    /// once handed to the session (`placed` holds it from then); a stop or a press first places
-    /// nothing.
+    /// is priced from, at its own price ([`market::caps_admit`]); an order either would not admit
+    /// is not sent, and never resized, the run's stop [`Stop::BeyondCaps`] (decision 0113). Gives
+    /// it, as placed, once handed to the session (`placed` holds it from then); a stop or a press
+    /// first places nothing.
     async fn place_crossing(
         &mut self,
         places: &Places,
@@ -7331,7 +7334,9 @@ impl Run<'_> {
         let leases = self.leases.as_mut().expect("a place-stage run's leases");
         let cid = leases.mint.mint(1).await.map_err(Halt::Error)?[0];
         let quote = touch.now(places.touch_max_age).map_err(Halt::Error)?;
-        let px = market::far_touch(&found.spec, places.side, quote).map_err(Halt::Error)?;
+        let through = places.cross_through_bps;
+        let px = market::cross_price(&found.spec, places.side, quote, through);
+        let px = px.map_err(Halt::Error)?;
         let new = fbc_core::NewOrder {
             cid,
             inst: d.inst,
@@ -7345,8 +7350,9 @@ impl Run<'_> {
             reducing: false,
         };
         self.not_stopped(d, presses)?;
-        // The caps asked again at the touch the crossing post-only is priced at, as for X and Y:
-        // fbc-oms holds them in lots fixed at the preflight's touch (decision 0113).
+        // The caps asked again at the touch the crossing post-only is priced from, at its own
+        // price, as for X and Y: fbc-oms holds them in lots fixed at the preflight's touch
+        // (decision 0113).
         if !market::caps_admit(places, found, quote, d.caps, found.min_size) {
             return Err(Halt::Stop(Stop::BeyondCaps));
         }
@@ -7380,7 +7386,8 @@ impl Run<'_> {
         self.cross_run().placed.submitted = true;
         self.line(format_args!(
             "PLACE the crossing post-only on {}: one post-only GTC at the instrument's minimum \
-             size at the far touch, through it (no price, size or id is shown)",
+             size --cross-through-bps through the far touch (no price, size, distance or id is \
+             shown)",
             name(d.on)
         ));
         // Its first answer: no longer in flight.

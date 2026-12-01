@@ -35,24 +35,23 @@
 //! two places Y and its connection drops abruptly; the reads after the drop give the account's
 //! verdict ([`verdict`]). Then stage two ([`stage_two`]): with the run's exact-echo gate open (an
 //! ACK in this run echoed one of our client ids byte for byte), each named account in turn places
-//! one crossing post-only, a post-only GTC at the minimum size at the far touch, only while no
-//! other order of ours rests on any named account, and cancels every order of ours by venue id
-//! before its session stops; then, in a session of its own, its taker IOC ([`taker`]), one limit
-//! IOC at the minimum size at the far touch, whose fill is flattened through Exit before that
-//! session stops, reporting the taker fee's sign and the order of its frames; with the gate shut
-//! the run ends NoEcho, not a fault. Then, on each account after its taker IOC, stage three
-//! ([`pager`]): P1 and P2, each one post-only GTC at the minimum size behind the touch, P3, then
-//! their cancels by venue id, while a pager that never arms asks for `get_user_orders` at a page
-//! size of 1 between them. The run ends after the last account's stage three, and its report
-//! answers decision 0132's list for each named account ([`answers`]); a fill of ours other than
-//! the taker IOC's and a
-//! flatten IOC's is flattened while its session is open ([`flatten`]: the owner's Flatten into
-//! Exit, then reducing limit IOCs within `--flatten-cap-bps` under the account's one budget of
-//! `--flatten-attempts`), and the run then stops, as a taker IOC left open with a fill does, not
-//! flat; every stop of the place stages (Ctrl-C among them) ends it sooner, an order still resting
-//! reported for the owner's hand cancel, and writes the report and the stop marker. Ctrl-C from the
-//! hold's first read to its last is the hold's: it stops the run before its preflight, with its
-//! report and no stop marker.
+//! one crossing post-only, a post-only GTC at the minimum size `--cross-through-bps` through the
+//! far touch (FBC-erp4), only while no other order of ours rests on any named account, and cancels
+//! every order of ours by venue id before its session stops; then, in a session of its own, its
+//! taker IOC ([`taker`]), one limit IOC at the minimum size at the far touch, whose fill is
+//! flattened through Exit before that session stops, reporting the taker fee's sign and the order
+//! of its frames; with the gate shut the run ends NoEcho, not a fault. Then, on each account after
+//! its taker IOC, stage three ([`pager`]): P1 and P2, each one post-only GTC at the minimum size
+//! behind the touch, P3, then their cancels by venue id, while a pager that never arms asks for
+//! `get_user_orders` at a page size of 1 between them. The run ends after the last account's stage
+//! three, and its report answers decision 0132's list for each named account ([`answers`]); a fill
+//! of ours other than the taker IOC's and a flatten IOC's is flattened while its session is open
+//! ([`flatten`]: the owner's Flatten into Exit, then reducing limit IOCs within `--flatten-cap-bps`
+//! under the account's one budget of `--flatten-attempts`), and the run then stops, as a taker IOC
+//! left open with a fill does, not flat; every stop of the place stages (Ctrl-C among them) ends it
+//! sooner, an order still resting reported for the owner's hand cancel, and writes the report and
+//! the stop marker. Ctrl-C from the hold's first read to its last is the hold's: it stops the run
+//! before its preflight, with its report and no stop marker.
 //!
 //! ```text
 //! export QFEX_PUBLIC_KEY=...       # the primary account's credential, for the environment run on
@@ -66,7 +65,8 @@
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- --production --place-stages \
 //!     --evidence-dir /abs/new/dir --symbol <SYMBOL> --side <buy|sell> --sole-trader \
 //!     --resting-cap-usd <USD> --inventory-cap-usd <USD> --away-bps <BPS> \
-//!     --flatten-cap-bps <BPS> --flatten-attempts <N> --namespace <N> --agree-wait-ms <MS> \
+//!     --flatten-cap-bps <BPS> --cross-through-bps <BPS> --flatten-attempts <N> \
+//!     --namespace <N> --agree-wait-ms <MS> \
 //!     --read-interval-ms <MS> --touch-max-age-ms <MS> --registry-span <S> \
 //!     --ledger-max-age <S> --ledger-max-entries <N> --socks5 <HOST:PORT>
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- --help

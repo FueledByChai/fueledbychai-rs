@@ -25,19 +25,25 @@
 //!   age is the longer of the time since it arrived and the time since QFEX stamped it, so a
 //!   touch QFEX stamped long ago is old however lately it arrived, and a clock that runs ahead of
 //!   QFEX's only refuses more.
-//! - **The prices** ([`rest_price`], [`far_touch`], [`flatten_price`]), pure: a resting order
-//!   `--away-bps` behind the touch on `--side`; the crossing post-only and the taker IOC at the
-//!   far touch; a flatten IOC at most `--flatten-cap-bps` through the touch it crosses (the bid
-//!   for a sell, the ask for a buy). Each is moved in whole ticks, exactly, and snapped to the
-//!   grid on its safe side as `InstrumentSpec::quantize` snaps, flooring a buy and ceiling a
-//!   sell, so a resting order is never nearer the touch, and a flatten never further through it,
-//!   than asked, however many ticks the price spans. The resting price is taken for the caps
-//!   and for X and Y (FBC-23ch and FBC-77r8, from the touch [`Touch::driven`] keeps current from
-//!   the preflight's first touch until the place stages end, [`TouchView`]); later slices price
-//!   the others.
+//! - **The prices** ([`rest_price`], [`cross_price`], [`far_touch`], [`flatten_price`]), pure: a
+//!   resting order `--away-bps` behind the touch on `--side`; the crossing post-only
+//!   `--cross-through-bps` through the far touch (above the ask for a buy, below the bid for a
+//!   sell; FBC-erp4), as decision 0132 item 7 prices it "through the touch", so a quote moved
+//!   away between the touch's read and the order's arrival still leaves it crossing; the taker
+//!   IOC at the far touch; a flatten IOC at most `--flatten-cap-bps` through the touch it
+//!   crosses (the bid for a sell, the ask for a buy). Each is moved in whole ticks, exactly, and
+//!   snapped to the grid on its safe side as `InstrumentSpec::quantize` snaps, flooring a buy and
+//!   ceiling a sell, so a resting order is never nearer the touch, and a crossing post-only or a
+//!   flatten never further through it, than asked, however many ticks the price spans. A
+//!   crossing margin under one tick would leave the crossing post-only at the touch, not through
+//!   it, so it is refused naming `--cross-through-bps` ([`NOT_THROUGH`]), at the preflight and as
+//!   the order is placed. Every price is taken from the touch [`Touch::driven`] keeps current
+//!   from the preflight's first touch until the place stages end ([`TouchView`]), the resting and
+//!   crossing prices for the caps too.
 //! - **The caps** ([`place_caps`]): each of `--resting-cap-usd` and `--inventory-cap-usd` in lots
-//!   with `testnet::cap_lots`, at `testnet::inventory_price` of the resting price and the touch,
-//!   the highest price any order of the stages takes, and refused below three of the
+//!   with `testnet::cap_lots`, at `testnet::inventory_price` of the resting price, the crossing
+//!   post-only's and the touch, the highest price any order of the stages takes, so the
+//!   crossing post-only is judged at its own price (FBC-erp4), and refused below three of the
 //!   instrument's minimum size: stage three rests three (decision 0148 item 7), each at the
 //!   minimum (item 4); then asked again at the touch each place is priced at ([`caps_admit`]),
 //!   since fbc-oms holds them in lots fixed at the preflight's touch (decision 0113).
@@ -591,8 +597,8 @@ pub fn rest_price(
     }
 }
 
-/// A crossing order's price on `side`, the crossing post-only's and the taker IOC's: the far
-/// touch (the ask for a buy, the bid for a sell).
+/// The taker IOC's price on `side`: the far touch (the ask for a buy, the bid for a sell), as
+/// decision 0132 item 7 prices it "at the touch".
 pub fn far_touch(spec: &InstrumentSpec, side: Side, quote: Quote) -> Result<Ticks, String> {
     match side {
         Side::Buy => snapped(spec, side, i128::from(quote.ask.0)),
@@ -600,19 +606,52 @@ pub fn far_touch(spec: &InstrumentSpec, side: Side, quote: Quote) -> Result<Tick
     }
 }
 
+/// A price on `side` `bps` through the touch it crosses, measured from that touch (the ask for a
+/// buy, the bid for a sell), and snapped back toward it, so it is never further through than
+/// `bps`; a margin under one tick leaves it at that touch.
+fn through(spec: &InstrumentSpec, side: Side, quote: Quote, bps: u32) -> Result<Ticks, String> {
+    match side {
+        Side::Sell => snapped(spec, side, moved(quote.bid, bps, false, side)),
+        Side::Buy => snapped(spec, side, moved(quote.ask, bps, true, side)),
+    }
+}
+
+/// Why the crossing post-only is not priced: `--cross-through-bps` moves it no whole tick
+/// through the far touch, which would leave it at the touch, not through it.
+pub const NOT_THROUGH: &str = "--cross-through-bps moves the crossing post-only no whole tick \
+     through the far touch at this price, which would leave it at the touch, not through it \
+     (decision 0132 item 7; the values are not shown)";
+
+/// The crossing post-only's price on `side` (FBC-erp4): `through_bps` (`--cross-through-bps`)
+/// through the far touch, above the ask for a buy and below the bid for a sell, never further
+/// through than that ([`through`]). Priced at the far touch itself, a post-only rested on
+/// FBC-9sk2's fourth place-stage run once the quote it read moved away before it arrived, so a
+/// margin that moves it no whole tick through the touch is refused ([`NOT_THROUGH`]), at the
+/// preflight ([`place_caps`]) and as it is placed.
+pub fn cross_price(
+    spec: &InstrumentSpec,
+    side: Side,
+    quote: Quote,
+    through_bps: u32,
+) -> Result<Ticks, String> {
+    let px = through(spec, side, quote, through_bps)?;
+    let crosses = match side {
+        Side::Buy => px > quote.ask,
+        Side::Sell => px < quote.bid,
+    };
+    crosses.then_some(px).ok_or_else(|| NOT_THROUGH.to_owned())
+}
+
 /// A flatten IOC's price on `side`, the other of `--side`'s: at most `cap_bps` through the touch
 /// it crosses, measured from that touch (the bid for a sell, the ask for a buy), and snapped
-/// back toward it, so it is never further through than the cap.
+/// back toward it, so it is never further through than the cap ([`through`]).
 pub fn flatten_price(
     spec: &InstrumentSpec,
     side: Side,
     quote: Quote,
     cap_bps: u32,
 ) -> Result<Ticks, String> {
-    match side {
-        Side::Sell => snapped(spec, side, moved(quote.bid, cap_bps, false, side)),
-        Side::Buy => snapped(spec, side, moved(quote.ask, cap_bps, true, side)),
-    }
+    through(spec, side, quote, cap_bps)
 }
 
 /// The two caps in lots.
@@ -623,11 +662,14 @@ pub struct PlaceCaps {
 }
 
 /// `places`' two caps in lots of `found`'s size step (`testnet::cap_lots`), each at
-/// `testnet::inventory_price` of the resting price on `--side` and `quote`'s two sides, the
-/// highest price any order of the stages takes. Refused, naming the flag and never a value, when
-/// either is below three of the instrument's minimum size: stage three rests three, each at the
-/// minimum (decision 0148 items 4 and 7).
+/// `testnet::inventory_price` of the resting price and the crossing post-only's on `--side` and
+/// `quote`'s two sides, the highest price any order of the stages takes. Refused, naming the flag
+/// and never a value, when either is below three of the instrument's minimum size: stage three
+/// rests three, each at the minimum (decision 0148 items 4 and 7). Refused first, naming
+/// `--cross-through-bps` and no value, when that margin moves the crossing post-only no whole
+/// tick through the far touch ([`cross_price`]).
 pub fn place_caps(places: &Places, found: &Discovered, quote: Quote) -> Result<PlaceCaps, String> {
+    cross_price(&found.spec, places.side, quote, places.cross_through_bps)?;
     let PlaceCaps { resting, inventory } = caps_at(places, found, quote)?;
     let three = found.min_size.get().checked_mul(3).and_then(Lots::new);
     for (flag, cap) in [
@@ -644,11 +686,15 @@ pub fn place_caps(places: &Places, found: &Discovered, quote: Quote) -> Result<P
     Ok(PlaceCaps { resting, inventory })
 }
 
-/// `places`' two caps in lots at `quote`, as [`place_caps`] takes them, with no floor.
+/// `places`' two caps in lots at `quote`, as [`place_caps`] takes them, with no floor: at the
+/// highest of the resting price, the crossing post-only's ([`through`], above the ask for a buy,
+/// taken even where [`cross_price`] refuses it, so the caps of the other orders are still judged
+/// there) and the touch, so the crossing post-only is judged at its own price (FBC-erp4).
 fn caps_at(places: &Places, found: &Discovered, quote: Quote) -> Result<PlaceCaps, String> {
     let rest = rest_price(&found.spec, places.side, quote, places.away_bps)?;
+    let cross = through(&found.spec, places.side, quote, places.cross_through_bps)?;
     let (bid, ask) = (Some(found.px(quote.bid)), Some(found.px(quote.ask)));
-    let at = testnet::inventory_price(found.px(rest), bid, ask);
+    let at = testnet::inventory_price(found.px(rest), bid, ask).max(found.px(cross));
     let step = found.spec.size_step.get();
     let lots = |usd| testnet::cap_lots(usd, at, step);
     let (resting, inventory) = (lots(places.resting_cap_usd), lots(places.inventory_cap_usd));
@@ -713,8 +759,9 @@ pub struct Preflight {
 /// never a value (0151 item 10).
 const FENCES: &str = "--production; --sole-trader (decision 0148 item 7, as decision 0159 item 6 \
      reads it); --resting-cap-usd and --inventory-cap-usd set and positive (decision 0113); \
-     --away-bps at least 20; --flatten-cap-bps at least 1 and below --away-bps; --flatten-attempts \
-     1 to 3; --registry-span at most 3600 s and above the drop test's floor; at most 10 reads per \
+     --away-bps at least 20; --flatten-cap-bps at least 1 and below --away-bps; \
+     --cross-through-bps at least 1 and at most --flatten-cap-bps; --flatten-attempts 1 to 3; \
+     --registry-span at most 3600 s and above the drop test's floor; at most 10 reads per \
      comparison; and every origin one the adapter's probe guard admits for production (QFEX \
      production's three, or all three loopback)";
 

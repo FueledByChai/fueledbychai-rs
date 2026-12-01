@@ -301,6 +301,9 @@ pub(super) fn argv_on(dir: &Path, trade: &str, rest: &str, mds: &str) -> Argv {
         ("--inventory-cap-usd", some("2000")),
         ("--away-bps", some("50")),
         ("--flatten-cap-bps", some("10")),
+        // The crossing post-only 5 bps through the far touch: above the 100.10 ask, 100.15
+        // (100.15005 floored; FBC-erp4).
+        ("--cross-through-bps", some("5")),
         ("--flatten-attempts", some("1")),
         ("--namespace", some("7")),
         ("--lease-dir", some(leases.to_str().unwrap())),
@@ -626,6 +629,7 @@ fn place_stage_flags_are_refused_naming_the_flag() {
         "--inventory-cap-usd",
         "--away-bps",
         "--flatten-cap-bps",
+        "--cross-through-bps",
         "--flatten-attempts",
         "--namespace",
         "--agree-wait-ms",
@@ -693,6 +697,7 @@ fn place_stage_flags_are_refused_naming_the_flag() {
         "--inventory-cap-usd <USD>",
         "--away-bps <BPS>",
         "--flatten-cap-bps <BPS>",
+        "--cross-through-bps <BPS>",
         "--flatten-attempts <N>",
         "--namespace <N>",
         "--lease-dir <DIR>",
@@ -798,7 +803,7 @@ fn a_place_stage_flag_given_twice_is_refused_naming_it_and_never_its_value() {
 }
 
 /// Every flag a place-stage run alone takes, `--place-stages` aside.
-const PLACE_FLAGS: [&str; 13] = [
+const PLACE_FLAGS: [&str; 14] = [
     "--symbol",
     "--side",
     "--sole-trader",
@@ -806,6 +811,7 @@ const PLACE_FLAGS: [&str; 13] = [
     "--inventory-cap-usd",
     "--away-bps",
     "--flatten-cap-bps",
+    "--cross-through-bps",
     "--flatten-attempts",
     "--namespace",
     "--lease-dir",
@@ -1908,12 +1914,151 @@ fn prices_are_snapped_in_whole_ticks_at_a_fine_tick_and_a_high_price() {
     assert_eq!(flatten, Ok(Ticks(90_063_000_002_858)));
 }
 
+#[test]
+fn the_crossing_post_only_is_priced_through_the_far_touch_never_further() {
+    // FBC-erp4: --cross-through-bps through the far touch, above the ask for a buy and below the
+    // bid for a sell, moved in whole ticks and snapped back toward the touch, as a flatten IOC
+    // is, so never further through than asked; the taker IOC stays at the far touch.
+    let found = spec_of(Listed::trading());
+    let spec = &found.spec;
+    // A buy 5 bps above the 100.10 ask is 100.15005, floored to 100.15; a sell 5 bps below the
+    // 100.00 bid is 99.95 exactly.
+    let buy = market::cross_price(spec, Side::Buy, QUOTE, 5).unwrap();
+    assert_eq!(buy, Ticks(10_015));
+    assert_ne!(Ok(buy), market::far_touch(spec, Side::Buy, QUOTE));
+    let sell = market::cross_price(spec, Side::Sell, QUOTE, 5).unwrap();
+    assert_eq!(sell, Ticks(9_995));
+    // Off the grid, each snaps back toward the touch: 5 bps above 100.09 is 100.140045, floored
+    // to 100.14, and 5 bps below 100.03 is 99.979985, ceiled to 99.98.
+    let odd = Quote {
+        bid: Ticks(10_003),
+        ask: Ticks(10_009),
+    };
+    let buy = market::cross_price(spec, Side::Buy, odd, 5).unwrap();
+    assert_eq!(buy, Ticks(10_014));
+    let ask = Decimal::from(odd.ask.0);
+    let through = (Decimal::from(buy.0) - ask) / ask * Decimal::from(10_000);
+    assert!(through <= Decimal::from(5) && buy > odd.ask, "{through}");
+    let sell = market::cross_price(spec, Side::Sell, odd, 5).unwrap();
+    assert_eq!(sell, Ticks(9_998));
+    let bid = Decimal::from(odd.bid.0);
+    let through = (bid - Decimal::from(sell.0)) / bid * Decimal::from(10_000);
+    assert!(through <= Decimal::from(5) && sell < odd.bid, "{through}");
+    // A margin under one tick would leave it at the far touch itself, not through it, so it is
+    // refused naming the flag and no value (decision 0132 item 7): 1 bps above 1.05 is 1.050105,
+    // floored back to the ask, and 1 bps below 1.03 is 1.029897, ceiled back to the bid. At the
+    // edge, 95 bps above the ask is 1.0599750, floored back to it, and 96 bps 1.060080, floored
+    // to 1.06; 97 bps below the bid is 1.020009, ceiled back to it, and 98 bps 1.019906, ceiled
+    // to 1.02.
+    let low = Quote {
+        bid: Ticks(103),
+        ask: Ticks(105),
+    };
+    let refused = Err(market::NOT_THROUGH.to_owned());
+    assert_eq!(market::cross_price(spec, Side::Buy, low, 1), refused);
+    assert_eq!(market::cross_price(spec, Side::Sell, low, 1), refused);
+    assert_eq!(market::cross_price(spec, Side::Buy, low, 95), refused);
+    assert_eq!(
+        market::cross_price(spec, Side::Buy, low, 96),
+        Ok(Ticks(106))
+    );
+    assert_eq!(market::cross_price(spec, Side::Sell, low, 97), refused);
+    assert_eq!(
+        market::cross_price(spec, Side::Sell, low, 98),
+        Ok(Ticks(102))
+    );
+    assert!(market::NOT_THROUGH.starts_with("--cross-through-bps "));
+    // The preflight refuses it before the caps: at that touch, 5 bps moves a buy no whole tick
+    // through the ask, whatever the caps admit; at the model's touch it passes.
+    let (_, places) = parsed(&parse_only()).unwrap();
+    let err = market::place_caps(&places, &found, low).unwrap_err();
+    assert_eq!(err, market::NOT_THROUGH);
+    // A price spanning about 1e14 ticks of 0.00000001: a buy 3 bps above the ask is
+    // 90027000002857.8571 ticks, floored, and a sell 3 bps below the bid 89973000002856.1429,
+    // ceiled, each in whole ticks, never a float.
+    let fine = spec_of(Listed {
+        tick: "0.00000001",
+        ..Listed::trading()
+    });
+    let at = Quote {
+        bid: Ticks(90_000_000_002_857),
+        ask: Ticks(90_000_000_002_857),
+    };
+    let buy = market::cross_price(&fine.spec, Side::Buy, at, 3);
+    assert_eq!(buy, Ok(Ticks(90_027_000_002_857)));
+    let sell = market::cross_price(&fine.spec, Side::Sell, at, 3);
+    assert_eq!(sell, Ok(Ticks(89_973_000_002_857)));
+    // The taker IOC's price is still the far touch.
+    assert_eq!(market::far_touch(spec, Side::Buy, QUOTE), Ok(QUOTE.ask));
+    assert_eq!(market::far_touch(spec, Side::Sell, QUOTE), Ok(QUOTE.bid));
+}
+
+#[test]
+fn the_crossing_margin_is_required_positive_and_at_most_the_flatten_cap() {
+    // FBC-erp4: --cross-through-bps, a place stage's flag like the others, refused naming the
+    // flag and never its value.
+    let places = parsed(&parse_only()).unwrap().1;
+    assert_eq!(places.cross_through_bps, 5);
+    let at_cap = parsed(&set(parse_only(), "--cross-through-bps", "10"))
+        .unwrap()
+        .1;
+    assert_eq!(at_cap.cross_through_bps, 10);
+    for typed in ["0", "x7q", "10000"] {
+        let err = refusal(&set(parse_only(), "--cross-through-bps", typed));
+        assert_eq!(
+            err,
+            "--cross-through-bps: not a whole number from 1 to 9999 (not shown)"
+        );
+    }
+    let err = refusal(&set(parse_only(), "--cross-through-bps", "11"));
+    assert_eq!(
+        err,
+        "--cross-through-bps must be at most --flatten-cap-bps (FBC-erp4; the values are not \
+         shown)"
+    );
+    let err = refusal(&without(parse_only(), "--cross-through-bps"));
+    assert_eq!(
+        err,
+        "--cross-through-bps is required with --place-stages: it has no default"
+    );
+    let mut twice = parse_only();
+    twice.push(("--cross-through-bps", Some("6".to_owned())));
+    assert_eq!(
+        refusal(&twice),
+        "--cross-through-bps is given twice: each place-stage flag is given once (the values \
+         are not shown)"
+    );
+    let stage_one: Argv = vec![
+        ("--evidence-dir", Some("/abs/probe".to_owned())),
+        ("--arm", Some("primary".to_owned())),
+        ("--registry-span", Some("101".to_owned())),
+        ("--ledger-max-age", Some("102".to_owned())),
+        ("--ledger-max-entries", Some("1".to_owned())),
+        ("--cross-through-bps", Some("5".to_owned())),
+    ];
+    assert_eq!(
+        probe_args::parse(flat(&stage_one)).unwrap_err(),
+        "--cross-through-bps is a place stage's flag: give --place-stages too"
+    );
+    let usage = probe_args::usage();
+    assert!(usage.contains("\n  --cross-through-bps <BPS>"), "{usage}");
+    let usage = usage.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        usage.contains(
+            "how far through the far touch stage two's crossing post-only is priced (above the \
+             ask for a buy, below the bid for a sell), at least 1 and at most --flatten-cap-bps"
+        ),
+        "{usage}"
+    );
+}
+
 // ----- The caps and the count bound -----
 
 /// The model's touch, a buy 50 bps behind it at 99.50: the highest price an order takes is the
-/// 100.10 ask, so a lot of 0.01 costs 1.001 USD and three minimum sizes 3.003.
-const THREE_MIN_USD: &str = "3.003";
-const BELOW_THREE_USD: &str = "3.002";
+/// crossing post-only's, 5 bps above the 100.10 ask at 100.15 (FBC-erp4), so a lot of 0.01 costs
+/// 1.0015 USD and three minimum sizes 3.0045.
+const THREE_MIN_USD: &str = "3.0045";
+const BELOW_THREE_USD: &str = "3.0044";
 
 #[tokio::test]
 async fn caps_below_three_minimum_sizes_refuse_the_run_before_any_account_connects() {
@@ -3695,9 +3840,10 @@ async fn every_place_is_the_minimum_size() {
     let model = d.venue.model.lock().unwrap();
     // X and Y on each named account (FBC-77r8), each at the instrument's minimum size (one lot of
     // 0.01), a post-only GTC on --side, --away-bps (50) behind the bid of 100.00, snapped onto
-    // the cent grid; then each one's crossing post-only (FBC-su9i), at the minimum size too, at
-    // the far touch, the ask of 100.10; then each one's taker IOC (FBC-ou9g), a limit IOC at the
-    // minimum size at the far touch too, and its flatten IOC, a limit IOC at the minimum size on
+    // the cent grid; then each one's crossing post-only (FBC-su9i), at the minimum size too,
+    // --cross-through-bps (5) through the far touch, above the ask of 100.10 at 100.15
+    // (FBC-erp4); then each one's taker IOC (FBC-ou9g), a limit IOC at the minimum size at the
+    // far touch, the ask, and its flatten IOC, a limit IOC at the minimum size on
     // the other side; then each one's P1, P2 and P3 (FBC-4plj), each a post-only GTC at the
     // minimum size --away-bps behind the bid, as X and Y are.
     assert_eq!(model.orders.len(), 16);
@@ -3713,7 +3859,8 @@ async fn every_place_is_the_minimum_size() {
         assert_eq!(x.side, side, "{n}");
         let price = match n {
             0..4 | 7..10 | 13..16 => Some("99.5"),
-            4 | 5 | 10 | 11 => Some("100.1"),
+            4 | 10 => Some("100.15"),
+            5 | 11 => Some("100.1"),
             _ => None,
         };
         if let Some(price) = price {
@@ -6574,6 +6721,42 @@ fn the_caps_are_asked_again_at_the_touch_a_place_is_priced_at() {
         Lots::new(4).unwrap()
     ));
     assert!(market::caps_admit(&places, &found, QUOTE, small, two));
+}
+
+#[test]
+fn the_caps_are_judged_at_the_crossing_post_onlys_price() {
+    // FBC-erp4: on a buy, the crossing post-only is the highest-priced order of the stages, 5
+    // bps above the 100.10 ask at 100.15, so the caps are judged at its price (decision 0113).
+    // Caps of 3.003 USD, three minimum sizes at the ask, admit only two at that price, so the
+    // preflight refuses them; caps of 3.0045 admit three.
+    let found = spec_of(Listed::trading());
+    let argv = set(parse_only(), "--resting-cap-usd", "3.003");
+    let (_, places) = parsed(&set(argv, "--inventory-cap-usd", "3.003")).unwrap();
+    let err = market::place_caps(&places, &found, QUOTE).unwrap_err();
+    assert!(
+        err.starts_with("--resting-cap-usd admits fewer than three"),
+        "{err}"
+    );
+    let argv = set(parse_only(), "--resting-cap-usd", THREE_MIN_USD);
+    let (_, places) = parsed(&set(argv, "--inventory-cap-usd", THREE_MIN_USD)).unwrap();
+    let caps = market::place_caps(&places, &found, QUOTE).unwrap();
+    let three = Lots::new(3).unwrap();
+    assert_eq!((caps.resting, caps.inventory), (three, three));
+    let x = found.min_size;
+    assert!(market::caps_admit(&places, &found, QUOTE, caps, x));
+    // A margin of 10 bps prices it at 100.20, where three cost 3.006: the same lots are no
+    // longer admitted at the same touch.
+    let wider = set(parse_only(), "--resting-cap-usd", THREE_MIN_USD);
+    let wider = set(wider, "--inventory-cap-usd", THREE_MIN_USD);
+    let (_, wider) = parsed(&set(wider, "--cross-through-bps", "10")).unwrap();
+    assert!(!market::caps_admit(&wider, &found, QUOTE, caps, x));
+    // A sell's crossing post-only is below the bid: its caps are judged at the resting price
+    // above the ask, 100.61, where three cost 3.0183, as before.
+    let sell = set(parse_only(), "--side", "sell");
+    let sell = set(sell, "--resting-cap-usd", "3.0183");
+    let (_, sell) = parsed(&set(sell, "--inventory-cap-usd", "3.0183")).unwrap();
+    let caps = market::place_caps(&sell, &found, QUOTE).unwrap();
+    assert_eq!((caps.resting, caps.inventory), (three, three));
 }
 
 /// The provider rate refusals [`Limited`](model::Limited) answers in the reads before any place,
@@ -10870,7 +11053,8 @@ async fn the_crossing_post_only_is_refused_and_recorded() {
             "{run:?}"
         );
         assert!(run.blocked.is_none(), "{run:?}");
-        // One crossing post-only on its session, a post-only GTC at the far touch, never resent.
+        // One crossing post-only on its session, a post-only GTC 5 bps through the far touch
+        // (FBC-erp4), never resent.
         let conns = d.cross_conns();
         let placed = |conn: &String| {
             let place = format!("trade {conn} add_order");
@@ -10884,7 +11068,7 @@ async fn the_crossing_post_only_is_refused_and_recorded() {
                 (crossing.kind.as_str(), crossing.tif.as_str()),
                 ("ALO", "GTC")
             );
-            assert_eq!(crossing.price, super::json("100.1"));
+            assert_eq!(crossing.price, super::json("100.15"));
         }
         assert!(
             d.printed
@@ -11925,7 +12109,10 @@ async fn a_crossing_post_only_that_fills_is_flattened_then_stops() {
     let d = dropped(model, "cross-fills").await;
     assert_cross_stopped(&d, places::Stop::UnexpectedFill);
     let run = d.cross(0);
-    assert_eq!(run.crossed, Some(stage_two::Crossed::Filled));
+    assert_eq!(
+        run.crossed,
+        Some(stage_two::Crossed::Filled(stage_two::FilledAs::Taker))
+    );
     let flatten = run.flatten.as_ref().expect("a flatten");
     assert_flattened(flatten, 0);
     let cancels = run.cancels.as_ref().expect("the session's Stop");
@@ -11961,6 +12148,100 @@ async fn a_crossing_post_only_that_fills_is_flattened_then_stops() {
         (&entry["flat"], &entry["rest_flat"]),
         (&Value::Bool(true), &Value::Bool(true))
     );
+}
+
+#[tokio::test]
+async fn a_crossing_post_only_fill_is_told_maker_or_taker_and_still_stops_after_its_flatten() {
+    use stage_two::{Crossed, FilledAs};
+    // FBC-erp4. QFEX acknowledges the crossing post-only, not crossing on arrival, and an order
+    // on the other side fills it as a maker, its fill's aggressor_side the other side, as on
+    // FBC-9sk2's fourth place-stage run; or fills it as a taker, its aggressor_side our own
+    // side. Each is said as it was, in the console line, the report, the evidence and decision
+    // 0132's answer, and each is still a fill of ours flattened while the session is open, then
+    // the run's stop, UnexpectedFill (0151 item 9).
+    for (hit, filled_as) in [(true, FilledAs::Maker), (false, FilledAs::Taker)] {
+        let model = QfexModel {
+            alo_cross: Some(model::AloCross::Fills),
+            alo_rests_and_is_hit: hit,
+            ..QfexModel::default()
+        };
+        let d = dropped(model, "cross-fill-as").await;
+        assert_cross_stopped(&d, places::Stop::UnexpectedFill);
+        let want = Crossed::Filled(filled_as);
+        let run = d.cross(0);
+        assert_eq!(run.crossed.as_ref(), Some(&want), "{hit}: {}", d.printed);
+        assert_flattened(run.flatten.as_ref().expect("a flatten"), 0);
+        assert_flatten_iocs_within_the_cap(&d, &["SELL"]);
+        assert_eq!(d.crossing_orders()[0].price, super::json("100.15"));
+        let says = want.says();
+        assert!(
+            d.printed.contains(&format!("CROSSED on primary: {says}")),
+            "{}",
+            d.printed
+        );
+        let (report, json) = d.outputs();
+        let section = cross_section(&report, "primary");
+        assert!(
+            section.contains(&format!("- How QFEX refused it: {says}")),
+            "{section}"
+        );
+        assert!(section.contains(stage_two::CROSS_FILLED), "{section}");
+        assert_eq!(json["stage_two"]["crossings"][0]["refused"], says);
+        assert!(
+            report.contains(&format!("this account's crossing post-only: {says}")),
+            "{report}"
+        );
+        assert_eq!(
+            report.contains("crossed and traded"),
+            filled_as == FilledAs::Taker,
+            "{hit}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_crossing_post_only_through_a_touch_moved_away_on_its_way_is_still_refused() {
+    use stage_two::Crossed;
+    // FBC-erp4. As the primary account's crossing post-only arrives, the run's fifth place
+    // after each named account's X and Y, the ask moves 3 cents away, to 100.13, before QFEX
+    // judges it: less than the 5 bps margin, so the post-only, priced at 100.15 from the 100.10
+    // ask the probe read, still crosses and QFEX refuses it CANCELLED. At the far touch, 100.10,
+    // it would have rested. The run goes on to the taker IOC, priced at the far touch the probe
+    // reads then, the new ask, and ends with no stop. Caps of 5 USD admit four lots at every
+    // price the stages take before and after the move, so none is refused (decision 0113).
+    let moved = model::Touch {
+        bid: Some(("100.00", "1.00")),
+        ask: Some(("100.13", "2.00")),
+        age_secs: 0,
+    };
+    let model = QfexModel {
+        touch_before_place: Some((4, moved)),
+        ..QfexModel::default()
+    };
+    let caps = |argv| {
+        let argv = set(argv, "--resting-cap-usd", "5");
+        set(argv, "--inventory-cap-usd", "5")
+    };
+    let d = dropped_with(model, "cross-touch-moved", caps).await;
+    assert_eq!((d.ev.stop, d.marker()), (None, None), "{}", d.printed);
+    assert_eq!(d.ev.stopped.as_deref(), None);
+    let want = Crossed::Cancelled { exact: true };
+    assert_eq!(d.cross(0).crossed.as_ref(), Some(&want), "{}", d.printed);
+    assert_eq!(events(&d, "mds touch"), 1);
+    let crossing = &d.crossing_orders()[0];
+    assert_eq!(crossing.price, super::json("100.15"));
+    assert_eq!(crossing.state, model::State::Cancelled);
+    assert!(
+        d.printed
+            .contains(&format!("CROSSED on primary: {}", want.says())),
+        "{}",
+        d.printed
+    );
+    // The taker IOC at the far touch, the ask it read after the move, filled whole.
+    let taken = d.take(0).taken.as_ref().expect("the taker IOC");
+    assert_eq!(taken.ioc, Some(flatten::Ioc::Filled));
+    let takers = d.iocs("BUY");
+    assert_eq!(takers[0].price, super::json("100.13"));
 }
 
 #[tokio::test]
@@ -12020,6 +12301,49 @@ async fn a_crossing_post_only_with_no_touch_to_price_it_is_not_placed() {
     assert_eq!((cancels.sent, cancels.ended), (0, true));
     assert_eq!(run.ended_by, Some(stage::GRACEFUL));
     assert!(run.read && !run.resting, "{run:?}");
+    let (report, json) = d.outputs();
+    let section = cross_section(&report, "primary");
+    assert!(section.contains(&format!("- Error: {error}")), "{section}");
+    assert_eq!(json["stage_two"]["crossings"][0]["error"], error);
+}
+
+#[tokio::test]
+async fn a_crossing_margin_under_one_tick_at_its_touch_places_no_crossing_post_only() {
+    // FBC-erp4's review: at the primary account's crossing session's arm, the run's fifth, the
+    // touch moves near 1.05, where --cross-through-bps (5) moves a buy no whole tick through the
+    // ask (1.050525, floored back to it). Priced there, the post-only would sit at the far touch,
+    // not through it (decision 0132 item 7), so it is not placed: a failure that is no stop,
+    // recorded as the crossing session's error naming the flag and no value; the session still
+    // cancels by venue id (nothing of ours rests) and closes, and the run ends on that failure,
+    // with no marker.
+    let low = model::Touch {
+        bid: Some(("1.03", "1.00")),
+        ask: Some(("1.05", "2.00")),
+        age_secs: 0,
+    };
+    let model = QfexModel {
+        touch_moves_at_arm: Some((4, low)),
+        ..QfexModel::default()
+    };
+    let d = dropped(model, "cross-not-through").await;
+    assert_eq!(d.count("add_order"), 4, "{:?}", d.what());
+    let run = d.cross(0);
+    assert!(
+        run.started && !run.placed.submitted && run.crossed.is_none(),
+        "{run:?}"
+    );
+    let error = run.error.clone().unwrap();
+    assert_eq!(error, market::NOT_THROUGH, "{}", d.printed);
+    assert_eq!(d.ev.stopped.as_deref(), Some(error.as_str()));
+    assert_eq!((d.ev.stop, d.marker()), (None, None));
+    let cancels = run.cancels.as_ref().unwrap();
+    assert_eq!((cancels.sent, cancels.ended), (0, true));
+    assert_eq!(run.ended_by, Some(stage::GRACEFUL));
+    assert!(
+        !d.printed.contains("PLACE the crossing post-only"),
+        "{}",
+        d.printed
+    );
     let (report, json) = d.outputs();
     let section = cross_section(&report, "primary");
     assert!(section.contains(&format!("- Error: {error}")), "{section}");

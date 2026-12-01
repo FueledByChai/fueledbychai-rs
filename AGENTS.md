@@ -1125,8 +1125,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     every one loopback, any other refused before anything connects (FBC-4plj lifted the
     loopback-only gate once every stop had landed); every place-stage flag (`--symbol`, `--side`,
     `--sole-trader`, both caps, `--away-bps` 20 to 10000, `--flatten-cap-bps` below it,
-    `--flatten-attempts` 1 to 3, `--namespace`, `--lease-dir` never the testnet samples',
-    `--agree-wait-ms` and `--read-interval-ms` at most 10 reads per comparison,
+    `--cross-through-bps` 1 to `--flatten-cap-bps` (FBC-erp4), `--flatten-attempts` 1 to 3,
+    `--namespace`, `--lease-dir` never the testnet samples', `--agree-wait-ms` and
+    `--read-interval-ms` at most 10 reads per comparison,
     `--touch-max-age-ms`, the ledger flags, `--registry-span` at most an hour and above the drop
     test's two sessions and the reads between them, and `--history-wait-ms` 1 to 600000, by
     default 300000) refused naming the flag, never its value, and
@@ -1144,11 +1145,17 @@ holds two of them for one pull request. The rules after the three roles bind all
     registry's ceiling, the MDS touch (`bbo` on an `MdVenue` of its own on the guarded MDS origin,
     a touch from before the connection's current epoch, one-sided, crossed or locked, or older
     than `--touch-max-age-ms` refused) and each cap at least three minimum sizes at the touch,
-    priced at the resting price; `market.rs` also holds the pure prices, tested, each moved and
-    snapped to its safe side in whole ticks (a resting order `--away-bps` behind the touch, the
-    crossing orders at the far touch, a flatten IOC at most `--flatten-cap-bps` through the touch
-    it crosses), of which the resting price is used for the caps, X and Y and the far touch for
-    the crossing post-only, the touch kept current by `Touch::driven`, which `stage.rs` runs the
+    priced at the highest of the resting price, the crossing post-only's and the touch;
+    `market.rs` also holds the pure prices, tested, each moved and snapped to its safe side in
+    whole ticks (a resting order `--away-bps` behind the touch, the crossing post-only
+    `--cross-through-bps` through the far touch and never further, `market::cross_price`,
+    refused at the preflight and as the order is placed where that moves it no whole tick through
+    (`market::NOT_THROUGH`), so a quote moved away before it arrives still leaves it crossing
+    (FBC-erp4: priced at the far touch on FBC-9sk2's fourth place-stage run, one rested and was
+    filled as a maker), the taker IOC at the far touch, a flatten IOC at most `--flatten-cap-bps`
+    through the touch it crosses), of which the resting and crossing prices are used for the caps,
+    the resting price for X and Y, the crossing price for the crossing post-only and the far touch
+    for the taker IOC, the touch kept current by `Touch::driven`, which `stage.rs` runs the
     reads that clear a marker and every place stage beside, from the preflight's first touch until
     they end, so each server ping on the MDS socket is answered between the sessions as well as
     during them, and a touch connection that ended is not opened again (FBC-kllr).
@@ -1364,16 +1371,22 @@ holds two of them for one pull request. The rules after the three roles bind all
     trades since X's send read whole with no row at all and the position flat,
     `stage_two::ended_after_drop`, and each named account's read before the session listing none),
     else no crossing order and `LeftResting` or `ReadDisagrees`; the crossing post-only, one
-    post-only GTC at the minimum size at the far touch, an fbc-oms authorization spent from the
-    cross registry's list, sent only while both USD caps admit the registry's lot caps and the order
-    at the far touch it is priced at (`market::caps_admit`; otherwise `BeyondCaps`, nothing sent or
-    resized, 0113); its first answer, its ACK timed, then its end or its deadline, a place never
+    post-only GTC at the minimum size `--cross-through-bps` through the far touch
+    (`market::cross_price`, FBC-erp4), an fbc-oms authorization spent from the cross registry's
+    list, sent only while both USD caps admit the registry's lot caps and the order at the touch
+    it is priced from, judged at its own price (`market::caps_admit`; otherwise `BeyondCaps`,
+    nothing sent or resized, 0113); its first answer, its ACK timed, then its end or its deadline, a
+    place never
     answered ending `Unknown`, never resent (no Unknown ladder; 0005); `stage_two::Crossed`, read
     before any cancel of ours (`CANCELLED`, an unmapped status or another mapped one, each saying
     whether it named our client id byte for byte; an err echo of the `add_order`, whatever client id
     it names, `tee::EchoCid` telling ours exactly, ours in another case or escaped, not ours, or
-    none; a rate refusal; an err echoing no message after the `add_order`; a fill; an ACK then an
-    end; rested; `Unknown`); a comparison; then the session machinery (`stage::Policy::Stage`,
+    none; a rate refusal; an err echoing no message after the `add_order`; a fill, told by its
+    `fill_response`'s `aggressor_side` against the side the `add_order` carried
+    (`tee::Kept::aggressor_of`, `stage_two::FilledAs`): our side, a taker's, it crossed and traded;
+    the other, a maker's, it rested, not crossing on arrival; absent or unreadable, not known; each
+    still `UnexpectedFill` after its flatten (0151 item 9; FBC-erp4); an ACK then an end; rested;
+    `Unknown`); a comparison; then the session machinery (`stage::Policy::Stage`,
     `Run::end_session`): every order of ours cancelled by venue id before the session stops, at
     every stop, Ctrl-C and the span bound included, and on a session that ran its course too, then
     the streams compared with the reads again, that comparison's provider rate refusal or
@@ -1642,10 +1655,15 @@ holds two of them for one pull request. The rules after the three roles bind all
     read after a drop is answered), and, for stage two
     (FBC-su9i, held in `place_stages.rs` and `tests/qfex_preprod_probe/crossing.rs`), `ack_echo`
     (exact, upper-cased, escaped, absent, null, empty), `alo_cross` (a post-only through the touch
-    answered `CANCELLED` by default, an unmapped status, an err, an ACK then a cancel, a taker fill,
-    or, unset, resting), `cancel_misses` (every cancel answered `NO_SUCH_ORDER`, the order left
-    open, or each from a given one, `cancel_misses_from`), `cancel_lies` (every cancel answered
-    `CANCELLED`, the order left open), `silent_after_cross` (the primary account's
+    answered `CANCELLED` by default, an unmapped status, an err, an ACK then a cancel, a taker fill
+    whose `aggressor_side` is its own side, or, unset, resting), `cancel_misses` (every cancel
+    answered `NO_SUCH_ORDER`, the order left open, or each from a given one, `cancel_misses_from`),
+    `cancel_lies` (every cancel answered
+    `CANCELLED`, the order left open), `alo_rests_and_is_hit` (a post-only through the touch
+    acknowledged, then filled as a maker by an order on the other side, its `aggressor_side` the
+    other side, in place of `alo_cross`'s answer; FBC-erp4) and `touch_before_place` (the touch
+    moved as a given place arrives, before it is judged, then pushed on the MDS; FBC-erp4),
+    `silent_after_cross` (the primary account's
     authentications left unanswered once a given crossing order arrived) and `hold_on_cancel` (the
     shared budget held as the run's first `cancel_order` is read, as a provider rate refusal
     echoing nothing would) and `after_cross_end`
