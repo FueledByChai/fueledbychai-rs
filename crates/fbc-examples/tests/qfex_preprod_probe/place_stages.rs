@@ -320,7 +320,7 @@ pub(super) fn argv_on(dir: &Path, trade: &str, rest: &str, mds: &str) -> Argv {
 /// touch once, as the MDS connection subscribes, and every named account's drop test prices from
 /// it (FBC-77r8).
 pub(super) fn argv(dir: &Path, venue: &Venue) -> Argv {
-    let (trade, rest) = (venue.trade.ws_url(""), venue.trade.http_url(""));
+    let (trade, rest) = (venue.trade.ws_url(""), venue.rest_url());
     let argv = argv_on(dir, &trade, &rest, &venue.mds_url());
     set(argv, "--touch-max-age-ms", "60000")
 }
@@ -19334,6 +19334,40 @@ async fn a_history_that_never_lists_x_and_y_within_the_bound_fails_the_drop_test
     let read = &json["drop_tests"][0]["session_two"]["after"];
     assert_eq!(read["history_wait"], "the bound the owner set ran out");
     assert_eq!(read["historic_listed_within_s"], super::json("[null,null]"));
+}
+
+#[tokio::test]
+async fn a_slow_history_read_brings_no_read_again_at_or_past_the_bound() {
+    // FBC-wwoo, Codex's P1 on PR #313: every historic-orders read is answered 8 s after it came,
+    // and the history never lists X or Y, under a 20 s bound. The read after the drop's first
+    // read ends at about 8 s; its read again is due 5 s later, at about 13 s, and ends at about
+    // 21 s. The next is due 5 s after that one began, at about 18 s, before the bound, but that
+    // time has passed: it would begin at once, at about 21 s, past the bound, so none is made
+    // and the wait ends at the bound, judged on the last whole read. The read after the drop's
+    // reads came 0 s and about 13 s after its first, each before the bound.
+    let model = QfexModel {
+        historic_delay: Some(Duration::from_secs(8)),
+        ..lagging(Duration::from_secs(3600))
+    };
+    let d = dropped_with(model, "history-slow", |a| {
+        let a = set(a, "--history-wait-ms", "20000");
+        set(a, "--read-wait-ms", "30000")
+    })
+    .await;
+    assert_stopped(&d, places::Stop::DropFailed);
+    let after = d.two().after.as_ref().unwrap();
+    assert_eq!(after.wait, Some(places::HistoryWait::Bound), "{after:?}");
+    assert_eq!(
+        (after.rereads, after.listed.as_slice()),
+        (1, &[None, None][..])
+    );
+    assert!(after.historic_whole, "{after:?}");
+    let came: Vec<_> = (d.venue.historic_came().into_iter())
+        .filter_map(|(at, dropped)| dropped.then_some(at))
+        .collect();
+    assert_eq!(came.len(), 2, "{came:?}");
+    let bound = Duration::from_secs(20);
+    assert!(came.iter().all(|at| *at - came[0] < bound), "{came:?}");
 }
 
 #[tokio::test]

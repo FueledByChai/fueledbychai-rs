@@ -5806,8 +5806,9 @@ impl Run<'_> {
     /// [`Run::read_orders`]'s wait (FBC-wwoo), after its first `read` with `h`: while an order
     /// of `h`'s is not listed, `GET /user/historic-orders` read again, whole
     /// ([`Run::historic_pass`]), the first [`HISTORY_REREAD`] after the first read ended and each
-    /// later one [`HISTORY_REREAD`] after the one before began, none beginning at or past
-    /// `until`, the bound the owner set from the read's start; each charged to the shared limiter
+    /// later one [`HISTORY_REREAD`] after the one before began, or at once when a read ended past
+    /// that, so a slow read brings no catch-up read, none beginning at or past `until`, the
+    /// bound the owner set from the read's start; each charged to the shared limiter
     /// first, waiting out a hold for at most [`AFTER_PATIENCE`] from its start and cut there
     /// ([`HISTORY_CUT`]). It ends at the first read listing every order, at the bound, or
     /// at a read not whole (a provider rate refusal among them, the stop it raises kept); the
@@ -5830,7 +5831,9 @@ impl Run<'_> {
             if read.is_err() {
                 break HistoryWait::Ended;
             }
-            let at = last + HISTORY_REREAD;
+            // Due HISTORY_REREAD after the last read began, or at once when a slow read ended
+            // past that: no catch-up read, and none begins at or past the bound.
+            let at = (last + HISTORY_REREAD).max(tokio::time::Instant::now());
             if at >= until {
                 break HistoryWait::Bound;
             }
