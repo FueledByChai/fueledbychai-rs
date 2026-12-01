@@ -752,7 +752,15 @@ QFEX PRODUCTION alone, with production keys. In order:
    too, and the reads after a session judge only a trade new since then, or one naming an order
    of the session (FBC-qc6y). `GET /user/historic-orders`, which keeps an account's latest 1000
    ended orders, is read from 600 s before the first order judged was sent and never past those
-   1000; a refused read's title and detail reach standard output alone, ids blanked.
+   1000; a refused read's title and detail reach standard output alone, ids blanked. QFEX's
+   history lags its cancels (FBC-wwoo: on FBC-9sk2's third place-stage run X and Y were not
+   listed by the read after the drop, and were listed within about 160 s of that read's start,
+   the true lag not known), so the read after the drop, once the reads after the drop show X and
+   Y absent, the account flat and no other order, and the taker IOC's are read again every 5 s
+   until they list every order they are read for, or `--history-wait-ms` (default 300000, five
+   minutes) from their start runs out; an order not listed by then fails the drop test as
+   before. The report and the evidence give each order's lag in whole seconds from the read's
+   start, a fence met, and the bound only as the bound you set.
 5. With the run's exact-echo gate open (an `ACK` in this run echoed one of our client ids byte for
    byte), on each account whose drop test passed, in turn: a crossing post-only; a taker IOC whose
    fill is flattened through Exit before its session stops, its trades and historic orders read
@@ -796,7 +804,8 @@ cargo run -p fbc-examples --example qfex_preprod_probe -- --production --place-s
     --registry-span <SECONDS> --ledger-max-age <SECONDS> --ledger-max-entries <N> \
     [--lease-dir <ABSOLUTE-DIR>] [--reconciled <hand-cancel|hand-close|both|none>] \
     [--hold-secs <SECONDS> --hold-account <ACCOUNT>] [--rpc-timeout-ms <MS>] \
-    [--read-wait-ms <MS>] [--connect-wait-ms <MS>] [--page-size <N>] --socks5 <HOST:PORT>
+    [--read-wait-ms <MS>] [--connect-wait-ms <MS>] [--history-wait-ms <MS>] \
+    [--page-size <N>] --socks5 <HOST:PORT>
 ```
 
 Each flag's range and meaning is in `--help`, which names every flag. Every value is yours: none is

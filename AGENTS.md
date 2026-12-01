@@ -1128,7 +1128,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     `--flatten-attempts` 1 to 3, `--namespace`, `--lease-dir` never the testnet samples',
     `--agree-wait-ms` and `--read-interval-ms` at most 10 reads per comparison,
     `--touch-max-age-ms`, the ledger flags, `--registry-span` at most an hour and above the drop
-    test's two sessions and the reads between them) refused naming the flag, never its value, and
+    test's two sessions and the reads between them, and `--history-wait-ms` 1 to 600000, by
+    default 300000) refused naming the flag, never its value, and
     refused given twice (`probe_args::Places`, `Parsed::Places`; `--lease-dir` refused with a `..`
     or as a symbolic link to the testnet samples' default); a
     `CAPS` line with the environment and both caps first, before any request, the caps on
@@ -1284,6 +1285,13 @@ holds two of them for one pull request. The rules after the three roles bind all
     nothing more, its answer still read so a refusal in it is heard, and otherwise not judged,
     `verdict::Shown::Unfinished`), the trades since X's send and `GET /user/historic-orders` for
     both (`Run::read_orders`, the member names a trades row carries kept as names alone), the
+    historic orders read again, once the reads after the drop showed X and Y absent, the account
+    flat and no other order, whole, every `stage::HISTORY_REREAD` (5 s) until they list X and Y
+    or `--history-wait-ms` from the read's start runs out, since QFEX's history lags its cancels,
+    each re-read charged and refused as the first, a provider rate refusal in one a stop, a read not
+    whole ending the wait, the owner's presses taken and none ending it, and each order's lag kept
+    in whole seconds as a fence met (`Run::wait_listed`, `places::Traded::listed`,
+    `places::HistoryWait`; FBC-wwoo), the
     verdict (`verdict::DropVerdict`, per account, in memory, never
     carried to another account or run; a row since X's send naming another order or none fails
     it, and so does an order or a TWAP neither X nor Y on any read after the drop
@@ -1428,7 +1436,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     the taker IOC session). With no stop, the taker IOC's and its flatten IOCs' trades since its
     send and their historic orders are read as X's are after drop session one (`Run::take_trades`,
     `Run::read_orders`, a read socket `<account> (the taker IOC and its trades)` under
-    `AFTER_TAKE`), each row's `timestamp` kept as a kind by its magnitude (`places::time_kind`),
+    `AFTER_TAKE`; its historic orders read again until they list the taker IOC and its flatten
+    IOCs, as after the drop, FBC-wwoo), each row's `timestamp` kept as a kind by its magnitude
+    (`places::time_kind`),
     its `trade_id` matched with those the tee kept of our `fill_response`s in memory
     (`places::TradeIds`, `tee::Kept::heard_trade`), its side fields against ours
     (`places::Sides`), and a row naming no order of the run counted; a provider rate refusal or
@@ -1613,7 +1623,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     reported late, silent), the cod knobs `cod_on_close`, `cod_on_drop` and `cod_reach` (the
     account, its own connection, or the earlier ones), `foreign_after_close`, `ack_delay_on`,
     `fill_at_arm`, `arm_err_on`, `on_ack` (a venue cancel or a maker fill after one `ACK`),
-    `fill_on_drop` and `historic_omits_last` (and `on_ack`'s maker fill holding the read sockets'
+    `fill_on_drop` and `historic_omits_last` (the last order an `add_order` placed) (and `on_ack`'s
+    maker fill holding the read sockets'
     pages until the placing connection's client writes again or ends, as `stray_order` holds
     them), and (held in `place_stages.rs` alone) `silent_auth`, `trade_on_drop` (two trades of an
     order the model never had, one each way, as a connection drops),
@@ -1622,7 +1633,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     session on an account the model placed nothing on ended), `fill_on_trades_page` (X filled as a
     later `get_user_trades` page is asked), `Limited::RestAfterDrop`, `Limited::TradesPage` (a
     later `get_user_trades` page refused), `Limited::HistoricAfterDrop` (the first historic-orders
-    read after a drop refused), `foreign_order_on` (an order no run placed beside a later place),
+    read after a drop refused), `Limited::HistoricAgainAfterDrop` (the second refused),
+    `historic_lag` (an ended order listed on historic orders only a set time after the model saw
+    it end; FBC-wwoo), `foreign_order_on` (an order no run placed beside a later place),
     `position_on_place_on` (a position moved with a later place), `foreign_on_drop` (one left as a
     connection drops), `twap_after_close` (a TWAP listed once a connection ended) and
     `after_drop_historic` (a position, an order not ours or a TWAP once the first historic-orders

@@ -148,6 +148,10 @@
 //!   page; below offset 1000 it answers every row whole, whatever `limit` and `offset` say.
 //!   [`QfexModel::earlier_historic`] adds ended orders no run placed, older than the model, and
 //!   [`QfexModel::historic_problem`] refuses the first read with a problem naming ids.
+//!   [`QfexModel::historic_lag`] lists an ended order only a set time after the model saw it
+//!   end, as production's history lagged its cancels on FBC-9sk2's third place-stage run
+//!   (FBC-wwoo), and [`Limited::HistoricAgainAfterDrop`] refuses the read after the drop's first
+//!   read again.
 //!   [`QfexModel::earlier_trades`] answers every `get_user_trades` page with trades of orders no
 //!   run placed, whatever its `start_ts` says, as production did on FBC-9sk2's first place-stage
 //!   run, their rows carrying no `timestamp` and no `client_order_id`
@@ -531,6 +535,10 @@ pub enum Limited {
     /// The first `GET /user/historic-orders` once an armed connection dropped, with no close,
     /// answered HTTP 429 (FBC-77r8's review).
     HistoricAfterDrop,
+    /// The second `GET /user/historic-orders` once an armed connection dropped, with no close,
+    /// answered HTTP 429: with [`QfexModel::historic_lag`], the first read again of the read after
+    /// the drop, which waits for X and Y to be listed (FBC-wwoo).
+    HistoricAgainAfterDrop,
     /// The first `get_user_orders` page on a read socket once the run's first limit IOC came,
     /// answered as [`Limited::ReadSocket`] answers one: the read of the comparison after a
     /// flatten IOC, counted from a frame the session sends only once it read the fill it
@@ -755,11 +763,17 @@ pub struct QfexModel {
     /// An armed connection's drop fills the open orders placed on it whole, as a maker, before
     /// its cancel-on-disconnect; no frame says so, since nothing is open to hear it.
     pub fill_on_drop: bool,
-    /// `GET /user/historic-orders` leaves out the run's last-placed order, ended or not.
+    /// `GET /user/historic-orders` leaves out the run's last-placed order, ended or not: the last
+    /// an `add_order` placed, whatever order the model made itself after it.
     pub historic_omits_last: bool,
     /// The run's first `GET /user/historic-orders` answered HTTP 500, as a read that fails with
     /// no provider rate refusal.
     pub historic_fails: bool,
+    /// With `Some(lag)` (FBC-wwoo), `GET /user/historic-orders` lists an ended order only once
+    /// `lag` has passed, on the clock the test runs on, since the model saw it end, as QFEX's
+    /// history lagged its cancels on FBC-9sk2's third place-stage run. The model sees an end at
+    /// the first request or trade-socket frame it answers after it ([`QfexModel::settle`]).
+    pub historic_lag: Option<Duration>,
     /// How every place's `ACK` writes its client id (FBC-su9i).
     pub ack_echo: Echo,
     /// How a post-only order priced through the touch is answered, when set: `CANCELLED` by
@@ -1173,6 +1187,11 @@ pub struct QfexModel {
     pub(super) historic_after_drop: bool,
     /// Whether a `GET /user/historic-orders` came ([`QfexModel::rest_fails_after_historic`]).
     pub(super) historic_asked: bool,
+    /// The `GET /user/historic-orders` reads once an armed connection dropped abruptly
+    /// ([`Limited::HistoricAgainAfterDrop`]).
+    pub(super) historic_reads_after_drop: usize,
+    /// When the model first saw each order ended, by its id ([`QfexModel::historic_lag`]).
+    pub(super) ended_at: HashMap<String, tokio::time::Instant>,
     /// Trade-socket authentications answered since the first `add_order`, a session's included
     /// ([`Limited::ReadAuth`]).
     pub(super) auths_after: usize,
@@ -1234,6 +1253,7 @@ impl Default for QfexModel {
             fill_on_drop: false,
             historic_omits_last: false,
             historic_fails: false,
+            historic_lag: None,
             ack_echo: Echo::Exact,
             alo_cross: Some(AloCross::Cancelled),
             cancel_misses: false,
@@ -1284,6 +1304,8 @@ impl Default for QfexModel {
             before_trades: None,
             historic_after_drop: false,
             historic_asked: false,
+            historic_reads_after_drop: 0,
+            ended_at: HashMap::new(),
             cancel_delay: None,
             position_after_close: false,
             position_on_place: false,
@@ -1390,6 +1412,7 @@ impl QfexModel {
         self.event(format!("GET {}{shown}", req.path), None);
         if req.path == "/user/historic-orders" && self.dropped() {
             self.historic_after_drop = true;
+            self.historic_reads_after_drop += 1;
         }
         self.historic_asked |= req.path == "/user/historic-orders";
         match req.path.as_str() {
@@ -1460,6 +1483,12 @@ impl QfexModel {
                 self.rate_limit = None;
                 status(429, r#"{"error":"Too Many Requests"}"#)
             }
+            _ if self.rate_limit == Some(Limited::HistoricAgainAfterDrop)
+                && self.historic_reads_after_drop == 2 =>
+            {
+                self.rate_limit = None;
+                status(429, r#"{"error":"Too Many Requests"}"#)
+            }
             _ => {
                 let body = self.historic(account.clone(), req);
                 let dropped = self.dropped();
@@ -1514,11 +1543,21 @@ impl QfexModel {
     /// it).
     fn historic(&self, account: Option<String>, req: &HttpRequest) -> String {
         let start = query_value(req, "start").map_or(i64::MIN, start_secs);
-        let last = (self.orders.last()).filter(|_| self.historic_omits_last);
+        // The last order an add_order placed, whatever order the model made itself after it, so
+        // a read again after such an order still leaves it out (FBC-wwoo).
+        let placed = |o: &&Order| self.placed_on.contains_key(&o.id);
+        let last = (self.orders.iter().rev().find(placed)).filter(|_| self.historic_omits_last);
         let shown = |o: &&Order| last.is_none_or(|last| last.id != o.id);
         let since = |o: &&Order| self.placed_at.get(&o.id).is_none_or(|at| *at >= start);
+        // QFEX's history lagging its cancels (FBC-wwoo): an order ended less than the lag ago is
+        // not listed yet.
+        let now = tokio::time::Instant::now();
+        let lagged = |o: &&Order| match (self.historic_lag, self.ended_at.get(&o.id)) {
+            (Some(lag), Some(at)) => now < *at + lag,
+            _ => false,
+        };
         let ended = (self.orders.iter()).filter(|o| o.account == account && o.state != State::Open);
-        let ended = ended.filter(shown).filter(since);
+        let ended = ended.filter(shown).filter(since).filter(|o| !lagged(o));
         let earlier = (self.started - 86_400 >= start).then_some(self.earlier_historic);
         let earlier = (0..earlier.unwrap_or(0)).map(|n| {
             serde_json::json!({
@@ -2019,6 +2058,11 @@ impl QfexModel {
             self.ended(n, graceful);
         }
         self.release_pages();
+        // When each order was first seen ended, for the history's lag (FBC-wwoo).
+        let now = tokio::time::Instant::now();
+        for order in self.orders.iter().filter(|o| o.state != State::Open) {
+            self.ended_at.entry(order.id.clone()).or_insert(now);
+        }
     }
 
     /// Trade connection `n`'s end, gracefully (the client's close frame read) or by a drop: once

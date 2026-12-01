@@ -1272,6 +1272,56 @@ pub struct Traded {
     /// the account's trades before the session had listed: QFEX answering `start_ts` with
     /// earlier trades (FBC-qc6y). A yes or no alone, never a count of those rows.
     pub earlier: bool,
+    /// Each order read's lag on historic-orders (FBC-wwoo), in order: the whole seconds, rounded
+    /// up, from the read's start to the answer of the first `GET /user/historic-orders` page that
+    /// listed it, a fence met and never a time of day; `None` while no page listed it.
+    pub listed: Vec<Option<u64>>,
+    /// How the read's wait for every order to be listed ended ([`HistoryWait`]), when it waited:
+    /// `None` for a read that does not wait.
+    pub wait: Option<HistoryWait>,
+    /// The `GET /user/historic-orders` reads made after the first while it waited.
+    pub rereads: usize,
+}
+
+/// How a `GET /user/historic-orders` read that waits for its orders to be listed ended its wait
+/// (FBC-wwoo): QFEX's history lags its cancels, so the read is made again every
+/// [`crate::stage::HISTORY_REREAD`] until it lists every order it is read for, or the bound the
+/// owner set (`--history-wait-ms`) runs out.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HistoryWait {
+    /// A read listed every order.
+    AllListed,
+    /// The bound the owner set ran out first: judged on the last whole read.
+    Bound,
+    /// A read not whole (a refusal, an answer not read, or its pages not all read) ended it
+    /// first.
+    Ended,
+}
+
+impl HistoryWait {
+    /// As the evidence names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            HistoryWait::AllListed => "all listed",
+            HistoryWait::Bound => "the bound the owner set ran out",
+            HistoryWait::Ended => "ended by a read not whole",
+        }
+    }
+}
+
+/// Order `n`'s lag on historic-orders in `traded` (FBC-wwoo), as the report says it, when the
+/// read waited for it: listed within so many whole seconds of the read's start, or not listed
+/// within the bound the owner set, or not listed when a read not whole ended the wait before
+/// it. `None` for a read that did not wait.
+pub fn listed_said(traded: &Traded, n: usize) -> Option<String> {
+    let wait = traded.wait?;
+    Some(match (traded.listed.get(n).copied().flatten(), wait) {
+        (Some(secs), _) => format!("listed within {secs} s of the read's start"),
+        (None, HistoryWait::Bound) => "not listed within the bound the owner set".to_owned(),
+        (None, _) => {
+            "not listed: a read not whole ended the wait before the bound the owner set".to_owned()
+        }
+    })
 }
 
 /// What a refused `GET /user/historic-orders` answer's problem body says (FBC-qc6y), for
@@ -2288,6 +2338,24 @@ pub fn terminal_said(run: &DropRun, n: usize) -> String {
     })
 }
 
+/// What drop session two's report says of the history's lag when no read after the drop waited
+/// for X and Y (FBC-wwoo): it waits only where the wait can change the verdict.
+pub const NO_HISTORY_WAIT: &str = "not measured: no read after the drop waited for X and Y, \
+    which it does only once the reads after the drop show X and Y absent, the account flat and \
+    no other order";
+
+/// [`terminal_said`], then, once the read after the drop waited for X and Y to be listed
+/// (FBC-wwoo), how long it took to list order `n` ([`listed_said`]), as decision 0132's list
+/// gives what historic orders show.
+pub fn historic_said(run: &DropRun, n: usize) -> String {
+    let said = terminal_said(run, n);
+    let after = run.two.as_ref().and_then(|t| t.after.as_ref());
+    match after.and_then(|a| listed_said(a, n)) {
+        Some(lag) => format!("{said} ({lag})"),
+        None => said,
+    }
+}
+
 /// The member names the drop test's `get_user_trades` rows carried, each once, in the order
 /// first read: drop session one's reads, then those after the drop.
 pub fn drop_fields(run: &DropRun) -> Vec<String> {
@@ -2560,6 +2628,15 @@ fn two_markdown(s: &mut String, run: &DropRun, two: &TwoRun) {
                 .map_or(String::new(), |e| format!("; not read whole: {e}"))
         ),
     };
+    // QFEX's history lags its cancels, so the read after the drop waits for X and Y to be
+    // listed (FBC-wwoo), where the wait can change the verdict; no other read of them waits.
+    let lag = match two.after.as_ref() {
+        Some(a) if a.wait.is_some() => {
+            let [x, y] = [0, 1].map(|n| listed_said(a, n).unwrap_or_default());
+            format!("X {x}; Y {y}")
+        }
+        _ => NO_HISTORY_WAIT.to_owned(),
+    };
     // What the session showed of X and Y as it dropped, measured only once it reached its drop
     // (FBC-77r8's review).
     let dropped = two.ended_by == Some(crate::stage::DROPPED);
@@ -2600,6 +2677,8 @@ fn two_markdown(s: &mut String, run: &DropRun, two: &TwoRun) {
          - Ended by: {}\n\
          - The reads after the drop: {after_drop}\n\
          - X's and Y's trades after {traded_when}: {after}\n\
+         - How long GET /user/historic-orders took to list X and Y after the drop (FBC-wwoo): \
+           {lag}\n\
          - An order resting on the account when the run ended: {resting}\n\
          - Our client id as QFEX gave it back, frame by frame: {}\n\
          - add_order sent as encoded (FBC-blcw): {}\n\
@@ -2705,7 +2784,9 @@ fn two_to_json(two: &TwoRun) -> Value {
     let after = two.after.as_ref().map(|a| {
         json!({"trades": a.trades, "naming": a.naming, "terminal_status": a.terminal,
             "trade_fields": a.fields, "trades_whole": a.trades_whole,
-            "historic_whole": a.historic_whole, "error": a.error})
+            "historic_whole": a.historic_whole, "error": a.error,
+            "historic_listed_within_s": a.wait.map(|_| &a.listed),
+            "history_wait": a.wait.map(HistoryWait::name), "history_rereads": a.rereads})
     });
     json!({"authenticated": two.authenticated, "arm": two.arm, "resynced": two.resynced,
         "x_cancel_reported": two.x_cancel_reported,

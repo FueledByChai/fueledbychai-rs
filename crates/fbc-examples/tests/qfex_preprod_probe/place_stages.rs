@@ -307,6 +307,9 @@ pub(super) fn argv_on(dir: &Path, trade: &str, rest: &str, mds: &str) -> Argv {
         ("--agree-wait-ms", some("5000")),
         ("--read-interval-ms", some("1000")),
         ("--touch-max-age-ms", some("5000")),
+        // A history that never lists an order is waited for 6 s, not the default's five minutes,
+        // so a test of one ends soon (FBC-wwoo).
+        ("--history-wait-ms", some("6000")),
         ("--registry-span", some("600")),
         ("--ledger-max-age", some("601")),
         ("--ledger-max-entries", some("100")),
@@ -18449,8 +18452,15 @@ async fn the_report_answers_each_item_for_both_accounts() {
             ),
             "{account}"
         );
+        // Each order's lag on historic orders said too (FBC-wwoo), in whole seconds.
+        let historic = each("What GET /user/historic-orders");
         assert_eq!(
-            each("What GET /user/historic-orders"),
+            historic.matches(" s of the read's start").count(),
+            4,
+            "{historic}"
+        );
+        assert_eq!(
+            without_lags(&historic),
             "X CANCELLED; Y CANCELLED; the taker IOC FILLED; its flatten IOCs 1 of 1 listed; \
              stage three's orders not read (no historic-orders read follows it)"
         );
@@ -19143,4 +19153,347 @@ fn a_problem_body_shows_its_title_and_detail_with_every_id_blanked() {
         "x 0123456789abcde y"
     );
     assert_eq!(places::blank_ids("ff-ff 1000 rows"), "ff-ff 1000 rows");
+}
+
+// ----- FBC-wwoo: the history's lag -----
+
+/// The model's `GET /user/historic-orders` requests on the primary account, in order.
+fn historic_reads(venue: &Venue) -> usize {
+    venue.log().iter().filter(|e| e.what == HISTORIC).count()
+}
+
+/// `said` with every lag on historic orders it gives (FBC-wwoo) left out: each " (listed within
+/// N s of the read's start)" and ", the last within N s of the read's start".
+fn without_lags(said: &str) -> String {
+    let mut out = said.to_owned();
+    for (open, close) in [
+        (" (listed within ", " s of the read's start)"),
+        (", the last within ", " s of the read's start"),
+    ] {
+        while let Some(at) = out.find(open) {
+            let end = at + out[at..].find(close).expect("a lag's end") + close.len();
+            out.replace_range(at..end, "");
+        }
+    }
+    out
+}
+
+/// The model with QFEX's history lagging its cancels by `lag` (FBC-wwoo).
+fn lagging(lag: Duration) -> QfexModel {
+    QfexModel {
+        historic_lag: Some(lag),
+        ..QfexModel::default()
+    }
+}
+
+#[test]
+fn the_history_wait_flag_takes_its_default_its_range_and_no_second_value() {
+    // FBC-wwoo: --history-wait-ms is optional, five minutes by default, 1 to 600000, refused
+    // naming the flag and never its value outside that range or given twice, and refused without
+    // --place-stages as every place-stage flag is.
+    let (_, places) = parsed(&without(parse_only(), "--history-wait-ms")).unwrap();
+    assert_eq!(places.history_wait, Duration::from_millis(300_000));
+    assert_eq!(probe_args::HISTORY_WAIT_MS, 300_000);
+    for (value, ms) in [("1", 1), ("600000", 600_000), ("6000", 6_000)] {
+        let (_, places) = parsed(&set(parse_only(), "--history-wait-ms", value)).unwrap();
+        assert_eq!(places.history_wait, Duration::from_millis(ms));
+    }
+    for value in ["0", "600001", "-1", "2m"] {
+        let err = refusal(&set(parse_only(), "--history-wait-ms", value));
+        assert_eq!(
+            err, "--history-wait-ms: not a whole number from 1 to 600000 (not shown)",
+            "{value}"
+        );
+    }
+    let mut twice = parse_only();
+    twice.push(("--history-wait-ms", Some("7000".to_owned())));
+    let err = refusal(&twice);
+    assert_eq!(
+        err,
+        "--history-wait-ms is given twice: each place-stage flag is given once (the values are \
+         not shown)"
+    );
+    assert!(!err.contains("6000") && !err.contains("7000"), "{err}");
+    let stage_one: Argv = vec![
+        ("--evidence-dir", Some("/abs/probe".to_owned())),
+        ("--arm", Some("primary".to_owned())),
+        ("--registry-span", Some("101".to_owned())),
+        ("--ledger-max-age", Some("102".to_owned())),
+        ("--ledger-max-entries", Some("1".to_owned())),
+        ("--history-wait-ms", Some("6000".to_owned())),
+    ];
+    let err = refusal(&stage_one);
+    assert!(err.contains("--history-wait-ms"), "{err}");
+    assert!(!err.contains("6000"), "{err}");
+    let usage = probe_args::usage();
+    assert!(usage.contains("\n  --history-wait-ms <MS>"), "{usage}");
+    let usage = usage.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        usage.contains(
+            "1 to 600000 (default 300000): how long the read after the drop, once the reads \
+             after it show X and Y absent, the account flat and no other order, and the taker \
+             IOC's read GET /user/historic-orders again, every 5 s"
+        ),
+        "{usage}"
+    );
+    assert_eq!(stage::HISTORY_REREAD, Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_lagging_history_is_read_again_until_it_lists_x_and_y_and_the_drop_test_passes() {
+    // FBC-wwoo: QFEX's history lags its cancels, so the read after the drop lists neither X nor
+    // Y at first. It is read again 5 s after it began, whole, and that read lists both: the drop
+    // test passes, and the report and the evidence give each order's lag as a fence met, never a
+    // time of day, and the bound only as the bound the owner set.
+    let d = dropped_in(
+        lagging(Duration::from_secs(3)),
+        "history-lag",
+        &primary_only(),
+        |a| a,
+    )
+    .await;
+    let run = d.drop_run();
+    assert!(run.verdict.as_ref().unwrap().passed, "{}", d.printed);
+    let after = d.two().after.as_ref().unwrap();
+    assert_eq!(
+        after.wait,
+        Some(places::HistoryWait::AllListed),
+        "{after:?}"
+    );
+    assert_eq!(after.rereads, 1, "{after:?}");
+    assert!(after.historic_whole, "{after:?}");
+    let [x, y] = [0, 1].map(|n| after.listed[n].unwrap());
+    assert!((5..=10).contains(&x) && (5..=10).contains(&y), "{after:?}");
+    let (report, json) = d.outputs();
+    assert!(
+        report.contains(&format!(
+            "- How long GET /user/historic-orders took to list X and Y after the drop \
+             (FBC-wwoo): X listed within {x} s of the read's start; Y listed within {y} s of the \
+             read's start"
+        )),
+        "{report}"
+    );
+    assert!(
+        answer(&d, "primary", item("What GET /user/historic-orders")).starts_with(&format!(
+            "X CANCELLED (listed within {x} s of the read's start); Y CANCELLED (listed within \
+             {y} s of the read's start)"
+        )),
+        "{report}"
+    );
+    assert!(
+        !report.contains("300000") && !report.contains("300 s"),
+        "{report}"
+    );
+    let read = &json["drop_tests"][0]["session_two"]["after"];
+    assert_eq!(
+        read["historic_listed_within_s"],
+        super::json(&format!("[{x},{y}]"))
+    );
+    assert_eq!(read["history_wait"], "all listed");
+    assert_eq!(read["history_rereads"], 1);
+    assert_report_and_evidence_pass_the_privacy_check(&d.dir.join("evidence"));
+}
+
+#[tokio::test]
+async fn a_history_that_never_lists_x_and_y_within_the_bound_fails_the_drop_test() {
+    // FBC-wwoo: the history lags far past the bound the owner set: the read after the drop is
+    // made again once, 5 s after its first read ended, and not 5 s after that, past the 9 s
+    // bound (a first read of up to 4 s keeps it so, under a loaded test run too); X and Y are
+    // judged on the last whole read, which lists neither, so the drop test fails DropFailed as
+    // before, each order said not listed within the bound the owner set.
+    let d = dropped_with(
+        lagging(Duration::from_secs(3600)),
+        "history-unlisted",
+        |a| set(a, "--history-wait-ms", "9000"),
+    )
+    .await;
+    assert_stopped(&d, places::Stop::DropFailed);
+    let verdict = d.drop_run().verdict.as_ref().unwrap();
+    assert_eq!(
+        verdict.failures,
+        [
+            verdict::Failure::NotTerminal(verdict::Which::X),
+            verdict::Failure::NotTerminal(verdict::Which::Y)
+        ]
+    );
+    let after = d.two().after.as_ref().unwrap();
+    assert_eq!(after.wait, Some(places::HistoryWait::Bound), "{after:?}");
+    assert_eq!(
+        (after.rereads, after.listed.as_slice()),
+        (1, &[None, None][..])
+    );
+    assert!(after.historic_whole, "{after:?}");
+    let (report, json) = d.outputs();
+    assert!(
+        report.contains(
+            "(FBC-wwoo): X not listed within the bound the owner set; Y not listed within the \
+             bound the owner set"
+        ),
+        "{report}"
+    );
+    let read = &json["drop_tests"][0]["session_two"]["after"];
+    assert_eq!(read["history_wait"], "the bound the owner set ran out");
+    assert_eq!(read["historic_listed_within_s"], super::json("[null,null]"));
+}
+
+#[tokio::test]
+async fn a_rate_refusal_of_a_history_read_again_is_a_stop() {
+    // FBC-wwoo: the read after the drop's first read again answered HTTP 429: a provider rate
+    // refusal on REST, the run's stop, marked, as the first read's would be; the wait ends there,
+    // historic orders not read whole.
+    let model = QfexModel {
+        rate_limit: Some(model::Limited::HistoricAgainAfterDrop),
+        ..lagging(Duration::from_secs(3))
+    };
+    let d = dropped(model, "history-again-limited").await;
+    let on = places::RefusedOn::Rest;
+    assert_stopped(&d, places::Stop::RateRefused { on });
+    let after = d.two().after.as_ref().unwrap();
+    assert_eq!(after.wait, Some(places::HistoryWait::Ended), "{after:?}");
+    assert_eq!(after.rereads, 1, "{after:?}");
+    assert!(!after.historic_whole, "{after:?}");
+    assert_eq!(
+        after.error.as_deref(),
+        Some("GET /user/historic-orders: HTTP 429")
+    );
+    assert!(
+        d.printed
+            .contains("HISTORIC primary: GET /user/historic-orders answered HTTP 429"),
+        "{}",
+        d.printed
+    );
+    let (report, json) = d.outputs();
+    assert!(
+        report.contains(
+            "(FBC-wwoo): X not listed: a read not whole ended the wait before the bound the owner \
+             set; Y not listed: a read not whole ended the wait before the bound the owner set"
+        ),
+        "{report}"
+    );
+    let read = &json["drop_tests"][0]["session_two"]["after"];
+    assert_eq!(read["history_wait"], "ended by a read not whole");
+}
+
+#[tokio::test]
+async fn ctrl_c_during_the_history_wait_is_taken_and_stops_the_run_once_it_ends() {
+    // FBC-wwoo: the owner presses Ctrl-C once the read after the drop's first historic-orders
+    // read is answered, as its wait begins. The press is taken and ends no read, as during the
+    // reads after a session: the wait goes on, its read again lists X and Y, the verdict passes,
+    // and the press is then the run's stop, Interrupted, marked.
+    let ready = |venue: &Venue| historic_reads(venue) >= 2;
+    let model = lagging(Duration::from_secs(3));
+    let d = pressed_once_when(model, "history-pressed", user(), |a| a, ready).await;
+    assert_stopped(&d, places::Stop::Interrupted);
+    assert!(
+        d.drop_run().verdict.as_ref().unwrap().passed,
+        "{}",
+        d.printed
+    );
+    let after = d.two().after.as_ref().unwrap();
+    assert_eq!(
+        after.wait,
+        Some(places::HistoryWait::AllListed),
+        "{after:?}"
+    );
+    assert_eq!(after.rereads, 1, "{after:?}");
+}
+
+#[tokio::test]
+async fn the_taker_iocs_history_read_waits_until_it_lists_the_taker_and_flatten_iocs() {
+    // FBC-wwoo: the taker IOC's GET /user/historic-orders read after its session waits for the
+    // history as the read after the drop does: read again until it lists the taker IOC and its
+    // flatten IOC, each one's lag given in decision 0132's list. The lag is long enough that the
+    // first read after the session, however late it begins, lists neither.
+    let d = dropped_in(
+        lagging(Duration::from_secs(15)),
+        "history-lag-take",
+        &primary_only(),
+        |a| set(a, "--history-wait-ms", "120000"),
+    )
+    .await;
+    assert_eq!(d.ev.stop, None, "{}", d.printed);
+    let traded = d.take(0).traded.as_ref().unwrap();
+    assert_eq!(
+        traded.wait,
+        Some(places::HistoryWait::AllListed),
+        "{traded:?}"
+    );
+    assert!(traded.historic_whole, "{traded:?}");
+    assert!(traded.terminal.iter().all(Option::is_some), "{traded:?}");
+    assert_eq!(traded.listed.len(), traded.terminal.len(), "{traded:?}");
+    let lags: Vec<u64> = traded.listed.iter().map(|l| l.unwrap()).collect();
+    assert!(traded.rereads >= 1, "{traded:?}");
+    let taker = lags[0];
+    let last = *lags[1..].iter().max().unwrap();
+    assert!(lags.iter().all(|l| (5..=45).contains(l)), "{traded:?}");
+    assert!(
+        answer(&d, "primary", item("What GET /user/historic-orders")).contains(&format!(
+            "the taker IOC FILLED (listed within {taker} s of the read's start); its flatten \
+             IOCs 1 of 1 listed, the last within {last} s of the read's start"
+        )),
+        "{}",
+        d.printed
+    );
+}
+
+#[tokio::test]
+async fn the_read_after_the_drop_waits_for_the_history_only_where_it_can_change_the_verdict() {
+    // FBC-wwoo: the read after the drop waits for the history to list X and Y only once the reads
+    // after the drop showed them absent, the account flat and no other order. Here each case
+    // fails the verdict whatever the history lists, and the history never lists X or Y within the
+    // bound: the drop cancels nothing, so X and Y are still listed open; Y fills as the
+    // connection drops, so the account is not flat; an order not ours is left as the connection
+    // drops, so the reads list another order; or the reads after the drop meet a provider rate
+    // refusal before any shows X and Y absent. Each reads historic orders once and waits for
+    // nothing, so an order of ours still resting, or a position, is not held back from the
+    // owner's hand cancel or close for the bound, and the report says why the lag was not
+    // measured.
+    let cases = [
+        (
+            "history-not-waited-listed",
+            QfexModel {
+                cod_on_drop: false,
+                ..lagging(Duration::from_secs(3600))
+            },
+        ),
+        (
+            "history-not-waited-filled",
+            QfexModel {
+                fill_on_drop: true,
+                ..lagging(Duration::from_secs(3600))
+            },
+        ),
+        (
+            "history-not-waited-foreign",
+            QfexModel {
+                foreign_on_drop: true,
+                ..lagging(Duration::from_secs(3600))
+            },
+        ),
+        (
+            "history-not-waited-refused",
+            QfexModel {
+                rate_limit: Some(model::Limited::RestAfterDrop),
+                ..lagging(Duration::from_secs(3600))
+            },
+        ),
+    ];
+    for (what, model) in cases {
+        let d = dropped_with(model, what, short_agree).await;
+        assert!(!d.verdict().passed, "{what}: {}", d.printed);
+        let after = d.two().after.as_ref().unwrap();
+        assert_eq!((after.wait, after.rereads), (None, 0), "{what}: {after:?}");
+        let (report, json) = d.outputs();
+        assert!(
+            report.contains(&format!(
+                "- How long GET /user/historic-orders took to list X and Y after the drop \
+                 (FBC-wwoo): {}",
+                places::NO_HISTORY_WAIT
+            )),
+            "{what}: {report}"
+        );
+        let read = &json["drop_tests"][0]["session_two"]["after"];
+        assert_eq!(read["history_wait"], Value::Null, "{what}");
+        assert_eq!(read["history_rereads"], 0, "{what}");
+    }
 }
