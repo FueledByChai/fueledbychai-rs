@@ -807,8 +807,9 @@ pub enum Crossed {
     /// how QFEX refuses a crossing post-only, so that is not measured (decision 0148 item 8's
     /// stop).
     RateLimited,
-    /// A fill of it: a stop, `UnexpectedFill` (0151 item 9).
-    Filled,
+    /// A fill of it, as its first `fill_response` tells it ([`FilledAs`]): a stop,
+    /// `UnexpectedFill` (0151 item 9), whichever it was.
+    Filled(FilledAs),
     /// An `ACK`, then an `order_response` of it with this status, and no fill: QFEX acknowledged
     /// it, then ended it.
     AckedThenEnded(String),
@@ -821,13 +822,39 @@ pub enum Crossed {
     Unanswered,
 }
 
+/// How a fill of the crossing post-only came about, told by its `fill_response`'s
+/// `aggressor_side` against the side its `add_order` carried (FBC-erp4).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FilledAs {
+    /// The aggressor was its own side: it crossed and traded as a taker, so QFEX let a crossing
+    /// post-only take.
+    Taker,
+    /// The aggressor was the other side: it rested, not crossing on arrival, and an order on the
+    /// other side then filled it as a maker.
+    Maker,
+    /// The `aggressor_side`, or the side its `add_order` carried, is absent or unreadable.
+    NotKnown,
+}
+
+impl FilledAs {
+    /// A fill whose `aggressor_side` is `aggressor`, of an order sent on `ours`.
+    pub fn of(ours: Option<Side>, aggressor: Option<Side>) -> FilledAs {
+        match ours.zip(aggressor) {
+            Some((ours, took)) if ours == took => FilledAs::Taker,
+            Some(_) => FilledAs::Maker,
+            None => FilledAs::NotKnown,
+        }
+    }
+}
+
 impl Crossed {
     /// How `kept`, the run's tee, from its `from`th frame heard on (the session's first), shows
     /// the order whose `add_order` carried `cid`, and `state`, where its registry holds it. A
     /// fill comes first, then its first status other than `ACK`, after an `ACK` or before one,
     /// then an `ACK`, then an `err` echo of an `add_order` heard after it was sent, whatever
     /// client id it echoes, then a provider rate refusal, then an `err` echoing no message heard
-    /// after it was sent, then the registry's `Unknown`. The session sends one `add_order`, so
+    /// after it was sent, then the registry's `Unknown`. A fill is told by the first
+    /// `fill_response` naming it ([`FilledAs::of`]). The session sends one `add_order`, so
     /// such an echo or refusal after `from` is its. It is read once the order ended or met its
     /// deadline, before the session's Stop sends its cancels, so a status after its `ACK` is
     /// QFEX's own end of it, not an answer to a cancel of ours.
@@ -838,8 +865,11 @@ impl Crossed {
         // When its add_order was sent: an err heard before it answered something else.
         let sent_at = n.and_then(|n| kept.sent().get(n)).map(|s| s.at);
         let after = |at: &fbc_core::MonoNs| sent_at.is_some_and(|sent| *at >= sent);
-        if heard().any(|h| matches!(h, Heard::Fill { cid, .. } if mine(cid))) {
-            return Crossed::Filled;
+        let fill = (kept.heard.iter().enumerate().skip(from))
+            .find(|(_, h)| matches!(h, Heard::Fill { cid, .. } if mine(cid)));
+        if let Some((at, _)) = fill {
+            let ours = n.and_then(|n| kept.sent().get(n)).and_then(|s| s.side);
+            return Crossed::Filled(FilledAs::of(ours, kept.aggressor_of(at)));
         }
         let mut acked = false;
         for h in heard() {
@@ -930,8 +960,22 @@ impl Crossed {
                  says nothing of how QFEX refuses a crossing post-only (decision 0148 item 8)"
                     .to_owned()
             }
-            Crossed::Filled => {
-                "filled: it crossed and traded, a stop (UnexpectedFill, 0151 item 9)".to_owned()
+            Crossed::Filled(FilledAs::Taker) => {
+                "filled as a taker: it crossed and traded, its fill's aggressor_side its own side, \
+                 so QFEX let a crossing post-only take; a stop (UnexpectedFill, 0151 item 9)"
+                    .to_owned()
+            }
+            Crossed::Filled(FilledAs::Maker) => {
+                "filled as a maker: it rested, not crossing on arrival, and an order on the other \
+                 side filled it, its fill's aggressor_side the other side; a stop \
+                 (UnexpectedFill, 0151 item 9)"
+                    .to_owned()
+            }
+            Crossed::Filled(FilledAs::NotKnown) => {
+                "filled, as a taker or a maker not known: its fill's aggressor_side, or the side \
+                 its add_order carried, is absent or unreadable; a stop (UnexpectedFill, 0151 \
+                 item 9)"
+                    .to_owned()
             }
             Crossed::AckedThenEnded(status) => {
                 let unmapped = match MAPPED.contains(&status.as_str()) {
@@ -1265,15 +1309,15 @@ pub fn markdown(s: &mut String, two: &StageTwo, paged: &[&'static str]) {
     let _ = writeln!(
         s,
         "## Stage two (FBC-su9i, decision 0132 item 7)\n\n\
-         Once every named account's drop test passed, and only while an ACK in this run echoed \
-         one of our client ids byte for byte (decision 0148 item 2), each named account in turn \
-         places one post-only GTC at the instrument's minimum size at the far touch, through it, \
-         to show how QFEX refuses a crossing post-only and whether that refusal echoes our client \
-         id, then, in a session of its own, one limit IOC at the instrument's minimum size at the \
-         far touch, through it, whose fill is flattened through Exit (FBC-ou9g); each only while \
-         no registry of the run and no read of a named account shows another order of ours \
-         (decision 0148 item 6, 0151 item 5). What this run's frames show, read on every session \
-         (no id, no price and no size is shown):\n\n\
+         Once every named account's drop test passed, and only while an ACK in this run echoed one \
+         of our client ids byte for byte (decision 0148 item 2), each named account in turn places \
+         one post-only GTC at the instrument's minimum size --cross-through-bps through the far \
+         touch (FBC-erp4), to show how QFEX refuses a crossing post-only and whether that refusal \
+         echoes our client id, then, in a session of its own, one limit IOC at the instrument's \
+         minimum size at the far touch, through it, whose fill is flattened through Exit \
+         (FBC-ou9g); each only while no registry of the run and no read of a named account shows \
+         another order of ours (decision 0148 item 6, 0151 item 5). What this run's frames show, \
+         read on every session (no id, no price and no size is shown):\n\n\
          - The exact-echo gate: {gate}\n\
          - The characters our client ids exercised, by class of QFEX's client-id format \
            (decision 0132's Consequences; the rest not measured): {characters}\n\
@@ -1290,7 +1334,7 @@ pub fn markdown(s: &mut String, two: &StageTwo, paged: &[&'static str]) {
             None => "not measured: it was not placed".to_owned(),
         };
         let filled = match run.crossed {
-            Some(Crossed::Filled) => format!("; {CROSS_FILLED}"),
+            Some(Crossed::Filled(_)) => format!("; {CROSS_FILLED}"),
             _ => String::new(),
         };
         let resting = resting_said(run, Session::Cross);

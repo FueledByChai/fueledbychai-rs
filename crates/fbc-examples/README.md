@@ -762,8 +762,13 @@ QFEX PRODUCTION alone, with production keys. In order:
    before. The report and the evidence give each order's lag in whole seconds from the read's
    start, a fence met, and the bound only as the bound you set.
 5. With the run's exact-echo gate open (an `ACK` in this run echoed one of our client ids byte for
-   byte), on each account whose drop test passed, in turn: a crossing post-only; a taker IOC whose
-   fill is flattened through Exit before its session stops, its trades and historic orders read
+   byte), on each account whose drop test passed, in turn: a crossing post-only, priced
+   `--cross-through-bps` through the far touch (above the ask for a buy, below the bid for a
+   sell), so a quote that moved away before it arrived still leaves it crossing (FBC-erp4: on
+   FBC-9sk2's fourth place-stage run one priced at the far touch rested and was filled as a
+   maker), a fill of it said to be a taker's or a maker's by its `aggressor_side` and flattened
+   before the run stops; a taker IOC at the far touch whose fill is flattened through Exit before
+   its session stops, its trades and historic orders read
    after it; and stage three, which rests P1, P2 and P3 and cancels them while a pager that never
    arms reads `get_user_orders` at a page size of 1 between them. With the gate shut the run ends
    `NoEcho`, not a fault.
@@ -799,7 +804,7 @@ cargo run -p fbc-examples --example qfex_preprod_probe -- --production --place-s
     --evidence-dir <NEW-EMPTY-ABSOLUTE-DIR> \
     --symbol <SYMBOL> --side <buy|sell> --sole-trader \
     --resting-cap-usd <USD> --inventory-cap-usd <USD> \
-    --away-bps <BPS> --flatten-cap-bps <BPS> --flatten-attempts <N> \
+    --away-bps <BPS> --flatten-cap-bps <BPS> --cross-through-bps <BPS> --flatten-attempts <N> \
     --namespace <N> --agree-wait-ms <MS> --read-interval-ms <MS> --touch-max-age-ms <MS> \
     --registry-span <SECONDS> --ledger-max-age <SECONDS> --ledger-max-entries <N> \
     [--lease-dir <ABSOLUTE-DIR>] [--reconciled <hand-cancel|hand-close|both|none>] \
@@ -807,6 +812,13 @@ cargo run -p fbc-examples --example qfex_preprod_probe -- --production --place-s
     [--read-wait-ms <MS>] [--connect-wait-ms <MS>] [--history-wait-ms <MS>] \
     [--page-size <N>] --socks5 <HOST:PORT>
 ```
+
+`--cross-through-bps` is how far through the far touch the crossing post-only is priced, at least
+1 and at most `--flatten-cap-bps`, snapped back toward the touch so never further through than
+asked; give it more than the far touch is likely to move between the probe's read of it and the
+order's arrival. A margin that moves the order no whole tick through the far touch at the traded
+price is refused at the preflight, naming the flag and not its value, and again as the order is
+placed, which then places nothing.
 
 Each flag's range and meaning is in `--help`, which names every flag. Every value is yours: none is
 written to the report, the evidence or a slice, and the caps reach standard output on the `CAPS`

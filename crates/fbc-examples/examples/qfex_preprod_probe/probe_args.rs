@@ -101,14 +101,17 @@ named account whose drop test passed in this run in turn: every named account re
 registry built, tripped and seeded flat; one session armed, resynced and Started; then, only while
 no registry of the run holds another order of ours open, in flight or Unknown and no named account's
 read shows one (decision 0148 item 6, X and Y counted ended only on 0151 item 5's three reads after
-the drop), one post-only GTC at the instrument's minimum size at the far touch, through it, to show
-how QFEX refuses it (CANCELLED, a status the adapter does not map, or an err echo, each recorded);
-its end or its deadline (--rpc-timeout-ms), a place never answered, or refused by a status the
-adapter does not map or by an err echo, ending Unknown, never resent and counted resting (decision
-0005); the streams compared with the reads; then every order of ours cancelled by venue id before
-the session stops, and the read of every named account. A fill of it is flattened (below) and stops
-the run (UnexpectedFill); an order of ours still resting after the session, read or counted resting,
-an Unknown place included, stops it too (LeftResting), as does a named account that cannot be read
+the drop), one post-only GTC at the instrument's minimum size --cross-through-bps through the far
+touch (above the ask for a buy, below the bid for a sell), to show how QFEX refuses it (CANCELLED, a
+status the adapter does not map, or an err echo, each recorded); its end or its deadline
+(--rpc-timeout-ms), a place never answered, or refused by a status the adapter does not map or by an
+err echo, ending Unknown, never resent and counted resting (decision 0005); the streams compared
+with the reads; then every order of ours cancelled by venue id before the session stops, and the
+read of every named account. A fill of it is flattened (below) and stops the run (UnexpectedFill),
+the report telling it by the fill's aggressor_side: our side, it crossed and traded as a taker; the
+other side, it rested, not crossing on arrival, and filled as a maker; absent or unreadable, not
+known (FBC-erp4); an order of ours still resting after the session, read or counted resting, an
+Unknown place included, stops it too (LeftResting), as does a named account that cannot be read
 after it. With no stop the account's taker IOC session follows, before the next account's crossing
 session (FBC-ou9g): every named account read clean, its take registry built, tripped and seeded
 flat; one session armed, resynced and Started; then, only while no other order of ours is open, in
@@ -384,6 +387,14 @@ Options:
   --away-bps <BPS>         required: how far behind the touch a resting order rests, 20 to 10000
   --flatten-cap-bps <BPS>  required: how far through the touch it crosses a flatten IOC may be
                            priced, at least 1 and below --away-bps
+  --cross-through-bps <BPS>
+                           required: how far through the far touch stage two's crossing
+                           post-only is priced (above the ask for a buy, below the bid for a
+                           sell), at least 1 and at most --flatten-cap-bps, snapped back toward
+                           the touch, so a quote moved away before it arrives still leaves it
+                           crossing (FBC-erp4), and refused at the preflight and as the order is
+                           placed where it moves it no whole tick through; the taker IOC stays
+                           at the far touch
   --flatten-attempts <N>   required: the flatten IOCs an account may place in a run, 1 to 3
   --namespace <N>          required: the client-id namespace, 1 to 65535
   --lease-dir <DIR>        the place stages' lease directory, an absolute path (default
@@ -531,6 +542,10 @@ pub struct Places {
     /// `--flatten-cap-bps`: how far through the touch it crosses a flatten IOC may be priced, at
     /// least 1 and below `away_bps`.
     pub flatten_cap_bps: u32,
+    /// `--cross-through-bps`: how far through the far touch stage two's crossing post-only is
+    /// priced, at least 1 and at most `flatten_cap_bps` (FBC-erp4); one that moves it no whole
+    /// tick through the far touch is refused (`market::NOT_THROUGH`).
+    pub cross_through_bps: u32,
     /// `--flatten-attempts`: the flatten IOCs an account may place in a run, 1 to 3.
     pub flatten_attempts: u64,
     /// `--namespace`: the client-id namespace, which the run mints under its lease in
@@ -683,6 +698,7 @@ struct PlaceArgs {
     inventory_cap_usd: Option<Decimal>,
     away_bps: Option<u32>,
     flatten_cap_bps: Option<u32>,
+    cross_through_bps: Option<u32>,
     flatten_attempts: Option<u64>,
     namespace: Option<u16>,
     lease_dir: Option<PathBuf>,
@@ -737,6 +753,10 @@ impl PlaceArgs {
             "--flatten-cap-bps" => {
                 self.flatten_cap_bps = Some(number(flag, &value()?, 1, 9_999)? as u32);
                 "--flatten-cap-bps"
+            }
+            "--cross-through-bps" => {
+                self.cross_through_bps = Some(number(flag, &value()?, 1, 9_999)? as u32);
+                "--cross-through-bps"
             }
             "--flatten-attempts" => {
                 let attempts = number(flag, &value()?, 1, MAX_FLATTEN_ATTEMPTS)?;
@@ -835,6 +855,16 @@ fn places(
                 .to_owned(),
         );
     }
+    let cross_through_bps = args
+        .cross_through_bps
+        .ok_or_else(|| need("--cross-through-bps"))?;
+    if cross_through_bps > flatten_cap_bps {
+        return Err(
+            "--cross-through-bps must be at most --flatten-cap-bps (FBC-erp4; the values are not \
+             shown)"
+                .to_owned(),
+        );
+    }
     let agree_wait = args.agree_wait.ok_or_else(|| need("--agree-wait-ms"))?;
     let read_interval = args
         .read_interval
@@ -878,6 +908,7 @@ fn places(
             .ok_or_else(|| need("--inventory-cap-usd"))?,
         away_bps,
         flatten_cap_bps,
+        cross_through_bps,
         flatten_attempts: args
             .flatten_attempts
             .ok_or_else(|| need("--flatten-attempts"))?,

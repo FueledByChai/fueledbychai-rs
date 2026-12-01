@@ -324,7 +324,8 @@ pub const HAND_NOT_KNOWN: &str = "not known: a named account was not read, or it
 pub const FENCES: &str = "the caps set, positive and each admitting three of the instrument's \
      minimum size at the touch (--resting-cap-usd and --inventory-cap-usd); the distance from the \
      touch at least 20 bps (--away-bps); the flatten cap below the distance (--flatten-cap-bps); \
-     the flatten attempts 1 to 3 (--flatten-attempts)";
+     the crossing post-only's margin through the far touch positive and no more than the flatten \
+     cap (--cross-through-bps); the flatten attempts 1 to 3 (--flatten-attempts)";
 
 /// What the report says is not checked by the probe (decisions 0148 items 7 and 10 and 0159 items
 /// 5, 6 and 8).

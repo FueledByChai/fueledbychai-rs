@@ -80,7 +80,12 @@
 //!   FBC-su9i's, on every place: [`QfexModel::ack_echo`]
 //!   ([`Echo`]), how each `ACK` writes the order's client id, [`QfexModel::alo_cross`]
 //!   ([`AloCross`]), how a post-only order priced through the touch is answered, `CANCELLED` by
-//!   default, [`QfexModel::cancel_misses`], every cancel answered `NO_SUCH_ORDER` (from a given
+//!   default, or filled as a taker, its `aggressor_side` its own side; FBC-erp4's
+//!   [`QfexModel::alo_rests_and_is_hit`], such an order acknowledged and then filled as a maker by
+//!   an order on the other side, and [`QfexModel::touch_before_place`], the touch moved as a
+//!   given place arrives, before it is judged, as a quote moved between the probe's read and the
+//!   order's arrival;
+//!   [`QfexModel::cancel_misses`], every cancel answered `NO_SUCH_ORDER` (from a given
 //!   one, [`QfexModel::cancel_misses_from`]),
 //!   [`QfexModel::cancel_lies`], every cancel answered `CANCELLED` with the order left open, and
 //!   [`QfexModel::silent_after_cross`], the primary account's authentications left unanswered
@@ -320,8 +325,8 @@ pub enum AloCross {
     /// Its `ACK`, written as [`QfexModel::ack_echo`] says, then an `order_response` `CANCELLED`
     /// naming its client id: acknowledged, then ended before it could rest.
     AckedCancelled,
-    /// It fills whole as a taker, its `fill_response` and `FILLED` `order_response` naming its
-    /// client id.
+    /// It fills whole as a taker, its `fill_response` (its `aggressor_side` its own side) and
+    /// `FILLED` `order_response` naming its client id: QFEX lets a crossing post-only take.
     Fills,
 }
 
@@ -786,6 +791,13 @@ pub struct QfexModel {
     /// default, as [`QfexModel::cancel_place`] says QFEX ends a post-only order that would
     /// cross; with `None` it rests like any other (FBC-su9i).
     pub alo_cross: Option<AloCross>,
+    /// Set, a post-only order priced through the touch is answered, in place of
+    /// [`QfexModel::alo_cross`]'s answer, as one QFEX did not see cross on arrival: its `ACK`,
+    /// then it fills whole as a maker, hit by an order on the other side, its `fill_response`
+    /// (its `aggressor_side` the other side) and `FILLED` `order_response` naming its client id,
+    /// logged as `cross rests and is hit` (FBC-erp4: what FBC-9sk2's fourth place-stage run saw
+    /// of a post-only priced at the far touch).
+    pub alo_rests_and_is_hit: bool,
     /// Every `cancel_order` answered `NO_SUCH_ORDER`, the order it names left open, so it still
     /// rests after the session (FBC-su9i: an order left resting).
     pub cancel_misses: bool,
@@ -841,6 +853,11 @@ pub struct QfexModel {
     /// knobs' frames with it, follows once the push is written, so the probe reads the new touch
     /// no later than the answer (FBC-ou9g).
     pub touch_on_place: Option<(usize, Touch)>,
+    /// As the `n`th `add_order` of the run, from 0, arrives, the model's touch becomes the one
+    /// given before that order is judged against it, as a quote moved between the probe's read
+    /// of the touch and the order's arrival; the MDS then pushes it on every MDS connection open,
+    /// and that `add_order`'s answer follows once the push is written (FBC-erp4).
+    pub touch_before_place: Option<(usize, Touch)>,
     /// The sign of the fee in the `fill_response` of every limit IOC the model fills
     /// (FBC-ou9g): paid by default.
     pub fee_sign: FeeSign,
@@ -1266,6 +1283,7 @@ impl Default for QfexModel {
             historic_delay: None,
             ack_echo: Echo::Exact,
             alo_cross: Some(AloCross::Cancelled),
+            alo_rests_and_is_hit: false,
             cancel_misses: false,
             cancel_misses_from: None,
             cancel_lies: false,
@@ -1280,6 +1298,7 @@ impl Default for QfexModel {
             fill_other_on_place: None,
             position_push: None,
             touch_on_place: None,
+            touch_before_place: None,
             fee_sign: FeeSign::Paid,
             ioc_frame_order: IocFrameOrder::FillFirst,
             ioc_order_after: None,
@@ -2200,6 +2219,17 @@ impl QfexModel {
     /// knobs' frames after its `ACK` on the run's first.
     fn add_order(&mut self, conn: usize, v: &Value, text: &str) -> Vec<Frame> {
         let n = self.places;
+        if let Some((at, touch)) = self.touch_before_place.take() {
+            match at == n {
+                true => {
+                    self.touch = touch;
+                    let frames = self.answer_order(conn, v, text);
+                    self.after_touch(conn, frames);
+                    return Vec::new();
+                }
+                false => self.touch_before_place = Some((at, touch)),
+            }
+        }
         let frames = self.answer_order(conn, v, text);
         match self.touch_on_place.take() {
             Some((at, touch)) if at == n => {
@@ -2298,6 +2328,9 @@ impl QfexModel {
         if self.stop_order_on == Some(self.places - 1) && !self.stop_ordered.contains(&account) {
             self.before_change(&account);
             self.stop_ordered.push(account.clone());
+        }
+        if self.alo_rests_and_is_hit && self.crosses(&order) {
+            return self.rests_and_is_hit(order);
         }
         if let Some(how) = self.alo_cross.filter(|_| self.crosses(&order)) {
             return self.cross(order, how, text);
@@ -2470,6 +2503,19 @@ impl QfexModel {
                 self.filled_frames(&filled.account, fill, update)
             }
         }
+    }
+
+    /// The answer to `order`, a post-only order through the touch, under
+    /// [`QfexModel::alo_rests_and_is_hit`]: its `ACK`, then its fill as a maker's.
+    fn rests_and_is_hit(&mut self, order: Order) -> Vec<Frame> {
+        self.event("cross rests and is hit".to_owned(), None);
+        self.orders.push(order.clone());
+        let mut frames = vec![echoed(&order, "ACK", self.ack_echo)];
+        let filled = self.fill(&order.id);
+        let fill = fill_response(&filled, true);
+        let update = order_response(&filled.order, "FILLED", true);
+        frames.extend(self.filled_frames(&filled.account, fill, update));
+        frames
     }
 
     /// The touch level a limit IOC `order` crosses, when it crosses one: the ask for a buy at or
@@ -3246,13 +3292,15 @@ fn row(order: &Order) -> Value {
     order_members(order, "ACK", true)
 }
 
-/// `filled`'s `fill_response` as a taker's ([`AloCross::Fills`]), naming its client id.
+/// `filled`'s `fill_response` as a taker's ([`AloCross::Fills`]), naming its client id: its
+/// `aggressor_side` its own side.
 fn taker_fill(filled: &Filled) -> Frame {
     let Frame::Text(text) = fill_response(filled, true) else {
         unreachable!("a text frame")
     };
     let mut v: Value = serde_json::from_str(&text).expect("the model's own frame");
     v["fill_response"]["execution_type"] = Value::String("TAKER".to_owned());
+    v["fill_response"]["aggressor_side"] = Value::String(filled.order.side.clone());
     Frame::text(v.to_string())
 }
 

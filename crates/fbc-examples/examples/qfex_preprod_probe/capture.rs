@@ -1476,15 +1476,15 @@ fn readme_crossing(ev: &Evidence) -> String {
          Recorded {} on QFEX {} (the probe mode `{}`), from {}, by the owner-run program \
          `qfex_preprod_probe` (crates/fbc-examples, FBC-su9i and FBC-ou9g, slices of FBC-9sk2; \
          decisions 0132 item 7, 0148 and 0151): each named account's crossing session, then its \
-         taker IOC session ({}). The crossing session places one post-only GTC at the \
-         instrument's minimum size at the far touch, through it, placed only once that \
+         taker IOC session ({}). The crossing session places one post-only GTC at the instrument's \
+         minimum size --cross-through-bps through the far touch (FBC-erp4), placed only once that \
          account's drop test passed and an ACK in the run echoed one of our client ids byte for \
          byte (decision 0148 item 2), to show how QFEX refuses a crossing post-only and whether \
          that refusal echoes our client id. The taker IOC session places one limit IOC at the \
-         minimum size at the far touch, through it, for the taker fee's sign, the IOC's \
-         statuses and the order of its final order_response and its fill_response (FBC-tfxk), \
-         and flattens its fill through Exit with reducing limit IOCs (decision 0148 item 5). \
-         Each session cancels every order of ours by venue id before it stops. These are \
+         minimum size at the far touch, through it, for the taker fee's sign, the IOC's statuses \
+         and the order of its final order_response and its fill_response (FBC-tfxk), and flattens \
+         its fill through Exit with reducing limit IOCs (decision 0148 item 5). Each session \
+         cancels every order of ours by venue id before it stops. These are \
          recorded frames, not synthetic ones: this directory carries no SYNTHETIC marker.\n\n\
          Each file is one frame QFEX sent on a session's trade socket, in the order received, \
          named `<account>-the-crossing-session-<n>-<when>.json` or \
