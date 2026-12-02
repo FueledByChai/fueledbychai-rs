@@ -51,8 +51,12 @@
 //!   still has the fills it missed replayed. An order placed and ended on one epoch, or ended
 //!   after its epoch's resync ended, is forgotten at its end, since its stream carried its
 //!   fills. So the codec holds an ended order no longer than the first resync that ends after
-//!   its end. A replayed fill is untimed, so fbc-oms's ledger refuses it (`Admission::Untimed`)
-//!   until captures show what QFEX's timestamps are.
+//!   its end. A replayed fill is untimed, so fbc-oms's ledger refuses it (`Admission::Untimed`):
+//!   decision 0132 item 5 gives it a matching-engine time only once captures show the trade
+//!   timestamp is one and the `trade_id` is shared. The place stages' captures show the second
+//!   (a fill heard live and the same trade replayed share their key) but not the first: the rows
+//!   QFEX production listed carried no `timestamp` and no `client_order_id`
+//!   (`fixtures/qfex/exec-recorded/drop-production/README.md`, FBC-jdj7), so no time is given.
 //!   Any other row is not pushed: it is counted and kept as evidence. A row on a symbol the
 //!   table does not hold is read for its `trade_id` and `order_id` alone (decision 0147 item 2);
 //!   one on a held symbol not as documented, off the grid or off the step refuses the page. Rows

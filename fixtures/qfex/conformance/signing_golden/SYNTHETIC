@@ -1,0 +1,10 @@
+Synthetic golden frames (decision 0009), made up for the conformance suite's signing_golden
+check; nothing in this directory is recorded from QFEX or belongs to an account.
+
+Each .golden file is the exact frame fbc-venue-qfex's order-entry codec writes for one golden
+command the conformance setup lists (crates/venues/fbc-venue-qfex/tests/conformance/setup.rs,
+golden_table): an unsigned add_order (a limit GTC, a post-only GTC and a limit IOC), a
+cancel_order and a get_order, each in the members and order of QFEX's add_order, cancel_order
+and get_order pages. QFEX signs no order frame, so none carries a signature. The symbol
+XMPL-USD, the prices and the quantities are made up; the client ids are the setup's own, minted
+at a fixed time in namespace 1; the venue order UUID is made up.

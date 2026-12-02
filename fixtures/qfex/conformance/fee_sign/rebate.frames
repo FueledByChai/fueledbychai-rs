@@ -1,0 +1,5 @@
+# A taker fill_response like the paid case's, but with its fee negative: a rebate paid to us.
+# QFEX's fees page documents no rebate and the place stages captured only fees paid, so this
+# case proves the sign convention alone: a negative fee decodes as a negative cost, never
+# negated (decision 0004). Every value is made up.
+text {"fill_response":{"trade_id":"00000000-7ade-4000-8000-0000000000a2","user_id":"0000ffff-0000-4000-8000-00000000a11c","symbol":"XMPL-USD","price":200.5,"quantity":0.01,"side":"BUY","aggressor_side":"BUY","order_id":"00000000-0000-4000-8000-0000000000f1","fee":-0.0003,"order_type":"LIMIT","tif":"IOC","order_price":200.5,"client_order_id":"","remaining_quantity":0,"take_profit":0,"stop_loss":0,"execution_type":"NEW","timestamp":1760000000.25,"realised_pnl":0,"order_origin":"PORT"}}

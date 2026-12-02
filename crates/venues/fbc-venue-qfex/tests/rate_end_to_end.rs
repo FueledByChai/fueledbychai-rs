@@ -1680,25 +1680,40 @@ fn check_live(
             }
         }
 
-        // No refusal settles: the only outcomes are the arm's acceptance and an Unknown for
-        // each written request at its deadline, the refused places among them.
+        // No refusal settles: the only outcomes are the arm's acceptance, the resting order's
+        // provisional acceptance by its ACK, which echoes its client id and symbol exactly
+        // (FBC-jdj7, decision 0132 item 8), and an Unknown for each other written request at
+        // its deadline, the refused places among them.
         let outcomes: Vec<(RpcId, SubmitOutcome)> = (events.iter())
             .filter_map(|e| match e {
                 ExecEvent::Outcome { rpc, outcome, .. } => Some((*rpc, outcome.clone())),
                 _ => None,
             })
             .collect();
-        let accepted: Vec<&(RpcId, SubmitOutcome)> = (outcomes.iter())
-            .filter(|(_, o)| matches!(o, SubmitOutcome::Accepted { .. }))
+        let at = |ack| SubmitOutcome::Accepted { ack };
+        let finals = (outcomes.iter())
+            .filter(|(_, o)| *o == at(fbc_core::AckLevel::Final))
+            .count();
+        assert_eq!(finals, 1, "{who}: the arm alone");
+        let resting = (account.sent.iter())
+            .find(|sent| matches!(sent.cmd, VenueCommand::Place(_)))
+            .map(|sent| sent.rpc)
+            .unwrap();
+        let provisional: Vec<RpcId> = (outcomes.iter())
+            .filter(|(_, o)| *o == at(fbc_core::AckLevel::Provisional))
+            .map(|(rpc, _)| *rpc)
             .collect();
-        assert_eq!(accepted.len(), 1, "{who}: the arm alone");
+        assert_eq!(provisional, [resting], "{who}: the resting order alone");
         let mut unknown: Vec<RpcId> = (outcomes.iter())
             .filter(|(_, o)| *o == SubmitOutcome::Unknown)
             .map(|(rpc, _)| *rpc)
             .collect();
-        assert_eq!(outcomes.len(), 1 + unknown.len(), "{who}: {outcomes:?}");
+        assert_eq!(outcomes.len(), 2 + unknown.len(), "{who}: {outcomes:?}");
         unknown.sort();
-        let mut want = driven.written[who].clone();
+        let mut want: Vec<RpcId> = (driven.written[who].iter())
+            .copied()
+            .filter(|rpc| *rpc != resting)
+            .collect();
         want.sort();
         assert_eq!(unknown, want, "{who}");
         // Each refused place ended Unknown at its deadline: the clock stopped there, and its

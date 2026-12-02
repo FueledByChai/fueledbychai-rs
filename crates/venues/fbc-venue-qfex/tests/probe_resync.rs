@@ -137,7 +137,8 @@ fn pages(account: &[Item], limit: usize) -> Vec<String> {
 }
 
 /// The open order `n` of [`order`] as the resync shows it: our snapshot of a buy of 1.00 at
-/// 200.00 on `AAPL-USD`, nothing filled, naming no client id.
+/// 200.00 on `AAPL-USD`, nothing filled, naming no client id, not post-only as its `type`,
+/// `LIMIT`, echoes (FBC-jdj7), and with no reduce-only flag echoed.
 fn shown(n: u32) -> VenueOrderSnapshot {
     VenueOrderSnapshot {
         cid: None,
@@ -148,7 +149,7 @@ fn shown(n: u32) -> VenueOrderSnapshot {
         px: Some(Ticks(20_000)),
         qty: Lots::new(100).unwrap(),
         cum_filled: Lots::new(0).unwrap(),
-        post_only: None,
+        post_only: Some(false),
         reduce_only: None,
     }
 }
@@ -912,6 +913,106 @@ fn reads_trades_from_item_5s_start_time_and_only_our_orders_become_replayed_fill
         );
         assert!(evidence.full_pages.is_empty());
     }
+}
+
+/// A trades row with exactly the members the place stages' `get_user_trades` rows carried on
+/// QFEX production, in their README's order (`fixtures/qfex/exec-recorded/drop-production/`):
+/// no `timestamp` and no `client_order_id`. Trade `n` of order `order`, a buy of 1.0 at 200.0
+/// on `AAPL-USD`, its fee 0.002.
+fn captured_trade(n: u32, order: &str) -> String {
+    format!(
+        r#"{{"aggressor_side":"BUY","fee":0.002,"order_id":"{order}","order_type":"LIMIT","price":200.0,"quantity":1.0,"side":"BUY","symbol":"AAPL-USD","tif":"GTC","trade_id":"{}"}}"#,
+        tid(n)
+    )
+}
+
+/// FBC-jdj7, decision 0132 item 5: a trades row as the place stages captured it, with no time
+/// and no client id, is matched to our order by the venue id its ACK bound; its replayed fill is
+/// keyed as the live fill of the same trade is, `FillKey::Venue` of its `trade_id` (the
+/// captures showed each of our rows' `trade_id` equal to a `fill_response`'s); and, with no
+/// matching-engine time to give it, fbc-oms's ledger still refuses it as untimed.
+#[test]
+fn a_captured_trades_row_binds_by_venue_id_keys_as_the_live_fill_and_stays_untimed() {
+    let cfg = preprod(SUB);
+    let mut steps = epoch(1);
+    steps.push(Step::Encode(gtc_place(), 3));
+    steps.push(Step::Frame(our_ack()));
+    steps.push(Step::Frame(fill_frame(&[
+        ("client_order_id", Some(&quoted(&wire_cid(0)))),
+        ("trade_id", Some(&quoted(&tid(1)))),
+        ("timestamp", Some("1760000002.75")),
+    ])));
+    steps.extend(epoch(2));
+    steps.push(Step::Resync(9));
+    steps.push(Step::Http {
+        nth: 0,
+        status: 200,
+        body: flat(),
+    });
+    steps.push(Step::Frame(page(&[], &[])));
+    steps.push(Step::Frame(trades_response(&[
+        captured_trade(1, ORDER),
+        captured_trade(2, ORDER),
+    ])));
+    let (_, outs, _) = run_twice(|| probe_on(&cfg), &steps);
+    let ExecEvent::Fill(live) = untimed(&outs[7])[0].clone() else {
+        panic!("{:?}", outs[7]);
+    };
+    let events = untimed(outs.last().unwrap());
+    let replayed: Vec<&FillEvent> = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Fill(fill) => Some(fill),
+            _ => None,
+        })
+        .collect();
+    let [again, missed] = replayed.as_slice() else {
+        panic!("{events:?}");
+    };
+    // Bound by the ACK's venue id, the row naming no client id; our side from the order.
+    for fill in [again, missed] {
+        assert!(fill.replay);
+        assert_eq!(fill.cid(), None);
+        assert_eq!(fill.side, Side::Buy);
+        assert!(matches!(
+            &fill.ident,
+            FillIdent::Venue { vid: Some(vid), .. } if *vid == venue_id(ORDER)
+        ));
+    }
+    assert_eq!(again.key(), live.key());
+    assert_eq!(live.key(), fbc_core::FillKey::Venue(fill_id(&tid(1))));
+    // The ledger that applied the live fill judges its replay a duplicate by its key before it
+    // judges its time; with no matching-engine time, it refuses the replayed fill the stream
+    // missed as untimed (decision 0132 item 5).
+    let config = fbc_oms::LedgerConfig {
+        max_age: Duration::from_secs(3_600),
+        max_entries: 100,
+    };
+    let mut ledger = fbc_oms::FillLedger::new(config, ctx(9).wall).unwrap();
+    let mut registry = fbc_oms::Registry::new();
+    let fbc_oms::Admission::Apply(accepted) = ledger.admit(&live, None, MonoNs(1)) else {
+        panic!("the live fill is applied");
+    };
+    registry.apply_fill(accepted).unwrap();
+    assert!(matches!(
+        ledger.admit(again, None, MonoNs(2)),
+        fbc_oms::Admission::Duplicate
+    ));
+    assert!(matches!(
+        ledger.admit(missed, None, MonoNs(3)),
+        fbc_oms::Admission::Untimed
+    ));
+    let replays = ledger.replays();
+    assert_eq!((replays.duplicate, replays.untimed), (1, 1));
+    // Were the live fill not held, its replay would be refused as untimed too.
+    let mut fresh = fbc_oms::FillLedger::new(config, ctx(9).wall).unwrap();
+    for fill in [again, missed] {
+        assert!(matches!(
+            fresh.admit(fill, None, MonoNs(1)),
+            fbc_oms::Admission::Untimed
+        ));
+    }
+    assert_eq!(fresh.replays().untimed, 2);
 }
 
 #[test]

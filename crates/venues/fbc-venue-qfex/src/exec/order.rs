@@ -1,9 +1,11 @@
 //! QFEX's order commands as trade-socket frames (FBC-blcw, BT-702), built from the command and
 //! the spec table alone, on the owner's v1 scope of 2026-10-29. The codec ([`super::QfexExec`])
-//! sends each as one frame naming its request. Only a probe's cancel is settled by a reply, the
-//! `order_response` naming its order (decision 0132 item 8); every other request ends `Unknown`
-//! at its deadline. QFEX signs no order frame: the HMAC signs only the authentication (`src/sign`),
-//! so nothing here touches a credential.
+//! sends each as one frame naming its request. In a probe mode a reply settles a place or a
+//! cancel (decision 0132 item 8): a place by the `order_response` echoing its client id and
+//! symbol exactly, which [`PlaceKey`] keeps as they were sent (FBC-jdj7), and a cancel by the one
+//! naming its order; every other request ends `Unknown` at its deadline. QFEX signs no order
+//! frame: the HMAC signs only the authentication (`src/sign`), so nothing here touches a
+//! credential.
 //!
 //! What is sent, each frame in its page's example member order:
 //!
@@ -66,6 +68,7 @@ use fbc_core::{
 };
 use rust_decimal::Decimal;
 
+use super::Sent;
 use super::ids::{CLIENT_ID_FORMAT, is_venue_order_id};
 use NotSentReason::{FlagConflict, Unencodable, Unsupported};
 
@@ -74,12 +77,28 @@ const ONE_UNIT: NonZeroU32 = NonZeroU32::new(10).expect("ten is not zero");
 /// `get_order` weighs 2.0.
 const TWO_UNITS: NonZeroU32 = NonZeroU32::new(20).expect("twenty is not zero");
 
-/// One request: its frame, what QFEX charges for it, and the venue order it names, which a
-/// cancel and a query name and a place and the arm do not.
+/// One request: its frame, what QFEX charges for it, and what it is sent as, which says what a
+/// reply must name to answer it: the arm, a place by its [`PlaceKey`], or a cancel or a query by
+/// the venue's order id.
 pub(crate) struct Request {
     pub(crate) frame: Vec<u8>,
     pub(crate) charge: RateCharge,
-    pub(crate) target: Option<VenueOrderId>,
+    pub(crate) sent: Sent,
+}
+
+/// What a place is known by among QFEX's replies (decision 0132 item 8, FBC-jdj7): our client id
+/// and the symbol, each exactly as its `add_order` wrote them unescaped, which an
+/// `order_response` must echo byte for byte to answer it, and what the codec needs once one
+/// has: the order's instrument and whether it is post-only.
+#[derive(Clone, Debug)]
+pub(crate) struct PlaceKey {
+    pub(crate) cid: ClientOrderId,
+    /// `client_order_id` as written.
+    pub(crate) wire: String,
+    /// The spec's venue symbol, as `symbol` carries it.
+    pub(crate) symbol: String,
+    pub(crate) inst: InstrumentId,
+    pub(crate) post_only: bool,
 }
 
 /// The frame `cmd` is sent as, or why it is not sent.
@@ -151,7 +170,20 @@ fn place(o: &NewOrder, specs: &SpecTable) -> Result<Request, NotSentReason> {
         side(o.side),
         json_string(&cid),
     );
-    Ok(charged(body, OpKind::Place, o.inst, ONE_UNIT, None))
+    let key = PlaceKey {
+        cid: o.cid,
+        wire: cid,
+        symbol: spec.venue_symbol.as_wire().to_owned(),
+        inst: o.inst,
+        post_only: o.post_only,
+    };
+    Ok(charged(
+        body,
+        OpKind::Place,
+        o.inst,
+        ONE_UNIT,
+        Sent::Place(key),
+    ))
 }
 
 fn cancel_order(c: &CancelOrder, specs: &SpecTable) -> Result<Request, NotSentReason> {
@@ -167,7 +199,7 @@ fn cancel_order(c: &CancelOrder, specs: &SpecTable) -> Result<Request, NotSentRe
         OpKind::Cancel,
         c.inst,
         ONE_UNIT,
-        Some(order_id.clone()),
+        Sent::Cancel(order_id.clone()),
     ))
 }
 
@@ -184,7 +216,7 @@ fn get_order(q: &QueryOrder, specs: &SpecTable) -> Result<Request, NotSentReason
         OpKind::Query,
         q.inst,
         TWO_UNITS,
-        Some(order_id.clone()),
+        Sent::Query(order_id.clone()),
     ))
 }
 
@@ -205,7 +237,7 @@ fn charged(
     op: OpKind,
     inst: InstrumentId,
     weight: NonZeroU32,
-    target: Option<VenueOrderId>,
+    sent: Sent,
 ) -> Request {
     Request {
         frame: body.into_bytes(),
@@ -214,7 +246,7 @@ fn charged(
             inst: Some(inst),
             weight,
         },
-        target,
+        sent,
     }
 }
 

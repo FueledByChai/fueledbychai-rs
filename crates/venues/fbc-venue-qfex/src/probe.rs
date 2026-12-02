@@ -25,7 +25,12 @@
 //!   1000, item 5's `get_user_orders` page), [`KEY_RESYNC_TIMEOUT`] (item 5's own resync
 //!   deadline) and [`KEY_RPC_TIMEOUT`] (each request's deadline, after which a place ends
 //!   `Unknown`), the last refused unless longer than QFEX's 500 ms speed bump ([`SPEED_BUMP`]),
-//!   since a limit GTC or IOC place may get no `ACK` until its hold ends.
+//!   since a limit GTC or IOC place may get no `ACK` until its hold ends. The place stages
+//!   measured each such place's `ACK` 613 ms to 624 ms after its write, and each post-only's 109
+//!   ms to 161 ms (`fixtures/qfex/exec-recorded/places-production/evidence.json`, FBC-jdj7), so
+//!   a deadline the floor admits below about 625 ms ends such places `Unknown` before their
+//!   `ACK`: never unsafe, since an `Unknown` place is never resent and counts as resting, but
+//!   none of them is settled. The floor is decision 0132 item 6's, kept by FBC-jdj7.
 //! - **The probe's own connections** ([`connections`]): every connection and request the probe
 //!   makes outside an order-entry session takes its origin from here, after the guard and
 //!   decision 0122 item 1's account check (item 7).
@@ -61,7 +66,9 @@ pub const PRODUCTION_PROBE: &str = "production_probe";
 pub const KEY_PAGE_SIZE: &str = "qfex.exec.page_size";
 /// Item 5's resync deadline, after which the codec asks to reconnect.
 pub const KEY_RESYNC_TIMEOUT: &str = "qfex.exec.resync_timeout";
-/// Each request's deadline, after which it ends `Unknown`: longer than [`SPEED_BUMP`].
+/// Each request's deadline, after which it ends `Unknown`: longer than [`SPEED_BUMP`]. A limit GTC
+/// or IOC place's `ACK` came 613 ms to 624 ms after its write in the place stages (FBC-jdj7):
+/// a shorter deadline ends such a place `Unknown` before its `ACK` (the module documentation).
 pub const KEY_RPC_TIMEOUT: &str = "qfex.exec.rpc_timeout";
 /// Under [`PRODUCTION_PROBE`] alone, optional: absent, or [`PROBE_PLACE_STAGES`] (decision 0148
 /// item 4).

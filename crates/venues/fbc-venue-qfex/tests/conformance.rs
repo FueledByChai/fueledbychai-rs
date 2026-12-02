@@ -1,13 +1,13 @@
-//! FBC-3ymj: fbc-conformance's `caps_truthful` (decision 0003) runs on the pre-production
-//! probe's caps (decision 0132 item 6) and passes. They declare `CancelOnDisconnect::AccountWide`
-//! offering no disarm (decision 0141), so the check expects the arm sent and every disarm
-//! refused `NotSent(Unsupported)` with no effect, as the codec does (decision 0132 item 1).
+//! FBC-jdj7: fbc-venue-qfex runs the named conformance suite on the QFEX factory under the
+//! pre-production probe (decisions 0132 item 6 and 0145 item 3), its fixtures in
+//! `fixtures/qfex/conformance` and what they assume in `tests/conformance/setup.rs`; every check
+//! passes, but those the caps leave nothing to check: `liquidity_reported` (no liquidity flag),
+//! `continuity` (a windowed book), `amend_ack` (no amend) and `mixed_batch` (no batch).
 //!
-//! The setup is the probe on QFEX's pre-production origins (nothing connects: the check drives
-//! the codec itself), one instrument listing every v1 shape (decision 0136), the AsyncAPI's
-//! authentication and subscription replies as its bootstrap, so each codec the check builds is
-//! authenticated before it encodes, and venue order ids written as UUIDs, the only form QFEX's
-//! encoder names an order by. Every key, account, id and frame here is synthetic.
+//! FBC-3ymj: `caps_truthful` (decision 0003) on the probe's caps declaring
+//! `CancelOnDisconnect::AccountWide` offering no disarm (decision 0141) expects the arm sent and
+//! every disarm refused `NotSent(Unsupported)` with no effect, as the codec does (decision 0132
+//! item 1).
 //!
 //! FBC-5d7x (decision 0145 item 3): on a `production_probe` configuration, whose codec refuses
 //! every place, batch place and amend unsent, `caps_truthful` breaches exactly the placement
@@ -16,120 +16,99 @@
 //! FBC-qnv1 (decision 0148 item 4): with `qfex.exec.production_places` on that configuration,
 //! whose codec then encodes only a post-only GTC or a limit IOC at the minimum, `caps_truthful`
 //! breaches the same two placement checks, and nothing else.
+//!
+//! Every key, account, id and frame here is synthetic.
 
-use fbc_conformance::suite::{self, BootReply, Bootstrap, Setup, Subject, Verdict};
-use fbc_core::{
-    AssetSym, FundingSpec, InstrumentId, InstrumentKind, InstrumentSpec, Lots, OrderKindTag,
-    OrderShapes, PriceGrid, Secret, Secrets, SizeStep, SpecTable, TagSet, Tif, TradingStatus,
-    UnderlyingId, VenueConfig, VenueFactory, VenueId, WallNs, dispatch_market_data,
-};
+#[path = "conformance/setup.rs"]
+mod setup;
+
+use fbc_conformance::suite::{self, Setup, Subject, Verdict};
+use fbc_venue_qfex::Qfex;
 use fbc_venue_qfex::auth::TradeAuth;
-use fbc_venue_qfex::exec::{CHANNELS, QfexExec, TRADE};
+use fbc_venue_qfex::exec::QfexExec;
 use fbc_venue_qfex::probe::{
-    KEY_EXEC_MODE, KEY_PAGE_SIZE, KEY_PRODUCTION_PLACES, KEY_RESYNC_TIMEOUT, KEY_RPC_TIMEOUT,
-    PREPROD_MDS, PREPROD_PROBE, PREPROD_REST, PREPROD_TRADE, PROBE_PLACE_STAGES, PRODUCTION_MDS,
-    PRODUCTION_PROBE, PRODUCTION_REST, PRODUCTION_TRADE,
+    KEY_EXEC_MODE, KEY_PRODUCTION_PLACES, PROBE_PLACE_STAGES, PRODUCTION_MDS, PRODUCTION_PROBE,
+    PRODUCTION_REST, PRODUCTION_TRADE,
 };
-use fbc_venue_qfex::{KEY_MDS_URL, KEY_REST_TIMEOUT, KEY_REST_URL, Qfex, auth};
+use fbc_venue_qfex::{KEY_MDS_URL, KEY_REST_URL, auth};
+use setup::{FIXTURES, probe, secrets};
 
-const FIXTURES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../fixtures/qfex/conformance"
-);
-/// A made-up public key, in the alphabet QFEX's examples show.
-const PUBLIC: &str = "qfex_pub_SYNTHETIC_0001";
-/// A made-up secret.
-const SECRET: &str = "synthetic-qfex-secret-0001";
-/// A fixed 0.01 grid, lots of 0.01: `AAPL-USD`.
-const AAPL: InstrumentId = InstrumentId::new(7);
-
-/// The probe on QFEX's pre-production origins, for the primary account.
-fn probe_config() -> VenueConfig {
-    let mut cfg = VenueConfig::new();
-    cfg.insert(KEY_EXEC_MODE, PREPROD_PROBE);
-    cfg.insert(auth::TRADE_URL, PREPROD_TRADE);
-    cfg.insert(KEY_REST_URL, PREPROD_REST);
-    cfg.insert(KEY_MDS_URL, PREPROD_MDS);
-    cfg.insert(KEY_REST_TIMEOUT, "5000ms");
-    cfg.insert(KEY_PAGE_SIZE, "1000");
-    cfg.insert(KEY_RESYNC_TIMEOUT, "30s");
-    cfg.insert(KEY_RPC_TIMEOUT, "2500ms");
-    cfg.insert(auth::ACCOUNT_ID, "primary");
-    cfg.insert(auth::ACCOUNT_KEY, "4");
-    cfg.insert(auth::PUBLIC_KEY, PUBLIC);
-    cfg
+fbc_conformance::suite! {
+    factory: Qfex,
+    fixtures: "../../../fixtures/qfex/conformance",
+    setup: probe,
 }
 
-fn secrets() -> Secrets {
-    let mut secrets = Secrets::new();
-    secrets.insert(auth::PUBLIC_KEY, Secret::new(PUBLIC.to_owned()));
-    secrets.insert(auth::SECRET_KEY, Secret::new(SECRET.to_owned()));
-    secrets
-}
-
-/// `AAPL-USD`, listing every v1 shape: LIMIT and ALO, GTC and IOC (decision 0136).
-fn spec() -> InstrumentSpec {
-    let caps = Qfex.caps(&probe_config()).unwrap();
-    let venue_symbol = dispatch_market_data(&caps, |scope| scope.venue_symbol("AAPL-USD")).unwrap();
-    let usd = AssetSym::new("USD").unwrap();
-    InstrumentSpec {
-        id: AAPL,
-        venue: VenueId::new(4),
-        venue_symbol,
-        native_id: None,
-        underlying: UnderlyingId::new(AAPL.get()),
-        kind: InstrumentKind::Perpetual,
-        price_grid: PriceGrid::fixed("0.01".parse().unwrap()).unwrap(),
-        quote_grid: None,
-        size_step: SizeStep::new("0.01".parse().unwrap()).unwrap(),
-        min_size: Lots::new(1).unwrap(),
-        min_notional: None,
-        max_order_size: None,
-        position_limit: None,
-        price_band: None,
-        max_open_orders: None,
-        multiplier: rust_decimal::Decimal::ONE,
-        quote_ccy: usd,
-        settle_ccy: usd,
-        funding: FundingSpec::Unknown,
-        public_fees: None,
-        status: TradingStatus::Trading,
-        sessions: None,
-        signing: None,
-        order_shapes: Some(OrderShapes {
-            kinds: TagSet::of(&[OrderKindTag::Limit]),
-            post_only: true,
-            tifs: TagSet::of(&[Tif::Gtc, Tif::Ioc]),
-        }),
-        version: 1,
-        fetched_at: WallNs(0),
+/// Each golden file is the frame QFEX's pages document for its command, written by hand: the
+/// `add_order`, `cancel_order` and `get_order` pages' members in their examples' order
+/// (`src/exec/order.rs`), the setup's golden client ids and the made-up venue order id; and
+/// `signing_golden` holds the codec to those bytes. QFEX signs no order frame.
+#[test]
+fn each_golden_is_the_frame_qfexs_pages_document_for_its_command() {
+    let dir = std::path::Path::new(FIXTURES).join("signing_golden");
+    let place = |side: &str, kind: &str, tif: &str, qty: &str, px: &str, n: usize| {
+        format!(
+            r#"{{"type":"add_order","params":{{"symbol":"XMPL-USD","side":"{side}","order_type":"{kind}","order_time_in_force":"{tif}","quantity":{qty},"price":{px},"client_order_id":"{}"}}}}"#,
+            setup::uuid(n)
+        )
+    };
+    let order = setup::GOLDEN_ORDER;
+    let files = [
+        ("place", place("BUY", "LIMIT", "GTC", "0.01", "200.5", 0)),
+        (
+            "place-post-only",
+            place("SELL", "ALO", "GTC", "0.02", "201", 1),
+        ),
+        (
+            "place-ioc",
+            place("BUY", "LIMIT", "IOC", "0.01", "199.99", 2),
+        ),
+        (
+            "cancel",
+            format!(
+                r#"{{"type":"cancel_order","params":{{"order_id":"{order}","symbol":"XMPL-USD","cancel_order_id_type":"order_id"}}}}"#
+            ),
+        ),
+        (
+            "query",
+            format!(
+                r#"{{"type":"get_order","params":{{"symbol":"XMPL-USD","order_id":"{order}"}}}}"#
+            ),
+        ),
+    ];
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .filter(|f| f.ends_with(".golden"))
+        .collect();
+    names.sort();
+    let mut want: Vec<String> = files.iter().map(|(n, _)| format!("{n}.golden")).collect();
+    want.sort();
+    assert_eq!(names, want);
+    for (name, frame) in files {
+        let golden = std::fs::read_to_string(dir.join(format!("{name}.golden"))).unwrap();
+        assert_eq!(golden, frame, "{name}.golden");
     }
 }
 
-/// What the check assumes: the probe, its one instrument, synthetic credentials, the AsyncAPI's
-/// `{"authenticated":true}` then a `subscribed` confirmation of each private channel, after
-/// which the codec reports its stream authenticated (FBC-bsou), and venue order ids written as
-/// UUIDs (`suite::uuid_venue_order_id`, FBC-6rfe), since QFEX's encoder refuses a cancel or a
-/// query naming any other form (`src/exec/ids.rs`).
-fn probe() -> Setup {
-    let mut specs = SpecTable::new();
-    specs.insert(spec());
-    let mut replies = vec![BootReply::Text(r#"{"authenticated":true}"#.to_owned())];
-    replies.extend(
-        CHANNELS
-            .iter()
-            .map(|channel| BootReply::Text(format!(r#"{{"subscribed":"{channel}"}}"#))),
-    );
-    Setup {
-        specs,
-        cfg: probe_config(),
-        creds: secrets(),
-        goldens: Vec::new(),
-        exec_stream: TRADE,
-        order_entry: None,
-        bootstrap: Some(Bootstrap { replies }),
-        venue_order_ids: suite::uuid_venue_order_id,
-    }
+/// FBC-jdj7 (a reviewer's finding): `reject_coverage`'s table is exactly the codec's reject
+/// list, in its order, each kind as its `Debug` spells it, so neither can gain or lose a status,
+/// or remap one, without the other (decision 0132 item 8).
+#[test]
+fn the_reject_coverage_table_is_exactly_the_codecs_reject_list() {
+    let table =
+        std::fs::read_to_string(std::path::Path::new(FIXTURES).join("reject_coverage/table.txt"))
+            .unwrap();
+    let rows: Vec<String> = table
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    let rejects: Vec<String> = fbc_venue_qfex::exec::REJECTS
+        .iter()
+        .map(|(status, kind)| format!("{status} {kind:?}"))
+        .collect();
+    assert_eq!(rows, rejects);
 }
 
 /// The done line's QFEX half: `caps_truthful` passes on the probe's caps, probing the arm as a
@@ -187,7 +166,7 @@ fn without_uuid_venue_order_ids_the_cancel_and_query_controls_fail() {
 
 /// The probe on QFEX's production origins, under `production_probe` (decision 0143 item 2).
 fn production() -> Setup {
-    let mut cfg = probe_config();
+    let mut cfg = setup::cfg();
     cfg.insert(KEY_EXEC_MODE, PRODUCTION_PROBE);
     cfg.insert(auth::TRADE_URL, PRODUCTION_TRADE);
     cfg.insert(KEY_REST_URL, PRODUCTION_REST);

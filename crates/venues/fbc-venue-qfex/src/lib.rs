@@ -14,9 +14,10 @@
 //! place and amend unsent (decision 0145), unless `qfex.exec.production_places` admits the place
 //! stages' post-only GTC or limit IOC at the minimum (decision 0148). In either probe mode the
 //! codec decodes the private state into events, answers the cancel-on-disconnect arm from its own
-//! echo, settles a cancel by the `order_response` naming its order, and resyncs over a signed `GET
-//! /user/positions` and the trade socket's own pages, while every place ends `Unknown` at its
-//! deadline (decisions 0132, 0143 item 4 and 0147). Readiness stays `Record` in every mode, and a
+//! echo, settles a cancel by the `order_response` naming its order and a place by the one
+//! echoing its client id and symbol exactly (FBC-jdj7), and resyncs over a signed `GET
+//! /user/positions` and the trade socket's own pages (decisions 0132, 0143 item 4 and 0147).
+//! Readiness stays `Record` in every mode, and a
 //! configuration with no probe mode stays `exec: None`. Under a probe mode alone, [`account_reads`]
 //! builds and decodes the probe's own account reads (decision 0132 item 7): each account's
 //! positions and its open orders on a trade socket of its own, and the account listing, which the

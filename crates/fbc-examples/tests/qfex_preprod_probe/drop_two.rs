@@ -141,10 +141,12 @@ fn the_models_arm_cancels_its_accounts_open_orders_as_its_knob_says() {
 
 #[test]
 fn the_models_arm_reports_late_refuses_one_arm_and_ends_an_acked_order_as_its_knobs_say() {
+    // The frames are counted: no position after an ACK (`QfexModel::position_after_ack`).
     // Late: the arm cancels X at once and says nothing, until the next place's answer, whose
     // CANCELLED of X comes before that place's ACK.
     let mut model = QfexModel {
         arm_cancels_open: ArmCancels::Late,
+        position_after_ack: false,
         ..QfexModel::default()
     };
     session(&mut model, 0, None);
@@ -178,6 +180,7 @@ fn the_models_arm_reports_late_refuses_one_arm_and_ends_an_acked_order_as_its_kn
     // The second arm alone refused: an err echoing it, the first and third acknowledged.
     let mut model = QfexModel {
         arm_err_on: Some(1),
+        position_after_ack: false,
         ..QfexModel::default()
     };
     session(&mut model, 0, None);
@@ -196,6 +199,7 @@ fn the_models_arm_reports_late_refuses_one_arm_and_ends_an_acked_order_as_its_kn
     ] {
         let mut model = QfexModel {
             on_ack: Some((1, on)),
+            position_after_ack: false,
             ..QfexModel::default()
         };
         session(&mut model, 0, None);

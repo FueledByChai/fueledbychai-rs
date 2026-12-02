@@ -17,8 +17,14 @@
 //!   order only with nothing remaining; a `fill_response` into a fill keyed by its trade id,
 //!   its fee a cost through the scope; a `position_response` into the account's position; a
 //!   page no read asked for, and a frame on a symbol the spec table does not hold, into
-//!   nothing; while every place still ends `Unknown` at its deadline. The recording-only codec
-//!   still ends its epoch on each (FBC-zeb0's rule, which now holds only outside the modes).
+//!   nothing. The recording-only codec still ends its epoch on each (FBC-zeb0's rule, which now
+//!   holds only outside the modes).
+//! - Place settlement (item 8, FBC-jdj7): the first `order_response` echoing a place's client id
+//!   and symbol exactly answers it, an `ACK` provisionally, an executed status at Final, a
+//!   reject status of the enums page's by rejecting it; a provisional place's second phase
+//!   comes from an executed status, a `CANCELLED` (refused, final once filled, or ours) or its
+//!   instrument's next position; nothing echoing anything else settles it, which then ends
+//!   `Unknown` at its deadline.
 //! - Replaying the journal, redacted as 0132 item 3 and 0134 say, gives the same events and
 //!   effects (`probe_harness::run_twice`, which the scripts here run through).
 //!
@@ -31,10 +37,10 @@ use std::time::Duration;
 
 use fbc_core::{
     AssetSym, CancelReason, CidMatch, ConnKey, DecodeError, Effect, ExecEvent, FillEvent,
-    FillIdent, FillKey, FillOrigin, InstrumentId, ItemRef, Liquidity3, Lots, Money, OpKind,
-    OrderUpdate, PxExact, RateCharge, Reject, RejectKind, RpcId, Side, SignedLots, SpecTable,
-    SubmitOutcome, TerminalReject, Ticks, TrafficClass, VenueCommand, VenueConfig, VenueOrderState,
-    Via, dispatch_market_data,
+    FillIdent, FillKey, FillOrigin, InstrumentId, ItemRef, Liquidity3, Lots, Money, NewOrder,
+    OpKind, OrderUpdate, PxExact, RateCharge, Reject, RejectKind, RpcId, Side, SignedLots,
+    SpecTable, SubmitOutcome, TerminalReject, Ticks, TrafficClass, VenueCommand, VenueConfig,
+    VenueOrderState, Via, dispatch_market_data,
 };
 use fbc_runtime::{RateLimiter, RateUserKey, Request, SafetyReserve};
 use fbc_venue_qfex::exec::{ARM, ErrCode, QfexExec};
@@ -473,7 +479,8 @@ fn q(value: &str) -> String {
 }
 
 /// [`ORDER`]'s order update as [`ORDER_ROW`] reads with `state` and `cum` lots filled, under
-/// the client id `cid`.
+/// the client id `cid`: not post-only, as its `type`, `LIMIT`, echoes (FBC-jdj7), and no
+/// reduce-only flag, which the row does not echo.
 fn update(state: VenueOrderState, cum: i64, cid: Option<CidMatch>) -> ExecEvent {
     ExecEvent::Order(OrderUpdate {
         cid,
@@ -484,7 +491,7 @@ fn update(state: VenueOrderState, cum: i64, cid: Option<CidMatch>) -> ExecEvent 
         cum_filled: Lots::new(cum).unwrap(),
         px: Some(Ticks(20_000)),
         qty: Some(Lots::new(100).unwrap()),
-        post_only: None,
+        post_only: Some(false),
         reduce_only: None,
     })
 }
@@ -680,7 +687,7 @@ fn a_reply_settles_only_the_one_cancel_it_names_and_nothing_by_its_arrival() {
             Step::Frame(named(r#""FILLED""#, "1.0")),
             Step::Frame(named(r#""IOC_PARTIALLY_FILLED""#, "0.4")),
             Step::Frame(named(r#""IOC_CANCELLED""#, "0.4")),
-            Step::Frame(named(r#""REJECTED""#, "1.0")),
+            Step::Frame(named(r#""EXPIRED""#, "1.0")),
             Step::Frame(named(r#""CANCELLED_STP""#, "1.0")),
             Step::Frame(named(r#""RATE_LIMITED""#, "1.0")),
             Step::Deadline(2),
@@ -1051,10 +1058,16 @@ fn an_order_response_decodes_to_an_order_update_by_its_status_and_quantities() {
         );
 
         // Unmapped statuses, counted; and every shape QFEX's pages do not give: a decode error
-        // each, nothing pushed, the epoch kept open for a cancel.
-        let unmapped_frames: Vec<String> = ["MODIFIED", "REJECTED", "EXPIRED", "NOT_FOUND"]
+        // each, nothing pushed, the epoch kept open for a cancel. Unmapped: a status no page
+        // lists, the modify statuses (the codec sends no modify), NOT_FOUND and CANCELLED_STP,
+        // and every status the enums page lists with no description (decision 0132 item 8:
+        // not mapped until a capture shows them; FBC-jdj7).
+        let unmapped_frames: Vec<String> = ["EXPIRED", "NOT_FOUND", "CANCELLED_STP"]
+            .into_iter()
+            .chain(MODIFY_STATUSES)
+            .chain(UNDESCRIBED)
             .map(|status| order_frame(&[("status", Some(&q(status)))]))
-            .into();
+            .collect();
         let invalid_frames: Vec<String> = [
             ("status", None),
             ("status", Some("5")),
@@ -1271,7 +1284,7 @@ fn a_position_response_is_the_accounts_position_and_an_unheld_symbol_pushes_noth
 }
 
 #[test]
-fn a_page_no_read_asked_for_pushes_nothing_and_every_place_still_ends_unknown() {
+fn a_page_no_read_asked_for_pushes_nothing_and_a_place_settles_on_its_exact_echo() {
     for cfg in [preprod("primary"), production(SUB)] {
         let mut codec = probe_on(&cfg);
         authenticate(&mut codec, 1);
@@ -1295,9 +1308,9 @@ fn a_page_no_read_asked_for_pushes_nothing_and_every_place_still_ends_unknown() 
         assert_eq!(codec.counts().pages_unasked, 3);
     }
 
-    // Under preprod_probe a place is sent, and nothing it answers settles it: its ACK, a
-    // FILLED and a fill naming our client id are an order's updates and a fill, and the place
-    // ends Unknown at its deadline (decision 0132 item 8).
+    // Under preprod_probe a place is sent, and what echoes it exactly settles it (FBC-jdj7):
+    // its ACK accepts it provisionally, a FILLED gives it its final phase, each before the
+    // order's update, and a fill naming our client id is a fill (decision 0132 item 8).
     let ours = q(&wire_cid(0));
     let ours_order = |more: &[(&str, Option<&str>)]| {
         let mut changes = vec![
@@ -1320,7 +1333,6 @@ fn a_page_no_read_asked_for_pushes_nothing_and_every_place_still_ends_unknown() 
         ("quantity_remaining", Some("0")),
     ])));
     steps.push(Step::Frame(ours_fill));
-    steps.push(Step::Deadline(1));
     let (_, outs, disk) = run_twice(|| probe_on(&preprod("primary")), &steps);
     let ours_update = |state, cum| {
         ExecEvent::Order(OrderUpdate {
@@ -1332,28 +1344,40 @@ fn a_page_no_read_asked_for_pushes_nothing_and_every_place_still_ends_unknown() 
             cum_filled: Lots::new(cum).unwrap(),
             px: Some(Ticks(20_050)),
             qty: Some(Lots::new(100).unwrap()),
-            post_only: None,
+            post_only: Some(false),
             reduce_only: None,
         })
     };
     let n = outs.len();
-    assert!(outs[n - 5].result.is_ok() && outs[n - 5].effects.len() == 1);
-    assert_eq!(
-        outs[n - 4],
-        Out::events(vec![ours_update(VenueOrderState::Open, 0)])
-    );
+    assert!(outs[n - 4].result.is_ok() && outs[n - 4].effects.len() == 1);
     assert_eq!(
         outs[n - 3],
-        Out::events(vec![ours_update(VenueOrderState::Filled, 100)])
+        Out::events(vec![
+            placed(1, 0, Some(ORDER), provisional()),
+            ours_update(VenueOrderState::Open, 0)
+        ])
     );
-    let ExecEvent::Fill(ours_fill) = &outs[n - 2].events[0].1 else {
-        panic!("{:?}", outs[n - 2])
+    assert_eq!(
+        outs[n - 2],
+        Out::events(vec![
+            placed(1, 0, Some(ORDER), final_ack()),
+            ours_update(VenueOrderState::Filled, 100)
+        ])
+    );
+    let ExecEvent::Fill(ours_fill) = &outs[n - 1].events[0].1 else {
+        panic!("{:?}", outs[n - 1])
     };
     assert_eq!(
-        (ours_fill.cid(), ours_fill.side, outs[n - 2].events.len()),
+        (ours_fill.cid(), ours_fill.side, outs[n - 1].events.len()),
         (Some(CidMatch::Ours(cids()[0])), Side::Buy, 1)
     );
-    only_outcomes(&outs, &[(n - 1, unknown(1))]);
+    only_outcomes(
+        &outs,
+        &[
+            (n - 3, placed(1, 0, Some(ORDER), provisional())),
+            (n - 2, placed(1, 0, Some(ORDER), final_ack())),
+        ],
+    );
     // The journal keeps no user_id, and replay gave the same events (run_twice).
     assert!(!disk.has(USER));
     // Under production_probe the place is not sent (decision 0145).
@@ -1362,6 +1386,853 @@ fn a_page_no_read_asked_for_pushes_nothing_and_every_place_still_ends_unknown() 
     assert_eq!(
         encode(&mut codec, &VenueCommand::Place(gtc()), 1),
         refused(fbc_core::NotSentReason::Unsupported)
+    );
+}
+
+// ----- Place settlement (decision 0132 item 8, FBC-jdj7) -----
+
+/// Our `n`th client id as a frame member.
+fn ours(n: usize) -> String {
+    q(&wire_cid(n))
+}
+
+/// An `order_response` of the order [`ORDER`] at 200.50 echoing our `n`th client id, with
+/// `changes`: [`ORDER_ROW`]'s members otherwise, a LIMIT GTC of 1.00 with nothing filled.
+fn our_order(n: usize, changes: &[(&str, Option<&str>)]) -> String {
+    let cid = ours(n);
+    let mut all = vec![
+        ("client_order_id", Some(cid.as_str())),
+        ("price", Some("200.5")),
+    ];
+    all.extend_from_slice(changes);
+    order_frame(&all)
+}
+
+/// [`our_order`]'s update: our `n`th order, `vid` its venue id, in `state` with `cum` lots
+/// filled, its post-only flag as its `type` echoes it and no reduce-only flag (none echoed).
+fn our_update(n: usize, vid: &str, state: VenueOrderState, cum: i64, alo: bool) -> ExecEvent {
+    ExecEvent::Order(OrderUpdate {
+        cid: Some(CidMatch::Ours(cids()[n])),
+        vid: Some(venue_id(vid)),
+        inst: AAPL,
+        side: Side::Buy,
+        state,
+        cum_filled: Lots::new(cum).unwrap(),
+        px: Some(Ticks(20_050)),
+        qty: Some(Lots::new(100).unwrap()),
+        post_only: Some(alo),
+        reduce_only: None,
+    })
+}
+
+/// The place `rpc` of our `n`th order answered `outcome`, its item naming our client id and
+/// the venue's id `vid` where the answer gives one.
+fn placed(rpc: u64, n: usize, vid: Option<&str>, outcome: SubmitOutcome) -> ExecEvent {
+    ExecEvent::Outcome {
+        rpc: RpcId(rpc),
+        item: Some(ItemRef {
+            idx: 0,
+            cid: Some(cids()[n]),
+            vid: vid.map(venue_id),
+        }),
+        outcome,
+    }
+}
+
+fn provisional() -> SubmitOutcome {
+    SubmitOutcome::Accepted {
+        ack: fbc_core::AckLevel::Provisional,
+    }
+}
+
+/// A post-only GTC of 1.00 at 200.50 on `AAPL-USD`, under our `n`th client id.
+fn alo(n: usize) -> VenueCommand {
+    VenueCommand::Place(NewOrder {
+        cid: cids()[n],
+        post_only: true,
+        ..gtc()
+    })
+}
+
+/// A limit IOC of 1.00 at 200.50 on `AAPL-USD`, under our `n`th client id.
+fn ioc(n: usize) -> VenueCommand {
+    VenueCommand::Place(NewOrder {
+        cid: cids()[n],
+        tif: fbc_core::Tif::Ioc,
+        ..gtc()
+    })
+}
+
+/// [`gtc`] under our `n`th client id.
+fn limit(n: usize) -> VenueCommand {
+    VenueCommand::Place(NewOrder {
+        cid: cids()[n],
+        ..gtc()
+    })
+}
+
+/// [`POSITION_ROW`]'s position: long 1.0 `AAPL-USD` at 200.0.
+fn long() -> ExecEvent {
+    position(AAPL, 100, Some(PxExact::new(200, 0)))
+}
+
+/// Epoch 1 authenticated and `place` sent on rpc 1, then `rest`, live and replayed: the
+/// codec, and what each of `rest` gave.
+fn after_place(cfg: &VenueConfig, place: VenueCommand, rest: Vec<Step>) -> (QfexExec, Vec<Out>) {
+    let mut steps = epoch(1);
+    steps.push(Step::Encode(place, 1));
+    let k = steps.len();
+    steps.extend(rest);
+    let (codec, outs, _) = run_twice(|| probe_on(cfg), &steps);
+    let sent = &outs[k - 1];
+    assert!(sent.result.is_ok() && sent.effects.len() == 1, "{sent:?}");
+    (codec, outs[k..].to_vec())
+}
+
+/// The modes places are sent in here: pre-production, on QFEX's origins and on loopback.
+fn place_modes() -> [VenueConfig; 2] {
+    [preprod("primary"), loopback(SUB)]
+}
+
+#[test]
+fn an_ack_naming_a_place_exactly_accepts_it_provisionally_and_its_next_position_makes_it_final() {
+    for cfg in place_modes() {
+        let (codec, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                Step::Frame(our_order(0, &[])),
+                Step::Frame(position_frame(&[])),
+                Step::Frame(position_frame(&[])),
+            ],
+        );
+        assert_eq!(
+            outs,
+            [
+                Out::events(vec![
+                    placed(1, 0, Some(ORDER), provisional()),
+                    our_update(0, ORDER, VenueOrderState::Open, 0, false),
+                ]),
+                Out::events(vec![placed(1, 0, Some(ORDER), final_ack()), long()]),
+                Out::events(vec![long()]),
+            ]
+        );
+        let counts = codec.counts();
+        assert_eq!((counts.places_accepted, counts.places_final), (1, 1));
+        assert_eq!((counts.places_refused, counts.places_rejected), (0, 0));
+        // A post-only place's ACK echoes its type, ALO.
+        let (_, outs) = after_place(
+            &cfg,
+            alo(1),
+            vec![Step::Frame(our_order(1, &[("type", Some(r#""ALO""#))]))],
+        );
+        assert_eq!(
+            outs,
+            [Out::events(vec![
+                placed(1, 1, Some(ORDER), provisional()),
+                our_update(1, ORDER, VenueOrderState::Open, 0, true),
+            ])]
+        );
+    }
+}
+
+#[test]
+fn an_executed_status_as_the_first_reply_accepts_a_place_at_final() {
+    for cfg in place_modes() {
+        for (status, remaining, state, cum) in [
+            ("FILLED", "0", VenueOrderState::Filled, 100),
+            ("IOC_PARTIALLY_FILLED", "0.4", VenueOrderState::Open, 60),
+            (
+                "IOC_CANCELLED",
+                "0.4",
+                VenueOrderState::Canceled(CancelReason::Unfilled),
+                60,
+            ),
+        ] {
+            let frame = our_order(
+                2,
+                &[
+                    ("status", Some(&q(status))),
+                    ("quantity_remaining", Some(remaining)),
+                    ("time_in_force", Some(r#""IOC""#)),
+                ],
+            );
+            let (_, outs) = after_place(
+                &cfg,
+                ioc(2),
+                vec![Step::frame(&frame), Step::Frame(position_frame(&[]))],
+            );
+            assert_eq!(
+                outs,
+                [
+                    Out::events(vec![
+                        placed(1, 2, Some(ORDER), final_ack()),
+                        our_update(2, ORDER, state, cum, false),
+                    ]),
+                    Out::events(vec![long()]),
+                ],
+                "{status}"
+            );
+        }
+    }
+}
+
+#[test]
+fn after_an_ack_an_end_gives_the_second_phase_and_our_cancel_or_a_new_epoch_ends_the_wait() {
+    let ack = || Step::Frame(our_order(0, &[]));
+    let ended = |status: &str, remaining: &str| {
+        Step::Frame(our_order(
+            0,
+            &[
+                ("status", Some(&q(status))),
+                ("quantity_remaining", Some(remaining)),
+            ],
+        ))
+    };
+    let refused = |kind| ExecEvent::AsyncReject {
+        target: fbc_core::OrderRef::Both(cids()[0], venue_id(ORDER)),
+        op: OpKind::Place,
+        reject: Reject {
+            kind,
+            venue_code: None,
+            raw: "CANCELLED".into(),
+        },
+    };
+    let canceled = |cum, alo| {
+        our_update(
+            0,
+            ORDER,
+            VenueOrderState::Canceled(CancelReason::Venue),
+            cum,
+            alo,
+        )
+    };
+    for cfg in place_modes() {
+        // FILLED after the ACK: final, then the update; the next position is a position alone.
+        let (_, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                ack(),
+                ended("FILLED", "0"),
+                Step::Frame(position_frame(&[])),
+            ],
+        );
+        assert_eq!(
+            outs[1..],
+            [
+                Out::events(vec![
+                    placed(1, 0, Some(ORDER), final_ack()),
+                    our_update(0, ORDER, VenueOrderState::Filled, 100, false),
+                ]),
+                Out::events(vec![long()]),
+            ]
+        );
+        // CANCELLED with nothing filled and no cancel of ours: the place refused, a crossing
+        // post-only's as such (decision 0132 item 8, the enums page's ALO), then the update.
+        let (_, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                ack(),
+                ended("CANCELLED", "1.0"),
+                Step::Frame(position_frame(&[])),
+            ],
+        );
+        assert_eq!(
+            outs[1..],
+            [
+                Out::events(vec![refused(RejectKind::Other), canceled(0, false)]),
+                Out::events(vec![long()]),
+            ]
+        );
+        let alo_cancelled = our_order(
+            0,
+            &[
+                ("status", Some(r#""CANCELLED""#)),
+                ("type", Some(r#""ALO""#)),
+            ],
+        );
+        let (codec, outs) = after_place(
+            &cfg,
+            alo(0),
+            vec![
+                Step::Frame(our_order(0, &[("type", Some(r#""ALO""#))])),
+                Step::frame(&alo_cancelled),
+            ],
+        );
+        assert_eq!(
+            outs[1],
+            Out::events(vec![
+                refused(RejectKind::PostOnlyWouldCross),
+                canceled(0, true)
+            ])
+        );
+        let counts = codec.counts();
+        assert_eq!((counts.places_refused, counts.places_final), (1, 0));
+        // CANCELLED stating a part filled and a part left: the order traded, so the place
+        // passed.
+        let (_, outs) = after_place(&cfg, limit(0), vec![ack(), ended("CANCELLED", "0.4")]);
+        assert_eq!(
+            outs[1],
+            Out::events(vec![
+                placed(1, 0, Some(ORDER), final_ack()),
+                canceled(60, false)
+            ])
+        );
+        // Our own cancel accepted ends the wait with nothing more.
+        let (_, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                ack(),
+                Step::Encode(cancel(ORDER), 2),
+                ended("CANCELLED", "1.0"),
+                Step::Frame(position_frame(&[])),
+            ],
+        );
+        assert_eq!(
+            outs[2..],
+            [
+                Out::events(vec![settled(2, final_ack()), canceled(0, false)]),
+                Out::events(vec![long()]),
+            ]
+        );
+        // A new epoch drops the wait: its positions finalize nothing.
+        let mut rest = vec![ack()];
+        rest.extend(epoch(2));
+        rest.push(Step::Frame(position_frame(&[])));
+        let (_, outs) = after_place(&cfg, limit(0), rest);
+        assert_eq!(*outs.last().unwrap(), Out::events(vec![long()]));
+        only_outcomes(&outs, &[(0, placed(1, 0, Some(ORDER), provisional()))]);
+    }
+}
+
+/// The asynchronous reject of our `n`th place on [`ORDER`]: `kind`, its `code` where its status
+/// is one of the reject table's, and `raw` the status QFEX gave.
+fn refusal(n: usize, kind: RejectKind, code: Option<&str>, raw: &str) -> ExecEvent {
+    ExecEvent::AsyncReject {
+        target: fbc_core::OrderRef::Both(cids()[n], venue_id(ORDER)),
+        op: OpKind::Place,
+        reject: Reject {
+            kind,
+            venue_code: code.map(Into::into),
+            raw: raw.into(),
+        },
+    }
+}
+
+/// [`our_order`] for our `n`th order with `status` and `quantity_remaining` `left`, its `type`
+/// ALO when `alo`.
+fn our_end(n: usize, status: &str, left: &str, alo: bool) -> Step {
+    let kind = if alo { r#""ALO""# } else { r#""LIMIT""# };
+    Step::Frame(our_order(
+        n,
+        &[
+            ("status", Some(&q(status))),
+            ("quantity_remaining", Some(left)),
+            ("type", Some(kind)),
+        ],
+    ))
+}
+
+/// Our `n`th order's `ACK`, its `type` ALO when `alo`.
+fn our_ack(n: usize, alo: bool) -> Step {
+    our_end(n, "ACK", "1.0", alo)
+}
+
+/// FBC-jdj7 (reviewers' finding on `quantity_remaining`): what a `CANCELLED` after an `ACK`
+/// counts as filled is the codec's own hearing, a `fill_response` naming the order since its
+/// `ACK`, or the `CANCELLED` stating a part filled and a part left; a `quantity_remaining` of
+/// zero alone, which the committed captures cannot tell from QFEX's "nothing left open", never
+/// makes a place with no fill heard pass.
+#[test]
+fn a_cancelled_after_an_ack_reads_something_filled_from_the_fills_heard_not_its_remaining_alone() {
+    let canceled = |cum, alo| {
+        our_update(
+            0,
+            ORDER,
+            VenueOrderState::Canceled(CancelReason::Venue),
+            cum,
+            alo,
+        )
+    };
+    let passed = || placed(1, 0, Some(ORDER), final_ack());
+    for cfg in place_modes() {
+        // Nothing left and no fill heard: refused, a post-only as a crossing one.
+        for (place, alo, kind) in [
+            (limit(0), false, RejectKind::Other),
+            (alo(0), true, RejectKind::PostOnlyWouldCross),
+        ] {
+            let (codec, outs) = after_place(
+                &cfg,
+                place,
+                vec![our_ack(0, alo), our_end(0, "CANCELLED", "0", alo)],
+            );
+            assert_eq!(
+                outs[1],
+                Out::events(vec![
+                    refusal(0, kind, None, "CANCELLED"),
+                    canceled(100, alo)
+                ])
+            );
+            let counts = codec.counts();
+            assert_eq!((counts.places_refused, counts.places_final), (1, 0));
+        }
+        // A fill heard since the ACK: passed, whatever the CANCELLED states is left.
+        for left in ["1.0", "0"] {
+            let (codec, outs) = after_place(
+                &cfg,
+                limit(0),
+                vec![
+                    our_ack(0, false),
+                    Step::Frame(fill_frame(&[])),
+                    our_end(0, "CANCELLED", left, false),
+                ],
+            );
+            assert!(outs[1].outcomes().is_empty(), "{:?}", outs[1]);
+            let cum = if left == "0" { 100 } else { 0 };
+            assert_eq!(
+                outs[2],
+                Out::events(vec![passed(), canceled(cum, false)]),
+                "{left}"
+            );
+            let counts = codec.counts();
+            assert_eq!((counts.places_refused, counts.places_final), (0, 1));
+        }
+        // A fill of another order heard: not this place's.
+        let other_fill = fill_frame(&[("order_id", Some(&q(OTHER)))]);
+        let (_, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                our_ack(0, false),
+                Step::frame(&other_fill),
+                our_end(0, "CANCELLED", "1.0", false),
+            ],
+        );
+        assert_eq!(
+            outs[2],
+            Out::events(vec![
+                refusal(0, RejectKind::Other, None, "CANCELLED"),
+                canceled(0, false)
+            ])
+        );
+    }
+}
+
+/// FBC-jdj7 (reviewers' finding): a reject status echoing a place's client id and symbol exactly
+/// after its `ACK` is its second phase, an asynchronous reject with the status as its code, and
+/// no later position makes it final; one echoing another client id or symbol, or none exactly,
+/// refuses nothing, and neither does one after the place's position made it final.
+#[test]
+fn a_reject_status_after_an_ack_refuses_the_place_awaiting_its_second_phase() {
+    for cfg in place_modes() {
+        for (status, kind) in mapped_rejects() {
+            let (codec, outs) = after_place(
+                &cfg,
+                limit(0),
+                vec![
+                    our_ack(0, false),
+                    Step::Frame(reject_frame(0, status)),
+                    Step::Frame(position_frame(&[])),
+                    Step::Frame(reject_frame(0, status)),
+                ],
+            );
+            assert_eq!(
+                outs[1..],
+                [
+                    Out::events(vec![refusal(0, kind, Some(status), status)]),
+                    Out::events(vec![long()]),
+                    Out::quiet(),
+                ],
+                "{status}"
+            );
+            let counts = codec.counts();
+            assert_eq!(
+                (
+                    counts.places_refused,
+                    counts.places_final,
+                    counts.rejects_unmatched
+                ),
+                (1, 0, 1),
+                "{status}"
+            );
+        }
+        // Not this place's exactly: another client id, another symbol, our id upper-cased, no
+        // client id; the place then final on its position, and a reject after that refuses
+        // nothing.
+        let upper = format!(
+            r#"{{"order_response":{{"client_order_id":{},"symbol":"AAPL-USD","status":"REJECTED"}}}}"#,
+            q(&wire_cid(0).to_uppercase())
+        );
+        let elsewhere = format!(
+            r#"{{"order_response":{{"client_order_id":{},"symbol":"XMPL-USD","status":"REJECTED"}}}}"#,
+            ours(0)
+        );
+        let none = r#"{"order_response":{"symbol":"AAPL-USD","status":"REJECTED"}}"#;
+        let (codec, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                our_ack(0, false),
+                Step::Frame(reject_frame(1, "REJECTED")),
+                Step::frame(&elsewhere),
+                Step::frame(&upper),
+                Step::frame(none),
+                Step::Frame(position_frame(&[])),
+                Step::Frame(reject_frame(0, "REJECTED")),
+            ],
+        );
+        assert_eq!(
+            outs[1..],
+            [
+                Out::quiet(),
+                Out::quiet(),
+                Out::quiet(),
+                Out::quiet(),
+                Out::events(vec![placed(1, 0, Some(ORDER), final_ack()), long()]),
+                Out::quiet(),
+            ]
+        );
+        let counts = codec.counts();
+        assert_eq!((counts.places_refused, counts.rejects_unmatched), (0, 5));
+    }
+}
+
+/// FBC-jdj7 (reviewers' finding): a cancel of ours answered `NO_SUCH_ORDER` cancelled nothing,
+/// so a later `CANCELLED` of the place awaiting its second phase is not its answer and, with
+/// nothing filled, refuses the place; one gone `Unknown` at its deadline may still have reached
+/// QFEX, so it still stands and its `CANCELLED` ends the wait with nothing more.
+#[test]
+fn our_cancel_answered_no_such_order_stands_no_longer_for_the_place_awaiting_its_phase() {
+    let canceled = || {
+        our_update(
+            0,
+            ORDER,
+            VenueOrderState::Canceled(CancelReason::Venue),
+            0,
+            false,
+        )
+    };
+    for cfg in place_modes() {
+        let (codec, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                our_ack(0, false),
+                Step::Encode(cancel(ORDER), 2),
+                Step::frame(&no_such(ORDER)),
+                our_end(0, "CANCELLED", "1.0", false),
+            ],
+        );
+        assert_eq!(outs[2], Out::events(vec![settled(2, not_found())]));
+        assert_eq!(
+            outs[3],
+            Out::events(vec![
+                refusal(0, RejectKind::Other, None, "CANCELLED"),
+                canceled()
+            ])
+        );
+        assert_eq!(codec.counts().places_refused, 1);
+        let (codec, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                our_ack(0, false),
+                Step::Encode(cancel(ORDER), 2),
+                Step::Deadline(2),
+                our_end(0, "CANCELLED", "1.0", false),
+            ],
+        );
+        assert_eq!(outs[2], Out::events(vec![unknown(2)]));
+        assert_eq!(outs[3], Out::events(vec![canceled()]));
+        let counts = codec.counts();
+        assert_eq!((counts.places_refused, counts.places_final), (0, 0));
+    }
+}
+
+/// FBC-jdj7, the second phase from a position (decision 0162): where a position of
+/// the instrument comes between a post-only's `ACK` and its `CANCELLED`, the place is final on
+/// the position and the `CANCELLED` is its order's update alone, with no asynchronous reject;
+/// a reject status then is counted and refuses nothing. The order ends either way: only the
+/// outcome's label is wrong, as the module documentation says.
+#[test]
+fn a_position_between_a_post_onlys_ack_and_its_cancelled_makes_it_final_and_the_end_an_update() {
+    for cfg in place_modes() {
+        let (codec, outs) = after_place(
+            &cfg,
+            alo(0),
+            vec![
+                our_ack(0, true),
+                Step::Frame(position_frame(&[])),
+                our_end(0, "CANCELLED", "1.0", true),
+                Step::Frame(reject_frame(0, "REJECTED")),
+            ],
+        );
+        assert_eq!(
+            outs[1..],
+            [
+                Out::events(vec![placed(1, 0, Some(ORDER), final_ack()), long()]),
+                Out::events(vec![our_update(
+                    0,
+                    ORDER,
+                    VenueOrderState::Canceled(CancelReason::Venue),
+                    0,
+                    true
+                )]),
+                Out::quiet(),
+            ]
+        );
+        let counts = codec.counts();
+        assert_eq!(
+            (
+                counts.places_final,
+                counts.places_refused,
+                counts.rejects_unmatched
+            ),
+            (1, 0, 1)
+        );
+    }
+}
+
+/// Every status QFEX's enums page describes as refusing a new order, and the kind each maps to
+/// (decision 0132 item 8).
+fn mapped_rejects() -> Vec<(&'static str, RejectKind)> {
+    use RejectKind::*;
+    vec![
+        ("INVALID_PRICE", InvalidPrice),
+        ("INVALID_QUANTITY", InvalidQty),
+        ("USER_NOT_FOUND", Other),
+        ("PERMISSION_DENIED", Other),
+        ("REJECTED", Other),
+        ("INVALID_ORDER_TYPE", Unsupported),
+        ("BAD_SYMBOL", Other),
+        ("FAILED_MARGIN_CHECK", Margin),
+        ("INVALID_TIME_IN_FORCE", Unsupported),
+        (
+            "REJECTED_MARKET_CLOSED",
+            VenueMode(fbc_core::VenueMode::Halted),
+        ),
+        ("REJECTED_FAILED_TO_PROCESS", Other),
+        ("INVALID_CLIENT_ORDER_ID", Other),
+        ("REJECTED_LESS_THAN_MIN_NOTIONAL", MinNotional),
+    ]
+}
+
+/// The enums page's modify statuses: unmapped while the codec sends no modify.
+const MODIFY_STATUSES: [&str; 6] = [
+    "MODIFIED",
+    "CANNOT_MODIFY_NO_SUCH_ORDER",
+    "CANNOT_MODIFY_PARTIAL_FILL",
+    "CANNOT_MODIFY_ALO_WOULD_CROSS",
+    "REJECTED_MUST_CHANGE_VALUE_MODIFY",
+    "NO_CHANGE_NO_UPDATE",
+];
+
+/// The statuses the enums page lists with no description: unmapped until a capture shows them
+/// (decision 0132 item 8).
+const UNDESCRIBED: [&str; 16] = [
+    "PRICE_LESS_THAN_MIN_PRICE",
+    "PRICE_GREATER_THAN_MAX_PRICE",
+    "INVALID_TICK_SIZE_PRECISION_PRICE",
+    "INVALID_TICK_SIZE_PRECISION_QUANTITY",
+    "QUANTITY_LESS_THAN_MIN_QUANTITY",
+    "QUANTITY_GREATER_THAN_MAX_QUANTITY",
+    "REJECTED_GREATER_THAN_MAX_PRICE_BAND",
+    "REJECTED_LESS_THAN_MIN_PRICE_BAND",
+    "REJECTED_WOULD_BREACH_MAX_POSITION",
+    "REJECTED_WOULD_BREACH_MAX_NOTIONAL",
+    "USER_IN_LIQUIDATION",
+    "INVALID_TAKE_PROFIT_PRICE",
+    "INVALID_STOP_LOSS_PRICE",
+    "REJECTED_TOO_MANY_OPEN_ORDERS",
+    "REJECTED_OPEN_INTEREST_LIMIT",
+    "REJECTED_TOTAL_OPEN_INTEREST_LIMIT",
+];
+
+/// A reject `status` naming our `n`th client id on `AAPL-USD`, its status and those two alone.
+fn reject_frame(n: usize, status: &str) -> String {
+    format!(
+        r#"{{"order_response":{{"client_order_id":{},"symbol":"AAPL-USD","status":{}}}}}"#,
+        ours(n),
+        q(status)
+    )
+}
+
+#[test]
+fn a_reject_status_naming_a_place_exactly_rejects_it_and_nothing_else_settles_it() {
+    for cfg in place_modes() {
+        for (status, kind) in mapped_rejects() {
+            let rejected = SubmitOutcome::Rejected(Reject {
+                kind,
+                venue_code: Some(status.into()),
+                raw: status.into(),
+            });
+            // Read for its client id and symbol alone, whatever else it carries; a second is
+            // quiet, the place no longer in flight.
+            for frame in [
+                reject_frame(0, status),
+                our_order(0, &[("status", Some(&q(status))), ("price", Some("0"))]),
+            ] {
+                let (_, outs) = after_place(
+                    &cfg,
+                    limit(0),
+                    vec![Step::frame(&frame), Step::Frame(reject_frame(0, status))],
+                );
+                assert_eq!(
+                    outs,
+                    [
+                        Out::events(vec![placed(1, 0, None, rejected.clone())]),
+                        Out::quiet(),
+                    ],
+                    "{frame}"
+                );
+            }
+        }
+        // None of these settles the place, which ends Unknown at its deadline: an unmapped
+        // status naming it, a rate refusal naming it, an err echoing its add_order, a reject
+        // naming another client id or another symbol, and a reject with no place in flight.
+        let add_order = r#"{"type":"add_order","params":{"symbol":"AAPL-USD"}}"#;
+        let other_symbol = format!(
+            r#"{{"order_response":{{"client_order_id":{},"symbol":"XMPL-USD","status":"REJECTED"}}}}"#,
+            ours(0)
+        );
+        let (codec, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                Step::Frame(our_order(0, &[("status", Some(r#""EXPIRED""#))])),
+                Step::Frame(our_order(0, &[("status", Some(r#""RATE_LIMITED""#))])),
+                Step::frame(&nested("InvalidParameter", r#""bad order""#, add_order)),
+                Step::Frame(reject_frame(1, "REJECTED")),
+                Step::frame(&other_symbol),
+                Step::Deadline(1),
+                Step::Frame(reject_frame(0, "REJECTED")),
+            ],
+        );
+        assert_eq!(
+            outs[0],
+            Out {
+                result: Err(unmapped()),
+                ..Out::quiet()
+            }
+        );
+        assert_eq!(outs[1], held(None));
+        assert_eq!(outs[2..5], [Out::quiet(), Out::quiet(), Out::quiet()]);
+        assert_eq!(outs[5], Out::events(vec![unknown(1)]));
+        assert_eq!(outs[6], Out::quiet());
+        let counts = codec.counts();
+        assert_eq!((counts.places_rejected, counts.rejects_unmatched), (0, 3));
+        assert_eq!(counts.unmapped_statuses, 1);
+    }
+}
+
+#[test]
+fn an_ack_settles_a_place_only_on_its_exact_client_id_and_symbol_and_never_by_arrival() {
+    let upper = q(&wire_cid(0).to_uppercase());
+    let escaped = format!(
+        r#""\u00{:x}{}""#,
+        wire_cid(0).as_bytes()[0],
+        &wire_cid(0)[1..]
+    );
+    for cfg in place_modes() {
+        // Not ours exactly: our id upper-cased or escaped, another place's id, none, an empty
+        // one, null: each an update alone, the place ended Unknown at its deadline.
+        for changes in [
+            vec![("client_order_id", Some(upper.as_str()))],
+            vec![("client_order_id", Some(escaped.as_str()))],
+            vec![("client_order_id", Some(r#""""#))],
+            vec![("client_order_id", Some("null"))],
+            vec![("client_order_id", None)],
+        ] {
+            let frame = order_frame(&[&[("price", Some("200.5"))][..], &changes].concat());
+            let (_, outs) =
+                after_place(&cfg, limit(0), vec![Step::frame(&frame), Step::Deadline(1)]);
+            assert_eq!(outs[0].outcomes(), Vec::<&ExecEvent>::new(), "{frame}");
+            assert_eq!(outs[0].events.len(), 1, "{frame}");
+            assert_eq!(outs[1], Out::events(vec![unknown(1)]), "{frame}");
+        }
+        let (_, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![Step::Frame(our_order(1, &[])), Step::Deadline(1)],
+        );
+        assert_eq!(
+            outs,
+            [
+                Out::events(vec![our_update(1, ORDER, VenueOrderState::Open, 0, false)]),
+                Out::events(vec![unknown(1)]),
+            ]
+        );
+        // An ACK after the place's deadline answers nothing.
+        let (_, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![Step::Deadline(1), Step::Frame(our_order(0, &[]))],
+        );
+        assert_eq!(
+            outs[1],
+            Out::events(vec![our_update(0, ORDER, VenueOrderState::Open, 0, false)])
+        );
+
+        // Two places in flight, answered out of their order: each by its own client id.
+        let (_, outs) = after_place(
+            &cfg,
+            limit(0),
+            vec![
+                Step::Encode(alo(1), 2),
+                Step::Frame(our_order(
+                    1,
+                    &[("order_id", Some(&q(OTHER))), ("type", Some(r#""ALO""#))],
+                )),
+                Step::Frame(our_order(0, &[])),
+                Step::Frame(position_frame(&[])),
+            ],
+        );
+        assert_eq!(
+            outs[1],
+            Out::events(vec![
+                placed(2, 1, Some(OTHER), provisional()),
+                our_update(1, OTHER, VenueOrderState::Open, 0, true),
+            ])
+        );
+        assert_eq!(
+            outs[2],
+            Out::events(vec![
+                placed(1, 0, Some(ORDER), provisional()),
+                our_update(0, ORDER, VenueOrderState::Open, 0, false),
+            ])
+        );
+        assert_eq!(
+            outs[3],
+            Out::events(vec![
+                placed(2, 1, Some(OTHER), final_ack()),
+                placed(1, 0, Some(ORDER), final_ack()),
+                long(),
+            ])
+        );
+    }
+
+    // On another held symbol, our client id answers nothing, and a position there finalizes
+    // nothing of this symbol's place.
+    let other = InstrumentId::new(8);
+    let mut two = specs();
+    two.insert(spec_for("XMPL-USD", other));
+    let mut codec = probe_on(&preprod("primary"));
+    authenticate(&mut codec, 1);
+    assert!(encode(&mut codec, &limit(0), 1).result.is_ok());
+    let there = our_order(0, &[("symbol", Some(r#""XMPL-USD""#))]);
+    let out = text_with(&mut codec, &there, &two);
+    assert!(out.outcomes().is_empty(), "{out:?}");
+    assert_eq!(out.events.len(), 1);
+    let out = text_with(&mut codec, &our_order(0, &[]), &two);
+    assert_eq!(out.outcomes().len(), 1);
+    let elsewhere = position_frame(&[("symbol", Some(r#""XMPL-USD""#))]);
+    let out = text_with(&mut codec, &elsewhere, &two);
+    assert_eq!(
+        out,
+        Out::events(vec![position(other, 100, Some(PxExact::new(200, 0)))])
     );
 }
 
@@ -1430,12 +2301,12 @@ fn the_journal_keeps_what_0132_item_3_and_0134_keep_and_replays_to_the_same_even
     let cancel_1 = at(&mut steps, Step::Encode(cancel(ORDER), 2));
     let invalid_id = at(&mut steps, Step::Frame(bad_id));
     let settle = at(&mut steps, Step::Frame(cancelled()));
-    // A place, its order update, its fill, the account's position, and its deadline.
+    // A place, its ACK accepting it provisionally, its fill, and the account's position, which
+    // makes it final (FBC-jdj7).
     let place = at(&mut steps, Step::Encode(VenueCommand::Place(gtc()), 3));
     let acked = at(&mut steps, Step::Frame(ours_order));
     let filled = at(&mut steps, Step::Frame(ours_fill));
     let held_position = at(&mut steps, Step::Frame(position_frame(&[])));
-    let place_deadline = at(&mut steps, Step::Deadline(3));
     // An err with an escape once the arm is answered: kept whole, so the epoch ends.
     let whole = at(&mut steps, Step::Frame(escaped.clone()));
     // Epoch 2: an err echoing its arm rejects it, and NO_SUCH_ORDER rejects its cancel.
@@ -1455,8 +2326,8 @@ fn the_journal_keeps_what_0132_item_3_and_0134_keep_and_replays_to_the_same_even
         let (codec, outs, disk) = run_twice(|| probe_on(&cfg), &steps);
         // The same events and effects at each step, live and replayed (run_twice), these among
         // them: the hint held at its step and the arm Unknown at its deadline, the cancel
-        // accepted and rejected, the place Unknown, epoch 2's arm rejected with its documented
-        // code alone, and epoch 3's accepted.
+        // accepted and rejected, the place accepted provisionally then at Final, epoch 2's arm
+        // rejected with its documented code alone, and epoch 3's accepted.
         assert_eq!(outs[hold], held(Some(Duration::from_secs(3))));
         assert_eq!(outs[in_window], Out::quiet());
         assert_eq!(outs[late_ack], Out::quiet());
@@ -1472,7 +2343,9 @@ fn the_journal_keeps_what_0132_item_3_and_0134_keep_and_replays_to_the_same_even
         assert!(
             matches!(
                 outs[acked].events.as_slice(),
-                [(_, ExecEvent::Order(update))] if update.cid == Some(CidMatch::Ours(cids()[0]))
+                [(_, provisional_3), (_, ExecEvent::Order(update))]
+                    if update.cid == Some(CidMatch::Ours(cids()[0]))
+                        && *provisional_3 == placed(3, 0, Some(ORDER), provisional())
             ),
             "{:?}",
             outs[acked]
@@ -1487,13 +2360,15 @@ fn the_journal_keeps_what_0132_item_3_and_0134_keep_and_replays_to_the_same_even
         );
         assert_eq!(
             outs[held_position],
-            Out::events(vec![position(
-                AAPL,
-                100,
-                Some(PxExact::from_decimal("200.0".parse().unwrap()).unwrap())
-            )])
+            Out::events(vec![
+                placed(3, 0, Some(ORDER), final_ack()),
+                position(
+                    AAPL,
+                    100,
+                    Some(PxExact::from_decimal("200.0".parse().unwrap()).unwrap())
+                )
+            ])
         );
-        assert_eq!(outs[place_deadline], Out::events(vec![unknown(3)]));
         assert!(outs[whole].asks_to_reconnect(), "{:?}", outs[whole]);
         assert_eq!(
             outs[reject],
@@ -1506,7 +2381,8 @@ fn the_journal_keeps_what_0132_item_3_and_0134_keep_and_replays_to_the_same_even
             &[
                 (arm_deadline, unknown(1)),
                 (settle, settled(2, final_ack())),
-                (place_deadline, unknown(3)),
+                (acked, placed(3, 0, Some(ORDER), provisional())),
+                (held_position, placed(3, 0, Some(ORDER), final_ack())),
                 (reject, rejected(4, Some("InvalidParameter"))),
                 (not_there, settled(5, not_found())),
                 (accept, accepted(6)),

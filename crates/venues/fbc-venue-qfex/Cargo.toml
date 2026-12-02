@@ -1,6 +1,6 @@
 [package]
 name = "fbc-venue-qfex"
-description = "QFEX public market-data adapter, the trade socket's offline HMAC signer and authentication, and its trade-socket codec with an offline order encoder; order entry, the arm's answer, the resync, cancel settlement and the probe's own account reads only under a host-guarded probe mode (pre-production or production)."
+description = "QFEX public market-data adapter, the trade socket's offline HMAC signer and authentication, and its trade-socket codec with an offline order encoder; order entry, the arm's answer, the resync, place and cancel settlement and the probe's own account reads only under a host-guarded probe mode (pre-production or production)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,9 +21,9 @@ time.workspace = true
 
 [dev-dependencies]
 fbc-book = { path = "../../fbc-book" }
-# tests/conformance.rs runs fbc-conformance's caps_truthful on the pre-production probe's caps
-# (FBC-3ymj, decision 0141), and tests/liveness.rs runs a probe session against its stub server
-# (FBC-39ks). scripts/check-deps.sh does not count dev-dependencies.
+# tests/conformance.rs runs fbc-conformance's named suite on the pre-production probe
+# (FBC-3ymj, decision 0141; FBC-jdj7), and tests/liveness.rs runs a probe session against its
+# stub server (FBC-39ks). scripts/check-deps.sh does not count dev-dependencies.
 fbc-conformance = { path = "../../fbc-conformance" }
 # tests/signing.rs journals the authentication and private frames and reads them back
 # (decisions 0006 and 0028), and tests/liveness.rs runs fbc-runtime's order-entry session and

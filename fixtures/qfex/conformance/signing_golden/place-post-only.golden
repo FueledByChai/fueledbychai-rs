@@ -1,0 +1,1 @@
+{"type":"add_order","params":{"symbol":"XMPL-USD","side":"SELL","order_type":"ALO","order_time_in_force":"GTC","quantity":0.02,"price":201,"client_order_id":"01000100-199a-8469-9e80-000add9f213b"}}
