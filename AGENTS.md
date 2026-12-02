@@ -1944,6 +1944,16 @@ holds two of them for one pull request. The rules after the three roles bind all
   frame. Its README records the pings, the closes and what was not measured, and
   `tests/hold_production.rs` in `fbc-venue-qfex` holds that README to both runs' evidence. Being
   recorded, it carries no `SYNTHETIC` marker.
+  `fixtures/qfex/exec-recorded/drop-production/`, `places-production/` and `pages-production/`
+  hold the frames QFEX production sent on the trade sockets of the probe's place stages
+  (FBC-9sk2, 0148): both sessions of each named account's drop test, stage two's crossing and
+  taker IOC sessions, and stage three's sessions with the pages its pager read, as the probe
+  scrubbed them (identifiers blanked to `2`s, each `symbol` one placeholder, every number of a
+  frame that echoes no request zeroed but each fee's sign). Each holds its README, saying what the
+  run showed, and the run's `report.md` and `evidence.json`; the journal stays with the owner.
+  `tests/place_stages_production.rs` in `fbc-venue-qfex` holds each README's added sections to
+  that evidence and those frames, and every frame to a fixed list of the strings the scrub keeps.
+  Being recorded, none carries a `SYNTHETIC` marker.
   `fixtures/licence-gate/` is a standalone two-crate workspace the licence gate's self-test
   runs against (0017); `fixtures/dep-direction/` a standalone workspace of empty crates in this
   layout, with three forbidden edges, that the dependency-direction check's self-test runs
