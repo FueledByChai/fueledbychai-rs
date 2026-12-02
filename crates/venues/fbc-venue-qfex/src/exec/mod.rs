@@ -2,11 +2,11 @@
 //! subscribes to the account's private channels, feeds every rate refusal back to the shared
 //! provider-user budgets, reads the private state QFEX sends, and encodes the v1 order
 //! commands (FBC-blcw, `order.rs`). Recording-only it normalizes nothing and settles no
-//! command; in a probe mode it decodes the private state into events, and settles the arm by
-//! its own echo, a cancel by the `order_response` naming its order (FBC-jxau), and a place by
-//! the `order_response` echoing its client id and symbol exactly (FBC-jdj7).
+//! command; in a probe mode, or with none, it decodes the private state into events, and settles
+//! the arm by its own echo, a cancel by the `order_response` naming its order (FBC-jxau), and a
+//! place by the `order_response` echoing its client id and symbol exactly (FBC-jdj7).
 //!
-//! It runs in one of two modes:
+//! It runs in one of three modes:
 //!
 //! - **Recording-only** ([`QfexExec::new`]), what a test builds: it refuses the
 //!   cancel-on-disconnect arm, and ends its epoch on every private state frame and on a resync.
@@ -40,6 +40,35 @@
 //!   0132 item 5's (`resync.rs`): a signed positions read, the open orders' pages and the trades of
 //!   the orders it placed, pushed in one bracket once every read has answered, or a reconnect at
 //!   its own deadline; its caps declare the snapshot untrustworthy, so no resync seeds a position.
+//! - **No probe mode** ([`QfexExec::unprobed`], FBC-aecm), for a configuration with no
+//!   `qfex.exec.mode`: the probe's codec without the probe's fences. It authenticates, arms,
+//!   decodes, settles and resyncs exactly as under `preprod_probe`, so every paragraph below that
+//!   says "in a probe mode" describes it too, and what it refuses unsent is what `order.rs`
+//!   refuses in every mode, the instrument's listed shapes included (decision 0136): neither
+//!   0145's refusal of every place nor 0148 item 4's place stages' fence applies to it. Its
+//!   settings are the probe's keys, read by the probe's rules, and its trade and REST origins
+//!   must be loopback addresses ([`crate::probe::unprobed`]). That rule assumes a direct
+//!   connector, which the caller ensures as the probe ensures it for its own (decision 0132
+//!   item 6): through a SOCKS5 proxy a loopback origin is the proxy host's.
+//!
+//!   The factory never builds it: with `qfex.exec.mode` absent, `caps.exec` stays `None` and
+//!   the factory builds no order-entry codec (decisions 0117 and 0122 item 4, 0143 item 2). Its
+//!   constructor is public, and this crate's tests build it, through a factory of their own that
+//!   declares the probe's caps and plans a loopback stub alone (`tests/unprobed.rs`), until a
+//!   record admits QFEX order entry, names its origins and wires it into the factory
+//!   (FBC-cnyh). Decision 0163 decides both:
+//!   - its item 3 keeps FBC-blcw's refusal of the arm and FBC-zeb0's rule that a private state
+//!     frame ends the epoch for the recording-only codec alone, amending decision 0132's Order
+//!     of work as 0143 item 4 reads it, so this codec arms and keeps its epoch open as the
+//!     probe's does;
+//!   - its item 4 reads decision 0122 item 4's offline synthetic proof as including those
+//!     tests' sessions against a loopback stub, through a factory a test defines, while no
+//!     `ExecSession` opens QFEX's own plan outside a probe mode.
+//!
+//!   Its resync reads `get_user_trades` from a start time (`resync.rs`), which QFEX production
+//!   ignored on FBC-9sk2's runs, answering with the account's earlier trades (FBC-qc6y changed
+//!   the probe's own reads): a read this resync needs bounded before QFEX order entry is
+//!   admitted (FBC-evge, decision 0163 item 5).
 //!
 //! - **Authentication.** On opening, the authentication frame from `src/auth` (its two nonces
 //!   reserved for the open, `nonces_for`) and a timer for QFEX's deadline: the server closes a
@@ -104,12 +133,13 @@
 //!   budget, as an echo naming no bucket does. Recording-only, every other private state frame
 //!   is inspected, each number exactly ([`PrivateState`]), with no event, and ends the epoch
 //!   (FBC-zeb0), and a resync asks to reconnect. In a probe mode, where FBC-zeb0's rule no
-//!   longer holds (decision 0143 item 4), each is decoded (`private.rs`, decision 0132 items 5
-//!   and 8) with the epoch kept open: an `order_response` into an order update, a live `FILLED`
-//!   ending the order only when its `quantity_remaining` is zero, its post-only and reduce-only
-//!   flags where it echoes them (FBC-jdj7); one of a reject status into no update; a
-//!   `fill_response` into a fill keyed by its `trade_id`; a `position_response` into the
-//!   account's position; a page no read asked for into nothing; and one on a symbol the spec
+//!   longer holds (decision 0143 item 4), and in the codec with no probe mode (FBC-aecm, where
+//!   decision 0163 item 3 keeps it from holding), each is decoded (`private.rs`, decision
+//!   0132 items 5 and 8) with the epoch kept open: an `order_response` into an order update, a
+//!   live `FILLED` ending the order only when its `quantity_remaining` is zero, its post-only
+//!   and reduce-only flags where it echoes them (FBC-jdj7); one of a reject status into no
+//!   update; a `fill_response` into a fill keyed by its `trade_id`; a `position_response` into
+//!   the account's position; a page no read asked for into nothing; and one on a symbol the spec
 //!   table does not hold into nothing, counted (decision 0147 item 2). Each event carries no
 //!   venue time. A frame not as documented, an unmapped status among them, is a decode error
 //!   and pushes nothing; only a frame the codec does not recognise ends the epoch. A page the
@@ -197,11 +227,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fbc_core::{
-    AckLevel, ConfigError, ConnState, CtxCall, DecodeError, DecodeScope, Effect, Effects,
-    EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpResponse, HttpTag,
-    Inbound, InboundSpans, ItemRef, NotSentReason, OpKind, OrderRef, OrderUpdate, PathStamps,
-    RateCharge, RawFrame, Reject, RejectKind, RpcCall, RpcId, SpecTable, StreamId, SubmitOutcome,
-    TimerTag, TrafficClass, VenueCommand, VenueConfig, VenueMeta, VenueOrderId, WireSlice,
+    AccountKey, AckLevel, ConfigError, ConnState, CtxCall, DecodeError, DecodeScope, Effect,
+    Effects, EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpResponse,
+    HttpTag, Inbound, InboundSpans, ItemRef, NotSentReason, OpKind, OrderRef, OrderUpdate,
+    PathStamps, RateCharge, RawFrame, Reject, RejectKind, RpcCall, RpcId, SpecTable, StreamId,
+    SubmitOutcome, TimerTag, TrafficClass, VenueCommand, VenueConfig, VenueMeta, VenueOrderId,
+    WireSlice,
 };
 
 use self::echo::Envelope;
@@ -210,7 +241,7 @@ use self::order::PlaceKey;
 use self::private::{Decoded, Echo, Misread, Status};
 use crate::account_reads;
 use crate::auth::TradeAuth;
-use crate::probe::{Environment, KEY_EXEC_MODE, Probe};
+use crate::probe::{Environment, KEY_EXEC_MODE, Probe, Settings};
 use crate::rate;
 
 pub use self::caps::{RISK_REJECT_WINDOW, probe_exec_caps};
@@ -260,14 +291,14 @@ pub struct QfexExecCounts {
     /// Private state frames inspected or decoded, valid or not; recording-only, each ended its
     /// epoch.
     pub private_state: u64,
-    /// `order_response` frames, in a probe mode, whose status it does not map (decision 0132
-    /// item 8); each was a decode error with the epoch open.
+    /// `order_response` frames, in a probe mode or with none, whose status it does not map
+    /// (decision 0132 item 8); each was a decode error with the epoch open.
     pub unmapped_statuses: u64,
-    /// Order, fill and position frames, in a probe mode, on a symbol the spec table does not
-    /// hold: each pushed nothing (decision 0147 item 2).
+    /// Order, fill and position frames, in a probe mode or with none, on a symbol the spec
+    /// table does not hold: each pushed nothing (decision 0147 item 2).
     pub unheld: u64,
-    /// Pages of open orders and of trades, in a probe mode, that no read of the codec asked
-    /// for: each was inspected and pushed nothing.
+    /// Pages of open orders and of trades, in a probe mode or with none, that no read of the
+    /// codec asked for: each was inspected and pushed nothing.
     pub pages_unasked: u64,
     /// Cancels accepted, each by a `CANCELLED` `order_response` naming its order (decision
     /// 0132 item 8).
@@ -386,10 +417,33 @@ impl Awaiting {
     }
 }
 
+/// Which of its three modes the codec runs in: what it decodes, answers and lets through.
+#[derive(Copy, Clone, Debug)]
+enum Mode {
+    /// Recording-only ([`QfexExec::new`]).
+    Recording,
+    /// Either probe mode ([`QfexExec::probe`]), with its settings.
+    Probe(Probe),
+    /// No probe mode ([`QfexExec::unprobed`], FBC-aecm), with its settings.
+    Unprobed(Settings),
+}
+
+impl Mode {
+    /// The settings of a mode that decodes: either probe mode's, or those of the codec with no
+    /// probe mode; `None` for the recording-only codec.
+    fn settings(self) -> Option<Settings> {
+        match self {
+            Mode::Recording => None,
+            Mode::Probe(probe) => Some(probe.settings()),
+            Mode::Unprobed(settings) => Some(settings),
+        }
+    }
+}
+
 /// How the codec's mode lets places through (decisions 0145 and 0148 item 4). It derives
 /// nothing: it is only matched by value.
 enum Placing {
-    /// Recording-only and `preprod_probe`: every place `order.rs` sends.
+    /// Recording-only, `preprod_probe` and no probe mode: every place `order.rs` sends.
     Sent,
     /// `production_probe` without `qfex.exec.production_places`: none (decision 0145).
     Refused,
@@ -397,16 +451,16 @@ enum Placing {
     Stages,
 }
 
-/// The order-entry codec for one QFEX account's trade WebSocket, recording-only or in a probe
-/// mode. It sends no client keepalive: QFEX's server pings keep an authenticated connection
-/// alive, as its authenticate page says and an hour-long hold measured on production only (the
-/// module's liveness paragraph, FBC-sbbl).
+/// The order-entry codec for one QFEX account's trade WebSocket. It sends no client keepalive:
+/// QFEX's server pings keep an authenticated connection alive, as its authenticate page says and
+/// an hour-long hold measured on production only (the module's liveness paragraph, FBC-sbbl). It
+/// runs recording-only, in a probe mode, or with none.
 pub struct QfexExec {
     auth: TradeAuth,
     /// Each command's deadline, after which it ends `Unknown`.
     rpc_timeout: Duration,
-    /// The probe mode's settings; `None` for the recording-only codec.
-    probe: Option<Probe>,
+    /// Its mode, and the mode's settings.
+    mode: Mode,
     phase: Phase,
     /// How many times a stream opened: the current epoch's number.
     opens: u32,
@@ -448,7 +502,7 @@ pub struct QfexExec {
     awaiting: Vec<Awaiting>,
     counts: QfexExecCounts,
     last: Option<PrivateState>,
-    /// The REST origin the probe's guard admitted, without a trailing `/`; empty for the
+    /// The REST origin its mode's guard admitted, without a trailing `/`; empty for the
     /// recording-only codec, which reads nothing over REST.
     rest: String,
     /// The orders this codec placed and has not seen end, across its epochs (decision 0132
@@ -475,7 +529,7 @@ impl QfexExec {
     /// awaiting its reply for `rpc_timeout`, the consumer's request deadline. It refuses the
     /// cancel-on-disconnect arm, and the factory never builds it.
     pub fn new(auth: TradeAuth, rpc_timeout: Duration) -> QfexExec {
-        QfexExec::with(auth, rpc_timeout, None, String::new())
+        QfexExec::with(auth, rpc_timeout, Mode::Recording, String::new())
     }
 
     /// The codec in the probe mode `cfg` sets (decision 0132 item 6, decision 0143 item 2), alike
@@ -493,30 +547,48 @@ impl QfexExec {
     pub fn probe(auth: TradeAuth, cfg: &VenueConfig) -> Result<QfexExec, ConfigError> {
         let probe = crate::probe::mode(cfg)?.ok_or(ConfigError::Missing(KEY_EXEC_MODE))?;
         let connections = crate::probe::connections(cfg)?;
-        let subaccount = matches!(
-            crate::auth::account_selection(cfg)?,
-            crate::auth::AccountSelection::Subaccount(_)
-        );
-        if auth.account() != connections.account || auth.is_subaccount() != subaccount {
-            return Err(ConfigError::Invalid {
-                key: crate::auth::ACCOUNT_KEY,
-                reason: "the trade handle was built for another account",
-            });
-        }
+        bound(&auth, connections.account, cfg)?;
         let rest = connections.rest.to_owned();
-        Ok(QfexExec::with(auth, probe.rpc_timeout(), Some(probe), rest))
+        Ok(QfexExec::with(
+            auth,
+            probe.rpc_timeout(),
+            Mode::Probe(probe),
+            rest,
+        ))
     }
 
-    fn with(
-        auth: TradeAuth,
-        rpc_timeout: Duration,
-        probe: Option<Probe>,
-        rest: String,
-    ) -> QfexExec {
+    /// The codec with no probe mode (FBC-aecm), for a configuration with no `qfex.exec.mode`:
+    /// the probe's codec without the probe's fences, for the account `auth` authenticates as. It
+    /// authenticates, subscribes, answers its one arm per epoch by its own echo, decodes the
+    /// private state, settles places and cancels and resyncs exactly as under `preprod_probe`;
+    /// what it refuses unsent is what `order.rs` refuses in every mode, the instrument's listed
+    /// shapes included (decision 0136), with no `production_probe` refusal of places (decision
+    /// 0145) and no place stages' fence (decision 0148 item 4). Its settings are the probe's keys
+    /// read by the probe's rules ([`crate::probe::settings`]), each command awaiting its reply
+    /// for `qfex.exec.rpc_timeout`, and its resync reads positions from the REST origin
+    /// [`crate::probe::unprobed`] admits: a loopback address alone, as its trade origin must be,
+    /// until a record admits QFEX order entry and names its origins (FBC-cnyh). The rule assumes
+    /// a direct connector, which the caller ensures (the module documentation). The factory
+    /// declares `exec: None` and builds no codec for such a configuration (decisions 0117 and
+    /// 0122 item 4, 0143 item 2), so the factory never builds this one; this crate's tests do,
+    /// as decision 0163 allows them (the module documentation).
+    /// Refused, naming the key and never a value, for everything `probe::unprobed` refuses, a
+    /// probe mode among it, and when `auth` was built for another account key than `cfg` binds,
+    /// or for the primary account where `cfg` selects a subaccount or the other way round.
+    pub fn unprobed(auth: TradeAuth, cfg: &VenueConfig) -> Result<QfexExec, ConfigError> {
+        let unprobed = crate::probe::unprobed(cfg)?;
+        bound(&auth, unprobed.account, cfg)?;
+        let settings = unprobed.settings;
+        let rest = unprobed.rest.to_owned();
+        let mode = Mode::Unprobed(settings);
+        Ok(QfexExec::with(auth, settings.rpc_timeout(), mode, rest))
+    }
+
+    fn with(auth: TradeAuth, rpc_timeout: Duration, mode: Mode, rest: String) -> QfexExec {
         QfexExec {
             auth,
             rpc_timeout,
-            probe,
+            mode,
             phase: Phase::Closed,
             opens: 0,
             armed: None,
@@ -535,9 +607,19 @@ impl QfexExec {
         }
     }
 
-    /// The probe mode's settings, `None` for the recording-only codec.
+    /// The probe mode's settings, `None` for the recording-only codec and the codec with no
+    /// probe mode.
     pub fn probe_settings(&self) -> Option<Probe> {
-        self.probe
+        match self.mode {
+            Mode::Probe(probe) => Some(probe),
+            Mode::Recording | Mode::Unprobed(_) => None,
+        }
+    }
+
+    /// The settings it reads, under either probe mode or with none; `None` for the
+    /// recording-only codec.
+    pub fn settings(&self) -> Option<Settings> {
+        self.mode.settings()
     }
 
     /// What it counted so far.
@@ -546,7 +628,8 @@ impl QfexExec {
     }
 
     /// The last private state frame the recording-only codec read whole, before that frame
-    /// ended its epoch; a probe codec decodes its frames instead, and leaves this `None`.
+    /// ended its epoch; a codec in a probe mode, or with none, decodes its frames instead, and
+    /// leaves this `None`.
     pub fn last_private(&self) -> Option<&PrivateState> {
         self.last.as_ref()
     }
@@ -606,22 +689,22 @@ impl QfexExec {
     /// How this codec's mode lets places through, whatever the epoch: under `production_probe`,
     /// loopback origins included, none (FBC-5d7x, decision 0145), or with
     /// `qfex.exec.production_places` the place stages' two shapes at the minimum (decision 0148
-    /// item 4).
+    /// item 4). Every mode is named, so a mode added later must say which fence it takes.
     fn placing(&self) -> Placing {
-        match self.probe {
-            Some(p) if p.environment() == Environment::Production && p.place_stages() => {
+        match self.mode {
+            Mode::Probe(p) if p.environment() == Environment::Production && p.place_stages() => {
                 Placing::Stages
             }
-            Some(p) if p.environment() == Environment::Production => Placing::Refused,
-            _ => Placing::Sent,
+            Mode::Probe(p) if p.environment() == Environment::Production => Placing::Refused,
+            Mode::Recording | Mode::Probe(_) | Mode::Unprobed(_) => Placing::Sent,
         }
     }
 
-    /// The request the probe's arm is sent as: `on`, in the probe, on an epoch that has not
-    /// armed yet (decision 0132 item 1). Every disarm, a later arm on the epoch, and any arm of
-    /// the recording-only codec are refused `Unsupported`, unsent.
+    /// The request the arm is sent as: `on`, under either probe mode or with none, on an epoch
+    /// that has not armed yet (decision 0132 item 1). Every disarm, a later arm on the epoch,
+    /// and any arm of the recording-only codec are refused `Unsupported`, unsent.
     fn arm(&self, on: bool) -> Result<order::Request, NotSentReason> {
-        if self.probe.is_none() || !on || self.armed.is_some() {
+        if self.mode.settings().is_none() || !on || self.armed.is_some() {
             return Err(NotSentReason::Unsupported);
         }
         Ok(order::Request {
@@ -971,7 +1054,7 @@ impl QfexExec {
             self.hold(None, None, fx);
             return Ok(());
         }
-        if self.probe.is_some() {
+        if self.mode.settings().is_some() {
             if let Some(read) = self.on_resync_page(top, scope, specs, sink, fx) {
                 return read;
             }
@@ -989,9 +1072,10 @@ impl QfexExec {
         Ok(())
     }
 
-    /// A private state frame in a probe mode (FBC-jxau, decision 0132 items 5 and 8, decision
-    /// 0143 item 4), decoded into its events with the epoch kept open: a frame not as
-    /// documented is a decode error, and only one the codec does not recognise ends the epoch.
+    /// A private state frame in a probe mode or with none (FBC-jxau, decision 0132 items 5 and
+    /// 8, decision 0143 item 4, FBC-aecm), decoded into its events with the epoch kept open: a
+    /// frame not as documented is a decode error, and only one the codec does not recognise
+    /// ends the epoch.
     /// Each answer is pushed before the order's update or the position that gives it: an order
     /// response answers the place echoing it exactly (FBC-jdj7) and the cancel naming its order,
     /// a `CANCELLED` and an executed status give a provisionally accepted place its second
@@ -1093,6 +1177,23 @@ impl QfexExec {
     }
 }
 
+/// Whether `auth` was built for the account `cfg` binds, `account` its consumer's key as the
+/// configuration's guard read it: refused, naming the account key, for another key, or for the
+/// primary account where `cfg` selects a subaccount or the other way round (decision 0122).
+fn bound(auth: &TradeAuth, account: AccountKey, cfg: &VenueConfig) -> Result<(), ConfigError> {
+    let subaccount = matches!(
+        crate::auth::account_selection(cfg)?,
+        crate::auth::AccountSelection::Subaccount(_)
+    );
+    if auth.account() != account || auth.is_subaccount() != subaccount {
+        return Err(ConfigError::Invalid {
+            key: crate::auth::ACCOUNT_KEY,
+            reason: "the trade handle was built for another account",
+        });
+    }
+    Ok(())
+}
+
 /// A request accepted at `AckLevel::Final`: the arm by its ack, a cancel by a `CANCELLED`
 /// naming its order, a place by an executed status or its second phase. Final, since fbc-oms
 /// ends a tombstone order only on a cancel accepted at Final (decision 0132 items 1 and 8).
@@ -1169,7 +1270,7 @@ impl ExecCodec for QfexExec {
     fn nonces_for(&self, call: CtxCall) -> u16 {
         match call {
             CtxCall::Open(TRADE) => TradeAuth::NONCES,
-            CtxCall::Resync if self.probe.is_some() => TradeAuth::REST_NONCES,
+            CtxCall::Resync if self.mode.settings().is_some() => TradeAuth::REST_NONCES,
             _ => 0,
         }
     }
@@ -1365,9 +1466,9 @@ impl ExecCodec for QfexExec {
         );
     }
 
-    /// In a probe mode, decision 0132 item 5's resync (`resync.rs`): its positions read, signed
-    /// with the two nonces `nonces_for` asks, its first page and its own deadline. Recording-only,
-    /// the epoch ends, since a session must never believe it resynced.
+    /// In a probe mode or with none, decision 0132 item 5's resync (`resync.rs`): its positions
+    /// read, signed with the two nonces `nonces_for` asks, its first page and its own deadline.
+    /// Recording-only, the epoch ends, since a session must never believe it resynced.
     fn resync(&mut self, ctx: &EncodeCtx, fx: &mut Effects) {
         self.start_resync(ctx, fx);
     }

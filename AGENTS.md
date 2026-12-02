@@ -256,13 +256,24 @@ holds two of them for one pull request. The rules after the three roles bind all
   other mode or none a configuration error naming the key, never its value (FBC-qnv1, 0148 item 4);
   so `caps_truthful` there breaches exactly the placement control and the post-only IOC conflict,
   with the key or without (`tests/probe_mode.rs`, `tests/probe_resync.rs`,
-  `tests/conformance.rs`); in either mode (FBC-jxau,
-  0143 item 4) the arm answered by its own echo alone (`src/exec/echo.rs`, `arm_echo`: an ack
-  accepting it at Final, as FBC-291a's capture shows, an err rejecting it unless `RateLimited`,
-  which holds every frame budget for its kept hint and leaves the arm to its deadline, 0132 item
-  1, 0147), the private frames decoded into order updates, fills and positions with the epoch kept
-  open, a frame on a symbol the spec table does not hold counted and pushing nothing
-  (`src/exec/private.rs`, 0147 item 2), a cancel settled by the `order_response` naming its order,
+  `tests/conformance.rs`); outside the probe modes, for a configuration with no probe mode, the
+  same codec without the probe's fences (`QfexExec::unprobed`, FBC-aecm), which the factory never
+  builds: the probe's settings keys read by its rules (`probe::settings`), its trade and REST
+  origins loopback addresses alone (`probe::unprobed`), refusing unsent only what `order.rs`
+  refuses in every mode, the instrument's listed shapes (0136) included, with no place-stage
+  fence (0145, 0148 item 4), built by this crate's tests while the factory keeps `exec: None`
+  (`tests/unprobed.rs`: a test-only factory, guarded as the constructor is, declaring the
+  probe's caps, run against the conformance stub, the named suite included, `caps_truthful`
+  breaching nothing; 0163 item 4 reads those sessions as 0122 item 4's offline synthetic proof,
+  and its item 3 lets the codec with no mode arm and keep its epoch open, until FBC-cnyh's
+  record); in either probe mode (FBC-jxau, 0143 item 4), and with none (FBC-aecm, 0163), the arm
+  answered by its own echo alone
+  (`src/exec/echo.rs`, `arm_echo`: an ack accepting it at Final, as FBC-291a's capture shows, an
+  err rejecting it unless `RateLimited`, which holds every frame budget for its kept hint and
+  leaves the arm to its deadline, 0132 item 1, 0147), the private frames decoded into order
+  updates, fills and positions with the epoch kept open, a frame on a symbol the spec table does
+  not hold counted and pushing nothing (`src/exec/private.rs`, 0147 item 2), a cancel settled by
+  the `order_response` naming its order,
   `CANCELLED` accepting and `NO_SUCH_ORDER` rejecting `NotFound`, and a place by the first
   `order_response` echoing its client id and symbol byte for byte (FBC-jdj7): `ACK` provisionally,
   an executed status at Final, a status of `REJECTS` (the refusals QFEX's enums page describes)

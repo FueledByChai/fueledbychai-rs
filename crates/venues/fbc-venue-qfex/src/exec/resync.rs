@@ -1,9 +1,10 @@
 //! The probe's resync (FBC-jxau, decision 0132 item 5), under either probe mode (decisions 0143
-//! and 0145): one `ResyncBegin` ... `ResyncEnd` bracket, its watermark the resync call's wall
-//! time, built from three reads and pushed only once every read has answered.
+//! and 0145) and with none (FBC-aecm): one `ResyncBegin` ... `ResyncEnd` bracket, its watermark
+//! the resync call's wall time, built from three reads and pushed only once every read has
+//! answered.
 //!
 //! - **Positions.** The resync call itself sends the one signed REST read, `GET /user/positions`
-//!   on the REST origin the probe's guard admitted (`account_reads::positions_request`), its
+//!   on the REST origin its mode's guard admitted (`account_reads::positions_request`), its
 //!   headers from the codec's `src/auth` handle (`rest_headers`) with the resync's two nonces:
 //!   the public key, the signature and, for a subaccount, `x-qfex-requested-account-id` each
 //!   `redact: true`.
@@ -289,7 +290,7 @@ impl QfexExec {
     /// recording-only codec, off an authenticated epoch, while another resync or a query is in
     /// flight, and when the read cannot be signed.
     pub(super) fn start_resync(&mut self, ctx: &EncodeCtx, fx: &mut Effects) {
-        let Some(probe) = self.probe else {
+        let Some(settings) = self.mode.settings() else {
             return self.end(fx, "QFEX resync is not implemented: recording only");
         };
         let query = self
@@ -301,7 +302,7 @@ impl QfexExec {
         }
         let (Ok(headers), Ok(ask)) = (
             self.auth.rest_headers(ctx),
-            PageAsk::new(probe.page_size(), 0),
+            PageAsk::new(settings.page_size(), 0),
         ) else {
             return self.end(fx, "QFEX resync's positions read could not be signed");
         };
@@ -311,14 +312,14 @@ impl QfexExec {
             tag: HttpTag(POSITIONS_READ | opens),
             req: read.req,
             rpc: None,
-            timeout: probe.resync_timeout(),
+            timeout: settings.resync_timeout(),
             class: TrafficClass::Safety,
             charge: read.charge,
         });
         fx.push(Read::Orders(ask).frame());
         fx.push(Effect::Timer {
             tag: TimerTag(RESYNC_TIMER | opens),
-            after: probe.resync_timeout(),
+            after: settings.resync_timeout(),
         });
         let sent = self
             .placed

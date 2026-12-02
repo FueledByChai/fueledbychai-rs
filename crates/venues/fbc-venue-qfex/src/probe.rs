@@ -34,6 +34,12 @@
 //! - **The probe's own connections** ([`connections`]): every connection and request the probe
 //!   makes outside an order-entry session takes its origin from here, after the guard and
 //!   decision 0122 item 1's account check (item 7).
+//! - **No probe mode** ([`unprobed`], FBC-aecm): the order-entry codec without the probe's
+//!   fences reads the same settings by the same rules ([`settings`]) and decision 0122 item 1's
+//!   account, and admits a loopback trade and REST origin alone. The factory still declares
+//!   `exec: None` and builds no codec for such a configuration, so it never builds that one,
+//!   which this crate's tests build, until a record admits QFEX order entry and names the origins
+//!   it may reach (FBC-cnyh).
 //!
 //! The factory sees no proxy setting, so the guard checks origins only. A probe that builds its
 //! connector refuses to start when the origins are loopback and the proxy is not direct
@@ -115,7 +121,9 @@ pub const PAGE_SIZE_FIELD: FieldSpec = FieldSpec {
     key: KEY_PAGE_SIZE,
     scope: ConfigScope::Account,
     unit: FieldUnit::Dimensionless,
-    doc: "either probe mode only, required: the get_user_orders page size, 1 to 1000",
+    doc: "required by either probe mode and by QfexExec::unprobed, the codec with no mode, \
+          which the factory never builds; the factory reads it under a probe mode alone: the \
+          get_user_orders page size, 1 to 1000",
 };
 
 /// The resync deadline's schema entry.
@@ -123,8 +131,9 @@ pub const RESYNC_TIMEOUT_FIELD: FieldSpec = FieldSpec {
     key: KEY_RESYNC_TIMEOUT,
     scope: ConfigScope::Account,
     unit: FieldUnit::Duration,
-    doc: "either probe mode only, required: the resync's own deadline as positive <n>ms or \
-          <n>s",
+    doc: "required by either probe mode and by QfexExec::unprobed, the codec with no mode, \
+          which the factory never builds; the factory reads it under a probe mode alone: the \
+          resync's own deadline as positive <n>ms or <n>s",
 };
 
 /// The request deadline's schema entry.
@@ -132,8 +141,9 @@ pub const RPC_TIMEOUT_FIELD: FieldSpec = FieldSpec {
     key: KEY_RPC_TIMEOUT,
     scope: ConfigScope::Account,
     unit: FieldUnit::Duration,
-    doc: "either probe mode only, required: each request's deadline as <n>ms or <n>s, longer \
-          than the 500 ms speed bump",
+    doc: "required by either probe mode and by QfexExec::unprobed, the codec with no mode, \
+          which the factory never builds; the factory reads it under a probe mode alone: each \
+          request's deadline as <n>ms or <n>s, longer than the 500 ms speed bump",
 };
 
 /// The production place stages' schema entry: per account, since the probe sets it on each
@@ -229,6 +239,33 @@ pub enum Origins {
     Loopback,
 }
 
+/// The order-entry codec's settings ([`settings`]): [`KEY_PAGE_SIZE`], [`KEY_RESYNC_TIMEOUT`]
+/// and [`KEY_RPC_TIMEOUT`], read under either probe mode ([`Probe::settings`]) and with none
+/// ([`unprobed`]) by the same rules.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct Settings {
+    page_size: u16,
+    resync_timeout: Duration,
+    rpc_timeout: Duration,
+}
+
+impl Settings {
+    /// The `get_user_orders` page size, 1 to 1000.
+    pub fn page_size(&self) -> u16 {
+        self.page_size
+    }
+
+    /// The resync's own deadline.
+    pub fn resync_timeout(&self) -> Duration {
+        self.resync_timeout
+    }
+
+    /// Each request's deadline, longer than [`SPEED_BUMP`].
+    pub fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
+    }
+}
+
 /// A configuration the guard admitted under [`PREPROD_PROBE`] or [`PRODUCTION_PROBE`], and its
 /// settings.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -272,6 +309,15 @@ impl Probe {
     pub fn place_stages(&self) -> bool {
         self.place_stages
     }
+
+    /// Its settings, as the codec reads them in every mode that decodes ([`Settings`]).
+    pub fn settings(&self) -> Settings {
+        Settings {
+            page_size: self.page_size,
+            resync_timeout: self.resync_timeout,
+            rpc_timeout: self.rpc_timeout,
+        }
+    }
 }
 
 /// The mode `cfg` sets: `None` when [`KEY_EXEC_MODE`] is absent, the guarded probe when it is
@@ -306,6 +352,23 @@ pub fn mode(cfg: &VenueConfig) -> Result<Option<Probe>, ConfigError> {
         }
     };
     let origins = guard(cfg, environment)?;
+    let settings = settings(cfg)?;
+    Ok(Some(Probe {
+        environment,
+        origins,
+        page_size: settings.page_size,
+        resync_timeout: settings.resync_timeout,
+        rpc_timeout: settings.rpc_timeout,
+        place_stages,
+    }))
+}
+
+/// The order-entry codec's settings `cfg` sets, each required with no default, by decision 0132
+/// item 6's rules in every mode: [`KEY_PAGE_SIZE`] from 1 to 1000, then [`KEY_RESYNC_TIMEOUT`],
+/// then [`KEY_RPC_TIMEOUT`], refused unless longer than [`SPEED_BUMP`]. Refusals name the key,
+/// never its value. It reads no mode and no origin: [`mode`] and [`unprobed`] ask it after
+/// their guards.
+pub fn settings(cfg: &VenueConfig) -> Result<Settings, ConfigError> {
     let page_size = page_size(cfg)?;
     let resync_timeout = duration(cfg, KEY_RESYNC_TIMEOUT)?;
     let rpc_timeout = duration(cfg, KEY_RPC_TIMEOUT)?;
@@ -315,14 +378,61 @@ pub fn mode(cfg: &VenueConfig) -> Result<Option<Probe>, ConfigError> {
             reason: "must be longer than QFEX's 500 ms speed bump",
         });
     }
-    Ok(Some(Probe {
-        environment,
-        origins,
+    Ok(Settings {
         page_size,
         resync_timeout,
         rpc_timeout,
-        place_stages,
-    }))
+    })
+}
+
+/// What the order-entry codec with no probe mode reads of a configuration ([`unprobed`],
+/// FBC-aecm): its settings, the REST origin of its resync's positions read, and the consumer's
+/// account key the configuration binds its provider account to.
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+pub struct Unprobed<'a> {
+    /// Its settings, by the probe modes' rules ([`settings`]).
+    pub settings: Settings,
+    /// The REST origin, without a trailing `/`: a loopback address alone.
+    pub rest: &'a str,
+    /// The consumer's account key (decision 0122 item 1).
+    pub account: AccountKey,
+}
+
+/// What [`unprobed`] says of a trade or REST origin that is no loopback address.
+const UNPROBED_ORIGIN: &str =
+    "with no probe mode, only a loopback origin until a record admits QFEX order entry";
+
+/// The order-entry codec's reading of `cfg` with no probe mode (FBC-aecm), a codec the factory
+/// never builds, since it declares `exec: None` for such a configuration (decisions 0117 and
+/// 0122 item 4, 0143 item 2), until a record admits QFEX order entry and names its origins
+/// (FBC-cnyh). Refused, naming the key and never its value, in this order: when [`mode`] finds
+/// a probe mode (that codec is the probe's) or refuses `cfg`, [`KEY_PRODUCTION_PLACES`] with no
+/// mode among it (decision 0148 item 4); when the provider account or the account key is
+/// missing or invalid ([`auth::account_key`], decision 0122 item 1); when the trade or REST
+/// origin is missing or is anything but a loopback address (`127.0.0.0/8` or `[::1]`, never a
+/// host name) under its schemes, with an optional port and nothing else, so neither QFEX
+/// environment's origins nor any other host is admitted (decision 0132's Alternatives reject a
+/// flag with no host guard); and when a setting is missing or out of range ([`settings`]). The
+/// market-data origin is not read: the factory's public market data reads it (decision 0117),
+/// so, unlike the probe modes' guard (decision 0132 item 6), a loopback trade and REST origin
+/// beside another market-data origin is no mix it refuses. A loopback origin is loopback only
+/// over a direct connector, which the caller ensures, as the probe does for its own (decision
+/// 0132 item 6).
+pub fn unprobed(cfg: &VenueConfig) -> Result<Unprobed<'_>, ConfigError> {
+    if mode(cfg)?.is_some() {
+        return Err(ConfigError::Invalid {
+            key: KEY_EXEC_MODE,
+            reason: "a probe mode's codec is the probe's",
+        });
+    }
+    let account = auth::account_key(cfg)?;
+    loopback(cfg, auth::TRADE_URL, ["ws://", "wss://"])?;
+    let rest = loopback(cfg, KEY_REST_URL, ["http://", "https://"])?;
+    Ok(Unprobed {
+        settings: settings(cfg)?,
+        rest,
+        account,
+    })
 }
 
 /// The origins the probe's own connections take (decision 0132 item 7): read only from a
@@ -410,20 +520,8 @@ fn side(
     }
     let says = environment.refusals();
     let refused = |reason| ConfigError::Invalid { key, reason };
-    let authority = schemes
-        .iter()
-        .find_map(|scheme| origin.strip_prefix(scheme))
-        .filter(|authority| valid_host_port(authority));
-    let Some(authority) = authority else {
+    let Some((host, loopback)) = host(origin, schemes) else {
         return Err(refused(says.other));
-    };
-    let host = match authority.strip_prefix('[') {
-        Some(rest) => rest.split_once(']').map_or("", |(host, _)| host),
-        None => authority.split(':').next().unwrap_or(""),
-    };
-    let loopback = match authority.starts_with('[') {
-        true => host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()),
-        false => host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()),
     };
     if loopback {
         return Ok(Origins::Loopback);
@@ -436,6 +534,42 @@ fn side(
         return Err(refused(says.elsewhere));
     }
     Err(refused(says.other))
+}
+
+/// The host of `origin`, an origin under one of `schemes` with an optional port and nothing
+/// else, and whether it is a loopback address (`127.0.0.0/8` or `[::1]`, never a host name):
+/// `None` for anything else. The probe modes' guard ([`side`]) and [`unprobed`]'s read it alike.
+fn host<'a>(origin: &'a str, schemes: [&str; 2]) -> Option<(&'a str, bool)> {
+    let authority = schemes
+        .iter()
+        .find_map(|scheme| origin.strip_prefix(scheme))
+        .filter(|authority| valid_host_port(authority))?;
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or("", |(host, _)| host),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    let loopback = match authority.starts_with('[') {
+        true => host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()),
+        false => host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()),
+    };
+    Some((host, loopback))
+}
+
+/// The origin `key` names, one trailing `/` ignored, when it is a loopback address under one of
+/// `schemes` ([`host`]); refused, naming the key, otherwise.
+fn loopback<'a>(
+    cfg: &'a VenueConfig,
+    key: &'static str,
+    schemes: [&str; 2],
+) -> Result<&'a str, ConfigError> {
+    let origin = origin(cfg, key)?;
+    match host(origin, schemes) {
+        Some((_, true)) => Ok(origin),
+        _ => Err(ConfigError::Invalid {
+            key,
+            reason: UNPROBED_ORIGIN,
+        }),
+    }
 }
 
 /// [`KEY_PAGE_SIZE`]: a whole number from 1 to 1000, written as it prints.
