@@ -751,10 +751,12 @@ fn the_model_answers_a_session_as_qfex_does() {
 
 #[test]
 fn the_models_knobs_send_their_frames_after_the_first_ack() {
+    // The frames are counted: no position after an ACK (`QfexModel::position_after_ack`).
     let mut model = QfexModel {
         stray_order: true,
         cid_absent_update: true,
         maker_fill: true,
+        position_after_ack: false,
         ..QfexModel::default()
     };
     let frames = model.trade(0, &Frame::text(ADD)).unwrap();
@@ -802,6 +804,7 @@ fn the_models_knobs_send_their_frames_after_the_first_ack() {
     // A fill naming no client id; the trades page lists the fill.
     let mut model = QfexModel {
         stray_fill: true,
+        position_after_ack: false,
         ..QfexModel::default()
     };
     let frames = model.trade(0, &Frame::text(ADD)).unwrap();
@@ -1018,9 +1021,11 @@ async fn the_model_cancels_an_armed_accounts_orders_as_its_knobs_say_once_it_end
 
 #[tokio::test]
 async fn the_model_answers_a_place_late_and_closes_as_its_knobs_say() {
+    // The frames are counted: no position after an ACK (`QfexModel::position_after_ack`).
     let venue = Venue::start(QfexModel {
         ack_delay: Some(Duration::from_millis(300)),
         server_close: true,
+        position_after_ack: false,
         ..QfexModel::default()
     })
     .await;
@@ -1043,6 +1048,7 @@ async fn the_model_answers_a_place_late_and_closes_as_its_knobs_say() {
     // With no delay, the close follows the answer at once.
     let venue = Venue::start(QfexModel {
         server_close: true,
+        position_after_ack: false,
         ..QfexModel::default()
     })
     .await;

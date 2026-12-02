@@ -261,11 +261,21 @@ pub fn http(
     tag: HttpTag,
     resp: Result<HttpResponse<'_>, HttpFailure>,
 ) -> Out {
+    http_on(codec, tag, resp, &specs())
+}
+
+/// An HTTP answer, read against the spec table `specs`.
+pub fn http_on(
+    codec: &mut dyn ExecCodec,
+    tag: HttpTag,
+    resp: Result<HttpResponse<'_>, HttpFailure>,
+    specs: &SpecTable,
+) -> Out {
     let caps = caps();
     let mut sink = Sink::default();
     let mut fx = Effects::new();
     let result = dispatch(&caps, NS, |scope| {
-        codec.on_http(tag, resp, scope, &specs(), &mut sink, &mut fx)
+        codec.on_http(tag, resp, scope, specs, &mut sink, &mut fx)
     });
     Out {
         result: result.map_err(|e| format!("{e:?}")),
@@ -281,11 +291,21 @@ pub fn open(codec: &mut dyn ExecCodec, n: u64) -> Vec<Effect> {
 }
 
 pub fn encode(codec: &mut dyn ExecCodec, cmd: &VenueCommand, rpc: u64) -> Out {
+    encode_on(codec, cmd, rpc, &specs())
+}
+
+/// A command encoded against the spec table `specs`.
+pub fn encode_on(
+    codec: &mut dyn ExecCodec,
+    cmd: &VenueCommand,
+    rpc: u64,
+    specs: &SpecTable,
+) -> Out {
     let mut fx = Effects::new();
     let sent = codec.encode(
         cmd,
         RpcId(rpc),
-        &specs(),
+        specs,
         &ctx(rpc),
         &mut PathStamps::off(),
         &mut fx,
@@ -904,8 +924,13 @@ impl Inputs for Replay {
     }
 }
 
-/// Runs `steps` through `codec`, its inputs from `inputs`.
-fn drive(codec: &mut QfexExec, steps: &[Step], inputs: &mut dyn Inputs) -> Vec<Out> {
+/// Runs `steps` through `codec`, its inputs from `inputs`, against the spec table `specs`.
+fn drive(
+    codec: &mut QfexExec,
+    steps: &[Step],
+    inputs: &mut dyn Inputs,
+    specs: &SpecTable,
+) -> Vec<Out> {
     let mut http_tags: Vec<HttpTag> = Vec::new();
     let mut timer_tags: Vec<TimerTag> = Vec::new();
     let mut outs = Vec::new();
@@ -914,9 +939,9 @@ fn drive(codec: &mut QfexExec, steps: &[Step], inputs: &mut dyn Inputs) -> Vec<O
             Step::Open(n) => Out::effects(open(codec, *n)),
             Step::Frame(live) => {
                 let frame = inputs.frame(codec, live);
-                text(codec, &frame)
+                text_with(codec, &frame, specs)
             }
-            Step::Encode(cmd, rpc) => encode(codec, cmd, *rpc),
+            Step::Encode(cmd, rpc) => encode_on(codec, cmd, *rpc, specs),
             Step::Deadline(rpc) => deadline(codec, *rpc),
             Step::Resync(n) => resync(codec, *n),
             Step::Http { nth, status, body } => {
@@ -928,12 +953,12 @@ fn drive(codec: &mut QfexExec, steps: &[Step], inputs: &mut dyn Inputs) -> Vec<O
                     headers: &[],
                     body: &body,
                 };
-                http(codec, tag, Ok(resp))
+                http_on(codec, tag, Ok(resp), specs)
             }
             Step::HttpFailed { nth, failure } => {
                 let tag = http_tags[*nth];
                 let got = inputs.http(codec, tag, Err(*failure));
-                http(codec, tag, Err(got.unwrap_err()))
+                http_on(codec, tag, Err(got.unwrap_err()), specs)
             }
             Step::Timer { nth, at } => timer(codec, timer_tags[*nth], *at),
         };
@@ -972,6 +997,15 @@ fn files(dir: &Path) -> Vec<Vec<u8>> {
 /// Every step must give the same result, events and effects both ways, and the two codecs must
 /// count alike. Returns the live codec, what each step gave it, and the journal.
 pub fn run_twice(make: impl Fn() -> QfexExec, steps: &[Step]) -> (QfexExec, Vec<Out>, Disk) {
+    run_twice_on(&specs(), make, steps)
+}
+
+/// [`run_twice`] against the spec table `specs` (FBC-jdj7: the captures' placeholder symbol).
+pub fn run_twice_on(
+    specs: &SpecTable,
+    make: impl Fn() -> QfexExec,
+    steps: &[Step],
+) -> (QfexExec, Vec<Out>, Disk) {
     static CASE: AtomicU64 = AtomicU64::new(0);
     let root = std::env::temp_dir().join(format!(
         "fbc-qfex-jxau-{}-{}",
@@ -985,7 +1019,7 @@ pub fn run_twice(make: impl Fn() -> QfexExec, steps: &[Step]) -> (QfexExec, Vec<
         seq: 0,
     };
     let mut live = make();
-    let live_outs = drive(&mut live, steps, &mut live_inputs);
+    let live_outs = drive(&mut live, steps, &mut live_inputs, specs);
     let written = live_inputs.seq;
     live_inputs.writer.flush().unwrap();
     drop(live_inputs);
@@ -1021,7 +1055,7 @@ pub fn run_twice(make: impl Fn() -> QfexExec, steps: &[Step]) -> (QfexExec, Vec<
     }
 
     let mut replay = make();
-    let replay_outs = drive(&mut replay, steps, &mut Replay(back.into_iter()));
+    let replay_outs = drive(&mut replay, steps, &mut Replay(back.into_iter()), specs);
     assert_eq!(live_outs.len(), replay_outs.len());
     for (at, (a, b)) in live_outs.iter().zip(&replay_outs).enumerate() {
         assert_eq!(a, b, "step {at}: {:?}", steps[at]);

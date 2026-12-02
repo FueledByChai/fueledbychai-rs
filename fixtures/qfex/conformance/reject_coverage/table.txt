@@ -1,0 +1,24 @@
+# The order_response statuses QFEX's enums page (https://docs.qfex.com/api-reference/enums, read
+# 2026-12-02) describes as refusing a new order, each followed by the RejectKind it maps to as
+# the kind's Debug spells it (crates/venues/fbc-venue-qfex/src/exec/private.rs, REJECTS, which
+# tests/conformance.rs holds this table to; decision 0132 item 8). The place stages captured no
+# reject (fixtures/qfex/exec-recorded/places-production/README.md): the list is the page's
+# alone. The stub refuses one placement under each, as an order_response with that status
+# echoing the place's client id and symbol.
+# Not listed: the statuses the page lists with no description (unmapped until a capture shows
+# them, decision 0132 item 8), RATE_LIMITED (a budget hold that settles nothing, decision 0126),
+# NO_SUCH_ORDER (a cancel's reject), NOT_FOUND (it answers a request naming an order),
+# CANCELLED_STP (a cancel, not a refusal) and the modify statuses (the codec sends no modify).
+INVALID_PRICE InvalidPrice
+INVALID_QUANTITY InvalidQty
+USER_NOT_FOUND Other
+PERMISSION_DENIED Other
+REJECTED Other
+INVALID_ORDER_TYPE Unsupported
+BAD_SYMBOL Other
+FAILED_MARGIN_CHECK Margin
+INVALID_TIME_IN_FORCE Unsupported
+REJECTED_MARKET_CLOSED VenueMode(Halted)
+REJECTED_FAILED_TO_PROCESS Other
+INVALID_CLIENT_ORDER_ID Other
+REJECTED_LESS_THAN_MIN_NOTIONAL MinNotional

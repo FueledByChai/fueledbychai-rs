@@ -687,9 +687,10 @@ impl AsEncoded {
     }
 }
 
-/// The `order_response` statuses the adapter maps (`fbc-venue-qfex`'s `exec/private.rs`, and the
-/// codec's `RATE_LIMITED`): every other is unmapped until captures show what it means (decision
-/// 0132 item 8, FBC-jdj7).
+/// The `order_response` statuses the adapter maps as order updates or answers
+/// (`fbc-venue-qfex`'s `exec/private.rs`, and the codec's `RATE_LIMITED`); beside them it maps
+/// each reject status of its enums-page table, `fbc_venue_qfex::exec::REJECTS` (FBC-jdj7). Every
+/// other is unmapped (decision 0132 item 8): [`mapped`].
 pub const MAPPED: [&str; 7] = [
     "ACK",
     "FILLED",
@@ -699,6 +700,19 @@ pub const MAPPED: [&str; 7] = [
     "NO_SUCH_ORDER",
     "RATE_LIMITED",
 ];
+
+/// Whether the adapter maps `status`: one of [`MAPPED`] or of its reject statuses.
+pub fn mapped(status: &str) -> bool {
+    MAPPED.contains(&status) || is_reject(status)
+}
+
+/// Whether `status` is one of the adapter's reject statuses, its enums-page table
+/// (`fbc_venue_qfex::exec::REJECTS`, FBC-jdj7), which reject a place they echo exactly.
+pub fn is_reject(status: &str) -> bool {
+    fbc_venue_qfex::exec::REJECTS
+        .iter()
+        .any(|(s, _)| *s == status)
+}
 
 /// The statuses that end an order by what it traded, or end an IOC: an end wherever it comes,
 /// before its order's `ACK` too, since an order that trades at once or an IOC that never rests
@@ -766,7 +780,7 @@ impl Statuses {
         let named = |list: &[String]| match list.is_empty() {
             true => "none".to_owned(),
             false => {
-                let each = list.iter().map(|s| match MAPPED.contains(&s.as_str()) {
+                let each = list.iter().map(|s| match mapped(s) {
                     true => s.clone(),
                     false => format!("{s} (unmapped by the adapter)"),
                 });
@@ -792,8 +806,11 @@ pub enum Crossed {
     /// An `order_response` `CANCELLED` before any `ACK`, naming our client id byte for byte
     /// (`exact`) or not.
     Cancelled { exact: bool },
-    /// An `order_response` whose status the adapter does not map ([`MAPPED`]), before any `ACK`.
+    /// An `order_response` whose status the adapter does not map ([`mapped`]), before any `ACK`.
     Unmapped { status: String, exact: bool },
+    /// An `order_response` of one of the adapter's reject statuses ([`is_reject`]) before any
+    /// `ACK`: a refusal the adapter maps.
+    Rejected { status: String, exact: bool },
     /// An `order_response` of another mapped status before any `ACK`.
     Ended { status: String, exact: bool },
     /// An `err` echo of its `add_order`, other than a `RateLimited` one, and how it gave back
@@ -878,9 +895,10 @@ impl Crossed {
                 Heard::Order { status, cid, .. } if mine(cid) => {
                     let exact = matches!(cid, Cid::Exact(_));
                     let (said, status) = (status.as_str(), status.clone());
-                    return match (acked, said, MAPPED.contains(&said)) {
+                    return match (acked, said, mapped(said)) {
                         (true, ..) => Crossed::AckedThenEnded(status),
                         (false, "CANCELLED", _) => Crossed::Cancelled { exact },
+                        (false, _, true) if is_reject(said) => Crossed::Rejected { status, exact },
                         (false, _, true) => Crossed::Ended { status, exact },
                         (false, _, false) => Crossed::Unmapped { status, exact },
                     };
@@ -935,6 +953,11 @@ impl Crossed {
                  not map (FBC-jdj7), {}",
                 Crossed::naming(*exact)
             ),
+            Crossed::Rejected { status, exact } => format!(
+                "refused: an order_response {status} before any ACK, a reject status the adapter \
+                 maps from QFEX's enums page (FBC-jdj7), {}",
+                Crossed::naming(*exact)
+            ),
             Crossed::Ended { status, exact } => format!(
                 "ended: an order_response {status} before any ACK, {}",
                 Crossed::naming(*exact)
@@ -978,7 +1001,7 @@ impl Crossed {
                     .to_owned()
             }
             Crossed::AckedThenEnded(status) => {
-                let unmapped = match MAPPED.contains(&status.as_str()) {
+                let unmapped = match mapped(status) {
                     true => "",
                     false => ", a status the adapter does not map (FBC-jdj7)",
                 };

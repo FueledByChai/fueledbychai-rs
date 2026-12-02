@@ -273,6 +273,7 @@ pub(super) fn clean() -> capture::AccountRead {
 
 #[test]
 fn the_models_ack_echo_writes_each_places_client_id_as_its_knob_says() {
+    // The frames are counted: no position after an ACK (`QfexModel::position_after_ack`).
     let cid = text_of(minted(1)[0]);
     for (echo, written) in [
         (Echo::Exact, Some(format!(r#""client_order_id":"{cid}""#))),
@@ -294,6 +295,7 @@ fn the_models_ack_echo_writes_each_places_client_id_as_its_knob_says() {
     ] {
         let mut model = QfexModel {
             ack_echo: echo,
+            position_after_ack: false,
             ..QfexModel::default()
         };
         session(&mut model, 0);
@@ -318,8 +320,42 @@ fn the_models_ack_echo_writes_each_places_client_id_as_its_knob_says() {
     }
 }
 
+/// FBC-jdj7 (a reviewer's finding): by default the model follows the `ACK` of each order it
+/// rests with the account's position on its symbol, as QFEX production followed each `ACK` the
+/// place stages captured (`fixtures/qfex/exec-recorded/`), the frame the adapter gives a place's
+/// final phase from; with `position_after_ack` off, the `ACK` alone.
+#[test]
+fn the_model_follows_each_resting_ack_with_the_accounts_position() {
+    let cids: Vec<String> = minted(2).into_iter().map(text_of).collect();
+    let mut model = QfexModel::default();
+    assert!(model.position_after_ack);
+    session(&mut model, 0);
+    for (n, cid) in cids.iter().enumerate() {
+        let answered = model
+            .trade(0, &Frame::text(add_order(cid, "BUY", "99.50")))
+            .unwrap();
+        assert_eq!(answered.len(), 2, "{n}");
+        let ack = json(text_at(&answered, 0));
+        assert_eq!(ack["order_response"]["status"], "ACK");
+        let position = &json(text_at(&answered, 1))["position_response"];
+        assert_eq!(position["symbol"], ack["order_response"]["symbol"]);
+        assert_eq!(position["position"].as_f64(), Some(0.0));
+        assert_eq!(position["open_orders"], n + 1);
+    }
+    let mut model = QfexModel {
+        position_after_ack: false,
+        ..QfexModel::default()
+    };
+    session(&mut model, 0);
+    let answered = model
+        .trade(0, &Frame::text(add_order(&cids[0], "BUY", "99.50")))
+        .unwrap();
+    assert_eq!(answered.len(), 1);
+}
+
 #[test]
 fn the_models_alo_cross_answers_a_post_only_through_the_touch_as_its_knob_says() {
+    // The frames are counted: no position after an ACK (`QfexModel::position_after_ack`).
     let cids = minted(4);
     let cid = text_of(cids[0]);
     // At the ask, a buy crosses; at the bid, a sell does.
@@ -327,12 +363,14 @@ fn the_models_alo_cross_answers_a_post_only_through_the_touch_as_its_knob_says()
         for how in [
             AloCross::Cancelled,
             AloCross::Unmapped,
+            AloCross::Rejected,
             AloCross::Err,
             AloCross::AckedCancelled,
             AloCross::Fills,
         ] {
             let mut model = QfexModel {
                 alo_cross: Some(how),
+                position_after_ack: false,
                 ..QfexModel::default()
             };
             session(&mut model, 0);
@@ -347,6 +385,11 @@ fn the_models_alo_cross_answers_a_post_only_through_the_touch_as_its_knob_says()
                 }
                 AloCross::Unmapped => {
                     assert_eq!(first["order_response"]["status"], UNMAPPED);
+                    assert_eq!(first["order_response"]["client_order_id"], cid.as_str());
+                    (1, Some(State::Cancelled))
+                }
+                AloCross::Rejected => {
+                    assert_eq!(first["order_response"]["status"], "REJECTED");
                     assert_eq!(first["order_response"]["client_order_id"], cid.as_str());
                     (1, Some(State::Cancelled))
                 }
@@ -400,6 +443,7 @@ fn the_models_alo_cross_answers_a_post_only_through_the_touch_as_its_knob_says()
         let mut model = QfexModel {
             alo_cross: knob,
             on_ack: Some((0, model::OnAck::MakerFill)),
+            position_after_ack: false,
             ..QfexModel::default()
         };
         session(&mut model, 0);
@@ -541,7 +585,7 @@ fn an_add_orders_err_and_ack_echoes_are_counted_and_never_open_the_gate() {
 
 #[test]
 fn statuses_name_rejects_ends_and_those_the_adapter_does_not_map() {
-    let cids: Vec<String> = minted(6).into_iter().map(text_of).collect();
+    let cids: Vec<String> = minted(7).into_iter().map(text_of).collect();
     let mut model = QfexModel {
         alo_cross: Some(AloCross::Unmapped),
         ..QfexModel::default()
@@ -556,6 +600,9 @@ fn statuses_name_rejects_ends_and_those_the_adapter_does_not_map() {
     exchange(&mut model, &mut tee, &add_order(&cids[1], "BUY", "100.10"));
     model.alo_cross = Some(AloCross::Cancelled);
     exchange(&mut model, &mut tee, &add_order(&cids[2], "BUY", "100.10"));
+    // A reject status the adapter maps (FBC-jdj7), named as mapped.
+    model.alo_cross = Some(AloCross::Rejected);
+    exchange(&mut model, &mut tee, &add_order(&cids[6], "BUY", "100.10"));
     // One that trades at once, FILLED with no ACK before it, and IOC statuses with none: ends.
     model.alo_cross = Some(AloCross::Fills);
     exchange(&mut model, &mut tee, &add_order(&cids[3], "BUY", "100.10"));
@@ -575,7 +622,7 @@ fn statuses_name_rejects_ends_and_those_the_adapter_does_not_map() {
         heard(&mut tee, &[Frame::text(ended)]);
     }
     let statuses = Statuses::of(&tap.kept());
-    assert_eq!(statuses.rejects, [UNMAPPED, "CANCELLED"]);
+    assert_eq!(statuses.rejects, [UNMAPPED, "CANCELLED", "REJECTED"]);
     assert_eq!(
         statuses.ends,
         [
@@ -592,8 +639,8 @@ fn statuses_name_rejects_ends_and_those_the_adapter_does_not_map() {
     assert_eq!(statuses.unnamed, ["NO_SUCH_ORDER"]);
     assert_eq!(
         statuses.says(),
-        "rejects (before the order's ACK, not a fill's or an IOC's end): REJECTED (unmapped by \
-         the adapter), CANCELLED; ends (after it, or a fill's or an IOC's end wherever it came): \
+        "rejects (before the order's ACK, not a fill's or an IOC's end): EXPIRED (unmapped by \
+         the adapter), CANCELLED, REJECTED; ends (after it, or a fill's or an IOC's end wherever it came): \
          CANCELLED, FILLED, IOC_PARTIALLY_FILLED, IOC_CANCELLED; naming no client id of ours: \
          NO_SUCH_ORDER; err echoes of an add_order: 0"
     );
@@ -736,6 +783,13 @@ fn the_crossing_post_only_is_classified_by_each_answer() {
                 exact: true,
             },
         ),
+        (
+            Some(AloCross::Rejected),
+            Crossed::Rejected {
+                status: "REJECTED".to_owned(),
+                exact: true,
+            },
+        ),
         (Some(AloCross::Err), Crossed::ErrEcho(tee::EchoCid::Exact)),
         (
             Some(AloCross::AckedCancelled),
@@ -832,7 +886,7 @@ fn the_crossing_post_only_is_classified_by_each_answer() {
                 status: UNMAPPED.to_owned(),
                 exact: true,
             },
-            "refused: an order_response REJECTED before any ACK, a status the adapter does not \
+            "refused: an order_response EXPIRED before any ACK, a status the adapter does not \
              map (FBC-jdj7), echoing our client id byte for byte",
         ),
         (
@@ -840,8 +894,16 @@ fn the_crossing_post_only_is_classified_by_each_answer() {
                 status: UNMAPPED.to_owned(),
                 exact: false,
             },
-            "refused: an order_response REJECTED before any ACK, a status the adapter does not \
+            "refused: an order_response EXPIRED before any ACK, a status the adapter does not \
              map (FBC-jdj7), naming our client id, not byte for byte",
+        ),
+        (
+            Crossed::Rejected {
+                status: "REJECTED".to_owned(),
+                exact: true,
+            },
+            "refused: an order_response REJECTED before any ACK, a reject status the adapter \
+             maps from QFEX's enums page (FBC-jdj7), echoing our client id byte for byte",
         ),
         (
             ioc(true),
@@ -892,7 +954,7 @@ fn the_crossing_post_only_is_classified_by_each_answer() {
         ),
         (
             Crossed::AckedThenEnded(UNMAPPED.to_owned()),
-            "refused after an ACK: QFEX acknowledged it (ACK), then an order_response REJECTED \
+            "refused after an ACK: QFEX acknowledged it (ACK), then an order_response EXPIRED \
              ended it, and it did not fill, a status the adapter does not map (FBC-jdj7)",
         ),
         (

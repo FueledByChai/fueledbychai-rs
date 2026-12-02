@@ -241,16 +241,20 @@ holds two of them for one pull request. The rules after the three roles bind all
   order entry (`src/probe.rs`: each mode names its `Environment` and admits exactly that
   environment's three origins, QFEX's pre-production ones under `preprod_probe` (0132 item 6)
   and its production ones under `production_probe` (0143 item 2), or all three loopback,
-  refusing the other environment's domain; its caps in `src/exec/caps.rs`, alike in both,
-  account-wide cancel-on-disconnect offering no disarm, which `caps_truthful` holds it to in
-  `tests/conformance.rs`, 0141; under `production_probe` alone its codec refusing every place,
-  batch place and amend unsent, `NotSent(Unsupported)` before the epoch is read (FBC-5d7x,
-  0145), unless `qfex.exec.production_places` is `probe_place_stages`, under which it encodes a
-  single place only as a post-only GTC or a limit IOC at exactly the instrument's `min_size`
-  (`exec::order::staged`) and refuses every other place, batch place and amend `Unsupported`
-  unsent, one below the minimum `Unencodable` as in every mode, the key under any other mode or
-  none a configuration error naming the key, never its value (FBC-qnv1, 0148 item 4); so
-  `caps_truthful` there breaches exactly the placement control and the post-only IOC conflict,
+  refusing the other environment's domain; its caps in `src/exec/caps.rs`, alike in both, each value
+  citing its page or a capture of `fixtures/qfex/exec-recorded/` (FBC-jdj7: client ids and order
+  flags echoed, a 1.5 s risk window sized from the measured `ACK` times), account-wide
+  cancel-on-disconnect offering no disarm, which `caps_truthful` holds it to, 0141; the named
+  conformance suite run on the QFEX factory under `preprod_probe` in `tests/conformance.rs`, its
+  setup `tests/conformance/setup.rs` and its fixtures `fixtures/qfex/conformance/`, every check
+  passing but those its caps leave nothing to check (FBC-jdj7); under `production_probe` alone its
+  codec refusing every place, batch place and amend unsent, `NotSent(Unsupported)` before the epoch
+  is read (FBC-5d7x, 0145), unless `qfex.exec.production_places` is `probe_place_stages`, under
+  which it encodes a single place only as a post-only GTC or a limit IOC at exactly the instrument's
+  `min_size` (`exec::order::staged`) and refuses every other place, batch place and amend
+  `Unsupported` unsent, one below the minimum `Unencodable` as in every mode, the key under any
+  other mode or none a configuration error naming the key, never its value (FBC-qnv1, 0148 item 4);
+  so `caps_truthful` there breaches exactly the placement control and the post-only IOC conflict,
   with the key or without (`tests/probe_mode.rs`, `tests/probe_resync.rs`,
   `tests/conformance.rs`); in either mode (FBC-jxau,
   0143 item 4) the arm answered by its own echo alone (`src/exec/echo.rs`, `arm_echo`: an ack
@@ -259,19 +263,26 @@ holds two of them for one pull request. The rules after the three roles bind all
   1, 0147), the private frames decoded into order updates, fills and positions with the epoch kept
   open, a frame on a symbol the spec table does not hold counted and pushing nothing
   (`src/exec/private.rs`, 0147 item 2), a cancel settled by the `order_response` naming its order,
-  `CANCELLED` accepting and `NO_SUCH_ORDER` rejecting `NotFound`, an err settling nothing and every
-  place ending `Unknown` (0132 item 8), and item 5's resync (`src/exec/resync.rs`): a signed
-  `GET /user/positions`, the `get_user_orders` pages deduplicated by order id until a short page,
-  a full page adding no new id or its own deadline reconnecting, `get_user_trades` from the start
-  time for the orders it placed as replayed fills, one bracket that seeds no position; FBC-zeb0's
-  rule that a private state frame ends the epoch holding only for the recording-only codec
-  (`tests/probe_settle.rs`, `tests/probe_resync.rs`, sharing `tests/probe_harness/`, with fbc-oms
-  a dev-dependency); its REST reads' headers
-  from `src/auth`, `TradeAuth::rest_headers`) and the probe's own account reads (`src/account_reads.rs`:
-  `GET /user/positions` and a `get_user_orders` page after that account's authentication, and
-  `GET /user/subaccounts`, which the probe no longer sends (0144), each built only under the guard
-  and signed by `src/auth`'s `ReadAuth` for an account and credentials the caller names, and
-  decoded exactly; 0132 item 7, FBC-h3z1; for item 4's drop test and the report, a
+  `CANCELLED` accepting and `NO_SUCH_ORDER` rejecting `NotFound`, and a place by the first
+  `order_response` echoing its client id and symbol byte for byte (FBC-jdj7): `ACK` provisionally,
+  an executed status at Final, a status of `REJECTS` (the refusals QFEX's enums page describes)
+  rejecting it; a place an `ACK` accepted gets its second phase from an executed status, a
+  `CANCELLED` (with nothing filled and no cancel of ours standing, an `AsyncReject`, a crossing
+  post-only's refusal), a reject status echoing it (an `AsyncReject`) or its instrument's next
+  `position_response`; an err settling nothing and a place nothing echoes ending `Unknown` (0132
+  item 8; every captured file under `fixtures/qfex/exec-recorded/` decoded to its events in
+  `tests/exec_recorded.rs`, the scrubbed ids and amounts put back and scrubbed again to the
+  committed bytes), and item 5's resync (`src/exec/resync.rs`): a signed `GET /user/positions`, the
+  `get_user_orders` pages deduplicated by order id until a short page, a full page adding no new id
+  or its own deadline reconnecting, `get_user_trades` from the start time for the orders it placed
+  as replayed fills, one bracket that seeds no position; FBC-zeb0's rule that a private state frame
+  ends the epoch holding only for the recording-only codec (`tests/probe_settle.rs`,
+  `tests/probe_resync.rs`, sharing `tests/probe_harness/`, with fbc-oms a dev-dependency); its REST
+  reads' headers from `src/auth`, `TradeAuth::rest_headers`) and the probe's own account reads
+  (`src/account_reads.rs`: `GET /user/positions` and a `get_user_orders` page after that account's
+  authentication, and `GET /user/subaccounts`, which the probe no longer sends (0144), each built
+  only under the guard and signed by `src/auth`'s `ReadAuth` for an account and credentials the
+  caller names, and decoded exactly; 0132 item 7, FBC-h3z1; for item 4's drop test and the report, a
   `get_user_trades` page on a socket that never arms, its frame and charge the resync's, read in
   either envelope the resync reads (`user_trades` beside a whole `count`, or
   `user_trades_response`, a whole `count` optional) and the envelope kept, each row's fields

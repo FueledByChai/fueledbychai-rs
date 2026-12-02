@@ -13406,8 +13406,10 @@ async fn a_position_frame_before_or_after_a_fill_leaves_the_flatten_to_the_regis
     // order_response: the flatten reads the position from the registry alone, so it places one
     // IOC and ends flat either way.
     for push in [model::PositionPush::Before, model::PositionPush::After] {
+        // The fills' positions are counted: none after an ACK (`position_after_ack`).
         let model = QfexModel {
             position_push: Some(push),
+            position_after_ack: false,
             ..maker_filled(model::IocAnswer::Full)
         };
         let d = dropped(model, "flatten-position-push").await;

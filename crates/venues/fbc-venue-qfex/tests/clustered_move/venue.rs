@@ -11,7 +11,8 @@
 //! - `get_user_orders`: one empty `all_orders_response` page, short at any size, so the resync's
 //!   open-order reads end (decision 0132 item 5);
 //! - `add_order`: an `order_response` `ACK` echoing the order's client id under a venue order
-//!   UUID of the stub's, which the codec decodes into the order's update, `Open` (item 8);
+//!   UUID of the stub's, which accepts the place provisionally and the codec decodes into the
+//!   order's update, `Open` (item 8, FBC-jdj7);
 //! - `cancel_order`: an `order_response` `CANCELLED` naming the order, nothing filled, which
 //!   settles the cancel at Final before the order's update (item 8).
 //!

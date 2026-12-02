@@ -320,6 +320,9 @@ pub enum AloCross {
     /// An `order_response` whose status the adapter does not map, [`UNMAPPED`], naming its
     /// client id: it never rests.
     Unmapped,
+    /// An `order_response` `REJECTED`, one of the adapter's reject statuses (its enums-page
+    /// table, FBC-jdj7), naming its client id: it never rests.
+    Rejected,
     /// An `err` echoing its `add_order`: no order is made.
     Err,
     /// Its `ACK`, written as [`QfexModel::ack_echo`] says, then an `order_response` `CANCELLED`
@@ -330,8 +333,10 @@ pub enum AloCross {
     Fills,
 }
 
-/// The status [`AloCross::Unmapped`] answers: one the adapter does not map (FBC-jdj7).
-pub const UNMAPPED: &str = "REJECTED";
+/// The status [`AloCross::Unmapped`] answers: one the adapter does not map, made up, since
+/// FBC-jdj7 maps `REJECTED` and the enums page's other described refusals as rejects
+/// ([`AloCross::Rejected`]).
+pub const UNMAPPED: &str = "EXPIRED";
 
 /// How the model answers a limit IOC ([`QfexModel::ioc`]; FBC-ou9g: every flatten IOC).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -848,6 +853,11 @@ pub struct QfexModel {
     /// Whether, and where among the fill's frames, a `position_response` with the account's new
     /// position follows each fill the model makes (FBC-ou9g); none by default.
     pub position_push: Option<PositionPush>,
+    /// Whether a `position_response` with the account's position follows the `ACK` of each
+    /// order the model rests, as one followed each `ACK` the place stages captured on QFEX
+    /// production (`fixtures/qfex/exec-recorded/`): the frame the adapter gives a place's final
+    /// phase from (FBC-jdj7). On by default.
+    pub position_after_ack: bool,
     /// As the `n`th `add_order` of the run, from 0, arrives, the model's touch becomes the one
     /// given and the MDS pushes it on every MDS connection open; that `add_order`'s answer, its
     /// knobs' frames with it, follows once the push is written, so the probe reads the new touch
@@ -1297,6 +1307,7 @@ impl Default for QfexModel {
             fill_behind_cancel: None,
             fill_other_on_place: None,
             position_push: None,
+            position_after_ack: true,
             touch_on_place: None,
             touch_before_place: None,
             fee_sign: FeeSign::Paid,
@@ -1676,20 +1687,23 @@ impl QfexModel {
     /// its `order_response`, with a `position_response` showing the account's position after
     /// it before or after them, as [`QfexModel::position_push`] says.
     fn filled_frames(&self, account: &Option<String>, fill: Frame, order: Frame) -> Vec<Frame> {
-        let position = || {
-            let frame = serde_json::json!({"position_response": {
-                "id": "66666666-6666-4666-8666-666666666666", "symbol": SYMBOL,
-                "position": number(self.position(account)), "margin_alloc": 0.0,
-                "realised_pnl": 0.0, "unrealised_pnl": 0.0, "net_funding": 0.0,
-                "open_orders": self.open_of(account).len(), "average_price": 100.0
-            }});
-            Frame::text(frame.to_string())
-        };
+        let position = || self.position_frame(account);
         match self.position_push {
             None => vec![fill, order],
             Some(PositionPush::Before) => vec![position(), fill, order],
             Some(PositionPush::After) => vec![fill, order, position()],
         }
+    }
+
+    /// A `position_response` showing `account`'s position on the model's symbol as it stands.
+    fn position_frame(&self, account: &Option<String>) -> Frame {
+        let frame = serde_json::json!({"position_response": {
+            "id": "66666666-6666-4666-8666-666666666666", "symbol": SYMBOL,
+            "position": number(self.position(account)), "margin_alloc": 0.0,
+            "realised_pnl": 0.0, "unrealised_pnl": 0.0, "net_funding": 0.0,
+            "open_orders": self.open_of(account).len(), "average_price": 100.0
+        }});
+        Frame::text(frame.to_string())
     }
 
     /// `account`'s open orders, oldest first.
@@ -2360,6 +2374,9 @@ impl QfexModel {
         }
         let mut frames = std::mem::take(&mut self.late_cancels);
         frames.push(echoed(&order, "ACK", self.ack_echo));
+        if self.position_after_ack {
+            frames.push(self.position_frame(&account));
+        }
         match self.on_ack {
             Some((n, OnAck::VenueCancel)) if n + 1 == self.places => {
                 let at = self.orders.len() - 1;
@@ -2477,6 +2494,10 @@ impl QfexModel {
             AloCross::Unmapped => {
                 self.orders.push(ended(State::Cancelled));
                 vec![order_response(&ended(State::Cancelled), UNMAPPED, true)]
+            }
+            AloCross::Rejected => {
+                self.orders.push(ended(State::Cancelled));
+                vec![order_response(&ended(State::Cancelled), "REJECTED", true)]
             }
             AloCross::AckedCancelled => {
                 self.orders.push(ended(State::Cancelled));
