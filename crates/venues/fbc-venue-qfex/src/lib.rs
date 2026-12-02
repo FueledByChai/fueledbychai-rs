@@ -1,22 +1,27 @@
-//! QFEX public market data and instrument discovery, with the trade socket's offline HMAC
-//! signer and authentication (`sign` and `auth`, review paths, decision 0009) and its
-//! order-entry codec ([`exec::QfexExec`]: authentication, private subscriptions, rate feedback,
-//! the private state, the offline v1 order encoder and, under a probe mode, the arm's answer,
-//! decision 0132 item 5's resync and item 8's cancel settlement; FBC-jxau).
+//! QFEX public market data and instrument discovery, with the trade socket's offline HMAC signer
+//! and authentication (`sign` and `auth`, review paths, decision 0009) and its order-entry codec
+//! ([`exec::QfexExec`]: authentication, private subscriptions, rate feedback, the private state,
+//! the offline v1 order encoder and, under a probe mode or with none, the arm's answer, decision
+//! 0132 item 5's resync and item 8's cancel settlement; FBC-jxau).
 //!
-//! Order entry is off unless the configuration sets a probe mode ([`probe`]): decision 0132
-//! item 6's `preprod_probe`, or decision 0143 item 2's `production_probe`, each for the
-//! owner-assisted probe alone. With `qfex.exec.mode` absent, `caps.exec` is `None`, `plan_exec`
-//! plans nothing and `exec_codec` builds nothing (decisions 0117 and 0122). Under a probe mode,
-//! whose guard admits only the origins of the environment it names or loopback stubs, the factory
-//! declares the probe's `ExecCaps` ([`exec::probe_exec_caps`]), plans the one trade socket and
-//! builds the codec in its probe mode, which under `production_probe` refuses every place, batch
-//! place and amend unsent (decision 0145), unless `qfex.exec.production_places` admits the place
-//! stages' post-only GTC or limit IOC at the minimum (decision 0148). In either probe mode the
-//! codec decodes the private state into events, answers the cancel-on-disconnect arm from its own
-//! echo, settles a cancel by the `order_response` naming its order and a place by the one
-//! echoing its client id and symbol exactly (FBC-jdj7), and resyncs over a signed `GET
-//! /user/positions` and the trade socket's own pages (decisions 0132, 0143 item 4 and 0147).
+//! Order entry is off unless the configuration sets a probe mode ([`probe`]): decision 0132 item
+//! 6's `preprod_probe`, or decision 0143 item 2's `production_probe`, each for the owner-assisted
+//! probe alone. With `qfex.exec.mode` absent, `caps.exec` is `None`, `plan_exec` plans nothing and
+//! `exec_codec` builds nothing (decisions 0117 and 0122). For such a configuration the codec has a
+//! constructor of its own ([`exec::QfexExec::unprobed`], FBC-aecm): the probe's codec without the
+//! probe's fences, on loopback trade and REST origins alone, which this factory never builds and
+//! this crate's tests build, through a factory of their own declaring the probe's caps, until a
+//! record admits QFEX order entry and wires it into this factory (FBC-cnyh), as decision 0163
+//! allows (the [`exec`] module's documentation). Under a
+//! probe mode, whose guard admits only the origins of the environment it names or loopback stubs,
+//! the factory declares the probe's `ExecCaps` ([`exec::probe_exec_caps`]), plans the one trade
+//! socket and builds the codec in its probe mode, which under `production_probe` refuses every
+//! place, batch place and amend unsent (decision 0145), unless `qfex.exec.production_places`
+//! admits the place stages' post-only GTC or limit IOC at the minimum (decision 0148). In either
+//! probe mode the codec decodes the private state into events, answers the cancel-on-disconnect
+//! arm from its own echo, settles a cancel by the `order_response` naming its order and a place
+//! by the one echoing its client id and symbol exactly (FBC-jdj7), and resyncs over a signed
+//! `GET /user/positions` and the trade socket's own pages (decisions 0132, 0143 item 4 and 0147).
 //! Readiness stays `Record` in every mode, and a
 //! configuration with no probe mode stays `exec: None`. Under a probe mode alone, [`account_reads`]
 //! builds and decodes the probe's own account reads (decision 0132 item 7): each account's

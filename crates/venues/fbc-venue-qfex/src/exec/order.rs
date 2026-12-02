@@ -1,10 +1,10 @@
-//! QFEX's order commands as trade-socket frames (FBC-blcw, BT-702), built from the command and
-//! the spec table alone, on the owner's v1 scope of 2026-10-29. The codec ([`super::QfexExec`])
-//! sends each as one frame naming its request. In a probe mode a reply settles a place or a
-//! cancel (decision 0132 item 8): a place by the `order_response` echoing its client id and
-//! symbol exactly, which [`PlaceKey`] keeps as they were sent (FBC-jdj7), and a cancel by the one
-//! naming its order; every other request ends `Unknown` at its deadline. QFEX signs no order
-//! frame: the HMAC signs only the authentication (`src/sign`), so nothing here touches a
+//! QFEX's order commands as trade-socket frames (FBC-blcw, BT-702), built from the command and the
+//! spec table alone, on the owner's v1 scope of 2026-10-29. The codec ([`super::QfexExec`]) sends
+//! each as one frame naming its request. In a probe mode, or with none (FBC-aecm), a reply settles
+//! a place or a cancel (decision 0132 item 8): a place by the `order_response` echoing its client
+//! id and symbol exactly, which [`PlaceKey`] keeps as they were sent (FBC-jdj7), and a cancel by
+//! the one naming its order; every other request ends `Unknown` at its deadline. QFEX signs no
+//! order frame: the HMAC signs only the authentication (`src/sign`), so nothing here touches a
 //! credential.
 //!
 //! What is sent, each frame in its page's example member order:
@@ -41,8 +41,11 @@
 //!   quantity is the total or the remaining quantity and how a partly filled order is modified
 //!   (the enums page names `CANNOT_MODIFY_PARTIAL_FILL`); a cancel or query by client id, since
 //!   a cancel by client id "may cancel multiple orders" of the symbol; every batch, cancel-many
-//!   and cancel-all; the cancel-on-disconnect arm, on and off (FBC-mfey's, under decision 0132's
-//!   probe mode only); and a dead-man refresh and a fee query, which QFEX has no request for.
+//!   and cancel-all; the cancel-on-disconnect arm, on and off (the codec's own, FBC-mfey's, sent
+//!   under either probe mode, decision 0132's and, by 0143 item 4, 0143's, and by the codec with
+//!   no probe mode, FBC-aecm, which the factory never builds and which decision 0163 item 3 lets
+//!   arm, as the `exec` module's documentation says); and a dead-man refresh and a fee query,
+//!   which QFEX has no request for.
 //! - `Unencodable`: an instrument the spec table does not hold, a price off the grid or not
 //!   positive, a quantity of no lots or outside the spec's minimum and maximum, a venue order id
 //!   the one order-id rule refuses ([`super::is_venue_order_id`], which the private decoder reads

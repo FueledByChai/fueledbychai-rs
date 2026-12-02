@@ -4,20 +4,19 @@
 //! `position_response` (`PositionPayload`). Every number is read from its own text, exactly,
 //! never through `f64` (FBC-zeb0 (c)).
 //!
-//! The recording-only codec only inspects them ([`inspect`], [`PrivateState`]), and each still
-//! ends its epoch there (FBC-zeb0). Under either probe mode (decision 0143 item 4) the codec
-//! decodes them ([`decode`], FBC-jxau, decision 0132 items 5 and 8): an `order_response` into
-//! an order update with what may answer a place ([`Echo`], FBC-jdj7), or, of a status
-//! [`REJECTS`] lists, into a refusal; a `fill_response` into a fill, a `position_response` into
-//! the account's position, each with no venue time (`VenueMeta::NONE`: what kind of time QFEX's
-//! timestamps are is unknown, 0132 item 5, the place stages' captures zero every one and no
+//! The recording-only codec only inspects them ([`inspect`], [`PrivateState`]), and each still ends
+//! its epoch there (FBC-zeb0). Under either probe mode (decision 0143 item 4), and with none
+//! (FBC-aecm, decision 0163 item 3), the codec decodes them ([`decode`], FBC-jxau, decision 0132
+//! items 5 and 8): an `order_response` into an order update with what may answer a place
+//! ([`Echo`], FBC-jdj7), or, of a status [`REJECTS`] lists, into a refusal; a `fill_response` into a fill, a `position_response`
+//! into the account's position, each with no venue time (`VenueMeta::NONE`: what kind of time
+//! QFEX's timestamps are is unknown, 0132 item 5, the place stages' captures zero every one and no
 //! trades row they read carried one, and the probe caps declare no ordering key). A frame on a
-//! symbol the consumer's spec table does not hold pushes nothing and is counted, and one on a
-//! held symbol whose price is off the grid or whose size is off the step is refused, never
-//! rounded (decision 0147 item 2, decision 0120 item 2). An order frame never makes a fill
-//! (decision 0005): only a `fill_response` does. The resync (`resync.rs`) reads the rows of the
-//! pages it asked for here too: an open order's as an `order_response`'s ([`snapshot`]), and a
-//! trade's ([`trade`]).
+//! symbol the consumer's spec table does not hold pushes nothing and is counted, and one on a held
+//! symbol whose price is off the grid or whose size is off the step is refused, never rounded
+//! (decision 0147 item 2, decision 0120 item 2). An order frame never makes a fill (decision 0005):
+//! only a `fill_response` does. The resync (`resync.rs`) reads the rows of the pages it asked for
+//! here too: an open order's as an `order_response`'s ([`snapshot`]), and a trade's ([`trade`]).
 //!
 //! The members the trade socket's authentication redacts (`user_id`, `id` and the rest,
 //! `src/auth`) are never read, so a frame reads the same in replay as live.
@@ -212,7 +211,7 @@ pub(super) fn trade_rows<'n, 'a>(
     Ok(rows)
 }
 
-// ----- Decoding, under either probe mode (FBC-jxau) -----
+// ----- Decoding, under either probe mode (FBC-jxau) or with none (FBC-aecm) -----
 
 /// The `order_response` statuses that refuse a new order, each with the kind it maps to: those
 /// QFEX's [enums page](https://docs.qfex.com/api-reference/enums) (its OrderStatus table,
@@ -293,7 +292,7 @@ pub(crate) enum Status {
     Cancelled,
 }
 
-/// What one private state frame decodes to under a probe mode.
+/// What one private state frame decodes to under a probe mode or with none.
 #[derive(Clone, Debug)]
 pub(crate) enum Decoded {
     /// An `order_response`, as an order update, with the status it was read from. Its state:
@@ -351,9 +350,9 @@ impl From<&'static str> for Misread {
     }
 }
 
-/// Decodes `top`, a frame's top-level members, under a probe mode: `None` when it names none
-/// of [`ENVELOPES`], an error when it names more than one, or when the one it names is not as
-/// documented.
+/// Decodes `top`, a frame's top-level members, under a probe mode or with none: `None` when it
+/// names none of [`ENVELOPES`], an error when it names more than one, or when the one it names
+/// is not as documented.
 pub(crate) fn decode(
     top: &[Member<'_>],
     scope: &DecodeScope<'_>,

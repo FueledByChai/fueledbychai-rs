@@ -5,8 +5,11 @@ fbc-venue-qfex in `crates/venues/fbc-venue-qfex/tests/conformance.rs` (FBC-jdj7)
 on the QFEX factory under the pre-production probe (decisions 0132 item 6 and 0145 item 3). What
 the fixtures assume (the spec table, configuration, synthetic credentials, golden commands,
 bootstrap and stub answers) is `crates/venues/fbc-venue-qfex/tests/conformance/setup.rs`;
-`crates/venues/fbc-venue-qfex/tests/ids.rs` reads `ids_roundtrip/` too. Every frame and value is
-hand-built and made up; nothing here is recorded from QFEX or from an account (decision 0009).
+`crates/venues/fbc-venue-qfex/tests/ids.rs` reads `ids_roundtrip/` too, and
+`crates/venues/fbc-venue-qfex/tests/unprobed.rs` runs the same suite on these fixtures with no
+probe mode, through a factory of the test's own building the codec with no probe mode
+(`QfexExec::unprobed`, FBC-aecm). Every frame and value is hand-built and made up; nothing here
+is recorded from QFEX or from an account (decision 0009).
 The order and fill frames take the members, in their order, that QFEX production sent the place
 stages (`fixtures/qfex/exec-recorded/`), and the market-data frames the shape of
 `fixtures/qfex/md/level2.json`. The instrument is a made-up `XMPL-USD`.
