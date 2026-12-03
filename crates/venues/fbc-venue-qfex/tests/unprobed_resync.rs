@@ -857,6 +857,34 @@ fn a_fill_response_releases_an_owing_order_and_a_cancel_never_makes_one() {
     assert_eq!(codec.counts().orders_owing, 1);
 }
 
+/// Item 2 with item 3 (FBC-qudu): an order's lots heard live are credited once per trade id, so
+/// the same `fill_response` heard twice adds its lots once. Half the order's 1.0 heard twice and
+/// then a `FILLED` stating the whole of it filled leave the order short, so it is owing at the
+/// drop, and the next resync asks its trades by `order_id` and replays the fill it missed.
+#[test]
+fn a_fill_response_heard_twice_is_credited_once_so_a_short_filled_order_goes_owing() {
+    let mut script = Script::default();
+    script.add(resynced(1, 2, 0));
+    script.add([
+        Step::Encode(place(2, 100, Tif::Ioc), 3),
+        acked(2, &c()),
+        live(2, &c(), 1, "0.5"),
+        live(2, &c(), 1, "0.5"),
+        ended(2, &c(), "FILLED", "0"),
+    ]);
+    let page_two = script.add(resynced(2, 10, 1));
+    let last = script.add([page(&[row(&c(), 1, "0.5"), row(&c(), 2, "0.5")])]);
+    let (codec, outs, _) = run_twice_on(&specs(), || unprobed_codec(&cfg(1000)), &script.0);
+    assert_eq!(outs[page_two].effects, vec![asked(&c(), 1000, 0)]);
+    assert!(bracket(&outs[last]), "{:?}", outs[last]);
+    assert!(
+        replays(&outs[last]).contains(&replayed(&c(), 2, 50)),
+        "{:?}",
+        outs[last]
+    );
+    assert_eq!(codec.counts().orders_owing, 1);
+}
+
 /// Item 3 read with 0147 item 3: an owing order made up by a `fill_response` on an epoch whose
 /// resync has not ended, placed on an earlier opening, is kept for that resync's read.
 #[test]
