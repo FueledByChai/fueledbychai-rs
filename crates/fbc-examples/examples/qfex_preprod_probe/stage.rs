@@ -2505,6 +2505,14 @@ impl Run<'_> {
         }
         let named = |id: &String| named.iter().any(|order| order.eq_ignore_ascii_case(id));
         let fresh = || by_order::uuid(self.nonces.clone().reserve(2).as_slice());
+        // A test's first draw the first order the whole read kept, which the redraw must pass
+        // over ([`args::StepHooks::never_listed`]).
+        #[cfg(test)]
+        let mut first = (self.by_order.is_some_and(|by| by.test.never_listed))
+            .then(|| listed.first().map(|kept| kept.order.clone()))
+            .flatten();
+        #[cfg(test)]
+        let fresh = || first.take().unwrap_or_else(fresh);
         let never = std::iter::repeat_with(fresh).find(|id| !named(id));
         let id = self.venue_id(&never.expect("an endless source of ids"));
         let asking = Asking {
