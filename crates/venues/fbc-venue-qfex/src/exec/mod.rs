@@ -42,7 +42,8 @@
 //!   its own deadline; its caps declare the snapshot untrustworthy, so no resync seeds a position.
 //! - **No probe mode** ([`QfexExec::unprobed`], FBC-aecm), for a configuration with no
 //!   `qfex.exec.mode`: the probe's codec without the probe's fences. It authenticates, arms,
-//!   decodes, settles and resyncs exactly as under `preprod_probe`, so every paragraph below that
+//!   decodes, settles and resyncs as under `preprod_probe`, but for the resync's trades read and
+//!   the orders it holds, which decision 0164 decides (below), so every paragraph below that
 //!   says "in a probe mode" describes it too, and what it refuses unsent is what `order.rs`
 //!   refuses in every mode, the instrument's listed shapes included (decision 0136): neither
 //!   0145's refusal of every place nor 0148 item 4's place stages' fence applies to it. Its
@@ -65,10 +66,21 @@
 //!     tests' sessions against a loopback stub, through a factory a test defines, while no
 //!     `ExecSession` opens QFEX's own plan outside a probe mode.
 //!
-//!   Its resync reads `get_user_trades` from a start time (`resync.rs`), which QFEX production
-//!   ignored on FBC-9sk2's runs, answering with the account's earlier trades (FBC-qc6y changed
-//!   the probe's own reads): a read this resync needs bounded before QFEX order entry is
-//!   admitted (FBC-evge, decision 0163 item 5).
+//!   Its resync's read of missed fills is decision 0164's (`resync.rs`, amending 0132 item 5,
+//!   0147 items 2 and 3 and 0163 items 2 and 5), since QFEX production listed an account's
+//!   earlier trades whatever `start_ts` said (FBC-qc6y): once the `get_user_orders` pages end it
+//!   reads, one page in flight, the `get_user_trades` of each order it holds with a venue id and
+//!   placed on an earlier opening, in the order sent, by that venue id
+//!   (`{"type":"get_user_trades","params":{"limit":L,"offset":O,"order_id":"V"}}`, no start
+//!   time), and replays every fill its rows list. A row of another order, or of the order on
+//!   another symbol, rows past its quantity, a full page adding no new trade, a page past
+//!   `floor(q / L) + 1`, or a trade heard live on an earlier opening that the read leaves out each
+//!   ends the epoch, counted. An order shown ended while its fills heard live fall short of the
+//!   filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated is held, owing (FBC-tfxk's race),
+//!   and at each `ResyncEnd` the codec forgets every order but those the pages listed open and an
+//!   owing order not yet read since it became owing. Under either probe mode decision 0132 item 5
+//!   and 0147 stand as written. FBC-cnyh's record admits the read on production only once an
+//!   owner-run capture has sent its request on a socket that never arms (decision 0164 item 11).
 //!
 //! - **Authentication.** On opening, the authentication frame from `src/auth` (its two nonces
 //!   reserved for the open, `nonces_for`) and a timer for QFEX's deadline: the server closes a
@@ -247,6 +259,7 @@ use crate::rate;
 pub use self::caps::{RISK_REJECT_WINDOW, probe_exec_caps};
 pub use self::echo::{ARM, ErrCode};
 pub use self::ids::{CLIENT_ID_FORMAT, is_venue_order_id};
+pub(crate) use self::order::json_string;
 pub(crate) use self::private::exact;
 pub use self::private::{OrderStatus, PrivateState, REJECTS};
 pub use self::resync::{ResyncEvidence, TRADES_WEIGHT};
@@ -336,11 +349,39 @@ pub struct QfexExecCounts {
     pub full_pages: u64,
     /// Order rows and trade rows a resync's pages listed again, by `order_id` or `trade_id`.
     pub duplicate_rows: u64,
-    /// Trade rows a resync read for an order this codec did not place: none was pushed.
+    /// Trade rows a resync read, under either probe mode, for an order this codec did not place:
+    /// none was pushed. With no probe mode such a row ends the epoch (`trades_other_order`).
     pub unplaced_trades: u64,
     /// Order rows and positions a resync read on a symbol the spec table does not hold: none
     /// was pushed (decision 0147 item 2).
     pub unheld_rows: u64,
+    /// With no probe mode, held orders with no venue id when a resync fixed its read list: none
+    /// was read, since no row could be matched to it (decision 0164 item 4).
+    pub orders_unbound: u64,
+    /// With no probe mode, epochs a trades row ended by naming no order or another order than
+    /// the one its page was asked for (decision 0164 item 6).
+    pub trades_other_order: u64,
+    /// With no probe mode, epochs a trades row of the order asked for ended by naming a symbol
+    /// that is not the order's instrument, held or not (decision 0164 item 6).
+    pub trades_other_symbol: u64,
+    /// With no probe mode, epochs ended by an order's trades rows passing its quantity
+    /// (decision 0164 item 6).
+    pub trades_overfilled: u64,
+    /// With no probe mode, epochs ended by an order's read missing a trade id heard live on an
+    /// earlier opening since the last resync that pushed `ResyncEnd` (decision 0164 item 7).
+    pub trades_heard_unlisted: u64,
+    /// With no probe mode, epochs ended by a full trades page adding no new `trade_id` (decision
+    /// 0164 item 7).
+    pub trades_repeated: u64,
+    /// With no probe mode, epochs ended by an order's read asking past its last page, `floor(q /
+    /// L) + 1` pages at most, or past `u32`'s offsets (decision 0164 item 7).
+    pub trades_past_bound: u64,
+    /// With no probe mode, orders a resync's `ResyncEnd` forgot (decision 0164 item 8).
+    pub orders_forgotten: u64,
+    /// With no probe mode, orders that became owing: their end shown while their fills' lots
+    /// fell short of the filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated (decision 0164
+    /// item 3).
+    pub orders_owing: u64,
 }
 
 impl QfexExecCounts {
@@ -507,17 +548,23 @@ pub struct QfexExec {
     rest: String,
     /// The orders this codec placed and has not seen end, across its epochs (decision 0132
     /// item 5): each leaves on an order update showing it ended, for `ended` or for good
-    /// (`resync.rs`). As `armed` says, a place the session's buckets refused after it was
-    /// encoded is recorded all the same; it only moves the trades read's start time earlier,
-    /// the cautious side.
+    /// (`resync.rs`), or, with no probe mode, when a resync forgets it (decision 0164 item 8). As
+    /// `armed` says, a place the session's buckets refused after it was encoded is recorded all
+    /// the same; it only moves the trades read's start time earlier, the cautious side, or, with
+    /// no probe mode, is counted unbound and forgotten at the next `ResyncEnd`, since no reply
+    /// binds it a venue id.
     placed: Vec<resync::Placed>,
     /// The orders an order update ended on an epoch whose resync had not ended, placed on an
     /// earlier epoch, until a resync ends: the fills they missed are not read yet (`resync.rs`).
+    /// With no probe mode, also each owing order, whatever its epoch (decision 0164 item 3).
     ended: Vec<resync::Placed>,
     /// Whether the current epoch's resync has pushed its `ResyncEnd`.
     resynced: bool,
     /// The latest `fill_response` time this codec decoded, in whole Unix seconds.
     latest_fill_secs: Option<u64>,
+    /// How many places it recorded: the next place's place in the order sent (decision 0164
+    /// item 4).
+    places: u64,
     /// The resync in flight on the current epoch.
     resync: Option<resync::Resync>,
     /// What the last resync showed, finished or not.
@@ -560,7 +607,9 @@ impl QfexExec {
     /// The codec with no probe mode (FBC-aecm), for a configuration with no `qfex.exec.mode`:
     /// the probe's codec without the probe's fences, for the account `auth` authenticates as. It
     /// authenticates, subscribes, answers its one arm per epoch by its own echo, decodes the
-    /// private state, settles places and cancels and resyncs exactly as under `preprod_probe`;
+    /// private state, settles places and cancels and resyncs as under `preprod_probe`, but for
+    /// the resync's trades read and the orders it holds, which decision 0164 decides (its item
+    /// 10: one held order at a time, by its venue id, the module documentation);
     /// what it refuses unsent is what `order.rs` refuses in every mode, the instrument's listed
     /// shapes included (decision 0136), with no `production_probe` refusal of places (decision
     /// 0145) and no place stages' fence (decision 0148 item 4). Its settings are the probe's keys
@@ -602,6 +651,7 @@ impl QfexExec {
             ended: Vec::new(),
             resynced: false,
             latest_fill_secs: None,
+            places: 0,
             resync: None,
             last_resync: None,
         }
@@ -1111,7 +1161,7 @@ impl QfexExec {
                 status,
                 echo,
             } => {
-                self.track_update(&update);
+                self.track_update(&update, status);
                 match status {
                     Status::Ack => {
                         let provisional = accepted_at(AckLevel::Provisional);
@@ -1150,6 +1200,7 @@ impl QfexExec {
             }
             Decoded::Fill { fill, secs } => {
                 self.latest_fill_secs = self.latest_fill_secs.max(Some(secs));
+                self.credit_fill(&fill);
                 for place in self.awaiting.iter_mut() {
                     place.filled |= fill.vid() == Some(&place.vid);
                 }

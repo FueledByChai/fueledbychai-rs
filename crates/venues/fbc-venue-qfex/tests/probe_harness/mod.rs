@@ -490,7 +490,7 @@ pub fn specs() -> SpecTable {
     specs
 }
 
-/// Client ids minted under a held namespace lease, once per test binary.
+/// Client ids minted under a held namespace lease, once per test binary, in the mint's order.
 pub fn cids() -> &'static [ClientOrderId] {
     static MINTED: OnceLock<Vec<ClientOrderId>> = OnceLock::new();
     MINTED.get_or_init(|| {
@@ -499,7 +499,7 @@ pub fn cids() -> &'static [ClientOrderId] {
         fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(4), NS).unwrap();
         let mut mint = CidMint::new(lease, 0, 0, WallNs(1_760_000_000_000_000_000));
-        let ids = (0..4).map(|_| mint.mint().unwrap()).collect();
+        let ids = (0..5).map(|_| mint.mint().unwrap()).collect();
         drop(mint);
         let _ = fs::remove_dir_all(&dir);
         ids

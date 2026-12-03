@@ -71,7 +71,8 @@
 //! signed headers (`positions_request`), the positions decoder, the `get_user_orders` frame
 //! (`user_orders_body`) and the page's shape (`page_rows`) on the bytes it keeps of a frame,
 //! without a `ReadAuth`. Its trades pages it reads with its own reader, which this module's
-//! [`decode_trades_page`] leaves as it is.
+//! [`decode_trades_page`] leaves as it is. With no probe mode it asks each held order's trades
+//! by the order's venue id, in the body [`user_trades_by_order_body`] writes (decision 0164).
 
 use core::fmt;
 use core::ops::Range;
@@ -252,6 +253,14 @@ impl PageAsk {
     pub fn offset(&self) -> u32 {
         self.offset
     }
+
+    /// The first page at its page size, from offset 0.
+    pub(crate) fn first(self) -> PageAsk {
+        PageAsk {
+            limit: self.limit,
+            offset: 0,
+        }
+    }
 }
 
 /// The `get_user_orders` frame for `ask`, for every symbol (none named), sent once the socket's
@@ -342,6 +351,22 @@ pub fn user_trades(cfg: &VenueConfig, ask: TradesAsk) -> Result<SocketWrite, Bui
         },
         class: TrafficClass::Normal,
     })
+}
+
+/// The `get_user_trades` body for one order's trades, by its venue id (decision 0164 item 5):
+/// `{"type":"get_user_trades","params":{"limit":L,"offset":O,"order_id":"V"}}`, `V` the order's
+/// venue id written as the order-entry codec's `cancel_order` writes it, with no `start_ts` and no
+/// `end_ts`, as QFEX's get_user_trades page's example request carries `limit`, `offset` and
+/// `order_id` alone. The codec with no probe mode writes each page of its resync's trades read
+/// with it, and the probe's admission capture is to send it byte for byte (decision 0164 item
+/// 11).
+pub fn user_trades_by_order_body(order: &VenueOrderId, ask: PageAsk) -> String {
+    format!(
+        r#"{{"type":"get_user_trades","params":{{"limit":{},"offset":{},"order_id":{}}}}}"#,
+        ask.limit,
+        ask.offset,
+        exec::json_string(order.as_str())
+    )
 }
 
 /// `GET /user/subaccounts`, signed with `reader`'s credentials from the nonces and time `ctx`

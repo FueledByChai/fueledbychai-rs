@@ -13,9 +13,12 @@
 //!   replayed (`probe_harness::run_twice_on`), it answers every input as the `preprod_probe` codec
 //!   does: authentication, the arm answered by its own echo, the resync's bracket, places
 //!   settled on their exact echo with their second phase (decision 0162), cancels by venue id,
-//!   reject statuses, fills keyed by their `trade_id`, an unheld symbol counted (0147), and a
-//!   second epoch's resync replaying the fills it missed; an echo of a place that is not its own
-//!   exactly (re-cased, escaped, or on another held symbol) answers nothing (FBC-jdj7). Under
+//!   reject statuses, fills keyed by their `trade_id`, and an unheld symbol counted (0147), up to
+//!   a second epoch's orders' page, after which the probe reads the trades from its start time
+//!   and the codec with no probe mode reads decision 0164's, the order it holds by venue id, the
+//!   page that answers both giving each the same bracket (its item 10; the rest of that read in
+//!   `tests/unprobed_resync.rs`); an echo of a place that is not its own exactly (re-cased,
+//!   escaped, or on another held symbol) answers nothing (FBC-jdj7). Under
 //!   `production_probe` with `qfex.exec.production_places` the same places above the minimum are
 //!   refused unsent (0145, 0148 item 4); with no probe mode a place meets no place-stage fence,
 //!   and what `order.rs` refuses in every mode, the instrument's listed shapes (0136) among it,
@@ -55,211 +58,49 @@ mod setup;
 #[path = "clustered_move/glue.rs"]
 mod glue;
 
+#[allow(dead_code)]
+mod unprobed_venue;
+
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
 use fbc_conformance::suite::{self, Answer, Setup, Subject, Verdict};
 use fbc_conformance::{Frame, Responder, Step as WsStep, StubServer, WsScript};
 use fbc_core::{
-    AccountKey, AccountLease, AccountSummary, AckLevel, AssetKey, CidMatch, CidMint, ConfigError,
-    ConnKey, ConnState, CtxCall, EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent,
-    FieldSpec, HttpPlan, InstrumentId, InstrumentSpecDraft, ItemRef, Lots, MarketLease, MdCodec,
-    MonoNs, NamespaceLease, NewOrder, NonceBlock, NonceSource, NotSentReason, OpKind, OrderCaps,
-    OrderKind, OrderShapes, Readiness, RejectKind, RpcId, Secrets, Side, SignedLots,
-    SnapshotSource, SpecTable, SubmitHandle, SubmitOutcome, Subscription, SymbolError, TagSet,
-    Ticks, Tif, VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, VenueOrderState,
-    WallNs, encode_cid,
+    AccountKey, AckLevel, CidMatch, CidMint, ConfigError, ConnKey, ConnState, CtxCall, Effect,
+    Envelope, ExecCodec, ExecEvent, InstrumentId, ItemRef, Lots, NamespaceLease, NewOrder,
+    NotSentReason, OpKind, OrderKind, OrderShapes, RateCharge, Readiness, RejectKind, RpcId, Side,
+    SignedLots, SpecTable, SubmitHandle, SubmitOutcome, TagSet, Ticks, Tif, TrafficClass,
+    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueOrderState, WallNs, WireSlice,
+    encode_cid,
 };
-use fbc_journal::NonceSourceId;
-use fbc_oms::{
-    CancelChoice, LadderConfig, LeaseKeys, Leases, MarketCapsConfig, OrderKey, PreTradeCaps,
-    Registry, ResyncSnapshot,
-};
-use fbc_runtime::{
-    AccountWideCodAuthority, Connector, ExecControl, ExecHandler, ExecSession, ExecSessionConfig,
-    ExecSessionError, InFlight, IngestClock, ProxyConfig, RateLimiter, RateUserKey,
-    ReconnectPacing, ReservedBound, RpcIds, SafetyReserve, WriteStall,
-};
+use fbc_oms::CancelChoice;
+use fbc_runtime::{ExecControl, ExecHandler, ExecSession, ExecSessionError};
+use fbc_venue_qfex::account_reads::{self, PageAsk};
 use fbc_venue_qfex::auth::{self, TradeAuth};
-use fbc_venue_qfex::exec::{ARM, CLIENT_ID_FORMAT, QfexExec, REJECTS, TRADE, probe_exec_caps};
+use fbc_venue_qfex::exec::{
+    ARM, CLIENT_ID_FORMAT, QfexExec, QfexExecCounts, REJECTS, ResyncEvidence, TRADE, TRADES_WEIGHT,
+};
 use fbc_venue_qfex::probe::{
     self, KEY_EXEC_MODE, KEY_PAGE_SIZE, KEY_PRODUCTION_PLACES, KEY_RESYNC_TIMEOUT, KEY_RPC_TIMEOUT,
     PREPROD_MDS, PREPROD_PROBE, PREPROD_REST, PREPROD_TRADE, PROBE_PLACE_STAGES, PRODUCTION_MDS,
     PRODUCTION_PROBE, PRODUCTION_REST, PRODUCTION_TRADE,
 };
-use fbc_venue_qfex::{KEY_MDS_URL, KEY_REST_TIMEOUT, KEY_REST_URL, Qfex};
+use fbc_venue_qfex::{KEY_MDS_URL, KEY_REST_URL, Qfex};
 use serde_json::Value;
 
 use glue::{Glue, GlueHandler};
 use probe_harness::{
-    ARM_ON, DISARM, NS, Out, PUBLIC, RESYNC_TIMEOUT, RPC_TIMEOUT, Step, ack, authenticate, cancel,
-    cids, encode, encode_on, epoch, fill_frame, gtc, loopback, order_frame, position_frame,
-    probe_on, production_loopback, query, quoted, refused, run_twice_on, secrets, spec, venue_id,
-    wire_cid, with,
+    ARM_ON, DISARM, NS, Out, RESYNC_TIMEOUT, RPC_TIMEOUT, Step, ack, authenticate, cancel, cids,
+    encode, encode_on, epoch, fill_frame, gtc, loopback, order_frame, position_frame, probe_on,
+    production_loopback, query, quoted, refused, run_twice_on, secrets, spec, venue_id, wire_cid,
+    with,
 };
-
-// ----- Configurations, and the test's factory -----
-
-/// A configuration with no probe mode for `account` on these three origins: the probe
-/// harness's settings, keys and values (`probe_harness::on`), but no `qfex.exec.mode`.
-fn unprobed_on(account: &str, trade: &str, rest: &str, mds: &str) -> VenueConfig {
-    let mut cfg = VenueConfig::new();
-    cfg.insert(auth::TRADE_URL, trade);
-    cfg.insert(KEY_REST_URL, rest);
-    cfg.insert(KEY_MDS_URL, mds);
-    cfg.insert(KEY_REST_TIMEOUT, "5000ms");
-    cfg.insert(KEY_PAGE_SIZE, "1000");
-    cfg.insert(KEY_RESYNC_TIMEOUT, "30s");
-    cfg.insert(KEY_RPC_TIMEOUT, "2500ms");
-    cfg.insert(auth::ACCOUNT_ID, account);
-    cfg.insert(
-        auth::ACCOUNT_KEY,
-        if account == "primary" { "4" } else { "9" },
-    );
-    cfg.insert(auth::PUBLIC_KEY, PUBLIC);
-    cfg
-}
-
-/// [`unprobed_on`] on the probe harness's loopback origins, which `probe_harness::loopback`
-/// names under `preprod_probe`.
-fn unprobed(account: &str) -> VenueConfig {
-    unprobed_on(
-        account,
-        "ws://127.0.0.1:9001",
-        "http://127.0.0.1:9002",
-        "ws://127.0.0.1:9003",
-    )
-}
-
-/// The codec with no probe mode that `cfg` configures, built directly.
-fn unprobed_codec(cfg: &VenueConfig) -> QfexExec {
-    QfexExec::unprobed(TradeAuth::new(cfg, secrets()).unwrap(), cfg).unwrap()
-}
-
-/// QFEX's factory, but for order entry with no probe mode (the module documentation): the probe's
-/// `ExecCaps`, the one trade socket, and the codec `QfexExec::unprobed` builds. It serves a
-/// configuration `probe::unprobed` admits alone: its caps and its plan are refused, naming the
-/// key, for everything that refuses, so it never plans an origin the codec's guard refuses.
-struct UnprobedVenue;
-
-impl VenueFactory for UnprobedVenue {
-    fn id(&self) -> &'static str {
-        Qfex.id()
-    }
-
-    fn config_schema(&self) -> &'static [FieldSpec] {
-        Qfex.config_schema()
-    }
-
-    fn caps(&self, cfg: &VenueConfig) -> Result<VenueCaps, ConfigError> {
-        probe::unprobed(cfg)?;
-        Ok(VenueCaps {
-            exec: Some(probe_exec_caps()),
-            ..Qfex.caps(cfg)?
-        })
-    }
-
-    fn exec_account_key(&self, cfg: &VenueConfig) -> Result<Option<AccountKey>, ConfigError> {
-        Qfex.exec_account_key(cfg)
-    }
-
-    fn parse_fbc_common_symbol(&self, s: &str) -> Result<AssetKey, SymbolError> {
-        Qfex.parse_fbc_common_symbol(s)
-    }
-
-    fn discover(
-        &self,
-        cfg: &VenueConfig,
-    ) -> Result<HttpPlan<Vec<InstrumentSpecDraft>>, VenueError> {
-        Qfex.discover(cfg)
-    }
-
-    fn plan_md(
-        &self,
-        cfg: &VenueConfig,
-        specs: &SpecTable,
-        subs: &BTreeSet<Subscription>,
-    ) -> Result<Vec<EndpointPlan>, VenueError> {
-        Qfex.plan_md(cfg, specs, subs)
-    }
-
-    fn md_codec(&self, cfg: &VenueConfig, ep: &EndpointPlan) -> Box<dyn MdCodec> {
-        Qfex.md_codec(cfg, ep)
-    }
-
-    fn plan_exec(&self, cfg: &VenueConfig) -> Result<Vec<ExecEndpoint>, VenueError> {
-        probe::unprobed(cfg)?;
-        Ok(vec![ExecEndpoint {
-            stream: TRADE,
-            url: auth::opening_url(cfg)?,
-            handshake: Vec::new(),
-        }])
-    }
-
-    fn exec_codec(
-        &self,
-        cfg: &VenueConfig,
-        creds: Secrets,
-    ) -> Option<Result<Box<dyn ExecCodec>, VenueError>> {
-        let codec = TradeAuth::new(cfg, creds).and_then(|a| Ok(QfexExec::unprobed(a, cfg)?));
-        Some(codec.map(|codec| Box::new(codec) as Box<dyn ExecCodec>))
-    }
-
-    fn test_connection(
-        &self,
-        cfg: &VenueConfig,
-        creds: Secrets,
-    ) -> Option<Result<HttpPlan<AccountSummary>, VenueError>> {
-        Qfex.test_connection(cfg, creds)
-    }
-}
-
-/// Nonces counted up: every nonce a session reserves is new, as QFEX asks.
-struct Counting(u64);
-
-impl NonceSource for Counting {
-    fn reserve(&mut self, len: u16) -> NonceBlock {
-        let block = NonceBlock::consecutive(self.0, len).unwrap();
-        self.0 += u64::from(len);
-        block
-    }
-}
-
-/// An order-entry session's configuration for `venue` under `cfg`: one connection attempt, the
-/// shared buckets of `caps.exec_limits` where `venue` declares them.
-fn session_config(venue: &'static dyn VenueFactory, cfg: &VenueConfig) -> ExecSessionConfig {
-    let acct = venue.exec_account_key(cfg).unwrap().unwrap();
-    let limits = venue.caps(cfg).unwrap().exec_limits.unwrap();
-    let reserve = SafetyReserve::percent(10).unwrap();
-    let limiter = RateLimiter::for_user(RateUserKey::new(0xaec), &limits, reserve).unwrap();
-    let day = Duration::from_secs(86_400);
-    let bound = ReservedBound::new(8, 8).unwrap();
-    ExecSessionConfig {
-        venue,
-        cfg: cfg.clone(),
-        creds: setup::secrets(),
-        acct,
-        account_wide_cod_authority: Some(AccountWideCodAuthority::new(acct)),
-        rpc_ids: RpcIds::default(),
-        ns: NS,
-        specs: setup::specs(),
-        connector: Connector::new(ProxyConfig::Direct),
-        pacing: ReconnectPacing::new(day, day, 1, day, Duration::from_secs(10)).unwrap(),
-        clock: IngestClock::new(),
-        nonces: Box::new(Counting(1_000)),
-        nonce_source: NonceSourceId(0),
-        conn: 0,
-        limiter,
-        write_stall: WriteStall::new(Duration::from_secs(10)).unwrap(),
-        resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
-        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
-        http_max_body: 1 << 20,
-        outbound: bound,
-        in_flight: InFlight::new(bound),
-    }
-}
+use unprobed_venue::{
+    Dir, UnprobedVenue, ladder, registry, session_config, setup_cfg, unprobed, unprobed_codec,
+    unprobed_on,
+};
 
 // ----- (a) The factory still declares exec: None -----
 
@@ -547,12 +388,13 @@ fn the_unprobed_constructor_admits_loopback_origins_alone_and_refuses_the_rest_n
 
 // ----- (c) The probe's codec, with no probe-only fence -----
 
-/// The venue order ids of the script's four places.
-const ORDERS: [&str; 4] = [
+/// The venue order ids of the script's five places.
+const ORDERS: [&str; 5] = [
     "2f05173c-992a-426b-bcaf-6b341644bb62",
     "3a16284d-0a3b-437c-8d0b-7c452755cc73",
     "4b27395e-1b4c-448d-9e1c-8d563866dd84",
     "5c384a6f-2c5d-459e-af2d-9e674977ee95",
+    "7e5a6c81-4e7f-47af-b02f-b08967991fb7",
 ];
 
 /// The venue order id of the echoes that are not our place's exactly.
@@ -613,8 +455,8 @@ fn script() -> Vec<Step> {
             r#""symbol":"AAPL-USD","price":200.5,"quantity":1.0,"aggressor_side":"BUY","#,
             r#""order_id":{},"fee":0.002,"timestamp":1760000009,"client_order_id":{}}}]}}"#,
         ),
-        quoted(ORDERS[3]),
-        quoted(&wire_cid(3)),
+        quoted(ORDERS[4]),
+        quoted(&wire_cid(4)),
     );
     // Echoes of our first place's client id that are not its own exactly: the id upper-cased,
     // its first character written as an escape, and the id exact on another held symbol.
@@ -702,14 +544,18 @@ fn script() -> Vec<Step> {
         Step::Deadline(11),
         // 32: a position on a symbol the spec table does not hold, counted (0147 item 2).
         Step::Frame(position_frame(&[("symbol", Some(r#""ZZZZ-USD""#))])),
+        // 33-35: a limit GTC, its ACK, then its instrument's next position; it stays open.
+        Step::Encode(place(4, false, Tif::Gtc), 12),
+        ours(4, ORDERS[4], &[]),
+        Step::Frame(position_frame(&[])),
     ]);
-    // 33-37, then 38-43: a second epoch, armed again, whose resync reads the trades of the
-    // place no update ended, its row a replayed fill keyed by its trade id.
+    // 36-40, then 41-46: a second epoch, armed again, whose resync reads the trades of the
+    // orders it holds, its row, of the GTC left open, a replayed fill keyed by its trade id.
     steps.extend(epoch(2));
     steps.extend([
-        Step::Encode(ARM_ON, 12),
+        Step::Encode(ARM_ON, 13),
         Step::frame(&ack(ARM)),
-        Step::Resync(13),
+        Step::Resync(14),
         Step::Http {
             nth: 1,
             status: 200,
@@ -750,13 +596,28 @@ fn at(level: AckLevel) -> impl Fn(&SubmitOutcome) -> bool {
     move |o| *o == accepted(level)
 }
 
+/// The second epoch's `get_user_orders` page in [`script`].
+const SECOND_ORDERS_PAGE: usize = 45;
+
+/// The trades page that answers the second epoch's read in [`script`].
+const SECOND_TRADES_PAGE: usize = 46;
+
 /// The reuse proof: one script, live and replayed from its journal, through the codec with no
 /// probe mode and through the `preprod_probe` codec on the same loopback origins, gives the same
-/// result, events and effects at every step, the same counts, the same journal and the same
-/// nonces asked for; and what it gives is the done line's: authentication, the arm answered by
-/// its echo, the resync's bracket, places above the minimum settled as FBC-jdj7 settles them,
-/// on their exact echo alone (decision 0162), cancels by venue id, a fill keyed by its trade id,
-/// and a second epoch's resync replaying a fill.
+/// result, events and effects at every step up to the second epoch's orders' page, the same
+/// journal and the same nonces asked for, and the same counts but for the trades read and the
+/// orders the codec holds, which decision 0164 decides with no probe mode (its item 10); and
+/// what it gives is the done line's: authentication, the arm answered by its echo, the resync's
+/// bracket, places above the minimum settled as FBC-jdj7 settles them, on their exact echo alone
+/// (decision 0162), cancels by venue id, and a fill keyed by its trade id. On that page the probe
+/// asks the trades from its start time (decision 0132 item 5), and the codec with no probe mode
+/// asks decision 0164's read: the one order it holds with a venue id, the limit GTC left open on
+/// the first epoch, by that id with no start time (items 4 and 5), while the order refused by a
+/// reject status, which no reply bound to a venue id, is counted and not read. The page that
+/// answers both, the GTC's one trade, gives each the same bracket and the same replayed fill
+/// (item 6), and the codec with no probe mode then forgets both orders (item 8). The IOC filled
+/// before its fill came went owing, and the fill released it, with no output of its own (item
+/// 3). The other cases of decision 0164's read are held in `tests/unprobed_resync.rs`.
 #[test]
 fn the_unprobed_codec_answers_every_input_as_the_preprod_probe_codec_does() {
     for account in ["primary", probe_harness::SUB] {
@@ -766,15 +627,28 @@ fn the_unprobed_codec_answers_every_input_as_the_preprod_probe_codec_does() {
             run_twice_on(&specs, || unprobed_codec(&unprobed(account)), &steps);
         let (probe, probe_outs, probe_disk) =
             run_twice_on(&specs, || probe_on(&loopback(account)), &steps);
-        for (n, (a, b)) in outs.iter().zip(&probe_outs).enumerate() {
+        let alike = outs.iter().zip(&probe_outs).take(SECOND_ORDERS_PAGE);
+        for (n, (a, b)) in alike.enumerate() {
             assert_eq!(a, b, "step {n}: {:?}", steps[n]);
         }
         assert_eq!(outs.len(), probe_outs.len());
-        assert_eq!(codec.counts(), probe.counts());
         assert_eq!(disk.frames, probe_disk.frames);
         assert_eq!(disk.requests, probe_disk.requests);
         assert_eq!(disk.bodies, probe_disk.bodies);
-        assert_eq!(codec.last_resync(), probe.last_resync());
+        // Alike but for decision 0164's: the order with no venue id counted, it and the GTC read
+        // by its venue id forgotten at the second ResyncEnd, and the IOC owing until its fill
+        // came.
+        let mut want: QfexExecCounts = probe.counts();
+        want.orders_unbound += 1;
+        want.orders_forgotten += 2;
+        want.orders_owing += 1;
+        assert_eq!(codec.counts(), want);
+        let evidence = ResyncEvidence {
+            start_ts: None,
+            ..probe.last_resync().unwrap().clone()
+        };
+        assert_eq!(codec.last_resync(), Some(&evidence));
+        assert!(evidence.finished);
         // The nonces it asks for, the probe codec's: the authentication's two, and the two of
         // the resync's signed positions read (decision 0132 item 5).
         for call in [CtxCall::Open(TRADE), CtxCall::Resync] {
@@ -805,7 +679,7 @@ fn the_unprobed_codec_answers_every_input_as_the_preprod_probe_codec_does() {
             [ExecEvent::ResyncBegin { .. }, ExecEvent::ResyncEnd]
         ));
         // Every place sent, though each is a hundred times the minimum: no place-stage fence.
-        for n in [12, 18, 21, 24] {
+        for n in [12, 18, 21, 24, 33] {
             assert!(outs[n].result.is_ok() && outs[n].effects.len() == 1, "{n}");
         }
         // The limit GTC: no echo but its own exactly answers it (FBC-jdj7), then Provisional on
@@ -844,16 +718,59 @@ fn the_unprobed_codec_answers_every_input_as_the_preprod_probe_codec_does() {
         )));
         // The query: Unknown at its deadline.
         assert!(answers(&outs[31], 11, |o| *o == SubmitOutcome::Unknown));
-        // The second epoch: armed again, and its resync replays the missed fill in its bracket.
-        assert!(answers(&outs[39], 12, at(AckLevel::Final)));
-        let last: Vec<&ExecEvent> = outs[43].events.iter().map(|(_, e)| e).collect();
-        assert!(matches!(last.first(), Some(ExecEvent::ResyncBegin { .. })));
-        assert!(matches!(last.last(), Some(ExecEvent::ResyncEnd)));
-        assert!(last.iter().any(|e| matches!(e, ExecEvent::Fill(_))));
+        // The GTC left open: Provisional on its ACK, Final on its instrument's next position.
+        assert!(answers(&outs[34], 12, at(AckLevel::Provisional)));
+        assert!(answers(&outs[35], 12, at(AckLevel::Final)));
+        // The second epoch: armed again. The probe's resync asks the trades from its start
+        // time (decision 0132 item 5).
+        assert!(answers(&outs[42], 13, at(AckLevel::Final)));
+        let [Effect::Send { frame, .. }] = probe_outs[SECOND_ORDERS_PAGE].effects.as_slice() else {
+            panic!("{:?}", probe_outs[SECOND_ORDERS_PAGE]);
+        };
+        let asked = String::from_utf8(frame.bytes().to_vec()).unwrap();
+        assert!(asked.contains(r#""start_ts":"#), "{asked}");
+        assert!(!asked.contains("order_id"), "{asked}");
+        // With no probe mode, decision 0164's read: the GTC's trades by its venue id, from
+        // offset 0, with no start time, Safety traffic charged as the probe's page is.
+        let body = account_reads::user_trades_by_order_body(
+            &venue_id(ORDERS[4]),
+            PageAsk::new(1000, 0).unwrap(),
+        );
+        let by_order = Effect::Send {
+            stream: TRADE,
+            frame: WireSlice::plain(body.into_bytes()),
+            rpc: None,
+            class: TrafficClass::Safety,
+            charge: RateCharge {
+                op: OpKind::Query,
+                inst: None,
+                weight: TRADES_WEIGHT,
+            },
+        };
+        assert_eq!(outs[SECOND_ORDERS_PAGE].effects, vec![by_order]);
+        assert!(outs[SECOND_ORDERS_PAGE].events.is_empty());
+        // The page answering both: the same bracket, its one fill the GTC's, replayed.
+        assert_eq!(outs[SECOND_TRADES_PAGE], probe_outs[SECOND_TRADES_PAGE]);
+        let last: Vec<&ExecEvent> = (outs[SECOND_TRADES_PAGE].events.iter())
+            .map(|(_, e)| e)
+            .collect();
+        let [
+            ExecEvent::ResyncBegin { .. },
+            ExecEvent::Fill(fill),
+            ExecEvent::ResyncEnd,
+        ] = last.as_slice()
+        else {
+            panic!("{last:?}");
+        };
+        assert!(
+            fill.replay && fill.vid() == Some(&venue_id(ORDERS[4])),
+            "{fill:?}"
+        );
+        assert!(outs[SECOND_TRADES_PAGE].effects.is_empty());
 
         let counts = codec.counts();
         assert_eq!((counts.arm_accepted, counts.resyncs), (2, 2));
-        assert_eq!((counts.places_accepted, counts.places_final), (3, 1));
+        assert_eq!((counts.places_accepted, counts.places_final), (4, 2));
         assert_eq!((counts.places_refused, counts.places_rejected), (1, 1));
         assert_eq!((counts.cancels_accepted, counts.cancels_not_found), (1, 1));
         assert_eq!(counts.unheld, 1);
@@ -912,27 +829,6 @@ fn a_place_above_the_minimum_meets_no_stage_fence_and_the_instruments_lists_stil
 }
 
 // ----- (d) A session against the conformance stub -----
-
-/// A configuration with no probe mode as the conformance setup assumes one (its account, its
-/// account key 1 and its public key), on these origins.
-fn setup_cfg(trade: &str, rest: &str, mds: &str) -> VenueConfig {
-    let mut cfg = VenueConfig::new();
-    cfg.insert(auth::TRADE_URL, trade);
-    cfg.insert(KEY_REST_URL, rest);
-    cfg.insert(KEY_MDS_URL, mds);
-    for key in [
-        KEY_REST_TIMEOUT,
-        KEY_PAGE_SIZE,
-        KEY_RESYNC_TIMEOUT,
-        KEY_RPC_TIMEOUT,
-        auth::ACCOUNT_ID,
-        auth::ACCOUNT_KEY,
-        auth::PUBLIC_KEY,
-    ] {
-        cfg.insert(key, setup::cfg().get(key).unwrap());
-    }
-    cfg
-}
 
 /// What the session's handler heard, in order, beside the glue routing it into fbc-oms.
 #[derive(Clone, Default)]
@@ -1016,58 +912,6 @@ impl Watch {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
-}
-
-/// A directory of the test's own, removed when dropped.
-struct Dir(std::path::PathBuf);
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The account's registry for `XMPL-USD`, bound to `acct`, seeded flat by a snapshot of the
-/// test's own (decision 0087: QFEX's resync is untrustworthy and seeds nothing, 0132 item 5) and
-/// Started under its market and account leases in `dir`.
-fn registry(order: &OrderCaps, acct: AccountKey, dir: &std::path::Path) -> Registry {
-    let symbol = setup::spec().venue_symbol;
-    let keys = LeaseKeys::new(Qfex.id(), "aecm", order).with_market(setup::XMPL, symbol.clone());
-    let cap = Some(Lots::new(1_000).unwrap());
-    let limits = MarketCapsConfig {
-        inventory: cap,
-        resting: cap,
-    };
-    let pre = PreTradeCaps::new()
-        .with_market(setup::XMPL, limits)
-        .unwrap();
-    let mut reg = Registry::with_caps(pre).with_lease_keys(keys);
-    reg.bind_account(acct).unwrap();
-    let snap = ResyncSnapshot {
-        watermark: WallNs(1_000),
-        requested_at: MonoNs(1_000),
-        orders: Vec::new(),
-        positions: vec![(setup::XMPL, SignedLots(0))],
-    };
-    let trusted = OrderCaps {
-        snapshot_source: SnapshotSource::Trustworthy,
-        ..order.clone()
-    };
-    let key = OrderKey {
-        venue: None,
-        ingest: 1,
-    };
-    reg.resync(&ladder(), &trusted, &snap, key).unwrap();
-    let market = MarketLease::acquire(dir, Qfex.id(), "aecm", &symbol).unwrap();
-    let account = AccountLease::acquire(dir, Qfex.id(), "aecm").unwrap();
-    reg.start(setup::XMPL, Leases::market(market).with_account(account))
-        .unwrap();
-    reg
-}
-
-fn ladder() -> LadderConfig {
-    let second = Duration::from_secs(1);
-    LadderConfig::new(second, Duration::ZERO, 10 * second, 1).unwrap()
 }
 
 /// The frames the stub received on its one connection, as JSON.
