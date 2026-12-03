@@ -25,15 +25,22 @@
 //!   ended, made again until no row of the whole read names it, so none it named is ever sent.
 //!
 //! Every frame is charged to the run's shared limiter first, and one without room is not sent,
-//! recorded as the end of its read. A provider rate refusal on the socket (a `RateLimited` err, a
-//! refusal in a frame kept whole read in memory, a rise in the limiter's rejected count) stops
-//! the step and the run ([`Halt::Refused`]); so does the owner's Ctrl-C ([`Halt::Interrupted`]).
-//! Any other answer that is no page ends that read alone, recorded ([`End::NotAPage`]); a page
-//! not answered within `--read-wait-ms` ends the account's reads, since a late answer could no
-//! longer be paired with its request ([`End::Unanswered`]). Then every named account is read
-//! again, as after the hold. No id, price, size or amount is kept past the step: what the
-//! report and the evidence give are counts, flags, the envelope's name and fences met (0164 item
-//! 11), and no frame is journaled or written.
+//! nothing written, recorded as the end of its read alone ([`End::Failed`]). A provider rate
+//! refusal on the socket (a `RateLimited` err, a refusal in a frame kept whole read in memory, a
+//! rise in the limiter's rejected count) stops the step and the run ([`Halt::Refused`]); so does
+//! the owner's Ctrl-C ([`Halt::Interrupted`]), one pressed while a step socket closes included
+//! (one pressed as it closes after the step halted is dropped unrecorded). Any other answer that
+//! is no page ends that read alone, recorded ([`End::NotAPage`]). A page whose write did not
+//! finish (the socket refused its frame or took it not within `--read-wait-ms`, after it may have
+//! been queued, [`End::Unwritten`]) and a page not answered within `--read-wait-ms`
+//! ([`End::Unanswered`]) each end the account's reads, no further request written on its socket,
+//! only its close, which may carry the queued frame out, since a late answer could no longer be
+//! paired with its request ([`AccountRun::unpaired`]). Such a frame is not counted among the
+//! frames written but apart, as one that may still have reached QFEX
+//! ([`AccountRun::sent_unfinished`]). Then every named account is read again, as after the hold.
+//! No id, price, size or amount is kept past the step: what the report and the evidence give are
+//! counts, flags, the envelope's name and fences met (0164 item 11), and no frame is journaled
+//! or written.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -69,6 +76,9 @@ pub struct ByOrder {
     /// The most orders of the whole read whose trades are asked by order id, 1 to
     /// [`MAX_ORDERS`].
     pub max_orders: u16,
+    /// What a test asks of the step beyond its flags: never in the program.
+    #[cfg(test)]
+    pub test: crate::probe_args::StepHooks,
 }
 
 /// The most pages one read by order asks, for an order the whole read listed with `rows` rows,
@@ -92,8 +102,14 @@ pub enum End {
     Bound,
     /// `stage::AFTER_PATIENCE` passed before its next page.
     Patience,
-    /// Its next page not sent: why, never a value.
+    /// Its next page not sent, nothing written: the shared limiter had no room for it, or its
+    /// frame could not be built. Why, never a value.
     Failed(String),
+    /// Its page's write did not finish: the socket refused its frame or took it not within
+    /// `--read-wait-ms`, after the frame may have been queued or partly written, so it may yet go
+    /// out with the socket's next write and its answer come after a later request's (Codex's
+    /// review of PR #319). Why, never a value.
+    Unwritten(String),
     /// Its page not answered within `--read-wait-ms`, or the socket closed: why.
     Unanswered(String),
     /// An answer that is no page, an err among them: what it was, never a value.
@@ -109,9 +125,17 @@ impl End {
             End::Bound => "its bound of pages, its last page full".to_owned(),
             End::Patience => "the step's patience of 60 s, its pages not all read".to_owned(),
             End::Failed(why) => format!("a page not sent ({why})"),
+            End::Unwritten(why) => format!("a page whose write did not finish ({why})"),
             End::Unanswered(why) => format!("a page not answered ({why})"),
             End::NotAPage(what) => format!("an answer that is no page ({what})"),
         }
+    }
+
+    /// Whether the socket's later answers can no longer be paired with their requests after it:
+    /// a page whose write did not finish, or one not answered, either of whose answers may come
+    /// after a later request is sent ([`AccountRun::unpaired`]).
+    pub fn unpairs(&self) -> bool {
+        matches!(self, End::Unwritten(_) | End::Unanswered(_))
     }
 
     /// Whether the read ended on what it measures: a short page, a page that gave nothing new
@@ -358,10 +382,14 @@ pub struct AccountRun {
     pub account: &'static str,
     pub opened: bool,
     pub authenticated: bool,
-    /// The frames it wrote, by what they were.
+    /// The frames it wrote, their writes finished, by what they were.
     pub sent_auth: u64,
     pub sent_whole: u64,
     pub sent_by_order: u64,
+    /// The frames whose write did not finish ([`End::Unwritten`]), counted apart from those
+    /// written: at most one, since it ends the account's reads, and one that may still have
+    /// reached QFEX, since it may sit queued on the socket, which its close carries out.
+    pub sent_unfinished: u64,
     pub whole: Whole,
     pub orders: Vec<OrderRun>,
     /// Kept orders whose reads by order were not made: the account's reads ended first.
@@ -418,14 +446,16 @@ impl AccountRun {
         }
     }
 
-    /// Refuses `end`, a read's, when it went unanswered: then the socket's later answers could
-    /// no longer be paired with their requests, so the account's reads end there, its `left`
-    /// kept orders not asked (and its never-placed id not asked either, when it was not the
-    /// last), and why is returned for the account's error.
+    /// Refuses `end`, a read's, when its last page's write did not finish or it went unanswered
+    /// ([`End::unpairs`]): then the socket's later answers could no longer be paired with their
+    /// requests, so the account's reads end there, its `left` kept orders not asked (and its
+    /// never-placed id not asked either, when it was not the last), and why is returned for the
+    /// account's error. A page not sent, nothing written, or answered with no page ends its read
+    /// alone.
     pub fn unpaired(&mut self, end: &End, left: usize) -> Result<(), String> {
-        let End::Unanswered(_) = end else {
+        if !end.unpairs() {
             return Ok(());
-        };
+        }
         self.unasked = u64::try_from(left).unwrap_or(u64::MAX);
         Err(format!(
             "{}: the socket's later answers could no longer be paired with their requests, so \
@@ -731,7 +761,8 @@ pub fn markdown(s: &mut String, run: &ByOrderRun, environment: &str) {
             "### {}\n\n\
              - Socket opened: {}; authenticated: {}\n\
              - Frames written: {} authentication, {} pages of the whole read, {} pages asked by \
-               order_id\n\
+               order_id; besides them, frames whose write did not finish, which may still have \
+               reached QFEX: {}\n\
              - The whole read: {}\n\
              - The whole read's pages: {}\n\
              - Orders asked by order_id: {}; kept and not asked, its reads having ended first: \
@@ -751,6 +782,7 @@ pub fn markdown(s: &mut String, run: &ByOrderRun, environment: &str) {
             a.sent_auth,
             a.sent_whole,
             a.sent_by_order,
+            a.sent_unfinished,
             whole_says(&a.whole),
             whole_pages_says(a, run.page_size),
             a.orders.len(),
@@ -814,6 +846,7 @@ pub fn to_json(run: &ByOrderRun, environment: &str) -> Value {
             json!({"account": a.account, "opened": a.opened, "authenticated": a.authenticated,
                 "frames_sent": {"authentication": a.sent_auth, "whole_read_pages": a.sent_whole,
                     "by_order_pages": a.sent_by_order},
+                "frames_write_unfinished": a.sent_unfinished,
                 "whole_read": {"whole": w.end == Some(End::Short),
                     "ended": w.end.as_ref().map(end_json), "pages": w.pages, "rows": w.rows,
                     "orders_named": w.orders, "orders_kept": w.kept,

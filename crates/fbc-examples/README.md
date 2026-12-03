@@ -763,26 +763,32 @@ With `--production --trades-by-order <N>` (N from 1 to 100, no default), a run o
 
 A provider rate refusal on a step socket (a `RateLimited` err, a refusal in a frame kept whole read
 in memory, a rise in the shared limiter's rejected count) stops the step and the run, as does an
-account read before it or after it that is not clean. Any other answer that is no page, an err
-among them, ends that read alone, recorded; a page not answered within `--read-wait-ms` ends that
-account's reads, since a later answer could no longer be paired with its request. Ctrl-C from the
-first step socket's opening until the last one's reads end is the step's: it stops the run, and the
-reads after it and the report follow. At any other time Ctrl-C ends the program at once, writing no
-report, as for the hold.
+account read before it or after it that is not clean. A page the shared limiter has no room for is
+not sent, nothing written, and ends that read alone, as does any other answer that is no page, an
+err among them, each recorded. A page whose write did not finish (the socket refused its frame, or
+took it not within `--read-wait-ms`, after it may have been queued, so it could still go out with
+the socket's next write) and a page not answered within `--read-wait-ms` each end that account's
+reads, no further request written on its socket, only its close, which may carry the queued frame
+out, since a later answer could no longer be paired with its request. Ctrl-C from the first step
+socket's opening until the last one has closed, one pressed while a socket closes included, is the
+step's: it stops the run, and the reads after it and the report follow; one pressed as a socket
+closes after the step already stopped is dropped, unrecorded. At any other time Ctrl-C ends the
+program at once, writing no report, as for the hold.
 
 Its section of `report.md`, and `trades_by_order` in `evidence.json` (whose `ticket` is FBC-0hkx),
 give, for each named account, counts, flags, names and fences met alone, never an order id, trade
-id, client id, price, size, amount, fee or time of day: the frames written; the whole read, whole
+id, client id, price, size, amount, fee or time of day: the frames written, and apart from them
+any whose write did not finish, which may still have reached QFEX; the whole read, whole
 or cut, its pages, rows and orders, its envelopes and the most rows one of its pages gave beside
 its limit; the rows on a page asked by `order_id` naming another order or none; at `--page-size`,
 how many orders gave exactly the trade ids the whole read listed and how many differed, by rows
 missing and extra, and whether that whole read was whole; at a page size of 1, among orders the
 whole read listed with two or more rows, how many gave a new row at each next offset, repeated one
 or skipped one, or that no order had two rows; whether the never-placed id's page was read and
-empty, and its rows if not (a page not sent, not answered or answered with no page, an err among
-them, is said no page read, never empty); each envelope the pages asked by `order_id` came in
-(`user_trades` or `user_trades_response`) and how many stated a whole `count`; and the most rows
-one such page gave beside each limit asked. It names what it does not
+empty, and its rows if not (a page not sent, whose write did not finish, not answered or answered
+with no page, an err among them, is said no page read, never empty); each envelope the pages
+asked by `order_id` came in (`user_trades` or `user_trades_response`) and how many stated a whole
+`count`; and the most rows one such page gave beside each limit asked. It names what it does not
 measure: how long QFEX's history takes to list a fill (decision 0164 item 12), since it makes none.
 It states as conditions of the run, which the probe cannot check, the hold's two: the owner's steps
 of decision 0159 items 2 to 5, as "Before and after every run" above sets them out, and nothing but
