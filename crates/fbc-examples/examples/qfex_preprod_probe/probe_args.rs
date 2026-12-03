@@ -669,6 +669,37 @@ pub struct TestHooks {
     pub refuse_stop_cancels: bool,
 }
 
+/// What a trades-by-order test asks of the step beyond its command line ([`ByOrder::test`]), as
+/// [`TestHooks`] does of a place-stage run, to reach a path no flag and no answer of the QFEX
+/// model reaches: compiled into the test binary alone, so the program has none, and every parsed
+/// run has each off. `Copy`, as [`ByOrder`] is.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepHooks {
+    /// The step's `n`th frame written on a step socket, from 0 across the run, each socket's
+    /// authentication included, queued on the socket and not flushed, and then its write ended
+    /// as [`Uncertain`] says (FBC-cz6w, Codex's review of PR #319): a write whose frame may yet go
+    /// out with the socket's next write, which no answer of the QFEX model reaches, since on
+    /// loopback every write finishes at once.
+    pub uncertain_step_write: Option<(usize, Uncertain)>,
+    /// The step's `n`th step socket, from 0 across the run, held as it closes, its close frame
+    /// written (or, the shared limiter having no room for it, the socket dropped), for the time
+    /// given before its close returns (FBC-cz6w, Codex's review of PR #319): a close still under
+    /// way, as one over a slow network is, during which a test presses Ctrl-C; on loopback every
+    /// close finishes at once.
+    pub step_close_wait: Option<(usize, Duration)>,
+}
+
+/// How [`StepHooks::uncertain_step_write`] ends the write it queued.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Uncertain {
+    /// It never finishes, so `--read-wait-ms` ends it, as a peer that stopped reading would.
+    Hangs,
+    /// It fails as the socket's refusal of a frame would.
+    Fails,
+}
+
 /// Where [`TestHooks::kill_in_flatten`] Kills the flatten's market.
 #[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1191,7 +1222,14 @@ pub fn parse_with_home(
     });
     Ok(match (places, by_order) {
         (Some(places), _) => Parsed::Places(opts, Box::new(places)),
-        (None, Some(max_orders)) => Parsed::ByOrder(opts, ByOrder { max_orders }),
+        (None, Some(max_orders)) => Parsed::ByOrder(
+            opts,
+            ByOrder {
+                max_orders,
+                #[cfg(test)]
+                test: StepHooks::default(),
+            },
+        ),
         (None, None) => Parsed::Run(opts),
     })
 }

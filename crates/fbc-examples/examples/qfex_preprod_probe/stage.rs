@@ -82,12 +82,17 @@
 //!   that no row of the whole read named. A provider rate refusal on the socket
 //!   ([`Run::step_refused`]: a `RateLimited` err, which holds the shared budget, a refusal in a
 //!   frame kept whole read in memory, or a rise in the limiter's rejected count) and the owner's
-//!   interrupt, which listens from the first socket's opening until the last one's reads end,
-//!   each stop the step and the run; any other answer that is no page ends that read alone, and a
-//!   page not answered within `--read-wait-ms` ends the account's reads, since a late answer
-//!   could no longer be paired. Then every named account is read again, each whatever another
-//!   showed, as after the hold. Ids are kept in memory alone; the report and the evidence give
-//!   counts, and no frame slice or fixture is written.
+//!   interrupt, which listens from the first socket's opening until the last one has closed (a
+//!   press while a socket closes taken once its close is over, unless the step had already
+//!   halted, when it is dropped unrecorded), each stop the step and the run; a page the shared
+//!   limiter has no room for, not sent, and any other answer that is no page each end that read
+//!   alone; a page whose write did not finish (the socket refused its frame, or took it not
+//!   within `--read-wait-ms`, after it may have been queued) or not answered within
+//!   `--read-wait-ms` ends the account's reads, no further request written on its socket, only
+//!   its close, which may carry the queued frame out, since a late answer could no longer be
+//!   paired. Then every named account is read again, each whatever another showed, as after the
+//!   hold. Ids are kept in memory alone; the report and the evidence give counts, and no frame
+//!   slice or fixture is written.
 //! - **The session** ([`Run::session`]): fbc-runtime's `ExecSession`, unchanged, with the
 //!   consumer's `AccountWideCodAuthority` for the account it arms on. The program submits
 //!   nothing: the session sends its own arm once the codec reports the stream authenticated
@@ -395,11 +400,16 @@ use crate::tee::{Tap, Tee};
 /// Where the lines go: standard output when run, a buffer under test.
 pub type Out = Rc<RefCell<dyn Write>>;
 
-/// The owner's interrupt, as the liveness hold waits on it: it resolves when the owner presses
-/// Ctrl-C (`main.rs` wires tokio's `ctrl_c` through [`crate::interrupt`]; a test resolves its
-/// own). Only the hold's connection polls it: once as the connection opens, before anything is
-/// written, then while it holds, and once more when its close is over, before it drops it
-/// (decision 0146 item 4).
+/// The owner's interrupt, as the liveness hold and the trades-by-order step wait on it: it
+/// resolves when the owner presses Ctrl-C (`main.rs` wires tokio's `ctrl_c` through
+/// [`crate::interrupt`]; a test resolves its own). Only the hold's connection and, in a
+/// trades-by-order run, the step's sockets poll it. The hold's connection polls it once as the
+/// connection opens, before anything is written, then while it holds, and once more when its
+/// close is over, before it drops it (decision 0146 item 4). The step's sockets
+/// ([`Run::by_order`], FBC-cz6w) poll it from the first one's opening and while each one's reads
+/// run, and once more when each one's close is over, the last one's before the step drops it,
+/// unless the step had already halted: then a press made as the socket closes is dropped
+/// unrecorded, and the halt stands.
 pub type Interrupt = Pin<Box<dyn Future<Output = ()>>>;
 
 /// What a pong, a close reply, the hold's own close or a read socket's close is charged: a
@@ -752,6 +762,8 @@ async fn run_with(
         allowances: Vec::new(),
         taker_secs: None,
         trades_before: None,
+        #[cfg(test)]
+        step_counts: std::cell::Cell::default(),
     };
     let held = opts.hold.map_or(String::new(), |hold| {
         format!(
@@ -1107,6 +1119,11 @@ struct Run<'a> {
     /// IOC session (FBC-qc6y). The reads after them judge only a row whose trade id it did not
     /// list, or that names one of their orders ([`judged_rows`]).
     trades_before: Option<(Armed, HashSet<String>)>,
+    /// The frames written on the trades-by-order step's sockets, and the sockets closed, so far,
+    /// for the test hooks that count them ([`args::StepHooks::uncertain_step_write`] and
+    /// [`args::StepHooks::step_close_wait`]): never in the program.
+    #[cfg(test)]
+    step_counts: std::cell::Cell<(usize, usize)>,
 }
 
 /// A place-stage registry the run built ([`Run::built`]): its account, its step, its `Link`, and,
@@ -2255,6 +2272,12 @@ impl Fault {
             Fault::Ended(end) => Ok(end),
         }
     }
+
+    /// Whether it is a write that did not finish ([`PageEnd::Unwritten`]), whose frame
+    /// [`AccountRun::sent_unfinished`] counts.
+    fn unwritten(&self) -> bool {
+        matches!(self, Fault::Ended(PageEnd::Unwritten(_)))
+    }
 }
 
 /// What ends a step socket's reads short of their course ([`Run::by_order_reads`]).
@@ -2285,10 +2308,11 @@ struct Asking<'a> {
 impl Run<'_> {
     /// The trades-by-order step (FBC-cz6w; decision 0164 item 11): every named account read as
     /// before a session, then, on each in turn, its one step socket ([`Run::by_order_account`]),
-    /// the owner's interrupt listening from the first one's opening until the last one closed;
-    /// then every named account read again, each whatever another showed, as after the hold.
-    /// A provider rate refusal on a step socket, the owner's interrupt, and an account read after
-    /// it that is not clean each stop the run.
+    /// the owner's interrupt listening from the first one's opening until the last one closed,
+    /// a press while one closes taken once its close is over unless the step had already halted
+    /// (then dropped unrecorded, the halt standing); then every named account read again, each
+    /// whatever another showed, as after the hold. A provider rate refusal on a step socket, the
+    /// owner's interrupt, and an account read after it that is not clean each stop the run.
     async fn by_order(&mut self, by: ByOrder) -> Result<(), String> {
         let on = self.named[0];
         self.check_accounts(BY_ORDER, on, BY_ORDER_MARK).await?;
@@ -2334,8 +2358,10 @@ impl Run<'_> {
     /// The step on `account`: its socket, opened on the guarded trade origin, and its reads
     /// ([`Run::by_order_reads`]) until they end or `interrupt` comes, which drops them; then the
     /// socket's close, as a read socket's, and its provider rate refusals recorded as a read
-    /// socket's, under [`BY_ORDER`]. What kept the account's reads from running their course,
-    /// short of a halt of the step, is in `acct`.
+    /// socket's, under [`BY_ORDER`]; then `interrupt` polled once more, so a press made while the
+    /// socket closed halts the step too, unless it had halted already, when the press is dropped
+    /// unrecorded. What kept the account's reads from running their course, short of a halt of
+    /// the step, is in `acct`.
     async fn by_order_account(
         &mut self,
         account: Armed,
@@ -2369,7 +2395,19 @@ impl Run<'_> {
         self.ev.read_sockets.extend(acct.opened.then_some(refusals));
         let closing = socket.take().map(|ws| self.close_read(ws));
         let closed = futures_util::future::OptionFuture::from(closing).await;
+        // A test's close still under way ([`args::StepHooks::step_close_wait`]).
+        #[cfg(test)]
+        if closed.is_some() {
+            self.step_close_waits().await;
+        }
         acct.error = acct.error.take().or(closed.and_then(Result::err));
+        // A press while the socket closed (Codex's review of PR #319): the interrupt listens
+        // until `Run::by_order` drops it, so `main.rs` queues such a press for the step, but the
+        // close is outside the race above, and after the last socket nothing polls it again. It
+        // is taken here, as `Run::held` takes one made as the hold closes, unless the step had
+        // already halted: an interrupt that halted it is not polled again.
+        let pressed = halted.is_none() && interrupt.as_mut().now_or_never().is_some();
+        let halted = halted.or(pressed.then_some(StepHalt::Interrupted));
         halted.map_or(Ok(()), Err)
     }
 
@@ -2393,9 +2431,10 @@ impl Run<'_> {
     /// `start_ts` 0), each order it names kept in memory up to `max`; each kept order's reads by
     /// its venue id at the configured page size and at 1 (decision 0164 item 5); then one page
     /// asked for an id made from the run's nonce source, made again until no row of the whole
-    /// read names it. A provider rate refusal halts the step; a page not answered ends the
-    /// account's reads ([`AccountRun::unpaired`]), as a socket that could not open or
-    /// authenticate does.
+    /// read names it. A provider rate refusal halts the step; a page whose write did not finish,
+    /// or one not answered, ends the account's reads ([`AccountRun::unpaired`]), no further
+    /// request written on its socket, as a socket that could not open or authenticate does; its
+    /// caller's close, which may carry such a page's frame out, follows.
     async fn by_order_reads(
         &self,
         account: Armed,
@@ -2409,6 +2448,7 @@ impl Run<'_> {
         acct.opened = true;
         let ws = socket.insert(ws);
         let authed = self.step_auth(ws, &parts.reader, &auth, heard, acct).await;
+        acct.sent_unfinished += u64::from(authed.as_ref().err().is_some_and(Fault::unwritten));
         let ended = |end: PageEnd| format!("its authentication ended at {}", end.says());
         let stop = |fault: Fault| fault.end(AT_AUTH).map(ended);
         authed.map_err(|fault| stop(fault).map_or_else(StepStop::Halt, StepStop::Account))?;
@@ -2431,10 +2471,10 @@ impl Run<'_> {
             let sized = self
                 .by_order_read(ws, parts, heard, acct, (kept, &id), size)
                 .await?;
-            // With its read at the configured size unanswered, its read at 1 is not asked, and
-            // ends there too, with no row.
+            // With its read at the configured size unanswered, or ended at a page whose write
+            // did not finish, its read at 1 is not asked, and ends there too, with no row.
             let one = match sized.ended() {
-                end @ PageEnd::Unanswered(_) => Paged {
+                end if end.unpairs() => Paged {
                     end: Some(end),
                     ..Paged::default()
                 },
@@ -2443,8 +2483,9 @@ impl Run<'_> {
                         .await?
                 }
             };
-            // The order was asked, whatever came of it, so it is counted before an unanswered
-            // page ends the account's reads, with the orders after it not asked.
+            // The order was asked, whatever came of it, so it is counted before a page whose
+            // write did not finish, or an unanswered one, ends the account's reads, with the
+            // orders after it not asked.
             acct.orders.push(OrderRun {
                 whole_rows: kept.rows,
                 sized: by_order::judge_sized(&kept.trades, &kept.order, &sized),
@@ -2512,9 +2553,7 @@ impl Run<'_> {
         heard: &mut Refusals,
         acct: &mut AccountRun,
     ) -> Result<(), Fault> {
-        self.write(ws, auth)
-            .await
-            .map_err(|why| Fault::Ended(PageEnd::Failed(why)))?;
+        self.step_write(ws, auth).await.map_err(Fault::Ended)?;
         acct.sent_auth += 1;
         let reply = next(ws, self.opts.read_wait, &self.limiter).await;
         let reply = reply.map_err(|why| Fault::Ended(PageEnd::Unanswered(why)))?;
@@ -2523,6 +2562,60 @@ impl Run<'_> {
         authenticated.ok_or(Fault::Ended(PageEnd::NotAPage(
             NOT_AUTHENTICATED.to_owned(),
         )))
+    }
+
+    /// Writes `write` on a step socket as [`Run::write`] does, telling apart how it can fail
+    /// (Codex's review of PR #319): a frame the shared limiter has no room for is not sent,
+    /// nothing written ([`PageEnd::Failed`]), which ends its read alone; one the socket refused
+    /// or took not within `--read-wait-ms` ([`PageEnd::Unwritten`]) may already be queued or
+    /// partly written, and go out with the socket's next write, its answer then read as a later
+    /// request's, so it ends the account's reads ([`AccountRun::unpaired`]).
+    async fn step_write(&self, ws: &mut WebSocket, write: &SocketWrite) -> Result<(), PageEnd> {
+        let admitted = self.admitted(write.charge, Via::Frame, write.class).await;
+        admitted.map_err(PageEnd::Failed)?;
+        let wait = self.opts.read_wait;
+        let written = tokio::time::timeout(wait, self.step_send(ws, &write.frame)).await;
+        let written =
+            written.map_err(|_| format!("the socket took no frame within {} ms", wait.as_millis()));
+        written.and_then(|sent| sent).map_err(PageEnd::Unwritten)
+    }
+
+    /// `frame` written on a step socket by `auth_qfex::write`; under a test's
+    /// [`args::StepHooks::uncertain_step_write`], queued on the socket and not flushed, then
+    /// never finishing or failing as the socket's refusal does (`auth_qfex::write`'s words).
+    async fn step_send(&self, ws: &mut WebSocket, frame: &WireSlice) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(how) = self.uncertain_now() {
+            let text = String::from_utf8_lossy(frame.bytes()).into_owned();
+            let _ = futures_util::SinkExt::feed(ws, Message::text(text)).await;
+            match how {
+                args::Uncertain::Hangs => std::future::pending::<()>().await,
+                args::Uncertain::Fails => return Err("the read socket refused a frame".to_owned()),
+            }
+        }
+        auth_qfex::write(ws, frame).await
+    }
+
+    /// Counts a frame written on a step socket, and whether
+    /// [`args::StepHooks::uncertain_step_write`] names it, with how it ends.
+    #[cfg(test)]
+    fn uncertain_now(&self) -> Option<args::Uncertain> {
+        let (writes, closes) = self.step_counts.get();
+        self.step_counts.set((writes + 1, closes));
+        let (at, how) = self.by_order?.test.uncertain_step_write?;
+        (at == writes).then_some(how)
+    }
+
+    /// Counts a step socket closed, and holds its close as
+    /// [`args::StepHooks::step_close_wait`] says when it names it.
+    #[cfg(test)]
+    async fn step_close_waits(&self) {
+        let (writes, closes) = self.step_counts.get();
+        self.step_counts.set((writes, closes + 1));
+        let hook = self.by_order.and_then(|by| by.test.step_close_wait);
+        if let Some((_, wait)) = hook.filter(|(at, _)| *at == closes) {
+            tokio::time::sleep(wait).await;
+        }
     }
 
     /// One read on a step socket as `asking` says: pages from offset 0, one in flight at a time,
@@ -2561,7 +2654,10 @@ impl Run<'_> {
             let page = self.step_page(ws, &parts.reader, heard, write, sent).await;
             let page = match page {
                 Ok(page) => page,
-                Err(fault) => break fault.end(asking.at)?,
+                Err(fault) => {
+                    acct.sent_unfinished += u64::from(fault.unwritten());
+                    break fault.end(asking.at)?;
+                }
             };
             paged.pages += 1;
             let rows = page.rows();
@@ -2624,8 +2720,10 @@ impl Run<'_> {
         })
     }
 
-    /// One page on a step socket: `write` charged to the shared limiter first ([`Run::write`]),
-    /// none sent without room, counted in `sent` once written; its answer within
+    /// One page on a step socket: `write` charged to the shared limiter first
+    /// ([`Run::step_write`]), none sent without room, counted in `sent` once written, a write
+    /// that did not finish ending as [`PageEnd::Unwritten`], which its caller counts apart
+    /// ([`AccountRun::sent_unfinished`]); its answer within
     /// `--read-wait-ms`, read for a provider rate refusal ([`Run::step_refused`]) and then as a
     /// trades page, in either envelope.
     async fn step_page(
@@ -2637,9 +2735,7 @@ impl Run<'_> {
         sent: &mut u64,
     ) -> Result<account_reads::TradesPage, Fault> {
         let write = write.map_err(|why| Fault::Ended(PageEnd::Failed(why)))?;
-        self.write(ws, &write)
-            .await
-            .map_err(|why| Fault::Ended(PageEnd::Failed(why)))?;
+        self.step_write(ws, &write).await.map_err(Fault::Ended)?;
         *sent += 1;
         let reply = next(ws, self.opts.read_wait, &self.limiter).await;
         let reply = reply.map_err(|why| Fault::Ended(PageEnd::Unanswered(why)))?;

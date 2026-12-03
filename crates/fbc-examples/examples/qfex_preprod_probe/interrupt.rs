@@ -1,8 +1,11 @@
-//! The owner's interrupt in a run that holds (decision 0146 item 4): each press of Ctrl-C, from
-//! a source of presses (`main.rs`: tokio's `ctrl_c`; a test: presses of its own), goes to the
-//! hold's connection while that connection listens, and any other is handed to `outside`, which
-//! in `main.rs` ends the program at once with status 130, writing no report, as an interrupt has
-//! always ended the probe ([`wire`]).
+//! The owner's interrupt in a run that holds (decision 0146 item 4) or reads trades by order
+//! (FBC-cz6w): each press of Ctrl-C, from a source of presses (`main.rs`: tokio's `ctrl_c`; a
+//! test: presses of its own), goes to the hold's connection, or the trades-by-order step's
+//! sockets, while that connection or those sockets listen, and any other is handed to `outside`,
+//! which in `main.rs` ends the program at once with status 130, writing no report, as an
+//! interrupt has always ended the probe ([`wire`]). The step's sockets listen from the first
+//! one's opening until the step drops the interrupt after the last one's close
+//! ([`crate::stage::Interrupt`]).
 //!
 //! The hold's connection listens from its opening until it is over: `stage.rs` polls the
 //! interrupt once as the connection opens, before it writes anything, and drops it only once

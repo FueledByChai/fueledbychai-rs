@@ -39,10 +39,29 @@
 //!   (`a_refused_authentication_ends_the_accounts_reads`), and a position before the step
 //!   starting none and one after it stopping the run
 //!   (`a_position_before_the_step_starts_none_and_one_after_it_stops_the_run`);
-//! - a page the shared limiter has no room for not sent, ending its read
+//! - a page the shared limiter has no room for not sent, ending its read alone
 //!   (`a_page_the_shared_limiter_has_no_room_for_is_not_sent_and_ends_its_read`), and a whole
 //!   read still paging at the patience cut there
 //!   (`a_whole_read_still_paging_at_the_patience_is_cut_there`);
+//! - a page whose write did not finish, its frame queued on the socket and not flushed (a test
+//!   hook, `probe_args::StepHooks::uncertain_step_write`, since on loopback every write finishes
+//!   at once), ending the account's reads with no further request written on its socket, only
+//!   its close, which carries the queued frame out, and counted apart from the frames written,
+//!   on a page asked by order id whose write ran past `--read-wait-ms`
+//!   (`a_page_by_order_whose_write_did_not_finish_ends_the_accounts_reads`), on a page of the
+//!   whole read the socket refused
+//!   (`a_whole_read_page_whose_write_the_socket_refused_ends_the_accounts_reads`), on the
+//!   authentication (`an_authentication_whose_write_did_not_finish_ends_the_accounts_reads`), and
+//!   on the never-placed id's page, the socket's last request, where it still sets the account's
+//!   error (`the_never_placed_ids_page_whose_write_did_not_finish_ends_the_accounts_reads`);
+//! - the owner's Ctrl-C while a step socket closes (a test hook,
+//!   `probe_args::StepHooks::step_close_wait`, holding the close once its close frame is
+//!   written): on the last socket it stops the step and the run, the reads after it still made
+//!   (`ctrl_c_while_the_last_step_socket_closes_stops_the_step_and_the_run`), on an earlier one
+//!   the step halts before the next socket opens
+//!   (`ctrl_c_while_an_earlier_step_socket_closes_halts_before_the_next_one_opens`), and after a
+//!   provider rate refusal halted the step it is dropped unrecorded, reaching no `outside`
+//!   (`ctrl_c_while_a_step_socket_closes_after_the_step_halted_is_dropped_unrecorded`);
 //! - an err ending that read alone (`an_err_ends_that_read_alone_and_the_run_goes_on`), a whole
 //!   read cut at a repeated page (`a_whole_read_cut_at_a_repeated_page_is_said_cut`), a page not
 //!   answered ending the account's reads
@@ -145,13 +164,52 @@ async fn step_run_as(
     interrupt: stage::Interrupt,
     rate_user: RateUserKey,
 ) -> (Result<stage::Outcome, String>, String) {
-    let (mut opts, by) = parsed(argv);
+    step_run_hooked(venue, argv, env, interrupt, rate_user, |_| {}).await
+}
+
+/// [`step_run_as`] with the test hooks `hooked` sets on the step ([`probe_args::StepHooks`]), for
+/// a path no flag and no answer of the model reaches.
+async fn step_run_hooked(
+    venue: &Venue,
+    argv: Vec<String>,
+    env: &HashMap<&'static str, String>,
+    interrupt: stage::Interrupt,
+    rate_user: RateUserKey,
+    hooked: impl FnOnce(&mut probe_args::StepHooks),
+) -> (Result<stage::Outcome, String>, String) {
+    let (mut opts, mut by) = parsed(argv);
     opts.rate_user = rate_user;
+    hooked(&mut by.test);
     let printed = venue.printed();
     let lookup = |var: &str| env.get(var).cloned();
     let out: stage::Out = Rc::new(RefCell::new(printed.clone()));
     let ran = stage::run_by_order_until(&opts, by, &lookup, out, interrupt).await;
     (ran, printed.text())
+}
+
+/// The step run parsed from `argv` against `venue` with `env`, with no interrupt and the test
+/// hooks `hooked` sets: its evidence, which a run of every outcome writes.
+async fn ran_hooked(
+    venue: &Venue,
+    argv: Vec<String>,
+    env: &HashMap<&'static str, String>,
+    hooked: impl FnOnce(&mut probe_args::StepHooks),
+) -> Evidence {
+    let pending = Box::pin(std::future::pending());
+    let ran = step_run_hooked(venue, argv, env, pending, user(), hooked).await;
+    ran.0.unwrap().evidence
+}
+
+/// Whether the run's `n`th step socket, from 0, has sent its close frame: the model saw the
+/// client's close on it, so the step's reads on it are over.
+fn step_closed(venue: &Venue, n: usize) -> bool {
+    let conns = venue.trade.connections();
+    let trades = |c: &usize| {
+        let frames = received(&venue.trade, *c);
+        frames.iter().any(|f| f.contains("get_user_trades"))
+    };
+    let steps: Vec<usize> = (0..conns.len()).filter(trades).collect();
+    steps.get(n).is_some_and(|c| conns[*c].client_closed)
 }
 
 /// [`step_run`] with no interrupt, its evidence, and what it printed.
@@ -1131,13 +1189,27 @@ async fn a_page_the_shared_limiter_has_no_room_for_is_not_sent_and_ends_its_read
     assert_eq!(a.orders[0].one_end, no_room);
     assert_eq!(a.sent_by_order, 1);
     assert!(matches!(&a.never, Never::Read { end, .. } if *end == no_room));
+    // Nothing was written, so each such page ended its read alone: B and the never-placed id
+    // were still asked, and the account's reads ended with no error (Codex's review of PR #319:
+    // only a write that may have been queued ends them).
+    assert_eq!((a.orders.len(), a.unasked), (2, 0));
+    assert_eq!(a.orders[1].sized.end, no_room);
+    assert_eq!(a.error, None);
+    assert_eq!(a.sent_unfinished, 0);
     assert!(!by.ok());
     let (report, _) = outputs(&dir);
     let said = "a page not sent (not sent: the rate limit has no room)";
     assert!(report.contains(said), "{report}");
     // The never-placed id's page was never sent, so nothing says it was empty.
     assert!(!report.contains("an empty page"), "{report}");
+    // Nothing was written of the pages not sent, so none is said a write that did not finish.
+    let frames = format!("1 pages asked by order_id; {UNFINISHED}: 0");
+    assert!(report.contains(&frames), "{report}");
     let (_, json) = outputs(&dir);
+    assert_eq!(
+        json["trades_by_order"]["accounts"][0]["frames_write_unfinished"],
+        0
+    );
     let never = &json["trades_by_order"]["accounts"][0]["never_placed"];
     assert_eq!(
         (never["read"].clone(), never["empty"].clone()),
@@ -1162,4 +1234,419 @@ async fn a_whole_read_still_paging_at_the_patience_is_cut_there() {
     let (report, _) = outputs(&dir);
     let said = "- The whole read: CUT, at the step's patience of 60 s, its pages not all read";
     assert!(report.contains(said), "{report}");
+}
+
+// ----- Writes whose outcome is uncertain, and Ctrl-C as a step socket closes (Codex's review of
+// PR #319) -----
+
+/// Each frame of `frames`, one step socket's, as what it was and never an id: `auth`, `whole`
+/// with its limit and offset for a page of the whole read, or the order asked (`A`, `B`, or
+/// `other` for any other id, the never-placed one among them) with its limit and offset.
+fn labelled(frames: &[String]) -> Vec<String> {
+    let one = |frame: &String| {
+        let v = json(frame);
+        let kind = v["type"].as_str().unwrap_or("none").to_owned();
+        let p = &v["params"];
+        if kind != "get_user_trades" {
+            return kind;
+        }
+        let order = match p["order_id"].as_str() {
+            None => "whole",
+            Some(A) => "A",
+            Some(B) => "B",
+            Some(_) => "other",
+        };
+        format!("{order} {} at {}", p["limit"], p["offset"])
+    };
+    frames.iter().map(one).collect()
+}
+
+/// What the report and the evidence say of a page whose write ran past `--read-wait-ms` (1000
+/// ms in [`argv`]).
+const HUNG: &str = "a page whose write did not finish (the socket took no frame within 1000 ms)";
+
+/// What they say of a page whose write the socket refused.
+const REFUSED: &str = "a page whose write did not finish (the read socket refused a frame)";
+
+/// What the report says, after the frames written, of those whose write did not finish.
+const UNFINISHED: &str =
+    "besides them, frames whose write did not finish, which may still have reached QFEX";
+
+/// What ends the account's reads after either.
+const UNPAIRED: &str = "the socket's later answers could no longer be paired with their \
+     requests, so its reads ended there";
+
+#[tokio::test]
+async fn a_page_by_order_whose_write_did_not_finish_ends_the_accounts_reads() {
+    let (dir, _removed) = temp_dir("by-order-unwritten-page");
+    let venue = Venue::start(history()).await;
+    // The step socket's fifth frame (its authentication, the whole read's three pages, then A's
+    // first page at the configured size) queued on the socket and never flushed, its write then
+    // running past --read-wait-ms: a frame that may yet go out with the socket's next write.
+    let hooks = |t: &mut probe_args::StepHooks| {
+        t.uncertain_step_write = Some((4, probe_args::Uncertain::Hangs));
+    };
+    let ev = ran_hooked(&venue, argv(&dir, &venue, "100"), &primary_only(), hooks).await;
+    let by = ev.by_order.as_ref().unwrap();
+    let a = &by.accounts[0];
+    // No further request was written on the socket after it, only its close: the model saw A's
+    // page at 2 last, which the close carried out, and no later page an answer to it could have
+    // been paired with.
+    let frames = labelled(&step_sockets(&venue)[0]);
+    let want = [
+        "auth",
+        "whole 2 at 0",
+        "whole 2 at 2",
+        "whole 2 at 4",
+        "A 2 at 0",
+    ];
+    assert_eq!(frames, want, "{a:#?}");
+    // A was asked, and is counted so, unjudged at both sizes; B and the never-placed id were not.
+    assert_eq!(a.orders.len(), 1);
+    assert_eq!(a.orders[0].sized.end.says(), HUNG);
+    assert_eq!(a.orders[0].one_end.says(), HUNG);
+    assert_eq!(a.orders[0].one, One::Unjudged);
+    assert_eq!((a.sized_unjudged(), a.unasked, a.sent_by_order), (1, 1, 0));
+    // The page at 2 is no frame written, but is counted apart, as one that may have reached QFEX.
+    assert_eq!(a.sent_unfinished, 1);
+    assert_eq!((a.other_rows, a.unnamed_rows), (0, 0));
+    assert_eq!(a.never, Never::NotAsked(NEVER_UNASKED));
+    let error = format!("{HUNG}: {UNPAIRED}");
+    assert_eq!(a.error.as_deref(), Some(error.as_str()));
+    // The account's reads ending is no stop: the step ran on, and the reads after it were made.
+    assert_eq!(by.ended, Ended::Finished);
+    assert!(ev.stopped.is_none());
+    assert_eq!(by.read_after, None);
+    assert!(!by.ok());
+    let (report, json) = outputs(&dir);
+    for said in [
+        format!("- Error: {error}"),
+        "- Orders asked by order_id: 1; kept and not asked, its reads having ended first: 1"
+            .to_owned(),
+        format!("their reads ended by: {HUNG} 1"),
+        // The page at 2 is no frame written, but it is said apart, as one that may still have
+        // reached QFEX: the model saw it, flushed by the close.
+        format!(
+            "- Frames written: 1 authentication, 3 pages of the whole read, 0 pages asked by order_id; {UNFINISHED}: 1"
+        ),
+    ] {
+        assert!(report.contains(&said), "{said}\n{report}");
+    }
+    let primary = &json["trades_by_order"]["accounts"][0];
+    assert_eq!(primary["error"], error.as_str());
+    assert_eq!(primary["frames_sent"]["by_order_pages"], 0);
+    assert_eq!(primary["frames_write_unfinished"], 1);
+    assert_eq!(
+        (
+            primary["orders_asked"].clone(),
+            primary["orders_kept_not_asked"].clone(),
+            primary["record_whole"].clone()
+        ),
+        (1.into(), 1.into(), false.into())
+    );
+    assert_no_value(&dir, A);
+}
+
+#[tokio::test]
+async fn a_whole_read_page_whose_write_the_socket_refused_ends_the_accounts_reads() {
+    let (dir, _removed) = temp_dir("by-order-unwritten-whole");
+    let venue = Venue::start(history()).await;
+    // The step socket's third frame, the whole read's second page, queued and never flushed,
+    // its write then failing as the socket's refusal of a frame does.
+    let hooks = |t: &mut probe_args::StepHooks| {
+        t.uncertain_step_write = Some((2, probe_args::Uncertain::Fails));
+    };
+    let ev = ran_hooked(&venue, argv(&dir, &venue, "100"), &primary_only(), hooks).await;
+    let by = ev.by_order.as_ref().unwrap();
+    let a = &by.accounts[0];
+    // No further request was written after it, only the close: the model saw the authentication
+    // and the whole read's two pages, the second carried out by the close, and no page asked by
+    // order id.
+    let frames = labelled(&step_sockets(&venue)[0]);
+    assert_eq!(frames, ["auth", "whole 2 at 0", "whole 2 at 2"], "{a:#?}");
+    // The whole read is cut at it; A, the one order its first page named, is kept and not asked.
+    assert_eq!(
+        a.whole.end.as_ref().map(End::says).as_deref(),
+        Some(REFUSED)
+    );
+    assert_eq!((a.whole.pages, a.whole.kept, a.sent_whole), (1, 1, 1));
+    assert_eq!(a.sent_unfinished, 1);
+    assert_eq!((a.orders.len(), a.unasked, a.sent_by_order), (0, 1, 0));
+    assert_eq!((a.other_rows, a.unnamed_rows), (0, 0));
+    assert_eq!(a.never, Never::NotAsked(NEVER_UNASKED));
+    let error = format!("{REFUSED}: {UNPAIRED}");
+    assert_eq!(a.error.as_deref(), Some(error.as_str()));
+    assert_eq!(by.ended, Ended::Finished);
+    assert_eq!(by.read_after, None);
+    assert!(!by.ok());
+    let (report, json) = outputs(&dir);
+    for said in [
+        format!("- The whole read: CUT, at {REFUSED}: each comparison below is of the rows read"),
+        format!("- Error: {error}"),
+        format!(
+            "- Frames written: 1 authentication, 1 pages of the whole read, 0 pages asked by order_id; {UNFINISHED}: 1"
+        ),
+    ] {
+        assert!(report.contains(&said), "{said}\n{report}");
+    }
+    assert_eq!(
+        json["trades_by_order"]["accounts"][0]["frames_write_unfinished"],
+        1
+    );
+    let whole = &json["trades_by_order"]["accounts"][0]["whole_read"];
+    assert_eq!(
+        (whole["whole"].clone(), whole["ended"].clone()),
+        (false.into(), REFUSED.into())
+    );
+}
+
+#[tokio::test]
+async fn an_authentication_whose_write_did_not_finish_ends_the_accounts_reads() {
+    let (dir, _removed) = temp_dir("by-order-unwritten-auth");
+    let venue = Venue::start(history()).await;
+    // The step socket's first frame, its authentication, queued and never flushed, its write
+    // failing as the socket's refusal does: an authentication that ends in any way ends the
+    // account's reads, so no page is written after it.
+    let hooks = |t: &mut probe_args::StepHooks| {
+        t.uncertain_step_write = Some((0, probe_args::Uncertain::Fails));
+    };
+    let ev = ran_hooked(&venue, argv(&dir, &venue, "100"), &primary_only(), hooks).await;
+    let by = ev.by_order.as_ref().unwrap();
+    let a = &by.accounts[0];
+    assert!(a.opened && !a.authenticated, "{a:#?}");
+    assert_eq!((a.sent_auth, a.sent_whole, a.sent_by_order), (0, 0, 0));
+    assert_eq!(a.sent_unfinished, 1);
+    assert!(step_sockets(&venue).is_empty());
+    let error = format!("its authentication ended at {REFUSED}");
+    assert_eq!(a.error.as_deref(), Some(error.as_str()));
+    assert_eq!(by.read_after, None);
+    let (report, json) = outputs(&dir);
+    assert!(report.contains(&format!("- Error: {error}")), "{report}");
+    let frames = format!(
+        "- Frames written: 0 authentication, 0 pages of the whole read, 0 pages asked by order_id; {UNFINISHED}: 1"
+    );
+    assert!(report.contains(&frames), "{report}");
+    assert_eq!(
+        json["trades_by_order"]["accounts"][0]["frames_write_unfinished"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn ctrl_c_while_the_last_step_socket_closes_stops_the_step_and_the_run() {
+    let (dir, _removed) = temp_dir("by-order-interrupted-closing");
+    let venue = Venue::start(history()).await;
+    let (press, pressed) = tokio::sync::oneshot::channel::<()>();
+    let interrupt: stage::Interrupt = Box::pin(async move {
+        let _ = pressed.await;
+    });
+    // The second step socket, the subaccount's and the last, held 1500 ms as it closes, its
+    // close frame written: Ctrl-C is pressed then, once its reads are over.
+    let hooks = |t: &mut probe_args::StepHooks| {
+        t.step_close_wait = Some((1, Duration::from_millis(1500)));
+    };
+    let env = environment();
+    let args = argv(&dir, &venue, "100");
+    let drive = async {
+        until("the last step socket's close frame", || {
+            step_closed(&venue, 1)
+        })
+        .await;
+        let _ = press.send(());
+    };
+    let run = step_run_hooked(&venue, args, &env, interrupt, user(), hooks);
+    let ((ran, printed), ()) = tokio::join!(run, drive);
+    let outcome = ran.unwrap();
+    let ev = &outcome.evidence;
+    let by = ev.by_order.as_ref().unwrap();
+    // The press stopped the step and the run, though both accounts' reads had run their course.
+    assert_eq!(by.ended, Ended::Interrupted, "{printed}");
+    assert!(!outcome.ok, "{printed}");
+    assert!(printed.contains("DONE INCOMPLETE"), "{printed}");
+    assert!(ev.stopped.as_deref().unwrap().contains("Ctrl-C"));
+    assert_eq!(by.accounts.len(), 2);
+    assert!(by.accounts.iter().all(by_order::AccountRun::whole_record));
+    // The reads after the step were still made, on both named accounts, and were clean.
+    assert_eq!(by.read_after, None);
+    let after = ev
+        .reads
+        .iter()
+        .filter(|r| r.before == by_order::AFTER_BY_ORDER);
+    assert_eq!(after.count(), 2);
+    let (report, json) = outputs(&dir);
+    let said = "Ended by: the owner's interrupt (Ctrl-C). Result: INCOMPLETE.";
+    assert!(report.contains(said), "{report}");
+    let step = &json["trades_by_order"];
+    assert_eq!(
+        (step["ended"].clone(), step["ok"].clone()),
+        ("interrupted".into(), false.into())
+    );
+}
+
+#[tokio::test]
+async fn ctrl_c_while_an_earlier_step_socket_closes_halts_before_the_next_one_opens() {
+    let (dir, _removed) = temp_dir("by-order-interrupted-closing-first");
+    let venue = Venue::start(history()).await;
+    let (press, pressed) = tokio::sync::oneshot::channel::<()>();
+    let interrupt: stage::Interrupt = Box::pin(async move {
+        let _ = pressed.await;
+    });
+    // The first step socket, the primary's, held as it closes; Ctrl-C is pressed then.
+    let hooks = |t: &mut probe_args::StepHooks| {
+        t.step_close_wait = Some((0, Duration::from_millis(1500)));
+    };
+    let env = environment();
+    let args = argv(&dir, &venue, "100");
+    let drive = async {
+        until("the first step socket's close frame", || {
+            step_closed(&venue, 0)
+        })
+        .await;
+        let _ = press.send(());
+    };
+    let run = step_run_hooked(&venue, args, &env, interrupt, user(), hooks);
+    let ((ran, printed), ()) = tokio::join!(run, drive);
+    let outcome = ran.unwrap();
+    let ev = &outcome.evidence;
+    let by = ev.by_order.as_ref().unwrap();
+    assert_eq!(by.ended, Ended::Interrupted, "{printed}");
+    assert!(!outcome.ok);
+    // The primary's reads ran their course; the subaccount's step socket never opened.
+    assert!(by.accounts[0].whole_record(), "{by:#?}");
+    assert!(by.accounts.iter().skip(1).all(|a| !a.opened), "{by:#?}");
+    assert_eq!(step_sockets(&venue).len(), 1);
+    // The reads after the step were made on both named accounts.
+    assert_eq!(by.read_after, None);
+    let after = ev
+        .reads
+        .iter()
+        .filter(|r| r.before == by_order::AFTER_BY_ORDER);
+    assert_eq!(after.count(), 2);
+}
+
+#[tokio::test]
+async fn the_never_placed_ids_page_whose_write_did_not_finish_ends_the_accounts_reads() {
+    let (dir, _removed) = temp_dir("by-order-unwritten-never");
+    let venue = Venue::start(history()).await;
+    // The step socket's last frame, the never-placed id's page (after its authentication, the
+    // whole read's three pages and A's and B's nine pages), queued and never flushed, its write
+    // then failing as the socket's refusal does.
+    let hooks = |t: &mut probe_args::StepHooks| {
+        t.uncertain_step_write = Some((13, probe_args::Uncertain::Fails));
+    };
+    let ev = ran_hooked(&venue, argv(&dir, &venue, "100"), &primary_only(), hooks).await;
+    let by = ev.by_order.as_ref().unwrap();
+    let a = &by.accounts[0];
+    let frames = labelled(&step_sockets(&venue)[0]);
+    let last = (frames.len(), frames.last().map(String::as_str));
+    assert_eq!(last, (14, Some("other 2 at 0")), "{frames:?}");
+    // Every order was asked and read to a measured end; the never-placed id's page is no page
+    // read, and its write, unfinished, ends the account's reads, so the account's error is set,
+    // though nothing was left to ask after it.
+    assert_eq!((a.orders.len(), a.unasked, a.sized_unjudged()), (2, 0, 0));
+    assert_eq!((a.sent_by_order, a.sent_unfinished), (9, 1));
+    let measured = |o: &by_order::OrderRun| o.sized.end.measured() && o.one_end.measured();
+    assert!(a.orders.iter().all(measured), "{a:#?}");
+    let unwritten = End::Unwritten("the read socket refused a frame".to_owned());
+    let never = Never::Read {
+        end: unwritten,
+        rows: 0,
+    };
+    assert_eq!(a.never, never);
+    assert_eq!((a.never.read(), a.never.empty()), (false, None));
+    let error = format!("{REFUSED}: {UNPAIRED}");
+    assert_eq!(a.error.as_deref(), Some(error.as_str()));
+    assert!(!a.whole_record());
+    assert_eq!(by.ended, Ended::Finished);
+    assert!(ev.stopped.is_none());
+    assert_eq!(by.read_after, None);
+    assert!(!by.ok());
+    let (report, json) = outputs(&dir);
+    for said in [
+        format!("- The never-placed id: no page read ({REFUSED})"),
+        format!("- Error: {error}"),
+    ] {
+        assert!(report.contains(&said), "{said}\n{report}");
+    }
+    assert!(!report.contains("an empty page"), "{report}");
+    let primary = &json["trades_by_order"]["accounts"][0];
+    assert_eq!(primary["error"], error.as_str());
+    let never = &primary["never_placed"];
+    assert_eq!(
+        (
+            never["asked"].clone(),
+            never["read"].clone(),
+            never["empty"].clone(),
+            never["ended"].clone()
+        ),
+        (true.into(), false.into(), Value::Null, REFUSED.into())
+    );
+    assert_no_value(&dir, &never_placed(&step_sockets(&venue)[0]));
+}
+
+/// Whether the run's `n`th step socket, from 0, has ended on the model's side: the client sent
+/// its close frame, or, its close not admitted under a provider hold, dropped it.
+fn step_ended(venue: &Venue, n: usize) -> bool {
+    let conns = venue.trade.connections();
+    let trades = |c: &usize| {
+        let frames = received(&venue.trade, *c);
+        frames.iter().any(|f| f.contains("get_user_trades"))
+    };
+    let steps: Vec<usize> = (0..conns.len()).filter(trades).collect();
+    steps
+        .get(n)
+        .is_some_and(|c| conns[*c].client_closed || !conns[*c].open)
+}
+
+#[tokio::test]
+async fn ctrl_c_while_a_step_socket_closes_after_the_step_halted_is_dropped_unrecorded() {
+    let (dir, _removed) = temp_dir("by-order-halted-closing");
+    // A provider rate refusal on the primary's first page asked by order id halts the step; its
+    // socket is held 1500 ms as it closes, and Ctrl-C is pressed then.
+    let venue = Venue::start(QfexModel {
+        rate_limit: Some(Limited::ByOrderPage(0)),
+        ..history()
+    })
+    .await;
+    // main.rs's wiring, with presses of the test's own and a count in place of the program's
+    // end (status 130, no report).
+    let (press, taken, stream) = presses();
+    let ended = Arc::new(AtomicU64::new(0));
+    let outside = {
+        let ended = Arc::clone(&ended);
+        move || {
+            ended.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let (task, interrupt) = interrupt::wire(stream, outside);
+    tokio::spawn(task);
+    let hooks = |t: &mut probe_args::StepHooks| {
+        t.step_close_wait = Some((0, Duration::from_millis(1500)));
+    };
+    let env = environment();
+    let args = argv(&dir, &venue, "100");
+    let drive = async {
+        until("the step socket's end", || step_ended(&venue, 0)).await;
+        press.send(()).unwrap();
+        until("the press taken", || taken.load(Ordering::SeqCst) == 1).await;
+    };
+    let run = step_run_hooked(&venue, args, &env, interrupt, user(), hooks);
+    let ((ran, printed), ()) = tokio::join!(run, drive);
+    let outcome = ran.unwrap();
+    let ev = &outcome.evidence;
+    let by = ev.by_order.as_ref().unwrap();
+    // The step's interrupt still listened, so the press did not end the program; but the step
+    // had halted already, so the press was dropped unrecorded: the refusal stays what ended the
+    // step and the run, and nothing says the owner pressed Ctrl-C.
+    assert_eq!(ended.load(Ordering::SeqCst), 0);
+    assert_eq!(by.ended, Ended::Refused(AT_BY_ORDER), "{printed}");
+    assert!(!outcome.ok, "{printed}");
+    assert_eq!(by.accounts.len(), 1);
+    let stopped = ev.stopped.as_deref().unwrap();
+    assert!(stopped.contains("a provider rate refusal on a page asked by order_id"));
+    assert!(!stopped.contains("Ctrl-C"), "{stopped}");
+    let (report, json) = outputs(&dir);
+    assert!(!report.contains("the owner's interrupt"), "{report}");
+    let step = &json["trades_by_order"];
+    assert_eq!(step["ended"]["provider_rate_refusal"], AT_BY_ORDER);
 }

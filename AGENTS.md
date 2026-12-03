@@ -1147,16 +1147,20 @@ holds two of them for one pull request. The rules after the three roles bind all
     `account_reads::user_trades_by_order_body`'s, at `--page-size` and at 1, to a short page, a full
     page adding no trade id, or its bound (its rows and one page more); then one page for an id
     made from the run's nonce source that no row of the whole read names, never placed; then the
-    named accounts read again. A provider rate refusal or Ctrl-C stops the step and the run; any
-    other answer that is no page ends that read alone, and one not answered the account's reads,
-    as a page the shared limiter has no room for, not sent, ends its read. Its report and evidence
-    (`ticket` FBC-0hkx) give 0164 item 11's counts alone, never an id, price, size or amount, and
-    it writes no frame and no fixture; held in `tests/qfex_preprod_probe/by_order_run.rs`, against
-    the QFEX model's `history` of orders no run placed, answered by `order_id` and offset as QFEX
-    documents them, and its knobs `by_order_ignores_id`, `by_order_ignores_offset`,
-    `never_placed_rows`, `documented_envelope`, `by_order_err`, `hold_by_order`,
-    `by_order_omits_last`, `long_after_by_order`, `auth_fails_from`, `on_by_order`,
-    `Limited::ByOrderPage` and `BeforeTrades::Slow`. For FBC-9sk2's place stages
+    named accounts read again. A provider rate refusal or Ctrl-C, one pressed while a step socket
+    closes included (but dropped unrecorded once the step halted), stops the step and the run; a
+    page the shared limiter has no room for, not sent, and any other answer that is no page each end
+    that read alone, and a page whose write did not finish (refused, or past `--read-wait-ms`, after
+    it may have been queued) or not answered ends the account's reads, no further request written on
+    its socket, only its close, which may carry the queued frame out, such a frame counted apart
+    from the frames written. Its report and evidence (`ticket` FBC-0hkx) give 0164 item 11's counts
+    alone, never an id, price, size or amount, and it writes no frame and no fixture; held in
+    `tests/qfex_preprod_probe/by_order_run.rs`, against the QFEX model's `history` of orders no run
+    placed, answered by `order_id` and offset as QFEX documents them, its knobs
+    `by_order_ignores_id`, `by_order_ignores_offset`, `never_placed_rows`, `documented_envelope`,
+    `by_order_err`, `hold_by_order`, `by_order_omits_last`, `long_after_by_order`,
+    `auth_fails_from`, `on_by_order`, `Limited::ByOrderPage` and `BeforeTrades::Slow`, and the test
+    hooks `uncertain_step_write` and `step_close_wait`. For FBC-9sk2's place stages
     `ledger.rs` also holds (FBC-oxjs; decision 0148 items 3 and 7, built to 0151 items 1, 9 and
     12) the place registries, each named account's drop test building its first: four per named
     account, one per `Step` (drop, cross, take, pages), each a `PlaceRegistry` built with its
