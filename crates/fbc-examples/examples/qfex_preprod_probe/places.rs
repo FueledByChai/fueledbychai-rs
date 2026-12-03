@@ -1144,7 +1144,9 @@ impl ExecHandler for PlaceHandler {
 pub struct XRun {
     /// Whether it was authorized and handed to the session.
     pub submitted: bool,
-    /// Whether an order event showed it resting.
+    /// Whether an order event acknowledged it: an `ACK` of it, or an order event showing it open.
+    /// An order QFEX acknowledged and then ended at once (a crossing post-only it cancelled, a
+    /// taker IOC) counts, so it never says the order rested (FBC-zqae).
     pub acked: bool,
     /// Whether the tee saw an `order_response` `ACK` echoing its client id byte for byte.
     pub exact_echo: bool,
@@ -2410,11 +2412,12 @@ fn cancels_said(cancels: Option<&Cancels>) -> String {
 /// What a stop's cancels the connection's end cut short did, as the report says it.
 pub const CUT_SHORT: &str = "cut short by the connection's end, so not every order was seen to end";
 
-/// An order's request, as the report says it: whether it was handed to the session, shown
-/// resting, echoed byte for byte, its outcome and its time to its ACK.
+/// An order's request, as the report says it: whether it was handed to the session,
+/// acknowledged by an order event (never whether it rested: QFEX acknowledges an order it then
+/// ends at once, FBC-zqae), echoed byte for byte, its outcome and its time to its ACK.
 pub fn placed_said(x: &XRun) -> String {
     format!(
-        "handed to the session {}; shown resting by an order event {}; an ACK echoing its \
+        "handed to the session {}; acknowledged by an order event {}; an ACK echoing its \
          client id byte for byte {}; its request's outcome {}; from its send to its ACK {}",
         yn(x.submitted),
         yn(x.acked),

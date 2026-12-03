@@ -199,6 +199,12 @@ pub struct Taken {
 pub const AFTER_TAKER: &str = "the taker IOC's fill (decision 0132 item 7), expected, so it stops \
      nothing once flat (0151 item 9)";
 
+/// Why the flatten runs after the taker IOC, as its console line says it (FBC-zqae): the taker
+/// IOC's own fill, which [`crate::places::Watched::expected`] expects, so the run goes on once
+/// flat.
+pub const FLATTEN_TAKER: &str = "the taker IOC's own fill, an expected one, so the run goes on \
+     once flat";
+
 /// What a flatten answers once a fill of the taker IOC reached its session only after its steps
 /// ended, during its Stop's cancels or after them, and left the registry's position off flat.
 pub const AFTER_LATE_TAKER: &str = "the taker IOC's fill (decision 0132 item 7), expected, that \

@@ -5517,12 +5517,18 @@ impl Run<'_> {
         reads: &[Option<AccountRead>],
     ) -> Option<Stop> {
         let which = d.which;
-        self.flatten_run(which);
+        // Why it runs (FBC-zqae): after the taker IOC, its own fill, which is expected; otherwise
+        // a fill of ours other than an expected one.
+        let after = self.flatten_run(which).after;
+        let taker = [crate::taker::AFTER_TAKER, crate::taker::AFTER_LATE_TAKER].contains(&after);
         self.line(format_args!(
-            "FLATTEN on {} ({}): a fill of ours other than an expected one, while the session is \
-             open (0151 item 9)",
+            "FLATTEN on {} ({}): {}, while the session is open (0151 item 9)",
             name(d.on),
-            which.name()
+            which.name(),
+            match taker {
+                true => crate::taker::FLATTEN_TAKER,
+                false => "a fill of ours other than an expected one",
+            }
         ));
         let mut ours = ours.to_vec();
         // Every other order of ours on the market, each seen to end (decision 0148 item 6).
@@ -7396,10 +7402,14 @@ impl Run<'_> {
         let exact = self.tee.kept().exact_ack_of(d.heard_from, &text);
         let acked_ours = self.tee.kept().acked_of(d.heard_from, &text);
         let outcome = d.link.borrow().outcome_of(rpc);
+        // Its time to its ACK, from the tee's frames as decision 0132's answer reads every place's
+        // (FBC-zqae): the wait above is for its end, so it does not time the ACK itself.
+        let ack_after = self.tee.kept().ack_after_of(&text);
         let run = &mut self.stage_run(Which::Take).placed;
         run.acked = acked_ours;
         run.outcome = outcome.as_ref().map(places::outcome_name);
         run.exact_echo = exact;
+        run.ack_after = ack_after;
         Ok(now)
     }
 

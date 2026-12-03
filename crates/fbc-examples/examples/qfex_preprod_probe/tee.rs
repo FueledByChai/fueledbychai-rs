@@ -353,19 +353,29 @@ impl Kept {
     /// the `ACK` came, on the journal's clock, in send order (decision 0132's Consequences: how
     /// long `ACK` takes, for post-only and for other places).
     pub fn ack_latencies(&self) -> Vec<(bool, std::time::Duration)> {
-        let first = |n: usize, sent: &Sent| {
-            self.heard.iter().find_map(|h| match h {
-                Heard::Order {
-                    at, status, cid, ..
-                } if status == "ACK" && cid.sent() == Some(n) && *at >= sent.at => {
-                    Some(*at - sent.at)
-                }
-                _ => None,
-            })
-        };
         let each = self.sent.iter().enumerate();
-        each.filter_map(|(n, sent)| first(n, sent).map(|after| (sent.post_only, after)))
+        each.filter_map(|(n, sent)| self.first_ack(n, sent).map(|after| (sent.post_only, after)))
             .collect()
+    }
+
+    /// [`Kept::ack_latencies`]' time for the `add_order` that carried `cid`, that order's own
+    /// alone: how long after its send its first `ACK` at or after it came, on the journal's
+    /// clock, so it lies within the run-level range decision 0132's answer gives (FBC-zqae: the
+    /// taker IOC's, which the session's own wait does not time). `None` with no such `ACK`.
+    pub fn ack_after_of(&self, cid: &str) -> Option<std::time::Duration> {
+        let n = self.index_of(cid)?;
+        self.first_ack(n, self.sent.get(n)?)
+    }
+
+    /// The time from `sent`, the run's `n`th `add_order`, to the first `ACK` naming it heard at
+    /// or after it.
+    fn first_ack(&self, n: usize, sent: &Sent) -> Option<std::time::Duration> {
+        self.heard.iter().find_map(|h| match h {
+            Heard::Order {
+                at, status, cid, ..
+            } if status == "ACK" && cid.sent() == Some(n) && *at >= sent.at => Some(*at - sent.at),
+            _ => None,
+        })
     }
 
     /// [`Kept::exact_ack`] among the frames heard from the `from`th on: one session's.
