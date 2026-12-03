@@ -4,8 +4,11 @@
 //!
 //! - **What it sends.** [`Sweep::start`] sends fbc-oms's cancel everything of the market
 //!   ([`Registry::cancel_everything`](fbc_oms::Registry::cancel_everything), decision 0012): an
-//!   instrument cancel-all under 0005's I7 guard, which needs a trustworthy resync (decision
-//!   0094), with the explicit cancels beside it of our orders the venue may not hold yet. When
+//!   instrument cancel-all under 0005's I7 guard, which needs the account's open orders viewed: a
+//!   trustworthy resync (decision 0094) requested at least the venue's snapshot lag bound after
+//!   the stream was last reported live, which the link reports at each authentication (decision
+//!   0165), so on a venue whose bound is not zero no resync the session asks gives one; with it,
+//!   the explicit cancels of our orders the venue may not hold yet. When
 //!   fbc-oms builds none, or once the link noted a cancel not ours
 //!   ([`Link::cancels_not_ours_seen`]: another program may be on the account, and an instrument
 //!   cancel-all would cancel its orders too, FBC-aoh5), it sends explicit cancels instead, built

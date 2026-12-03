@@ -572,11 +572,15 @@ fn orphan_cancels_are_built_beside_an_order_not_ours_and_no_cancel_all_while_it_
         ..venue()
     };
     let mut reg = seeded_on(&caps, 0);
+    // The stream reported live at the seed's request, and the orphans' resync requested the
+    // lag bound after it: the account's open orders are viewed (decision 0165), so only the
+    // order not ours in view keeps the escalation explicit.
+    arm::stream_live(&mut reg, ms(1));
     let (a, b) = (cid(), cid());
     resync_on(
         &mut reg,
         &caps,
-        ms(50),
+        ms(201),
         vec![
             ours_row(a, "o-1"),
             ours_row(b, "o-2"),
@@ -586,7 +590,7 @@ fn orphan_cancels_are_built_beside_an_order_not_ours_and_no_cancel_all_while_it_
     );
     assert!(reg.not_ours_resting(INST) && reg.orphan_cooldown(INST).is_some());
     let within = OrphanConfig::new(Duration::from_secs(5), 2).unwrap();
-    let plan = reg.cancel_orphans(INST, &within, &caps, ms(60));
+    let plan = reg.cancel_orphans(INST, &within, &caps, ms(210));
     let OrphanCancels::Explicit {
         plan: cancels,
         escalation: None,
@@ -604,7 +608,7 @@ fn orphan_cancels_are_built_beside_an_order_not_ours_and_no_cancel_all_while_it_
     }
     // Above the level limit, the order not ours in view keeps the cancels explicit.
     let above = OrphanConfig::new(Duration::from_secs(5), 1).unwrap();
-    let plan = reg.cancel_orphans(INST, &above, &caps, ms(61));
+    let plan = reg.cancel_orphans(INST, &above, &caps, ms(211));
     let OrphanCancels::Explicit {
         plan: cancels,
         escalation: Some(CancelAllRefusal::ForeignInView),

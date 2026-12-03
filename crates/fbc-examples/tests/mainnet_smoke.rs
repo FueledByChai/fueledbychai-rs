@@ -2,8 +2,10 @@
 //! 127.0.0.1 standing in for Paradex MAINNET, with synthetic credentials, goes through the chain
 //! check, the mark, login, arm, resync, start, place, ack, cancel, cancel ack and stop in that
 //! order, the session sending exactly one place (`order.create`) and one cancel
-//! (`order.cancel`), and Stop's instrument cancel-all (`order.cancel_all` for the market: a
-//! trustworthy resync showed every open order); a run without `--mainnet` or `--sole-trader`,
+//! (`order.cancel`), and Stop nothing more: no order of ours is left live, and no resync the
+//! session asks views the account's open orders on Paradex's 6 s lag bound, so Stop's cancel
+//! everything is explicit and no `order.cancel_all` is sent (decision 0165, which the stub holds
+//! by failing on one); a run without `--mainnet` or `--sole-trader`,
 //! with a URL or chain id that is not mainnet's, or whose `GET /system/config` names another
 //! chain is refused before any order; Start is refused unless the resync was trustworthy; and no
 //! credential appears in what it prints.
@@ -12,8 +14,8 @@
 //! trustworthy (decision 0094). The refusals of a venue declaring it otherwise run through
 //! [`UNTRUSTED`], a stand-in that is Paradex's factory in everything but the snapshot source its
 //! caps declare, so they stay proven whatever Paradex's adapter declares. The stub answers as in
-//! `tests/testnet_trade.rs`, plus `GET /v1/system/config` and `GET /v1/markets/summary`, and
-//! the instrument cancel-all with `{"status":"ok"}`. The credentials are the synthetic account
+//! `tests/testnet_trade.rs`, plus `GET /v1/system/config` and `GET /v1/markets/summary`. The
+//! credentials are the synthetic account
 //! and key of `fixtures/paradex/signing`. The run is on real time, bounded at 60 s.
 
 // testnet_trade's options and its round trip, reused by path: only part of each is used here.
@@ -385,7 +387,8 @@ struct Placed {
 
 /// Answers each JSON-RPC frame by its method: the auth frame and the subscriptions with an
 /// empty result, the arm with `enabled: true`, the place with its order under [`VID`], the
-/// cancel queued and then the order event closing the order, the cancel-all with `ok`.
+/// cancel queued and then the order event closing the order; any other method, an instrument
+/// cancel-all among them (decision 0165), fails the script.
 fn responder(placed: Arc<Mutex<Placed>>) -> Responder {
     responder_with(placed, false)
 }
@@ -433,7 +436,6 @@ fn responder_with(placed: Arc<Mutex<Placed>>, cotenant: bool) -> Responder {
                 let closed = order_closed(5_001, VID, &p.cid, &p.price, &p.size);
                 Ok(vec![queued, Frame::Binary(closed)])
             }
-            "order.cancel_all" => Ok(vec![ok(json!({"status": "ok"}))]),
             other => Err(format!("an unexpected method {other}")),
         }
     })
@@ -520,8 +522,9 @@ fn no_credential_in(printed: &str) {
 async fn mainnet_smoke_places_one_post_only_order_cancels_it_and_stops_against_a_trustworthy_stub()
 {
     let placed = Arc::new(Mutex::new(Placed::default()));
-    // auth, four subscriptions, the arm, the place, the cancel and Stop's cancel-all.
-    let stub = StubServer::start(script(Arc::clone(&placed), 9), routes())
+    // auth, four subscriptions, the arm, the place and the cancel: Stop has nothing left to
+    // cancel, and sends no cancel-all (decision 0165).
+    let stub = StubServer::start(script(Arc::clone(&placed), 8), routes())
         .await
         .unwrap();
     let smoke = smoke_on(&stub);
@@ -548,26 +551,23 @@ async fn mainnet_smoke_places_one_post_only_order_cancels_it_and_stops_against_a
         ],
         "{printed}"
     );
-    // One place and one cancel of it, plus Stop's cancel-all of the market (a trustworthy
-    // resync: never an account cancel-all), and nothing else order-affecting. The report counts
-    // the cancel-all among the cancels sent.
+    // One place and one cancel of it, and nothing else order-affecting: Stop's cancel
+    // everything is explicit, since the resync, requested at the stream's live report, is not
+    // 6 s after it (decision 0165), and names nothing, the order having ended.
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (1, 2),
+        (1, 1),
         "{printed}"
     );
     let sent = sent(&stub);
     let count = |m: &str| sent.iter().filter(|(s, _)| s == m).count();
     assert_eq!(count("order.create"), 1, "{sent:?}");
     assert_eq!(count("order.cancel"), 1, "{sent:?}");
-    assert_eq!(count("order.cancel_all"), 1, "{sent:?}");
     assert_eq!(
-        count("order.cancel_batch") + count("order.modify"),
+        count("order.cancel_all") + count("order.cancel_batch") + count("order.modify"),
         0,
         "{sent:?}"
     );
-    let (_, all) = sent.iter().find(|(m, _)| m == "order.cancel_all").unwrap();
-    assert_eq!(all["market"], MARKET, "{sent:?}");
     let (_, create) = sent.iter().find(|(m, _)| m == "order.create").unwrap();
     assert_eq!(create["instruction"], "POST_ONLY");
     assert_eq!(create["side"], "BUY");
@@ -588,7 +588,13 @@ async fn mainnet_smoke_places_one_post_only_order_cancels_it_and_stops_against_a
         "{printed}"
     );
     assert!(printed.contains("the snapshot is trustworthy"), "{printed}");
-    assert!(printed.contains("an instrument cancel-all"), "{printed}");
+    assert!(
+        printed.contains(
+            "cancel all: 0 cancels sent (explicit cancels of our orders, no instrument \
+             cancel-all: no trustworthy resync requested at least the venue's snapshot lag bound"
+        ),
+        "{printed}"
+    );
     // The resync seeded the market (decision 0094): never a hand seed, never an owner-assisted
     // testnet run.
     assert!(
@@ -598,7 +604,7 @@ async fn mainnet_smoke_places_one_post_only_order_cancels_it_and_stops_against_a
     assert!(!printed.contains("seeded by hand"), "{printed}");
     assert!(!printed.contains("OWNER-ASSISTED"), "{printed}");
     assert!(
-        printed.contains("DONE ok places sent 1 cancels sent 2"),
+        printed.contains("DONE ok places sent 1 cancels sent 1"),
         "{printed}"
     );
     // At Stop, once its cancels were answered, GET /positions is compared with the registry's
@@ -1036,7 +1042,7 @@ async fn large_caps_are_taken_and_printed_before_anything_connects() {
     // $5000 resting per side and $20000 inventory: the round trip runs as at the owner's old
     // caps, and the CAPS line is printed before the first request.
     let placed = Arc::new(Mutex::new(Placed::default()));
-    let stub = StubServer::start(script(Arc::clone(&placed), 9), routes())
+    let stub = StubServer::start(script(Arc::clone(&placed), 8), routes())
         .await
         .unwrap();
     let mut smoke = smoke_on(&stub);
@@ -1065,7 +1071,7 @@ async fn large_caps_are_taken_and_printed_before_anything_connects() {
     );
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (1, 2),
+        (1, 1),
         "{printed}"
     );
     no_credential_in(&printed);
@@ -1077,7 +1083,7 @@ async fn a_cap_too_large_for_a_lot_count_is_taken_as_the_largest_lot_count() {
     // past what a lot count holds at this price and step, is taken as i64::MAX lots, so the run
     // goes on as at any large cap instead of refusing after its first requests.
     let placed = Arc::new(Mutex::new(Placed::default()));
-    let stub = StubServer::start(script(Arc::clone(&placed), 9), routes())
+    let stub = StubServer::start(script(Arc::clone(&placed), 8), routes())
         .await
         .unwrap();
     let mut smoke = smoke_on(&stub);
@@ -1096,7 +1102,7 @@ async fn a_cap_too_large_for_a_lot_count_is_taken_as_the_largest_lot_count() {
     );
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (1, 2),
+        (1, 1),
         "{printed}"
     );
 }
@@ -1328,10 +1334,10 @@ async fn an_order_ended_by_a_cancel_the_smoke_did_not_send_prints_the_warn_line(
     // acknowledgement reaches the run.
     // The smoke prints the WARN line naming it; its round trip did not happen, so it fails.
     let placed = Arc::new(Mutex::new(Placed::default()));
-    // auth, four subscriptions, the arm, the place and Stop's cancel-all: no cancel of the order
-    // is built, it already ended.
+    // auth, four subscriptions, the arm and the place: no cancel of the order is built, it
+    // already ended, and Stop sends no cancel-all (decision 0165).
     let with = responder_with(Arc::clone(&placed), true);
-    let stub = StubServer::start(script_with(with, 8), routes())
+    let stub = StubServer::start(script_with(with, 7), routes())
         .await
         .unwrap();
     let smoke = smoke_on(&stub);

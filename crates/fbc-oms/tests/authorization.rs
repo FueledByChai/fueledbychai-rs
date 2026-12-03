@@ -17,8 +17,9 @@
 //! switch lifted, it is still written (Reviewer B's RB94-1). No authorization is ever issued
 //! for an account-scope cancel-all, in any state, though the venue declares one. An order-entry
 //! epoch end the consumer reports voids every instrument cancel-all built before it, authorized
-//! before the end or after: it is refused at submit, and one built after a trustworthy resync
-//! requested after the end is written (decision 0161).
+//! before the end or after: it is refused at submit, and one built after the next live report
+//! and a trustworthy resync requested at least the venue's lag bound after it is written
+//! (decisions 0161, 0165).
 //!
 //! The values are the owner's first test values: a $50 inventory cap on a synthetic market
 //! where one lot is worth $1, so 50 lots; the resting cap is $11 per side, 11 lots.
@@ -242,6 +243,9 @@ fn ladder_cfg() -> LadderConfig {
 /// both markets flat, with both armed and Quoting.
 fn quoting() -> Registry {
     let mut reg = arm::named(Registry::with_caps(caps()));
+    // Requested at the stream's live report: the account's open orders viewed (the lag bound
+    // is zero; decision 0165).
+    arm::stream_live(&mut reg, MonoNs(1_000));
     let snap = ResyncSnapshot {
         watermark: WallNs(1_000),
         requested_at: MonoNs(1_000),
@@ -874,8 +878,10 @@ fn a_cancel_all_authorized_before_an_epoch_end_is_refused_and_one_after_the_resy
         Some(VenueCommand::CancelMany(_))
     ));
 
-    // A trustworthy resync requested after the end restores the view. One built before the
-    // end and authorized only now stays refused (decision 0161 item 3).
+    // The next epoch's stream reported live, then a trustworthy resync requested the lag bound
+    // (zero here) after that report restores the view (decision 0165). One built before the end
+    // and authorized only now stays refused (decision 0161 item 3).
+    arm::stream_live(&mut reg, MonoNs(3_000));
     resynced(
         &mut reg,
         3_000,
@@ -956,6 +962,7 @@ fn an_order_not_ours_the_restoring_snapshot_lists_is_reached_by_no_cancel_all() 
             3,
         ),
     ];
+    arm::stream_live(&mut reg, MonoNs(3_000));
     resynced(&mut reg, 3_000, rows);
     // The order not ours in view keeps the cancel everything explicit (0005's I7): ours alone,
     // by venue id.
@@ -991,6 +998,7 @@ fn a_late_epoch_end_still_refuses_a_cancel_all_built_before_it() {
     let mut gw = Recording::default();
     let a = open(&mut reg, &mut gw, bid(100, 1), "v-a");
     reg.order_entry_epoch_ended(MonoNs(2_000));
+    arm::stream_live(&mut reg, MonoNs(3_000));
     resynced(
         &mut reg,
         3_000,

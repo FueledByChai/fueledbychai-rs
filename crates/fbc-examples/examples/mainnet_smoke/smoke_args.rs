@@ -103,8 +103,9 @@ Lines (each step with the milliseconds since the start):
   STEP cancel        the cancel was handed to the session
   STEP cancel-ack    Paradex answered the cancel
   STEP closed        the order event reporting the order cancelled, nothing of it filled
-  STEP stop          kill switch on, cancel all sent (an instrument cancel-all of the market),
-                     session closed
+  STEP stop          kill switch on, cancel all sent (each order of ours still open, by venue
+                     id: no resync shows every open order on Paradex's 6 s snapshot lag, so no
+                     instrument cancel-all), session closed
   POSITION after the first fill: ...  GET /positions read after the first fill the session
                      sees, the market's size compared with the registry's position in lots
                      (with the time since the start and the fills applied)

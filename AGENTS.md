@@ -680,13 +680,21 @@ holds two of them for one pull request. The rules after the three roles bind all
     orders built and sent (0139, `tests/cancel_only_trip.rs`); cancels and fills in
     every state (0012;
     `src/sweep.rs`, `tests/sweep.rs`): the kill switch's cancel everything an instrument
-    cancel-all only under the held market lease after a trustworthy resync with no order not
-    ours in view, the resync requested after the latest order-entry epoch end the consumer
-    reports (`Registry::order_entry_epoch_ended`, at the `recv_mono` of the last envelope
-    before it, as fbc-live's link does; the orphan escalation alike; FBC-9svb),
-    otherwise our orders cancelled by explicit reference, named again on each
-    resync while Killed, an instrument cancel-all built before an end reported since refused at
-    submit (`StaleAuthorization::EpochEnded`, 0161, `tests/authorization.rs`), never an account
+    cancel-all only under the held market lease with no order not ours in view and the
+    account's open orders viewed (0165, `tests/view_restore.rs` with its proptest oracle; the
+    orphan escalation alike): a trustworthy resync requested at least the venue's snapshot lag
+    bound after the latest report that the account's private stream is live
+    (`Registry::order_entry_stream_live`), inclusive and never past the clock's end, applied
+    since the latest order-entry epoch end the consumer reports
+    (`Registry::order_entry_epoch_ended`, at the `recv_mono` of the last envelope before it, as
+    fbc-live's link does; FBC-9svb), which clears the view and the report, a report at or
+    before it changing nothing and none since a start viewing nothing, `Registry::account_view`
+    saying which (`AccountView`: `Viewed`, `NotLive`, `From` an instant, or `Never` for an
+    untrustworthy snapshot or a bound past the clock's end); otherwise our orders cancelled by
+    explicit reference (`CancelAllRefusal::NotViewed`), named again on each resync while
+    Killed, an instrument cancel-all built before an end reported since, or before a live report
+    later than the one the view was restored from, refused at submit
+    (`StaleAuthorization::EpochEnded`, 0161, `tests/authorization.rs`), never an account
     cancel-all, and own fills counted once in every state
     while foreign ones are flagged; venue-initiated fills (0120; `tests/venue_fills.rs`): a
     `Venue`-origin fill counted once on the inventory through the `FillLedger` in every state
@@ -861,7 +869,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     through the `FillLedger`, each fill it refuses for its time kept in `Link::fill_refusals`
     until `Link::take_fill_refusals` hands it over, in order, one refused after a take held for
     the next and every one kept by a link never taken, FBC-2dr2, `tests/fill_refusals.rs`;
-    resyncs applied at `ResyncEnd`, each epoch's end reported at its last `recv_mono`, FBC-9svb; the
+    resyncs applied at `ResyncEnd`, each requested at the order connection's authentication
+    (the lowest connection number it holds open, whichever input carries the resync), the
+    account's private stream reported live at each `Conn { Authenticated }` before that epoch's
+    resync is applied, 0165, each epoch's end reported at its last `recv_mono`, FBC-9svb
+    (`tests/link_epoch_end.rs`, a lag bound of 250 ms and two connections among its cases); the
     one path commands take to the session, `Link::submit`; each place's and batch place item's
     nonce its send receipt names for its item recorded as its order's placement nonce
     (`Registry::placement_nonce_used`), none for a place not sent, an amend or a cancel, a refusal
@@ -970,8 +982,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     consumer's wait or a venue's retry time, for a cancel of the consumer's whose order already
     ended while another rests, for a Safety cancel and for a consumer's cancel-all of the market,
     never for a place or a cancel or cancel-all on another market, the cancels due, another
-    market's never sent and its cancel unanswered holding no Stop, `Link::is_cancel_on`, and the
-    rate hold) and
+    market's never sent and its cancel unanswered holding no Stop, `Link::is_cancel_on`, the
+    rate hold, and on a lag bound of 250 ms every sweep and Stop explicit, by name, with no
+    cancel-all written, 0165) and
     `tests/not_ours.rs` (the classifier's test moved from `testnet_quote`'s, on `MonoNs`, a
     venue time absent on either side, a requote that never rested, the consumer's span read on
     both of its measures, each bound held where it falls, and a zero span or window refused); in
@@ -1840,7 +1853,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     `auth::order_signer` so no credential is read outside `src/auth` (`src/factory.rs`, 0072);
     the offline rehearsal (`tests/rehearsal.rs`, FBC-8mv): fbc-oms, the order-entry session and
     this codec against the conformance stub, the market seeded by the trustworthy resync with
-    no hand seed (0094), every record the log facade emits read at TRACE; the named conformance suite
+    no hand seed (0094), every record the log facade emits read at TRACE, the account's open
+    orders not viewed on Paradex's own caps after the start or after the reconnect's end (its
+    glue reporting each end and each authentication as the stream live), the kill switch's
+    cancel everything explicit and no `order.cancel_all` written, an order not ours no snapshot
+    lists left open (0165); the named conformance suite
     (`tests/conformance.rs`, FBC-6oj) on `ParadexFactory`, its fixtures in
     `fixtures/paradex/conformance/` and what they assume in `tests/conformance/setup.rs`; the
     SimVenue stand-in (`tests/sim_stand_in.rs`, FBC-2zxk, `fbc-sim` as a dev-dependency so

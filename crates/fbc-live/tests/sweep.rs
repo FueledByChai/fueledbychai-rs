@@ -20,7 +20,10 @@
 //! places, a refusal of a cancel not the sweep's fails nothing. The explicit cancels keep the
 //! order the link first learnt our orders in through a later resync showing them in another, name
 //! again an order whose cancel came back Unknown, and leave one whose cancel awaits its
-//! acknowledgement to the cancels due.
+//! acknowledgement to the cancels due. On the toy's zero lag bound the epoch's own resync views
+//! the account's open orders, so fbc-oms builds its cancel-all; on a lag bound of 250 ms, set
+//! here as `toy_caps_audit.rs` sets one, no resync the session asks views them (decision 0165),
+//! so the start sweep, a reconnect's and Stop's cancel ours by name and no cancel-all is sent.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -97,6 +100,16 @@ fn awaiting_caps() -> OrderCaps {
             ..batch
         }),
         ..caps
+    }
+}
+
+/// The toy's order caps with a lag bound of 250 ms, as `toy_caps_audit.rs` sets one: a snapshot
+/// may miss an order sent up to 250 ms before it was requested, so no resync the session asks,
+/// requested at the stream's live report, views the account's open orders (decision 0165).
+fn lagging_caps() -> OrderCaps {
+    OrderCaps {
+        snapshot_lag_bound: Duration::from_millis(250),
+        ..order_caps()
     }
 }
 
@@ -812,6 +825,74 @@ fn a_start_sweep_sends_fbc_omss_instrument_cancel_all_and_ends_once_every_order_
         // One instrument cancel-all of the market, never an account cancel-all.
         assert_eq!(run.kinds(), ["place", "place", "cancelall"]);
         assert_eq!(lock(&run.venue).cancel_all_syms, [SYMBOL_A]);
+    });
+}
+
+#[test]
+fn on_a_lagging_venue_every_sweep_cancels_ours_by_name_and_never_sends_a_cancel_all() {
+    // The link's Safety cancels after the reconnect are refused for their rate, so both orders
+    // are still live for the reconnect's sweep.
+    let venue = Venue {
+        cancels: VecDeque::from([Answer::Refuse("1006"), Answer::Refuse("1006")]),
+        ..Venue::default()
+    };
+    play(lagging_caps(), venue, async |run| {
+        let not_viewed = How::Explicit(Why::Refused(CancelAllRefusal::NotViewed));
+        run.started().await;
+        // The start sweep: nothing of ours live, so nothing sent, and no cancel-all.
+        let (mut swept, round) = run.start(SweepEnd::BeforePlaces);
+        assert_eq!(round.how, not_viewed);
+        assert!(round.sent.is_empty() && round.failed.is_none());
+        assert_eq!(run.poll(&mut swept).state, SweepState::Ended);
+        let bid = run.place(Side::Buy, 100).await;
+        let ask = run.place(Side::Sell, 110).await;
+
+        // A reconnect: its epoch's resync, requested at its authentication, views nothing.
+        run.pusher.close(0).await.unwrap();
+        let ended = |n: &Note| matches!(n, Note::EpochEnd { .. });
+        run.until("the connection's end", |r| {
+            r.link.borrow().notes().iter().any(ended)
+        })
+        .await;
+        // The pacing's one attempt a minute: the next opens a minute after the first.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let resynced = |r: &Run<'_>| {
+            let link = r.link.borrow();
+            let of = |n: &&Note| matches!(n, Note::Resynced { .. });
+            link.notes().iter().filter(of).count()
+        };
+        run.until("the second resync applied", |r| resynced(r) == 2)
+            .await;
+        let refused = |r: &Run<'_>| {
+            let link = r.link.borrow();
+            let safety: Vec<RpcId> = [bid, ask]
+                .iter()
+                .filter_map(|cid| link.safety_cancel_of(*cid))
+                .collect();
+            let of = |n: &&Note| matches!(n, Note::Outcome { rpc, ours: true, .. } if safety.contains(rpc));
+            link.notes().iter().filter(of).count()
+        };
+        run.until("both Safety cancels refused", |r| refused(r) == 2)
+            .await;
+        run.until("ready again", |r| r.orders.may_place()).await;
+        let (mut swept, round) = run.start(SweepEnd::BeforePlaces);
+        assert_eq!(round.how, not_viewed);
+        assert_eq!(round.sent.len(), 1);
+        assert_eq!(round.sent[0].names, [bid, ask]);
+        let rpc = round.sent[0].rpc;
+        run.until("both ended", |r| r.live().is_empty() && r.answered(rpc))
+            .await;
+        assert_eq!(run.poll(&mut swept).state, SweepState::Ended);
+
+        // Stop: the kill switch, then a sweep that names nothing, nothing being live.
+        run.link.borrow_mut().reg().kill(INST_A);
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        assert_eq!(round.how, not_viewed);
+        assert!(round.sent.is_empty());
+        assert_eq!(run.poll(&mut stop).state, SweepState::Ended);
+        // The Safety cancels and the reconnect's sweep, each a batch by name: no cancel-all.
+        assert_eq!(run.kinds(), ["place", "place", "cancels", "cancels"]);
+        assert!(lock(&run.venue).cancel_all_syms.is_empty());
     });
 }
 

@@ -147,20 +147,24 @@
 //!
 //! Cancels and fills in every state (decision 0012; 0005's I4 and I7; `tests/sweep.rs`): the
 //! kill switch's cancel everything for a market ([`Registry::cancel_everything`]) is an
-//! instrument cancel-all only while the registry holds the market's exclusive lease, a
-//! trustworthy resync has shown the account's open orders, requested after the latest
-//! order-entry epoch end the consumer reported ([`Registry::order_entry_epoch_ended`], called
-//! from each `ExecHandler::on_epoch_end` with the ended epoch's last envelope's `recv_mono`;
-//! FBC-9svb), and no order not ours is in view on the market ([`Registry::foreign_in_view`]);
-//! otherwise our orders on it are cancelled by explicit reference in a cancel-many
-//! ([`CancelEverything`], [`CancelAllRefusal`]), and no foreign-namespace order is ever
-//! cancelled. An instrument cancel-all built before an order-entry epoch end the consumer reports
-//! is refused at submit after it ([`StaleAuthorization::EpochEnded`], decision 0161). Each resync
-//! names the Killed markets, whose cancel everything goes out again
-//! ([`ResyncReport::cancel_everything`]). No account cancel-all is ever built, and an instrument
-//! one is authorized only as built here. An own-namespace fill moves the inventory once in every
-//! state, Killed included, as does a change the venue made itself (decision 0120,
-//! `tests/venue_fills.rs`); a foreign one is flagged and moves nothing.
+//! instrument cancel-all only while the registry holds the market's exclusive lease, the
+//! account's open orders are viewed, and no order not ours is in view on the market
+//! ([`Registry::foreign_in_view`]); otherwise our orders on it are cancelled by explicit
+//! reference in a cancel-many ([`CancelEverything`], [`CancelAllRefusal`]), and no
+//! foreign-namespace order is ever cancelled. The account's open orders are viewed only from a
+//! trustworthy resync requested at least the venue's snapshot lag bound after the consumer last
+//! reported the account's private stream live ([`Registry::order_entry_stream_live`]), since the
+//! latest order-entry epoch end it reported ([`Registry::order_entry_epoch_ended`], called from
+//! each `ExecHandler::on_epoch_end` with the ended epoch's last envelope's `recv_mono`; FBC-9svb),
+//! which clears the view and the report; [`Registry::account_view`] says which
+//! ([`AccountView`], decision 0165, `tests/view_restore.rs`). An instrument cancel-all built
+//! before an order-entry epoch end the consumer reports, or before a later live report that
+//! cleared the view, is refused at submit after it ([`StaleAuthorization::EpochEnded`],
+//! decisions 0161 and 0165 item 3). Each resync names the Killed markets, whose cancel
+//! everything goes out again ([`ResyncReport::cancel_everything`]). No account cancel-all is ever
+//! built, and an instrument one is authorized only as built here. An own-namespace fill moves the
+//! inventory once in every state, Killed included, as does a change the venue made itself
+//! (decision 0120, `tests/venue_fills.rs`); a foreign one is flagged and moves nothing.
 //!
 //! Orphans (0005's I7, decision 0108; `tests/orphans.rs`): open orders under our namespace that
 //! the registry does not hold, which a resync finds on a market seeded before it, are
@@ -337,4 +341,4 @@ pub use record::{
 pub use registry::{FillRouted, OmsError, Registry, Routed};
 pub use resync::{PositionCheck, ResyncError, ResyncReport, ResyncSnapshot};
 pub use retain::{Pinned, Retained, RetentionConfig, RetentionConfigError};
-pub use sweep::{CancelAllRefusal, CancelEverything, NotOursShown};
+pub use sweep::{AccountView, CancelAllRefusal, CancelEverything, NotOursShown};

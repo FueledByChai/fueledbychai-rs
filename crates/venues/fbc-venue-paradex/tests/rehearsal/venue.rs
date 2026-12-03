@@ -15,6 +15,10 @@
 //!   `order.cancel_batch` queued, then each order's CLOSED by `USER_CANCELED`; `order.cancel_all`
 //!   for the market `{"status":"ok"}`, then each open order's CLOSED alike. Any other method
 //!   fails the script. The account in every SBE frame is 32 made-up bytes.
+//! - **Orders no source shows** ([`Book::unseen_not_ours`]): another engine's orders on the
+//!   account, sent less than Paradex's lag bound before each `GET /orders` read so that no read
+//!   lists them, and shown by no frame. Only an `order.cancel_all` of the market reaches them,
+//!   closing them as it closes every open order (decision 0165).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::str::FromStr;
@@ -74,6 +78,9 @@ pub struct Book {
     pub refused_logins: VecDeque<(u16, String)>,
     /// How many orders the stub has been asked to create.
     pub creates: u64,
+    /// Another engine's orders on the account, by venue id, that no `GET /orders` read lists and
+    /// no frame shows (module documentation): an `order.cancel_all` of the market closes them.
+    pub unseen_not_ours: BTreeMap<String, Order>,
     /// Called with [`Book::creates`] each time the stub is asked to create an order, once it has
     /// built its answer and before it sends it: how a test makes something happen elsewhere when
     /// the venue reads a place (the clustered-move benchmark sends its reference frames then).
@@ -421,6 +428,9 @@ pub fn responder(book: Shared) -> Responder {
                 let mut frames = vec![ok(json!({"status": "ok"}))];
                 for vid in open {
                     frames.extend(cancelled(&mut book, &vid));
+                }
+                for o in book.unseen_not_ours.values_mut() {
+                    o.open = false;
                 }
                 Ok(frames)
             }

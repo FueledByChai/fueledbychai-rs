@@ -596,15 +596,9 @@ fn respond_full(
                 frames.extend(events);
                 Ok(frames)
             }
-            "order.cancel_all" => {
-                // Stop's instrument cancel-all, which fbc-oms builds under 0005's I7 guard now
-                // that Paradex's resync is trustworthy (decision 0094): `{"status":"ok"}`, and no
-                // order event (an order the run still holds open stays so: Stop times out on it).
-                if params["market"] != MARKET {
-                    return Err(format!("a cancel-all not of the market: {params}"));
-                }
-                Ok(vec![ok(json!({"status": "ok"}))])
-            }
+            // An instrument cancel-all among them: no resync the session asks views the
+            // account's open orders on Paradex's 6 s lag bound, so fbc-oms builds none (decision
+            // 0165).
             other => Err(format!("an unexpected method {other}")),
         }
     }
@@ -663,14 +657,16 @@ fn restored_as(
 /// The script of a run that finds orders of ours an earlier run left on the market: the
 /// opening (auth, four subscriptions, the arm), then the Safety batch cancel of the restored
 /// orders sent as the connection opens (decision 0080), ended as `end` says. Nothing is placed
-/// beside them. Stop then sends its instrument cancel-all (decision 0094), answered
-/// `{"status":"ok"}` with no order event: with [`End::Refused`] the restored orders are never
-/// shown ended.
+/// beside them. Stop's cancel everything is explicit, since no resync the session asks views
+/// the account's open orders on Paradex's 6 s lag bound (decision 0165): with [`End::Refused`]
+/// the restored orders are never shown ended, so Stop cancels them again by name, in a batch
+/// answered as the first; otherwise they ended, and Stop sends nothing.
 fn restored_script(placed: Arc<Mutex<Placed>>, restored: Vec<Restored>, end: End) -> WsScript {
     let with = responder_with(placed, Arc::new(restored), End::Canceled, end);
-    // Then Stop's instrument cancel-all (0005's I7 under the trustworthy resync, decision
-    // 0094), which takes the place of Stop's batch cancel of orders not shown ended.
-    let frames = 8;
+    let frames = match end {
+        End::Refused => 8,
+        End::Canceled | End::PartlyFilled | End::Filled => 7,
+    };
     let mut steps = vec![Step::Accept];
     steps.extend((0..frames).map(|_| Step::Respond {
         conn: 0,
@@ -679,14 +675,14 @@ fn restored_script(placed: Arc<Mutex<Placed>>, restored: Vec<Restored>, end: End
     WsScript::new(steps)
 }
 
-/// The order socket's script: one connection, nine frames answered (auth, four
-/// subscriptions, the arm, the place, the cancel, and Stop's instrument cancel-all, which
-/// fbc-oms builds under 0005's I7 guard once Paradex's trustworthy resync showed the account's
-/// open orders, decision 0094).
+/// The order socket's script: one connection, eight frames answered (auth, four
+/// subscriptions, the arm, the place and the cancel). Stop sends nothing more: the order has
+/// ended, and no resync the session asks views the account's open orders on Paradex's 6 s lag
+/// bound, so fbc-oms builds no instrument cancel-all (decision 0165).
 fn script(placed: Arc<Mutex<Placed>>) -> WsScript {
     let with = responder(placed);
     let mut steps = vec![Step::Accept];
-    steps.extend((0..9).map(|_| Step::Respond {
+    steps.extend((0..8).map(|_| Step::Respond {
         conn: 0,
         with: with.clone(),
     }));
@@ -758,19 +754,19 @@ async fn testnet_trade_places_one_post_only_order_and_cancels_it_against_the_stu
     );
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (1, 2),
+        (1, 1),
         "{printed}"
     );
-    // Exactly one place and one cancel reached the venue, then Stop's instrument cancel-all
-    // (decision 0094), and nothing else order-affecting.
+    // Exactly one place and one cancel reached the venue, and nothing else order-affecting:
+    // Stop's cancel everything is explicit (decision 0165) and names nothing, the order having
+    // ended.
     let sent = methods(&stub);
     let count = |m: &str| sent.iter().filter(|s| s.as_str() == m).count();
     assert_eq!(count("order.create"), 1, "{sent:?}");
     assert_eq!(count("order.cancel"), 1, "{sent:?}");
-    assert_eq!(count("order.cancel_all"), 1, "{sent:?}");
-    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_all"));
+    assert_eq!(sent.last().map(String::as_str), Some("order.cancel"));
     assert_eq!(
-        count("order.cancel_batch") + count("order.modify"),
+        count("order.cancel_all") + count("order.cancel_batch") + count("order.modify"),
         0,
         "{sent:?}"
     );
@@ -810,7 +806,14 @@ async fn testnet_trade_places_one_post_only_order_and_cancels_it_against_the_stu
         "{printed}"
     );
     assert!(
-        printed.contains("DONE ok places sent 1 cancels sent 2"),
+        printed.contains(
+            "cancel all: 0 cancels sent (explicit cancels of our orders, no instrument \
+             cancel-all: no trustworthy resync requested at least the venue's snapshot lag bound"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("DONE ok places sent 1 cancels sent 1"),
         "{printed}"
     );
     // At Stop, once its cancels were answered, GET /positions is compared with the registry's
@@ -867,7 +870,7 @@ async fn a_mark_write_slower_than_the_step_timeout_fails_no_test() {
     assert!(report.ok, "{printed}");
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (1, 2),
+        (1, 1),
         "{printed}"
     );
     assert!(
@@ -968,23 +971,25 @@ async fn an_unanswered_place_times_out_and_stop_leaves_it_to_cancel_on_disconnec
         "{printed}"
     );
     assert!(
-        printed.contains("cancel all: 1 cancels sent (an instrument cancel-all)"),
+        printed.contains(
+            "cancel all: 0 cancels sent (explicit cancels of our orders, no instrument cancel-all"
+        ),
         "{printed}"
     );
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (1, 1),
+        (1, 0),
         "{printed}"
     );
     let sent = methods(&stub);
     assert_eq!(sent.iter().filter(|m| *m == "order.create").count(), 1);
-    // Stop's instrument cancel-all (decision 0094) covers the unacknowledged order at the venue
-    // too; no cancel names it, since none can before its acknowledgement.
+    // No cancel names the unacknowledged order, since none can before its acknowledgement, and
+    // no instrument cancel-all is built (decision 0165): it is left to cancel-on-disconnect.
     let cancels: Vec<&String> = sent
         .iter()
         .filter(|m| m.starts_with("order.cancel") && *m != "order.cancel_on_disconnect")
         .collect();
-    assert_eq!(cancels, ["order.cancel_all"], "{sent:?}");
+    assert!(cancels.is_empty(), "{sent:?}");
 }
 
 #[tokio::test]
@@ -1446,15 +1451,18 @@ async fn an_earlier_runs_orders_are_safety_cancelled_as_the_connection_opens_and
         ["login", "arm", "resync", "start", "stop"],
         "{printed}"
     );
-    // Stop found them ended: its cancel-all sent nothing.
+    // Stop found them ended: its explicit cancels name nothing, and no cancel-all is built
+    // (decision 0165).
     assert!(
-        printed.contains("cancel all: 1 cancels sent (an instrument cancel-all)"),
+        printed.contains(
+            "cancel all: 0 cancels sent (explicit cancels of our orders, no instrument cancel-all"
+        ),
         "{printed}"
     );
     assert!(!printed.contains("did not end cancelled"), "{printed}");
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (0, 2),
+        (0, 1),
         "{printed}"
     );
     let sent = methods(&stub);
@@ -1481,17 +1489,26 @@ async fn a_batch_cancel_with_an_item_refused_and_no_order_event_fails_the_stop()
     stub.finished().await.unwrap();
     // The Safety batch cancel's second item is refused and no order event reports either
     // ended, so the market stays held (decision 0080): nothing was placed, and Stop cancels
-    // them again, by its instrument cancel-all (decision 0094). No order event reports them
-    // ended after it either, so the Stop fails.
+    // them again, by name in a batch, no cancel-all being built (decision 0165). No order event
+    // reports them ended after it either, so the Stop fails.
     assert!(!report.ok, "{printed}");
     assert!(
         printed.contains("not shown ended within the step timeout, so Stop cancels them"),
         "{printed}"
     );
     assert!(
-        printed.contains("cancel all: 1 cancels sent (an instrument cancel-all)"),
+        printed.contains(
+            "cancel all: 1 cancels sent (explicit cancels of our orders, no instrument cancel-all"
+        ),
         "{printed}"
     );
+    let sent = methods(&stub);
+    assert_eq!(
+        sent.iter().filter(|m| *m == "order.cancel_batch").count(),
+        2,
+        "{sent:?}"
+    );
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
     assert!(
         printed.contains("an order of ours did not end cancelled"),
         "{printed}"
@@ -1510,14 +1527,15 @@ async fn the_runs_order_resting_after_a_reconnect_is_safety_cancelled_at_once_as
     let placed = Arc::new(Mutex::new(Placed::default()));
     let with = responder(Arc::clone(&placed));
     // Auth, four subscriptions, the arm and the place; then, on the next connection, auth,
-    // four subscriptions, the arm, the Safety batch cancel and Stop's instrument cancel-all.
+    // four subscriptions, the arm and the Safety batch cancel. Stop has nothing left to cancel
+    // and builds no cancel-all (decision 0165).
     let mut script = vec![Step::Accept];
     script.extend((0..7).map(|_| Step::Respond {
         conn: 0,
         with: with.clone(),
     }));
     script.extend([Step::Close { conn: 0 }, Step::Accept]);
-    script.extend((0..8).map(|_| Step::Respond {
+    script.extend((0..7).map(|_| Step::Respond {
         conn: 1,
         with: with.clone(),
     }));
@@ -1599,14 +1617,18 @@ async fn the_runs_order_resting_after_a_reconnect_is_safety_cancelled_at_once_as
     );
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (1, 2),
+        (1, 1),
         "{printed}"
     );
     let sent = methods(&stub);
     let count = |m: &str| sent.iter().filter(|s| s.as_str() == m).count();
     assert_eq!(count("order.create"), 1, "{sent:?}");
     assert_eq!(count("order.cancel_batch"), 1, "{sent:?}");
-    assert_eq!(count("order.cancel"), 0, "{sent:?}");
+    assert_eq!(
+        count("order.cancel") + count("order.cancel_all"),
+        0,
+        "{sent:?}"
+    );
 }
 
 #[test]
@@ -1725,10 +1747,11 @@ async fn an_order_cancelled_after_a_partial_fill_fails_the_run() {
 
 /// The partial fill's run (the placed order's cancel answered queued, its fill of one lot, the
 /// order CLOSED with the rest cancelled), GET /positions after the resync answering `later`
-/// ([`routes_positions`]), the step timeout `timeout` s; nine frames answered (the opening six,
-/// the place, the cancel, Stop's instrument cancel-all).
+/// ([`routes_positions`]), the step timeout `timeout` s; eight frames answered (the opening six,
+/// the place, the cancel): Stop's cancel everything is explicit (decision 0165) and names
+/// nothing, the order having ended.
 async fn partial_fill_run(later: Vec<&'static str>, timeout: u64) -> (trade::Report, String) {
-    run_with_placed_end_on(End::PartlyFilled, routes_positions(later), timeout, 9).await
+    run_with_placed_end_on(End::PartlyFilled, routes_positions(later), timeout, 8).await
 }
 
 #[tokio::test]
@@ -1803,8 +1826,9 @@ async fn a_mismatch_after_the_first_fill_that_clears_on_the_re_read_is_printed_a
 #[tokio::test]
 async fn a_mismatch_after_the_first_fill_that_persists_stops_the_run_and_fails_it() {
     // GET /positions keeps showing the account flat after the one-lot fill: the re-read still
-    // disagrees, so the run Stops at once (kill switch on, the instrument cancel-all sent,
-    // nothing placed after) and fails, saying to check the position by hand.
+    // disagrees, so the run Stops at once (kill switch on, its explicit cancels built, no
+    // instrument cancel-all, decision 0165, nothing placed after) and fails, saying to check
+    // the position by hand.
     let (report, printed) = partial_fill_run(vec![""], 2).await;
     assert!(!report.ok, "{printed}");
     assert!(
@@ -1823,7 +1847,7 @@ async fn a_mismatch_after_the_first_fill_that_persists_stops_the_run_and_fails_i
     assert!(halted < stop, "{printed}");
     assert!(printed[stop..].contains("kill switch on"), "{printed}");
     assert!(
-        printed[stop..].contains("an instrument cancel-all"),
+        printed[stop..].contains("no instrument cancel-all"),
         "{printed}"
     );
     assert!(!printed[halted..].contains("STEP place"), "{printed}");
@@ -2197,9 +2221,10 @@ async fn run_with_books(book: String, second: String) -> (trade::Report, String,
             reply(200, empty),
         );
     let with = responder(Arc::new(Mutex::new(Placed::default())));
-    // Auth, four subscriptions and the arm, then only Stop's instrument cancel-all.
+    // Auth, four subscriptions and the arm, and nothing after: nothing of ours rests, and Stop
+    // builds no instrument cancel-all (decision 0165).
     let mut script = vec![Step::Accept];
-    script.extend((0..7).map(|_| Step::Respond {
+    script.extend((0..6).map(|_| Step::Respond {
         conn: 0,
         with: with.clone(),
     }));
@@ -2271,7 +2296,7 @@ async fn a_touch_that_moved_toward_the_order_before_the_place_stops_the_run_with
     );
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (0, 1),
+        (0, 0),
         "{printed}"
     );
     assert!(!sent.iter().any(|m| m == "order.create"));
@@ -2404,7 +2429,9 @@ async fn an_earlier_runs_order_filled_in_part_before_the_run_and_safety_cancelle
     assert!(!report.ok, "{printed}");
     assert!(printed.contains("(decision 0080)"), "{printed}");
     assert!(
-        printed.contains("cancel all: 1 cancels sent (an instrument cancel-all)"),
+        printed.contains(
+            "cancel all: 0 cancels sent (explicit cancels of our orders, no instrument cancel-all"
+        ),
         "{printed}"
     );
     assert!(!printed.contains("filled during the run"), "{printed}");
@@ -2477,25 +2504,25 @@ async fn a_moved_position_or_an_order_not_ours_seen_before_the_place_stops_the_r
     // Each arrives with the arm's reply, before the place: the venue reporting the account
     // long 0.15 when the REST position seeded it flat, and an order event showing another
     // system's order (a random UUID client id) open on the market.
-    // Stop's cancel everything: the instrument cancel-all (decision 0094) after the moved
-    // position; after the order not ours, none (0005's I7: an order not ours is in view) and
-    // nothing of ours to cancel.
-    for (frame, said, cancel_all) in [
+    // Stop's cancel everything: explicit after either, nothing of ours to cancel. After the
+    // moved position no resync the session asks views the account's open orders on Paradex's
+    // 6 s lag bound (decision 0165); after the order not ours, it is in view too (0005's I7).
+    for (frame, said, why) in [
         (
             sbe_fixture("position-long-v2.sbe.txt"),
             "the venue reported the account's position in instrument 1 as 15000 lots",
-            1,
+            "no trustworthy resync requested at least the venue's snapshot lag bound",
         ),
         (
             sbe_fixture("order-foreign-cid-v1.sbe.txt"),
             "an order not ours is in view on the market",
-            0,
+            "no trustworthy resync requested at least the venue's snapshot lag bound",
         ),
     ] {
         let with = responder_arm_extra(Arc::new(Mutex::new(Placed::default())), vec![frame]);
-        // Auth, four subscriptions and the arm, then only Stop's cancel-all, if any.
+        // Auth, four subscriptions and the arm, and nothing after.
         let mut script = vec![Step::Accept];
-        script.extend((0..6 + cancel_all).map(|_| Step::Respond {
+        script.extend((0..6).map(|_| Step::Respond {
             conn: 0,
             with: with.clone(),
         }));
@@ -2518,9 +2545,11 @@ async fn a_moved_position_or_an_order_not_ours_seen_before_the_place_stops_the_r
         );
         assert_eq!(
             (report.places_sent, report.cancels_sent),
-            (0, cancel_all),
+            (0, 0),
             "{printed}"
         );
+        let stop = printed.find("STEP stop").unwrap();
+        assert!(printed[stop..].contains(why), "{printed}");
         assert!(!methods(&stub).iter().any(|m| m == "order.create"));
     }
 }
@@ -2944,10 +2973,10 @@ async fn an_order_of_ours_resting_on_the_orders_side_refuses_the_place() {
         End::Canceled,
         End::Canceled,
     );
-    // Auth, four subscriptions, the arm, the Safety batch cancel of the restored orders and
-    // Stop's instrument cancel-all.
+    // Auth, four subscriptions, the arm and the Safety batch cancel of the restored orders:
+    // Stop has nothing left to cancel and builds no instrument cancel-all (decision 0165).
     let mut script = vec![Step::Accept];
-    script.extend((0..8).map(|_| Step::Respond {
+    script.extend((0..7).map(|_| Step::Respond {
         conn: 0,
         with: with.clone(),
     }));
@@ -2966,12 +2995,14 @@ async fn an_order_of_ours_resting_on_the_orders_side_refuses_the_place() {
     assert!(printed.contains("nothing placed"), "{printed}");
     // The one Safety batch cancel ended both restored orders; Stop sent none.
     assert!(
-        printed.contains("cancel all: 1 cancels sent (an instrument cancel-all)"),
+        printed.contains(
+            "cancel all: 0 cancels sent (explicit cancels of our orders, no instrument cancel-all"
+        ),
         "{printed}"
     );
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (0, 2),
+        (0, 1),
         "{printed}"
     );
     assert!(!printed.contains("did not end cancelled"), "{printed}");
@@ -3673,9 +3704,10 @@ async fn the_namespace_lease_is_held_until_the_run_ends() {
         }
         inner(frame)
     });
-    // The opening six, the place, the cancel and Stop's instrument cancel-all.
+    // The opening six, the place and the cancel: Stop has nothing left to cancel and builds no
+    // instrument cancel-all (decision 0165).
     let mut script = vec![Step::Accept];
-    script.extend((0..9).map(|_| Step::Respond {
+    script.extend((0..8).map(|_| Step::Respond {
         conn: 0,
         with: with.clone(),
     }));
@@ -3835,7 +3867,7 @@ async fn a_connection_the_venue_closed_is_named_and_the_run_goes_on_on_the_next(
     let placed = Arc::new(Mutex::new(Placed::default()));
     let with = responder(Arc::clone(&placed));
     let mut script = vec![Step::Accept, Step::Close { conn: 0 }, Step::Accept];
-    script.extend((0..9).map(|_| Step::Respond {
+    script.extend((0..8).map(|_| Step::Respond {
         conn: 1,
         with: with.clone(),
     }));
@@ -3856,7 +3888,7 @@ async fn a_connection_the_venue_closed_is_named_and_the_run_goes_on_on_the_next(
     assert!(report.ok, "{printed}");
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (1, 2),
+        (1, 1),
         "{printed}"
     );
 }
@@ -3986,7 +4018,7 @@ async fn a_buy_on_a_book_with_no_asks_places_and_cancels_as_on_a_full_book() {
     );
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (1, 2),
+        (1, 1),
         "{printed}"
     );
 }

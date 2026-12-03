@@ -155,8 +155,13 @@ The owner's first Paradex mainnet order (owner answer "Library smoke first"). Pa
 declares its snapshot source trustworthy (decision 0094, accepted by the owner 2026-10-16), so
 the resync seeds the market's position; a mainnet market is armed only after a trustworthy
 resync and is never seeded by hand, so a venue declaring otherwise is refused before anything
-connects. Stop sends the kill switch and an instrument cancel-all of the market
-(`order.cancel_all`), never an account cancel-all.
+connects. Stop sends the kill switch and cancels each order of ours still open by its venue
+id, in `order.cancel_batch`, never an instrument or account cancel-all: on Paradex's 6 s
+snapshot lag bound no resync the session asks views the account's open orders, so fbc-oms
+builds no `order.cancel_all` (decision 0165). An order the venue has not yet acknowledged has
+no venue id: its cancel waits for the acknowledgement, and one still unacknowledged at the end
+is left to the connection's cancel-on-disconnect. An order of an earlier run that the registry
+does not hold is not reached, so the owner checks the account by hand after a run.
 
 **Positions follow fills** (the owner's condition in decision 0094, FBC-hpg6). `testnet_trade`
 (so `mainnet_smoke`) and `testnet_quote` read `GET /positions` over REST, through the rate
@@ -228,12 +233,14 @@ session's rate limiter, and leaves out (and prints) a side whose size at the mar
 minimum notional. Every change is a cancel, acknowledged and ended, before the next place: no
 amend frame is ever sent.
 
-It Stops (kill switch + instrument cancel-all, nothing placed after) on Ctrl-C, at `--duration`
-or `--cycles`, on a resync mismatch, an order of ours gone Unknown, a refused login, a permanent
-refusal of a place or a cancel (or an asynchronous `ORDER_SIZE_BELOW_MIN`, a sizing error), a
-position on another market, a `GET /positions` mismatch the re-read confirms, and a repeated
-cancel not ours (below). A request refused for its rate waits the venue's retry time (2 s when
-Paradex states none). `DONE ok` only when the loop ended as asked and Stop did all it must.
+It Stops (kill switch + each order of ours still open cancelled by venue id, nothing placed
+after; never an instrument cancel-all on Paradex's 6 s snapshot lag bound, decision 0165) on
+Ctrl-C, at `--duration` or `--cycles`, on a resync mismatch, an order of ours gone Unknown, a
+refused login, a permanent refusal of a place or a cancel (or an asynchronous
+`ORDER_SIZE_BELOW_MIN`, a sizing error), a position on another market, a `GET /positions`
+mismatch the re-read confirms, and a repeated cancel not ours (below). A request refused for its
+rate waits the venue's retry time (2 s when Paradex states none). `DONE ok` only when the loop
+ended as asked and Stop did all it must.
 
 **Cancels not ours** (FBC-aoh5; owner answer "Warn once, Stop on repeat", 2026-10-18). The
 owner's first supervised session found a Java chaiwala instance on the same account cancelling
@@ -259,8 +266,10 @@ order at the refusal, so another program's cancel of it while ours waits is coun
 r4309154204); when the order's cancel event comes before the refusal, it is counted at the
 refusal (Codex r4310042612). Once one was seen, the reconnect sweeps and Stop cancel
 our orders explicitly and never send an instrument cancel-all, which would cancel the other
-program's orders too. Without `--mainnet` each only warns. `SUMMARY` ends with `cancels not
-ours N`, the orders of ours they ended.
+program's orders too; on Paradex they already do so from the start, since no resync the session
+asks views the account's open orders on its 6 s snapshot lag bound (decision 0165). Without
+`--mainnet` each only warns. `SUMMARY` ends with `cancels not ours N`, the orders of ours they
+ended.
 
 ```text
 unset PARADEX_ACCOUNT_ADDRESS PARADEX_PRIVATE_KEY

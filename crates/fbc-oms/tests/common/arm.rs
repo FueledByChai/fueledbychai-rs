@@ -117,6 +117,13 @@ pub fn seed(reg: &mut Registry, positions: &[(InstrumentId, i64)]) -> ResyncRepo
     report
 }
 
+/// Reports the account's private stream live on `reg` at `at`, as the consumer does at each
+/// authentication (decision 0165 item 3): a trustworthy resync requested at least the venue's
+/// snapshot lag bound after it views the account's open orders.
+pub fn stream_live(reg: &mut Registry, at: MonoNs) {
+    reg.order_entry_stream_live(at);
+}
+
 /// The owner's Start on `market`, with its leases: armed, Quoting.
 pub fn start(reg: &mut Registry, market: InstrumentId) -> MarketEntry {
     let leases = leases(reg, market);

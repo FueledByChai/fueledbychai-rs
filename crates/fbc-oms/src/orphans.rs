@@ -41,14 +41,16 @@
 //! ([`Registry::cancel_many`]), a cancel in flight included. Above the consumer's level limit
 //! ([`OrphanConfig::level_limit`]) it escalates to an instrument cancel-all, only under the
 //! same guard as the kill switch's cancel everything (the venue has one, the registry holds the
-//! market's exclusive lease, a trustworthy resync requested after the latest order-entry epoch
-//! end the consumer reported has shown the account's open orders, FBC-9svb, and no order not
-//! ours is in view on the market, a snapshot's included); otherwise it says why and
-//! builds the explicit cancels. Its cancel-all built before an order-entry epoch end the consumer
-//! reports is refused at submit after it, as the kill switch's is (decision 0161). Each resync
-//! names the markets that still hold orphans ([`ResyncReport::orphans`](crate::ResyncReport)), so
-//! the consumer builds them again: the explicit cancels repeat on each resync. An account
-//! cancel-all is never built.
+//! market's exclusive lease, the account's open orders are viewed, so a trustworthy resync
+//! requested at least the venue's snapshot lag bound after the account's private stream was last
+//! reported live since the latest order-entry epoch end the consumer reported has shown them,
+//! decision 0165, and no order not ours is in view on the market, a snapshot's included);
+//! otherwise it says why and builds the explicit cancels. Its cancel-all built before an
+//! order-entry epoch end the consumer reports, or before a later live report that cleared the
+//! view, is refused at submit after it, as the kill switch's is (decisions 0161, 0165). Each
+//! resync names the markets that still hold orphans
+//! ([`ResyncReport::orphans`](crate::ResyncReport)), so the consumer builds them again: the
+//! explicit cancels repeat on each resync. An account cancel-all is never built.
 //!
 //! The OMS reads no clock: every time here is the consumer's, on the shard's monotonic clock.
 
@@ -309,12 +311,15 @@ impl Registry {
     /// clock: by explicit reference in a cancel-many, the orphans with a cancel in flight
     /// included; above `cfg`'s level limit an instrument cancel-all instead, only under the
     /// kill switch's guard (the venue has one, the registry holds the market's exclusive lease,
-    /// a trustworthy resync requested after the latest order-entry epoch end the consumer
-    /// reported ([`Registry::order_entry_epoch_ended`]) has shown the account's open orders, and
-    /// no order not ours is in view on the market), with the explicit cancels of our orders on
-    /// it the venue may not hold yet. Never an account cancel-all, and never an order not ours.
-    /// Its cancel-all built before an order-entry epoch end the consumer reports is refused at
-    /// submit after it, as the kill switch's is (decision 0161).
+    /// the account's open orders are viewed ([`Registry::account_view`]: a trustworthy resync
+    /// requested at least the venue's snapshot lag bound after the account's private stream was
+    /// last reported live, since the latest order-entry epoch end the consumer reported
+    /// ([`Registry::order_entry_epoch_ended`]), has shown them; decision 0165), and no order not
+    /// ours is in view on the market), with the explicit cancels of our orders on it the venue
+    /// may not hold yet. Never an account cancel-all, and never an order not ours. Its cancel-all
+    /// built before an order-entry epoch end the consumer reports, or before a later live report
+    /// that cleared the view, is refused at submit after it, as the kill switch's is (decisions
+    /// 0161, 0165 item 3).
     ///
     /// Starts the market's cooldown when it waits for this call, or holds orphans: until `now`
     /// plus `cfg`'s cooldown, or later if it already ran later.

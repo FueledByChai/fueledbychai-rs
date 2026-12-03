@@ -1757,9 +1757,10 @@ impl Driver {
     }
 
     /// Stop: the kill switch, then the cancel of everything of ours on the market (an
-    /// instrument cancel-all under 0005's I7 guard, which Paradex's trustworthy resync can meet
-    /// (decision 0094), otherwise explicit cancels). Paradex takes no cancel by client id before the
-    /// venue acknowledged the order, so an unacknowledged order's cancel waits for that
+    /// instrument cancel-all under 0005's I7 guard, which needs the account's open orders viewed,
+    /// otherwise explicit cancels: on Paradex's 6 s snapshot lag bound no resync the session asks
+    /// views them, so they are explicit, decision 0165). Paradex takes no cancel by client id
+    /// before the venue acknowledged the order, so an unacknowledged order's cancel waits for that
     /// acknowledgement, built the moment it lands ([`Registry::cancels_due`]), for at most the
     /// step timeout; one still waiting then is left to cancel-on-disconnect, which the socket's
     /// close sets off. Then the comparison at Stop ([`Driver::check_at_stop`]) while the
