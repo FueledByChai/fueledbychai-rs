@@ -2028,6 +2028,12 @@ holds two of them for one pull request. The rules after the three roles bind all
   `tests/place_stages_production.rs` in `fbc-venue-qfex` holds each README's added sections to
   that evidence and those frames, and every frame to a fixed list of the strings the scrub keeps.
   Being recorded, none carries a `SYNTHETIC` marker.
+  `fixtures/qfex/exec-recorded/trades-by-order-production/` holds the report and evidence of the
+  probe's read-only trades-by-order capture on production (FBC-0hkx, decision 0164 item 11), every
+  size of the accounts' history `blanked` at the owner's choice, and a README saying what each of
+  item 11's counts showed; it holds no frame, and the journal stays with the owner.
+  `tests/trades_by_order_production.rs` in `fbc-venue-qfex` holds the README and the report to
+  that evidence. Being recorded, it carries no `SYNTHETIC` marker.
   `fixtures/licence-gate/` is a standalone two-crate workspace the licence gate's self-test
   runs against (0017); `fixtures/dep-direction/` a standalone workspace of empty crates in this
   layout, with three forbidden edges, that the dependency-direction check's self-test runs
