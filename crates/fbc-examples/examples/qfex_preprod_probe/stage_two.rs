@@ -1084,8 +1084,8 @@ pub struct CrossRun {
     /// Whether the session reached [`no_other_order`]: what the report says of another order
     /// of ours comes from that check alone, never from the session's shape.
     pub checked: bool,
-    /// The crossing post-only's request: whether it was handed to the session, shown resting by
-    /// an order event, echoed byte for byte by an `ACK`, its outcome and its time to its `ACK`.
+    /// The crossing post-only's request: whether it was handed to the session, acknowledged by an
+    /// order event, echoed byte for byte by an `ACK`, its outcome and its time to its `ACK`.
     pub placed: crate::places::XRun,
     /// How it came back, once it ended or met its deadline ([`Crossed::of`]).
     pub crossed: Option<Crossed>,

@@ -8321,6 +8321,154 @@ async fn a_taker_iocs_ack_then_fill_with_no_final_order_response_leaves_the_fram
     assert_eq!(json["stage_two"]["takes"][0]["taken"]["frame_order"], said);
 }
 
+/// The time from its send to its ACK a report line ends with, in whole milliseconds.
+fn ack_ms(line: &str) -> u128 {
+    let after = line
+        .rsplit("from its send to its ACK ")
+        .next()
+        .unwrap_or_default();
+    let ms = after
+        .strip_suffix(" ms")
+        .unwrap_or_else(|| panic!("no time: {line}"));
+    ms.parse().unwrap_or_else(|_| panic!("no time: {line}"))
+}
+
+/// The least and the most time an `ACK` of a place that is not post-only took, as decision
+/// 0132's answer on `account` gives them ("other places: N ACKs, from A ms to B ms").
+fn other_acks_range(json: &Value, account: &str) -> (u128, u128) {
+    let name = (answers::ITEMS.iter())
+        .find(|n| n.starts_with("How long ACK takes"))
+        .unwrap();
+    let said = json["answers_0132"]["by_account"][account][*name]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = said
+        .split("other places: ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{said}"));
+    let range = other
+        .split(", from ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{said}"));
+    let mut ends = range.split(" ms").map(|p| p.trim_start_matches(" to "));
+    let least = ends
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap_or_else(|_| panic!("{said}"));
+    let most = ends
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap_or_else(|_| panic!("{said}"));
+    (least, most)
+}
+
+#[tokio::test]
+async fn the_flattens_line_names_the_taker_iocs_expected_fill_and_otherwise_an_unexpected_one() {
+    // FBC-zqae: the taker IOC fills whole (the model's default), so its position is flattened
+    // while the session is open: the flatten's console line names the taker IOC's own fill, an
+    // expected one, never a fill of ours other than an expected one, and the run goes on.
+    let d = dropped_in(
+        QfexModel::default(),
+        "zqae-taker-flatten",
+        &primary_only(),
+        |a| a,
+    )
+    .await;
+    assert_eq!((d.ev.stop, d.marker()), (None, None), "{}", d.printed);
+    let taker = format!(
+        "FLATTEN on primary ({}): {}, while the session is open (0151 item 9)",
+        places::TAKE,
+        taker::FLATTEN_TAKER
+    );
+    assert!(d.printed.contains(&taker), "{}", d.printed);
+    assert!(
+        !d.printed.contains("other than an expected one"),
+        "{}",
+        d.printed
+    );
+    // X filled as a maker in drop session one: a fill of ours other than an expected one, still
+    // said so.
+    let model = QfexModel {
+        maker_fill: true,
+        ..QfexModel::default()
+    };
+    let d = dropped(model, "zqae-maker-flatten").await;
+    assert_stopped(&d, places::Stop::UnexpectedFill);
+    let unexpected = format!(
+        "FLATTEN on primary ({}): a fill of ours other than an expected one, while the session \
+         is open (0151 item 9)",
+        places::DROP_ONE
+    );
+    assert!(d.printed.contains(&unexpected), "{}", d.printed);
+    assert!(!d.printed.contains(taker::FLATTEN_TAKER), "{}", d.printed);
+}
+
+#[tokio::test]
+async fn the_taker_iocs_report_line_gives_its_time_to_its_ack_within_the_runs_range() {
+    // FBC-zqae: QFEX acknowledges each limit IOC before its fill. The taker IOC's report line
+    // gives its time from its send to its ACK, as X's does, read from the run's frames as
+    // decision 0132's answer reads every place's, so it lies within the range that answer gives
+    // for the places that are not post-only (the taker IOC and its flatten IOC).
+    let model = QfexModel {
+        ioc_acked: true,
+        ..QfexModel::default()
+    };
+    let d = dropped_in(model, "zqae-taker-ack", &primary_only(), |a| a).await;
+    assert_eq!((d.ev.stop, d.marker()), (None, None), "{}", d.printed);
+    let (report, json) = d.outputs();
+    let section = take_section(&report, "primary");
+    let line = (section.lines())
+        .find(|l| l.starts_with("- The taker IOC: "))
+        .unwrap_or_else(|| panic!("{section}"));
+    assert!(
+        line.starts_with(
+            "- The taker IOC: handed to the session yes; acknowledged by an order event yes; an \
+             ACK echoing its client id byte for byte yes;"
+        ),
+        "{line}"
+    );
+    let taken = ack_ms(line);
+    let (least, most) = other_acks_range(&json, "primary");
+    assert!(
+        least <= taken && taken <= most,
+        "{taken} not in {least}..={most}: {line}"
+    );
+    let placed = &json["stage_two"]["takes"][0]["taker_ioc"];
+    let kept = u64::try_from(taken).unwrap();
+    assert_eq!(placed["ack_after_ms"], Value::from(kept), "{placed}");
+}
+
+#[tokio::test]
+async fn no_report_line_says_an_order_acknowledged_then_ended_at_once_rested() {
+    // FBC-zqae: QFEX acknowledges the crossing post-only and then cancels it as it would cross,
+    // and acknowledges the taker IOC before it fills whole: neither rested. Each report line
+    // says an order event acknowledged it, and no line says an order was shown resting.
+    let model = QfexModel {
+        alo_cross: Some(model::AloCross::AckedCancelled),
+        ioc_acked: true,
+        ..QfexModel::default()
+    };
+    let d = dropped_in(model, "zqae-acked-ended", &primary_only(), |a| a).await;
+    assert_eq!((d.ev.stop, d.marker()), (None, None), "{}", d.printed);
+    let (report, _) = d.outputs();
+    let acked = "handed to the session yes; acknowledged by an order event yes; an ACK echoing \
+                 its client id byte for byte yes;";
+    let cross = cross_section(&report, "primary");
+    assert!(
+        cross.contains(&format!("- The crossing post-only: {acked}")),
+        "{cross}"
+    );
+    let take = take_section(&report, "primary");
+    assert!(
+        take.contains(&format!("- The taker IOC: {acked}")),
+        "{take}"
+    );
+    assert!(!report.contains("shown resting"), "{report}");
+}
+
 #[tokio::test]
 async fn a_fill_of_y_seen_after_the_drop_stops_not_flat() {
     // Y filled as the connection dropped, which no session was open to hear: the trades row
@@ -8574,7 +8722,7 @@ async fn the_report_gives_each_accounts_drop_items_and_the_slice_passes_the_priv
             "- The members a get_user_trades row carries: not shown: no row was read",
             "### Drop session one (FBC-23ch)",
             "### Drop session two (FBC-77r8)",
-            "- Y: handed to the session yes; shown resting by an order event yes; an ACK echoing \
+            "- Y: handed to the session yes; acknowledged by an order event yes; an ACK echoing \
              its client id byte for byte yes",
             "- The read before the drop: X listed yes; Y listed yes",
             " reads; the first listing neither X nor Y ended ",
