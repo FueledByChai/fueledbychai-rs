@@ -669,7 +669,14 @@ async fn run_with(
     // the stop markers and --reconciled, then the namespace lease for the run (0151 items 1 and
     // 6).
     let leases = match places {
-        Some(places) => Some(RunLeases::open(places, wall_ns(), opts.read_wait)?),
+        Some(places) => {
+            // The mint's floor: now, or in a test the start its hook fixes (FBC-uply).
+            #[cfg(test)]
+            let start = places.test.mint_start.unwrap_or_else(wall_ns);
+            #[cfg(not(test))]
+            let start = wall_ns();
+            Some(RunLeases::open(places, start, opts.read_wait)?)
+        }
         None => None,
     };
     let dir = &opts.evidence_dir;

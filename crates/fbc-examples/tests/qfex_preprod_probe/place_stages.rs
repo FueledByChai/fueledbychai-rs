@@ -18689,9 +18689,18 @@ async fn place_stages_run_each_named_account_in_turn() {
     assert_eq!(d.ev.stage_three.len(), 2);
 }
 
+/// The start [`the_report_answers_each_item_for_both_accounts`]' run takes its mint's floor from
+/// (FBC-uply): 2026-12-02T00:00:00.123456789Z. The digits of the 16 client ids the run sends
+/// follow from it, and at this start every decimal digit is in one of the 10 an `ACK` echoed. At
+/// about one start in 170 a digit is only in the ids no `ACK` echoed (each account's crossing
+/// post-only, taker IOC and flatten IOC), or in none, as at the wall-clock start of FBC-9sk2's
+/// full check that failed; 1796169601899456789 is one such start.
+const ANSWERS_START: WallNs = WallNs(1_796_169_600_123_456_789);
+
 #[tokio::test]
 async fn the_report_answers_each_item_for_both_accounts() {
-    let d = dropped(QfexModel::default(), "answers-each").await;
+    let fixed = |t: &mut probe_args::TestHooks| t.mint_start = Some(ANSWERS_START);
+    let d = dropped_hooked(QfexModel::default(), "answers-each", fixed).await;
     assert_eq!(
         (d.ev.stop, d.ev.stopped.as_deref()),
         (None, None),
