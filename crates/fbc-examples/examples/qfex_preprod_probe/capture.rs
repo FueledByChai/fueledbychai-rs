@@ -525,6 +525,12 @@ pub struct Evidence {
     /// (`stage::journal_closed`): a drop no `Degraded` marker reached the journal for (one
     /// offered once the writer had stopped, or once the sink closed) is counted here too.
     pub dropped: [u64; 2],
+    /// The most orders the trades-by-order step was asked to read by order id
+    /// (`--trades-by-order`, FBC-cz6w), when the run asked for it.
+    pub by_order_asked: Option<u16>,
+    /// What the trades-by-order step showed, once it started (decision 0164 item 11): counts,
+    /// flags and names alone, never an id.
+    pub by_order: Option<crate::by_order::ByOrderRun>,
     /// The write error that stopped the journal's writer thread, when one did
     /// (`stage::journal_closed`): every record the sink accepted after the last one written is
     /// then in no file, and neither counted nor marked as dropped.
@@ -533,9 +539,11 @@ pub struct Evidence {
 
 impl Evidence {
     /// Whether the run did all it asked: the hold, when it asked for one, did what decision 0146
-    /// asks; every session armed with its capture whole; the journal's sink dropped nothing and
-    /// its writer wrote everything; every registry's ledger bounds held; and every file written.
-    /// A run did something: a session ran, or the hold did.
+    /// asks; the trades-by-order step, when it asked for one, kept every record whole
+    /// ([`crate::by_order::ByOrderRun::ok`]); every session armed with its capture whole; the
+    /// journal's sink dropped nothing and its writer wrote everything; every registry's ledger
+    /// bounds held; and every file written. A run did something: a session ran, the hold did, or
+    /// the trades-by-order step did.
     pub fn ok(&self) -> bool {
         self.stopped.is_none()
             && self.registries.iter().all(RegistryRun::held)
@@ -547,9 +555,10 @@ impl Evidence {
             && self.errors.is_empty()
             && self.dropped == [0, 0]
             && self.writer_failed.is_none()
-            && (!self.sessions.is_empty() || self.hold.is_some())
+            && (!self.sessions.is_empty() || self.hold.is_some() || self.by_order.is_some())
             && self.sessions.iter().all(SessionRun::ok)
             && self.hold.as_ref().is_none_or(HoldRun::ok)
+            && (self.by_order.as_ref()).is_none_or(crate::by_order::ByOrderRun::ok)
     }
 }
 

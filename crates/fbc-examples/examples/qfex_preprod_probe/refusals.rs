@@ -42,7 +42,10 @@
 //! 0134 item 3). Frames after the page are not read: the probe closes the socket. The hold's
 //! connection is counted as a read socket is, every data frame it received read the same way:
 //! the probe holds the shared budget for each `RateLimited` err among them, and its frames are not
-//! journaled either. It is reported beside the read sockets before it, under [`HOLD`].
+//! journaled either. It is reported beside the read sockets before it, under [`HOLD`]. Each
+//! socket of the trades-by-order step (FBC-cz6w) is counted as a read socket is, every data frame
+//! it read counted the same way, and is reported beside the read sockets before it, under
+//! [`BY_ORDER`]; the reads after it under [`AFTER_BY_ORDER`].
 //!
 //! What a session or read socket **met** ([`Refusals::met`]) is at least the larger of the
 //! limiter's count and the refusals its frames show. The two count the same refusals, but each
@@ -59,6 +62,7 @@ use fbc_core::{Inbound, InboundSpans, RawFrame};
 use fbc_journal::BLANK;
 use serde_json::{Map, Value, json};
 
+use crate::by_order::{AFTER_BY_ORDER, BY_ORDER};
 use crate::capture::{self, Evidence, SessionRun};
 use crate::hold::HoldRun;
 
@@ -99,9 +103,8 @@ pub const AFTER_PAGES: &str = "after the stage-three session";
 /// the stage-three session`, or before the session or the hold `before` names.
 pub fn read_when(before: &str) -> String {
     match before {
-        AFTER_HOLD | AFTER_DROP_ONE | AFTER_DROP_TWO | AFTER_CROSS | AFTER_TAKE | AFTER_PAGES => {
-            before.to_owned()
-        }
+        AFTER_HOLD | AFTER_DROP_ONE | AFTER_DROP_TWO | AFTER_CROSS | AFTER_TAKE | AFTER_PAGES
+        | AFTER_BY_ORDER => before.to_owned(),
         _ => format!("before {before}"),
     }
 }
@@ -279,6 +282,9 @@ pub fn by_session(
         let (own, went) = match *name {
             HOLD => (hold.map(|hold| hold.refusals.met()), hold.is_some()),
             AFTER_HOLD => (None, hold.is_some()),
+            // The trades-by-order step's sockets are read sockets, listed under its name with
+            // the reads before it, so a name of it listed ran (FBC-cz6w).
+            BY_ORDER | AFTER_BY_ORDER => (None, true),
             AFTER_DROP_ONE | AFTER_DROP_TWO | AFTER_CROSS | AFTER_TAKE | AFTER_PAGES => {
                 let session = match *name {
                     AFTER_DROP_ONE => crate::places::DROP_ONE,
@@ -395,6 +401,14 @@ pub fn markdown(s: &mut String, ev: &Evidence, sessions: &[SessionRun]) {
             "The liveness hold's connection (decision 0146) is counted as a read socket is, \
              every data frame it received read the same way, and is listed under \"{HOLD}\" \
              with the read sockets before it.\n"
+        );
+    }
+    if ev.by_order_asked.is_some() {
+        let _ = writeln!(
+            s,
+            "Each socket of the trades-by-order step (decision 0164 item 11) is counted as a read \
+             socket is, every data frame it read counted the same way, and is listed under \
+             \"{BY_ORDER}\" with the read sockets before it.\n"
         );
     }
     let hold = ev.hold.as_ref();

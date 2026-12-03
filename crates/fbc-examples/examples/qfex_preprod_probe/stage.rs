@@ -68,6 +68,26 @@
 //!   is not the hold's: the program (`main.rs`, [`crate::interrupt`]) then ends at once,
 //!   writing no report, as the probe always has, but in a place-stage run, whose press from the
 //!   hold's first read to its last is the hold's too ([`Run::hold`]).
+//! - **The trades-by-order step** ([`Run::by_order`], FBC-cz6w; decision 0164 item 11;
+//!   [`crate::by_order`]): a run of its own, on production alone, that arms and places nothing.
+//!   Every named account is read as before a session; then, on each in turn, one trade socket of
+//!   its own on the guarded trade origin ([`Run::by_order_account`]) sends its authentication and
+//!   then `get_user_trades` pages alone, one in flight at a time, each frame charged to the shared
+//!   limiter first ([`Run::step_page`]): the account's whole trade history from `start_ts` 0 at
+//!   the configured page size, cut as [`Run::listed_trades`] cuts it, each order it names kept in
+//!   memory up to `--trades-by-order`; each kept order's trades asked by its venue id in decision
+//!   0164 item 5's request, its body the adapter's `user_trades_by_order_body`, at the configured
+//!   page size and at 1 ([`Run::step_paging`]), each bounded by the order's rows and one page more
+//!   and by [`AFTER_PATIENCE`]; then one page asked for an id made from the run's nonce source
+//!   that no row of the whole read named. A provider rate refusal on the socket
+//!   ([`Run::step_refused`]: a `RateLimited` err, which holds the shared budget, a refusal in a
+//!   frame kept whole read in memory, or a rise in the limiter's rejected count) and the owner's
+//!   interrupt, which listens from the first socket's opening until the last one's reads end,
+//!   each stop the step and the run; any other answer that is no page ends that read alone, and a
+//!   page not answered within `--read-wait-ms` ends the account's reads, since a late answer
+//!   could no longer be paired. Then every named account is read again, each whatever another
+//!   showed, as after the hold. Ids are kept in memory alone; the report and the evidence give
+//!   counts, and no frame slice or fixture is written.
 //! - **The session** ([`Run::session`]): fbc-runtime's `ExecSession`, unchanged, with the
 //!   consumer's `AccountWideCodAuthority` for the account it arms on. The program submits
 //!   nothing: the session sends its own arm once the codec reports the stream authenticated
@@ -318,7 +338,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fbc_core::{
     AccountKey, ConnKey, ConnState, EncodeCtx, Envelope, ExecEvent, HttpResponse, Inbound, Lots,
     MonoNs, Namespace, NonceBlock, NonceSource, OpKind, RateCharge, RawFrame, SpecTable,
-    SubmitOutcome, TrafficClass, VenueCaps, VenueConfig, VenueFactory, Via, WallNs, dispatch,
+    SubmitOutcome, TrafficClass, VenueCaps, VenueConfig, VenueFactory, VenueOrderId, Via, WallNs,
+    WireSlice, dispatch,
 };
 use fbc_journal::{
     JournalError, JournalWriter, NonceSourceId, QueueSink, RedactionKey, SinkConfig, journal_queue,
@@ -335,7 +356,7 @@ use fbc_venue_qfex::account_reads::{
     self, NotAPage, OrdersPage, PageAsk, RestRead, SocketErr, SocketWrite,
 };
 use fbc_venue_qfex::auth::{ACCOUNT_KEY, AccountSelection, ReadAuth, TRADE_URL, account_selection};
-use fbc_venue_qfex::exec::{AUTH_DEADLINE, CHANNELS};
+use fbc_venue_qfex::exec::{AUTH_DEADLINE, CHANNELS, TRADES_WEIGHT, is_venue_order_id};
 use fbc_venue_qfex::probe::{
     self, Environment, KEY_EXEC_MODE, KEY_PAGE_SIZE, KEY_PRODUCTION_PLACES, KEY_RESYNC_TIMEOUT,
     KEY_RPC_TIMEOUT, Origins, PROBE_PLACE_STAGES,
@@ -345,6 +366,10 @@ use fbc_venue_qfex::{KEY_MDS_URL, KEY_REST_URL};
 use futures_util::{FutureExt, StreamExt};
 
 use crate::auth_qfex::{self, Armed, Lookup, SUB_ID_VAR};
+use crate::by_order::{
+    self, AFTER_BY_ORDER, AT_AUTH, AT_BY_ORDER, AT_NEVER, AT_WHOLE, AccountRun, BY_ORDER, ByOrder,
+    ByOrderRun, End as PageEnd, Halt as StepHalt, Listing, Never, OrderRun, Paged,
+};
 use crate::capture::{self, AccountRead, AllowedOrder, Evidence, SessionRun};
 use crate::compare::Reader as _;
 use crate::evidence;
@@ -486,7 +511,7 @@ pub async fn run_until(
     out: Out,
     interrupt: Interrupt,
 ) -> Result<Outcome, String> {
-    run_with(opts, None, lookup, out, interrupt).await
+    run_with(opts, None, None, lookup, out, interrupt).await
 }
 
 /// Runs a place-stage run as [`run_places_until`] does, with no interrupt: the integration
@@ -520,7 +545,21 @@ pub async fn run_places_until(
     interrupt: Interrupt,
     presses: Presses,
 ) -> Result<Outcome, String> {
-    run_with(opts, Some((places, presses)), lookup, out, interrupt).await
+    run_with(opts, Some((places, presses)), None, lookup, out, interrupt).await
+}
+
+/// Runs the trades-by-order step (`--trades-by-order`, FBC-cz6w; decision 0164 item 11): the
+/// guard, as every run's, the reads of every named account, the step on each in turn
+/// ([`Run::by_order`]), ended early by `interrupt`, the reads after it, then the report and the
+/// evidence, with no frame slice and no fixture.
+pub async fn run_by_order_until(
+    opts: &Options,
+    by: ByOrder,
+    lookup: Lookup<'_>,
+    out: Out,
+    interrupt: Interrupt,
+) -> Result<Outcome, String> {
+    run_with(opts, None, Some(by), lookup, out, interrupt).await
 }
 
 /// What a place-stage run says when it ends with no stop (FBC-4plj): every place stage ran on
@@ -541,10 +580,12 @@ pub const INTERRUPTED_BEFORE_HOLD: &str = "the owner's interrupt (Ctrl-C) came b
 pub const INTERRUPTED_AFTER_HOLD: &str = "the owner's interrupt (Ctrl-C) came during the reads \
      after the hold: no preflight starts";
 
-/// [`run_until`] or, with `places` and the presses it takes, [`run_places_until`].
+/// [`run_until`]; with `places` and the presses it takes, [`run_places_until`]; or, with `by`,
+/// [`run_by_order_until`].
 async fn run_with(
     opts: &Options,
     places: Option<(&Places, Presses)>,
+    by: Option<ByOrder>,
     lookup: Lookup<'_>,
     out: Out,
     interrupt: Interrupt,
@@ -573,6 +614,7 @@ async fn run_with(
     let mut used = opts.arms.clone();
     used.extend(opts.hold.map(|hold| hold.account));
     used.extend(places.iter().flat_map(|_| named.iter().copied()));
+    used.extend(by.iter().flat_map(|_| named.iter().copied()));
     let first = *(used.first()).ok_or("--arm or --hold-secs is required: nothing to run")?;
     auth_qfex::check(lookup, &used)?;
     // Every account a session arms on or the hold authenticates as is among them: `check`
@@ -690,11 +732,13 @@ async fn run_with(
             arms: opts.arms.iter().map(|a| name(*a)).collect(),
             hold_asked: opts.hold.is_some(),
             places_asked: places.is_some(),
+            by_order_asked: by.map(|by| by.max_orders),
             marker: leases.as_ref().map(|l| l.marker.clone()),
             ..Evidence::default()
         },
         named,
         places,
+        by_order: by,
         presses,
         leases,
         stop: None,
@@ -716,14 +760,23 @@ async fn run_with(
             hold.duration.as_secs()
         )
     });
-    match places {
-        None => run.line(format_args!(
+    match (places, by) {
+        (None, Some(by)) => run.line(format_args!(
+            "PROBE trades by order on QFEX {} ({}), against {target} (FBC-cz6w, decision 0164 item \
+             11): on each named account in turn one trade socket that never arms or places reads \
+             its whole trade history, then each of up to {} orders it names by order_id, at the \
+             configured page size and at 1, then an id never placed",
+            environment(env),
+            env.mode(),
+            by.max_orders
+        )),
+        (None, None) => run.line(format_args!(
             "PROBE stage one on QFEX {} ({}), against {target}: arms on {:?}{held}",
             environment(env),
             env.mode(),
             opts.arms
         )),
-        Some(_) => run.line(format_args!(
+        (Some(_), _) => run.line(format_args!(
             "PROBE place stages on QFEX {} ({}), against {target}: the preflight, then each named \
              account's drop test in turn (FBC-23ch and FBC-77r8): drop session one places X, one \
              post-only GTC at the minimum size behind the touch, and closes gracefully; drop \
@@ -792,6 +845,9 @@ async fn run_with(
             let specs = specs.clone().unwrap_or_else(SpecTable::new);
             write_place_slice(dir, &mut ev, &specs, &script).err()
         }
+        // The trades-by-order step writes no frame slice and no fixture (FBC-cz6w): its frames
+        // are journaled nowhere, and its report and evidence hold counts alone.
+        (None, _) if by.is_some() => None,
         (None, _) => write_slice(dir, &mut ev, &script).err(),
     };
     ev.errors.extend(failed);
@@ -1010,6 +1066,8 @@ struct Run<'a> {
     named: Vec<Armed>,
     /// What a place-stage run asks for (`--place-stages`): `None` for stage one.
     places: Option<&'a Places>,
+    /// What a trades-by-order run asks for (`--trades-by-order`, FBC-cz6w): `None` otherwise.
+    by_order: Option<ByOrder>,
     /// The owner's presses a place-stage run takes outside the hold ([`Presses`]): none for
     /// stage one.
     presses: Presses,
@@ -1126,6 +1184,9 @@ impl Run<'_> {
         ));
         if let Some(hold) = self.opts.hold {
             self.hold(hold).await?;
+        }
+        if let Some(by) = self.by_order {
+            return self.by_order(by).await;
         }
         if let Some(places) = self.places {
             // After the hold, so the MDS touch is not open while it holds (decision 0146). A
@@ -1392,9 +1453,20 @@ impl Run<'_> {
     /// every account's read after the hold (decision 0146 item 3); stops the probe once all were
     /// read when any could not be read or is not clean, naming each.
     async fn check_accounts_after_hold(&mut self, on: Armed) -> Result<(), String> {
+        self.check_accounts_after(AFTER_HOLD, on, " (held)").await
+    }
+
+    /// Reads every account the configuration names `after` the hold or the trades-by-order step
+    /// on `on`, `on`'s label marked `mark`, as [`Run::check_accounts_after_hold`] says.
+    async fn check_accounts_after(
+        &mut self,
+        after: &'static str,
+        on: Armed,
+        mark: &'static str,
+    ) -> Result<(), String> {
         let mut failed = Vec::new();
         for account in self.named.clone() {
-            let checked = (self.check_account(AFTER_HOLD, on, " (held)", account, None)).await;
+            let checked = (self.check_account(after, on, mark, account, None)).await;
             failed.extend(checked.err());
         }
         match failed.is_empty() {
@@ -1421,6 +1493,11 @@ impl Run<'_> {
         if let Some(why) = read.refusal() {
             let starts = match before {
                 HOLD => "no hold starts (decision 0146 item 3)",
+                BY_ORDER => "the trades-by-order step does not start (decision 0164 item 11)",
+                AFTER_BY_ORDER => {
+                    "read after the trades-by-order step, though every account showed none before \
+                     it: something but the probe acted on the account (decision 0159 item 8)"
+                }
                 AFTER_HOLD => {
                     "read after the hold, though every account showed none before it: what \
                      decision 0146 says would show it wrong; no session starts"
@@ -2154,6 +2231,440 @@ impl Run<'_> {
             },
             ..SessionRun::default()
         })
+    }
+}
+
+/// What marks the label of the account the trades-by-order step reads first, in its reads.
+const BY_ORDER_MARK: &str = " (by order)";
+
+/// What a step socket's authentication that QFEX did not answer with success ends as.
+const NOT_AUTHENTICATED: &str = "QFEX did not authenticate the socket";
+
+/// Why a page on a step socket was no page ([`Run::step_page`]): a provider rate refusal, which
+/// halts the step, or what ended its read.
+enum Fault {
+    Refused,
+    Ended(PageEnd),
+}
+
+impl Fault {
+    /// The end of the read this ends, or, for a provider rate refusal met `at`, the halt.
+    fn end(self, at: &'static str) -> Result<PageEnd, StepHalt> {
+        match self {
+            Fault::Refused => Err(StepHalt::Refused(at)),
+            Fault::Ended(end) => Ok(end),
+        }
+    }
+}
+
+/// What ends a step socket's reads short of their course ([`Run::by_order_reads`]).
+enum StepStop {
+    /// A halt of the step and the run.
+    Halt(StepHalt),
+    /// The account's reads alone: why, for its error.
+    Account(String),
+}
+
+impl From<StepHalt> for StepStop {
+    fn from(halt: StepHalt) -> StepStop {
+        StepStop::Halt(halt)
+    }
+}
+
+/// How one read on a step socket asks its pages ([`Run::step_paging`]).
+struct Asking<'a> {
+    /// The order asked by its venue id (decision 0164 item 5), or `None` for the whole read.
+    id: Option<&'a VenueOrderId>,
+    limit: u16,
+    /// The most pages it asks ([`by_order::bound`]); the whole read has none but the patience.
+    bound: Option<u64>,
+    /// Where a provider rate refusal on it is met, as the report names it.
+    at: &'static str,
+}
+
+impl Run<'_> {
+    /// The trades-by-order step (FBC-cz6w; decision 0164 item 11): every named account read as
+    /// before a session, then, on each in turn, its one step socket ([`Run::by_order_account`]),
+    /// the owner's interrupt listening from the first one's opening until the last one closed;
+    /// then every named account read again, each whatever another showed, as after the hold.
+    /// A provider rate refusal on a step socket, the owner's interrupt, and an account read after
+    /// it that is not clean each stop the run.
+    async fn by_order(&mut self, by: ByOrder) -> Result<(), String> {
+        let on = self.named[0];
+        self.check_accounts(BY_ORDER, on, BY_ORDER_MARK).await?;
+        let mut run = ByOrderRun {
+            max_orders: by.max_orders,
+            page_size: self.opts.page_size,
+            named: self.named.len(),
+            ..ByOrderRun::default()
+        };
+        // The owner's interrupt, which only the step's sockets wait on, and which goes with them.
+        let mut interrupt =
+            (self.interrupt.take()).unwrap_or_else(|| Box::pin(std::future::pending()));
+        for account in self.named.clone() {
+            let mut acct = AccountRun {
+                account: name(account),
+                ..AccountRun::default()
+            };
+            self.line(format_args!(
+                "BY-ORDER {}: one trade socket that never arms or places",
+                acct.account
+            ));
+            let halted = (self.by_order_account(account, by, &mut acct, &mut interrupt)).await;
+            run.accounts.push(acct);
+            if let Err(halt) = halted {
+                run.ended = halt.into();
+                break;
+            }
+        }
+        drop(interrupt);
+        let after = self
+            .check_accounts_after(AFTER_BY_ORDER, on, BY_ORDER_MARK)
+            .await;
+        run.read_after = after.err();
+        let why = run.stops();
+        self.line(format_args!(
+            "BY-ORDER ended: {}",
+            why.as_deref().unwrap_or("every named account's reads ran")
+        ));
+        self.ev.by_order = Some(run);
+        why.map_or(Ok(()), Err)
+    }
+
+    /// The step on `account`: its socket, opened on the guarded trade origin, and its reads
+    /// ([`Run::by_order_reads`]) until they end or `interrupt` comes, which drops them; then the
+    /// socket's close, as a read socket's, and its provider rate refusals recorded as a read
+    /// socket's, under [`BY_ORDER`]. What kept the account's reads from running their course,
+    /// short of a halt of the step, is in `acct`.
+    async fn by_order_account(
+        &mut self,
+        account: Armed,
+        by: ByOrder,
+        acct: &mut AccountRun,
+        interrupt: &mut Interrupt,
+    ) -> Result<(), StepHalt> {
+        let before = self.rejected();
+        let mut heard = Refusals::default();
+        let mut socket = None;
+        let read = {
+            let reads = self.by_order_reads(account, &mut socket, by.max_orders, acct, &mut heard);
+            tokio::select! {
+                biased;
+                () = &mut *interrupt => Err(StepStop::Halt(StepHalt::Interrupted)),
+                read = reads => read,
+            }
+        };
+        let halted = match read {
+            Err(StepStop::Halt(halt)) => Some(halt),
+            Err(StepStop::Account(why)) => acct.error.replace(why).and(None),
+            Ok(()) => None,
+        };
+        heard.limiter = self.rejected().saturating_sub(before);
+        let label = format!("{} (the step's socket)", name(account));
+        let refusals = ReadSocket {
+            before: BY_ORDER,
+            label,
+            refusals: heard,
+        };
+        self.ev.read_sockets.extend(acct.opened.then_some(refusals));
+        let closing = socket.take().map(|ws| self.close_read(ws));
+        let closed = futures_util::future::OptionFuture::from(closing).await;
+        acct.error = acct.error.take().or(closed.and_then(Result::err));
+        halted.map_or(Ok(()), Err)
+    }
+
+    /// `account`'s step socket, opened on its guarded trade origin, with what it is made of and
+    /// its authentication.
+    async fn open_step(
+        &self,
+        account: Armed,
+    ) -> Result<(SocketParts, SocketWrite, WebSocket), String> {
+        let mut parts = self.socket_parts(account)?;
+        let (cfg, reader) = (&parts.cfg, &parts.reader);
+        let auth = account_reads::authentication(cfg, reader, &(parts.ctx)());
+        let auth = auth.map_err(|e| e.to_string())?;
+        let url = account_reads::trade_url(cfg, reader).map_err(|e| e.to_string())?;
+        let ws = auth_qfex::open(&self.connector, &url, self.opts.connect_wait).await?;
+        Ok((parts, auth, ws))
+    }
+
+    /// A step socket's reads on `account`, its socket kept in `socket` once opened, so it is
+    /// closed whatever ends them: its authentication; the whole read ([`Run::step_paging`], from
+    /// `start_ts` 0), each order it names kept in memory up to `max`; each kept order's reads by
+    /// its venue id at the configured page size and at 1 (decision 0164 item 5); then one page
+    /// asked for an id made from the run's nonce source, made again until no row of the whole
+    /// read names it. A provider rate refusal halts the step; a page not answered ends the
+    /// account's reads ([`AccountRun::unpaired`]), as a socket that could not open or
+    /// authenticate does.
+    async fn by_order_reads(
+        &self,
+        account: Armed,
+        socket: &mut Option<WebSocket>,
+        max: u16,
+        acct: &mut AccountRun,
+        heard: &mut Refusals,
+    ) -> Result<(), StepStop> {
+        let (parts, auth, ws) = self.open_step(account).await.map_err(StepStop::Account)?;
+        let parts = &parts;
+        acct.opened = true;
+        let ws = socket.insert(ws);
+        let authed = self.step_auth(ws, &parts.reader, &auth, heard, acct).await;
+        let ended = |end: PageEnd| format!("its authentication ended at {}", end.says());
+        let stop = |fault: Fault| fault.end(AT_AUTH).map(ended);
+        authed.map_err(|fault| stop(fault).map_or_else(StepStop::Halt, StepStop::Account))?;
+        acct.authenticated = true;
+        let size = self.opts.page_size;
+        let whole = Asking {
+            id: None,
+            limit: size,
+            bound: None,
+            at: AT_WHOLE,
+        };
+        let paged = self.step_paging(ws, parts, heard, acct, whole).await?;
+        let form = |order: &str| is_venue_order_id(order);
+        let (whole, listed, named) = by_order::listing(&paged, max, form);
+        acct.whole = whole;
+        acct.unpaired(&paged.ended(), listed.len())
+            .map_err(StepStop::Account)?;
+        for (n, kept) in listed.iter().enumerate() {
+            let id = self.venue_id(&kept.order);
+            let sized = self
+                .by_order_read(ws, parts, heard, acct, (kept, &id), size)
+                .await?;
+            // With its read at the configured size unanswered, its read at 1 is not asked, and
+            // ends there too, with no row.
+            let one = match sized.ended() {
+                end @ PageEnd::Unanswered(_) => Paged {
+                    end: Some(end),
+                    ..Paged::default()
+                },
+                _ => {
+                    self.by_order_read(ws, parts, heard, acct, (kept, &id), 1)
+                        .await?
+                }
+            };
+            // The order was asked, whatever came of it, so it is counted before an unanswered
+            // page ends the account's reads, with the orders after it not asked.
+            acct.orders.push(OrderRun {
+                whole_rows: kept.rows,
+                sized: by_order::judge_sized(&kept.trades, &kept.order, &sized),
+                one_end: one.ended(),
+                one: by_order::judge_one(&kept.trades, kept.rows, &kept.order, &one),
+            });
+            let left = listed.len() - n - 1;
+            acct.unpaired(&one.ended(), left)
+                .map_err(StepStop::Account)?;
+        }
+        let named = |id: &String| named.iter().any(|order| order.eq_ignore_ascii_case(id));
+        let fresh = || by_order::uuid(self.nonces.clone().reserve(2).as_slice());
+        let never = std::iter::repeat_with(fresh).find(|id| !named(id));
+        let id = self.venue_id(&never.expect("an endless source of ids"));
+        let asking = Asking {
+            id: Some(&id),
+            limit: size,
+            bound: Some(1),
+            at: AT_NEVER,
+        };
+        let paged = self.step_paging(ws, parts, heard, acct, asking).await?;
+        let (end, rows) = (paged.ended(), paged.rows.len());
+        acct.never = Never::Read {
+            end: end.clone(),
+            rows,
+        };
+        acct.unpaired(&end, 0).map_err(StepStop::Account)
+    }
+
+    /// `text`, a venue order id's in a UUID's form, as the adapter's decoders make one.
+    fn venue_id(&self, text: &str) -> VenueOrderId {
+        let id = dispatch(&self.caps, self.ns(), |scope| scope.venue_order_id(text));
+        id.expect("a UUID's text is a venue order id")
+    }
+
+    /// One kept order's read by its venue id at a page size of `limit`, bounded by its rows in
+    /// the whole read ([`by_order::bound`]), its rows naming another order or none counted.
+    async fn by_order_read(
+        &self,
+        ws: &mut WebSocket,
+        parts: &SocketParts,
+        heard: &mut Refusals,
+        acct: &mut AccountRun,
+        (kept, id): (&Listing, &VenueOrderId),
+        limit: u16,
+    ) -> Result<Paged, StepHalt> {
+        let asking = Asking {
+            id: Some(id),
+            limit,
+            bound: Some(by_order::bound(kept.rows, limit)),
+            at: AT_BY_ORDER,
+        };
+        let paged = self.step_paging(ws, parts, heard, acct, asking).await?;
+        acct.others(&kept.order, &paged);
+        Ok(paged)
+    }
+
+    /// The step socket's authentication, `auth`, and QFEX's answer, read for a provider rate
+    /// refusal ([`Run::step_refused`]) and then for its success.
+    async fn step_auth(
+        &self,
+        ws: &mut WebSocket,
+        reader: &ReadAuth,
+        auth: &SocketWrite,
+        heard: &mut Refusals,
+        acct: &mut AccountRun,
+    ) -> Result<(), Fault> {
+        self.write(ws, auth)
+            .await
+            .map_err(|why| Fault::Ended(PageEnd::Failed(why)))?;
+        acct.sent_auth += 1;
+        let reply = next(ws, self.opts.read_wait, &self.limiter).await;
+        let reply = reply.map_err(|why| Fault::Ended(PageEnd::Unanswered(why)))?;
+        self.step_refused(heard, reader, &reply)?;
+        let authenticated = account_reads::authenticated(reader, reply.raw()).then_some(());
+        authenticated.ok_or(Fault::Ended(PageEnd::NotAPage(
+            NOT_AUTHENTICATED.to_owned(),
+        )))
+    }
+
+    /// One read on a step socket as `asking` says: pages from offset 0, one in flight at a time,
+    /// until a short page, a full page that gave no new row (for a read by order, one adding no
+    /// trade id an earlier page of it gave, decision 0164 item 7; for the whole read, one
+    /// repeating the page before it row for row, as [`Run::trades_pages`] ends one), its bound,
+    /// [`AFTER_PATIENCE`] from its start, checked before each page is sent so no answer is ever
+    /// left unread, or a page that could not be read. Each page asked by order id is recorded
+    /// in `acct` ([`AccountRun::page`]).
+    async fn step_paging(
+        &self,
+        ws: &mut WebSocket,
+        parts: &SocketParts,
+        heard: &mut Refusals,
+        acct: &mut AccountRun,
+        asking: Asking<'_>,
+    ) -> Result<Paged, StepHalt> {
+        let began = tokio::time::Instant::now();
+        let (mut paged, mut offset) = (Paged::default(), 0u32);
+        let mut seen = HashSet::new();
+        let mut before: Option<Vec<account_reads::TradeRow>> = None;
+        let end = loop {
+            let full = asking.bound.is_some_and(|bound| paged.pages >= bound);
+            if full || began.elapsed() >= AFTER_PATIENCE {
+                break if full {
+                    PageEnd::Bound
+                } else {
+                    PageEnd::Patience
+                };
+            }
+            let write = self.step_frame(&parts.cfg, &asking, offset);
+            let sent = match asking.id {
+                Some(_) => &mut acct.sent_by_order,
+                None => &mut acct.sent_whole,
+            };
+            let page = self.step_page(ws, &parts.reader, heard, write, sent).await;
+            let page = match page {
+                Ok(page) => page,
+                Err(fault) => break fault.end(asking.at)?,
+            };
+            paged.pages += 1;
+            let rows = page.rows();
+            let (envelope, counted) = (page.envelope().name(), page.count().is_some());
+            match asking.id {
+                Some(_) => acct.page(envelope, counted, asking.limit, rows.len()),
+                None => acct.whole_page(envelope, counted, rows.len()),
+            }
+            let ids = rows.iter().filter_map(|row| row.trade_id.clone());
+            let fresh = ids.fold(false, |fresh, id| seen.insert(id) | fresh);
+            let named = rows
+                .iter()
+                .map(|r| (r.order_id.clone(), r.trade_id.clone()));
+            paged.rows.extend(named);
+            if rows.len() < usize::from(asking.limit) {
+                break PageEnd::Short;
+            }
+            let repeated = match asking.id {
+                Some(_) => !fresh,
+                None => before.as_deref() == Some(rows),
+            };
+            if repeated {
+                break PageEnd::Repeated;
+            }
+            before = Some(rows.to_vec());
+            offset = offset.saturating_add(u32::from(asking.limit));
+        };
+        paged.end = Some(end);
+        Ok(paged)
+    }
+
+    /// The frame `asking` asks its page at `offset` with: the whole read's, as the adapter's
+    /// `user_trades` writes it from `start_ts` 0; or decision 0164 item 5's request, its body
+    /// the adapter's `user_trades_by_order_body` for the order's venue id, byte for byte, built
+    /// only on a configuration the probe mode's guard admits, as every read's is, and charged as
+    /// the adapter charges its `get_user_trades` frame on a socket that never arms (the rate
+    /// page's 0.5 under `Query`, Normal traffic).
+    fn step_frame(
+        &self,
+        cfg: &VenueConfig,
+        asking: &Asking<'_>,
+        offset: u32,
+    ) -> Result<SocketWrite, String> {
+        let Some(id) = asking.id else {
+            let ask = account_reads::TradesAsk::new(0, asking.limit, offset);
+            let ask = ask.map_err(|e| e.to_string())?;
+            return account_reads::user_trades(cfg, ask).map_err(|e| e.to_string());
+        };
+        probe::connections(cfg).map_err(|e| e.to_string())?;
+        let ask = PageAsk::new(asking.limit, offset).map_err(|e| e.to_string())?;
+        let body = account_reads::user_trades_by_order_body(id, ask);
+        Ok(SocketWrite {
+            frame: WireSlice::plain(body.into_bytes()),
+            charge: RateCharge {
+                op: OpKind::Query,
+                inst: None,
+                weight: TRADES_WEIGHT,
+            },
+            class: TrafficClass::Normal,
+        })
+    }
+
+    /// One page on a step socket: `write` charged to the shared limiter first ([`Run::write`]),
+    /// none sent without room, counted in `sent` once written; its answer within
+    /// `--read-wait-ms`, read for a provider rate refusal ([`Run::step_refused`]) and then as a
+    /// trades page, in either envelope.
+    async fn step_page(
+        &self,
+        ws: &mut WebSocket,
+        reader: &ReadAuth,
+        heard: &mut Refusals,
+        write: Result<SocketWrite, String>,
+        sent: &mut u64,
+    ) -> Result<account_reads::TradesPage, Fault> {
+        let write = write.map_err(|why| Fault::Ended(PageEnd::Failed(why)))?;
+        self.write(ws, &write)
+            .await
+            .map_err(|why| Fault::Ended(PageEnd::Failed(why)))?;
+        *sent += 1;
+        let reply = next(ws, self.opts.read_wait, &self.limiter).await;
+        let reply = reply.map_err(|why| Fault::Ended(PageEnd::Unanswered(why)))?;
+        self.step_refused(heard, reader, &reply)?;
+        let page = account_reads::decode_trades_page(reader, reply.raw());
+        page.map_err(|e| Fault::Ended(PageEnd::NotAPage(e.to_string())))
+    }
+
+    /// Counts `reply`, off a step socket, in `heard` as [`Run::heard`] counts a read socket's
+    /// frame, holding the shared budget for a `RateLimited` err (decision 0126): a provider rate
+    /// refusal when its frames showed one, one kept whole read in memory included, or the
+    /// limiter's rejected count rose (decision 0135 item 2).
+    fn step_refused(
+        &self,
+        heard: &mut Refusals,
+        reader: &ReadAuth,
+        reply: &Data,
+    ) -> Result<(), Fault> {
+        let (shown, rejected) = (heard.shown(), self.rejected());
+        let ask = PageAsk::new(1, 0).expect("a page of one");
+        let _ = self.heard(heard, reader, reply, ask);
+        match heard.shown() > shown || self.rejected() > rejected {
+            true => Err(Fault::Refused),
+            false => Ok(()),
+        }
     }
 }
 

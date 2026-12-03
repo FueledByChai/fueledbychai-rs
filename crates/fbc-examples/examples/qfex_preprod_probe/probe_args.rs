@@ -5,6 +5,10 @@
 //! [`Options`] every run takes ([`Parsed::Places`]): the place stages' flags, each refused before
 //! anything connects, naming the flag and never its value (decisions 0113 and 0148 item 7, and
 //! 0151 items 1 and 4).
+//!
+//! `--trades-by-order` (FBC-cz6w) parses into [`Parsed::ByOrder`]: the trades-by-order step, on
+//! production alone and refused beside `--arm`, `--place-stages` and `--hold-secs`, naming each
+//! (decision 0164 item 11).
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +24,7 @@ use fbc_venue_qfex::probe::{
 use rust_decimal::Decimal;
 
 use crate::auth_qfex::{Armed, PUBLIC_VAR, SECRET_VAR, SUB_ID_VAR, SUB_PUBLIC_VAR, SUB_SECRET_VAR};
+use crate::by_order::{self, ByOrder};
 use crate::ledger::{self, Bounds, MAX_AGE_S, MAX_ENTRIES, MAX_FLATTEN_ATTEMPTS, MAX_SPAN_S};
 use crate::testnet;
 
@@ -34,6 +39,7 @@ pub const RESYNC_TIMEOUT: Duration = Duration::from_secs(30);
 /// The help text `--help` prints.
 pub fn usage() -> String {
     let resync = RESYNC_TIMEOUT.as_secs();
+    let max_by_order = by_order::MAX_ORDERS;
     format!(
         "\
 qfex_preprod_probe: stage one of the QFEX probe (decision 0132 item 7, FBC-l931): on QFEX's
@@ -297,6 +303,36 @@ committing it, beside a README of your own, under fixtures/qfex/exec-recorded/ho
 (hold/ for pre-production); no frame is committed. A run that only holds made as decision 0159
 item 5's read measures no liveness, and its report is not committed.
 
+With --trades-by-order (FBC-cz6w, decision 0164 item 11), on production alone (--production) and
+as a run of its own, beside no --arm, --place-stages or --hold-secs, so nothing in it arms or
+places, it makes the read-only capture decision 0164 item 11 asks for before FBC-cnyh's record
+may admit the codec's per-order trades read on production. After the reads of every named account
+as before a session, on each named account in turn, one trade socket sends its authentication and
+then get_user_trades pages alone (no arm, subscription, place or cancel): the account's whole
+trade history from start_ts 0 at --page-size, as the read before a session reads it (cut at 60 s,
+or at a full page repeating the page before it), each order it names kept in memory up to N; for
+each kept order, decision 0164 item 5's request,
+{{\"type\":\"get_user_trades\",\"params\":{{\"limit\":L,\"offset\":O,\"order_id\":\"V\"}}}},
+its body the adapter's user_trades_by_order_body, first at --page-size, then at a page size of 1,
+each paged by offset to a short page, a full page that gave no new row, or the order's rows and one
+page more; then one page asked for an id the run made and never placed. Every frame is charged to
+the shared limiter first, and one without room is not sent; a provider rate refusal or Ctrl-C
+stops the step and the run; any other answer that is no page ends that read alone, and a page not
+answered ends the account's reads. Then every named account is read again. Its report and
+evidence give counts alone, never an id, price, size or amount: the rows naming another order on
+a page asked by order_id, whether each order's trade ids equal those the whole read listed,
+whether each next offset at a page size of 1 gave a new row, whether the never-placed id gave an
+empty page, the envelope and the most rows one page gave beside its limit. It writes no frame and
+no fixture. Its two conditions are the hold's, its second read from the first read before the step
+to the last after it. Ctrl-C from the step's first socket until its last closed is the step's; at
+any other time it ends the program at once, writing no report.
+
+  cargo run -p fbc-examples --example qfex_preprod_probe -- --production \\
+      --evidence-dir /abs/new/dir --trades-by-order <N> --socks5 <HOST:PORT>
+
+Read report.md and evidence.json before committing them, beside a README of your own, under
+fixtures/qfex/exec-recorded/trades-by-order-production/ (FBC-0hkx).
+
 Usage: cargo run -p fbc-examples --example qfex_preprod_probe -- [OPTIONS]
 
 Options:
@@ -327,9 +363,15 @@ Options:
                            none of it, --arm and --place-stages is refused
   --hold-account <ACCOUNT> the account the hold authenticates as: primary (the default with
                            --hold-secs), or subaccount (the one {SUB_ID_VAR} names)
+  --trades-by-order <N>    the read-only capture of decision 0164 item 11 (above): each named
+                           account's trades read by order_id for up to N orders of its whole
+                           history, 1 to {max_by_order}; no default; with --production alone, and
+                           refused with --arm, --place-stages or --hold-secs, or given twice
   --rpc-timeout-ms <MS>    the arm's deadline, its window of capture: 501 to 60000 (default
                            10000); it must exceed QFEX's 500 ms speed bump
-  --page-size <N>          the get_user_orders page each read asks for, 1 to 1000 (default 1000)
+  --page-size <N>          the get_user_orders page each read asks for, 1 to 1000 (default 1000);
+                           also each session's qfex.exec.page_size and the trades-by-order step's
+                           configured page size
   --read-wait-ms <MS>      how long each read waits for its answer, 1 to 120000 (default 10000)
   --connect-wait-ms <MS>   how long a connection may take to open, 1 to 120000 (default 10000)
   --session-wait <S>       the longest one session runs before the program stops it, up to 3600
@@ -680,6 +722,9 @@ pub enum Parsed {
     Run(Box<Options>),
     /// A place-stage run (`--place-stages`): its options, and what the place stages ask for.
     Places(Box<Options>, Box<Places>),
+    /// A trades-by-order run (`--trades-by-order`, FBC-cz6w): its options, and the most orders
+    /// it reads by order id.
+    ByOrder(Box<Options>, ByOrder),
 }
 
 /// The place stages' flags as typed, each checked as it is read, before they are put together
@@ -1024,6 +1069,8 @@ pub fn parse_with_home(
     let (mut hold_secs, mut hold_account) = (None, None);
     // The place stages' flags (FBC-c6kw): none unless --place-stages asks for them.
     let mut place = PlaceArgs::default();
+    // The trades-by-order step (FBC-cz6w): none unless --trades-by-order asks for it.
+    let mut by_order: Option<u16> = None;
     let mut argv = argv.into_iter();
     while let Some(arg) = argv.next() {
         let mut value = || {
@@ -1043,6 +1090,17 @@ pub fn parse_with_home(
             "--arm" => arms.push(armed(&value()?, &arms)?),
             "--hold-secs" => hold_secs = Some(secs(&arg, &value()?, MAX_HOLD_S)?),
             "--hold-account" => hold_account = Some(held(&value()?)?),
+            "--trades-by-order" if by_order.is_some() => {
+                return Err(
+                    "--trades-by-order is given twice: it is given once (the values are \
+                            not shown)"
+                        .to_owned(),
+                );
+            }
+            "--trades-by-order" => {
+                let max = number(&arg, &value()?, 1, u64::from(by_order::MAX_ORDERS))?;
+                by_order = Some(max as u16);
+            }
             "--rpc-timeout-ms" => rpc_timeout_ms = number(&arg, &value()?, 501, 60_000)?,
             "--page-size" => page_size = number(&arg, &value()?, 1, 1000)? as u16,
             "--read-wait-ms" => read_wait = millis(&arg, &value()?)?,
@@ -1071,12 +1129,15 @@ pub fn parse_with_home(
         }
         (None, None) => None,
     };
+    if by_order.is_some() {
+        refuse_beside_by_order(&arms, hold.is_some(), place.asked, production)?;
+    }
     if let (false, Some(flag)) = (place.asked, place.seen.first()) {
         return Err(format!(
             "{flag} is a place stage's flag: give --place-stages too"
         ));
     }
-    if arms.is_empty() && hold.is_none() && !place.asked {
+    if arms.is_empty() && hold.is_none() && !place.asked && by_order.is_none() {
         return Err(
             "--arm or --hold-secs is required, or --place-stages: arm on primary, subaccount or \
              both, hold a connection, run the place stages' preflight, or hold first"
@@ -1128,10 +1189,46 @@ pub fn parse_with_home(
         ledger,
         rate_user: USER,
     });
-    Ok(match places {
-        Some(places) => Parsed::Places(opts, Box::new(places)),
-        None => Parsed::Run(opts),
+    Ok(match (places, by_order) {
+        (Some(places), _) => Parsed::Places(opts, Box::new(places)),
+        (None, Some(max_orders)) => Parsed::ByOrder(opts, ByOrder { max_orders }),
+        (None, None) => Parsed::Run(opts),
     })
+}
+
+/// Refuses `--trades-by-order` beside `--arm` (`arms`), `--hold-secs` (`held`) or
+/// `--place-stages` (`places`), naming each, since the step is a run of its own that nothing in
+/// arms or places, and without `--production` (decision 0164 item 11 asks its capture of
+/// production).
+fn refuse_beside_by_order(
+    arms: &[Armed],
+    held: bool,
+    places: bool,
+    production: bool,
+) -> Result<(), String> {
+    let modes = [
+        ("--arm", !arms.is_empty()),
+        ("--hold-secs", held),
+        ("--place-stages", places),
+    ];
+    let beside: Vec<&str> = (modes.iter().filter(|(_, on)| *on))
+        .map(|(f, _)| *f)
+        .collect();
+    if !beside.is_empty() {
+        return Err(format!(
+            "--trades-by-order and {}: the trades-by-order step is a run of its own, read-only, \
+             so nothing in it arms or places (decision 0164 item 11); give one or the other",
+            beside.join(" and ")
+        ));
+    }
+    match production {
+        true => Ok(()),
+        false => Err(
+            "--trades-by-order runs on QFEX production alone: give --production \
+                      (decision 0164 item 11 asks for a capture of production)"
+                .to_owned(),
+        ),
+    }
 }
 
 /// The ledger's bounds of a run that arms, from its three flags, each required, and the waits

@@ -165,6 +165,23 @@
 //!   `start_ts` 0 is the probe's read of an account's trades before a session: logged
 //!   `trades before`, answered with no other knob but [`QfexModel::before_trades`]
 //!   ([`BeforeTrades`]), and not counted among the run's pages.
+//! - **Trades by order** (FBC-cz6w; decision 0164 items 5 and 11): [`QfexModel::history`]'s
+//!   trades of orders no run placed, listed on every `get_user_trades` page, and a page asked by
+//!   `order_id` (logged `trades by order`) answered with that order's rows alone, from its
+//!   offset, at most its limit, as QFEX's get_user_trades page documents the `order_id`, `offset`
+//!   and `limit` filters, which QFEX production has never been asked: a venue honouring them.
+//!   An empty order id or trade id in it makes a row naming no order, or carrying no trade id.
+//!   The knobs [`QfexModel::by_order_ignores_id`], [`QfexModel::by_order_ignores_offset`] and
+//!   [`QfexModel::never_placed_rows`] answer as a venue ignoring `order_id`, ignoring the offset,
+//!   or listing rows for an id it never placed would; [`QfexModel::documented_envelope`] answers
+//!   in the documented `user_trades` envelope beside a whole `count`;
+//!   [`QfexModel::by_order_err`] and [`Limited::ByOrderPage`] answer one such page an
+//!   `InvalidParameter` err or a `RateLimited` err echoing it; [`QfexModel::hold_by_order`]
+//!   holds one such page for the test to release; [`QfexModel::by_order_omits_last`]
+//!   leaves each order's last row off its pages by order id; [`QfexModel::long_after_by_order`]
+//!   moves every account's position once a page is asked by order id;
+//!   [`QfexModel::auth_fails_from`] answers every authentication from a given one a failure; and
+//!   [`QfexModel::on_by_order`] runs a test's own step as the first such page is answered.
 //!
 //! Every symbol, key, id and value is made up.
 
@@ -202,6 +219,13 @@ pub const PROBLEM_WITH_IDS: &str = concat!(
     r#"{"title":"Bad Request","status":400,"detail":"synthetic refusal of order "#,
     r#"66666666-6666-4666-8666-666666666666 under 0x0123456789abcdef0123"}"#
 );
+
+/// The price every row of [`QfexModel::history`] names: made up, and found nowhere else, so a
+/// test can show no report holds it (FBC-cz6w).
+pub const HISTORY_PRICE: &str = "4321.87";
+
+/// The quantity every row of [`QfexModel::history`] names, as its JSON text.
+pub const HISTORY_SIZE: &str = "0.0731";
 
 /// The made-up `user_id` every private frame names, which `src/auth` spans.
 pub const USER_ID: &str = "5a5a5a5a-0000-4000-8000-0000000000a1";
@@ -489,6 +513,9 @@ pub enum BeforeTrades {
     /// Every page full, of rows made up from its offset and limit, without end, as
     /// [`Endless::Trades`] answers.
     Endless,
+    /// As [`BeforeTrades::Endless`], each page answered the given time after it was asked, so a
+    /// read is still paging when its patience runs out (FBC-cz6w).
+    Slow(Duration),
 }
 
 /// A provider rate refusal the model answers in place of one request ([`QfexModel::rate_limit`]).
@@ -563,6 +590,9 @@ pub enum Limited {
     /// 0, answered a `RateLimited` err echoing it: stage three's pager's `n`th page, when the
     /// run's `--page-size` is not 1 (FBC-4plj).
     PagerPage(usize),
+    /// The `n`th `get_user_trades` page of the run asked by order id, from 0, answered a
+    /// `RateLimited` err echoing it (FBC-cz6w).
+    ByOrderPage(usize),
 }
 
 /// What [`QfexModel::stray_on_pager_page`] lists on its page in place of the account's orders
@@ -969,6 +999,44 @@ pub struct QfexModel {
     pub earlier_trades: usize,
     /// With [`QfexModel::earlier_trades`], the last of them carries no `trade_id`.
     pub earlier_unnumbered: bool,
+    /// Trades of orders no run placed (FBC-cz6w; decision 0164 item 11), each order id with its
+    /// trade ids in the order the pages list them, on every account: listed on every
+    /// `get_user_trades` page after the account's own fills and [`QfexModel::earlier_trades`],
+    /// and answered by order id as QFEX's get_user_trades page documents its `order_id` filter
+    /// ([`QfexModel::trades_by_order`]). Each row names its order and trade, [`HISTORY_PRICE`]
+    /// and [`HISTORY_SIZE`], and, as QFEX production's rows, no `timestamp` and no
+    /// `client_order_id`.
+    pub history: Vec<(String, Vec<String>)>,
+    /// A page asked by order id answered with every row of [`QfexModel::history`], whatever
+    /// order it names, paged by its offset: a venue ignoring `order_id`.
+    pub by_order_ignores_id: bool,
+    /// A page asked by order id answered from offset 0, whatever offset it names: a venue
+    /// ignoring the offset.
+    pub by_order_ignores_offset: bool,
+    /// A page asked by an order id [`QfexModel::history`] does not hold answered with every row
+    /// of it, paged by its offset, in place of an empty page.
+    pub never_placed_rows: bool,
+    /// Each page asked by order id answered in the `user_trades` envelope beside a whole
+    /// `count`, as the get_user_trades page documents it, in place of the AsyncAPI's
+    /// `user_trades_response` with none.
+    pub documented_envelope: bool,
+    /// The `n`th page asked by order id of the run, from 0, answered an `InvalidParameter` err
+    /// (a code the errors page documents) echoing it.
+    pub by_order_err: Option<usize>,
+    /// The `n`th page asked by order id of the run, from 0, held unanswered until the test
+    /// releases it.
+    pub hold_by_order: Option<usize>,
+    /// Each page asked by order id answered without that order's last row, as a venue whose
+    /// filtered read misses a trade its whole history lists would.
+    pub by_order_omits_last: bool,
+    /// Once a page is asked by order id, every account's positions answer [`LONG`].
+    pub long_after_by_order: bool,
+    /// Every trade-socket authentication from the `n`th of the run on, from 0, answered a
+    /// failure.
+    pub auth_fails_from: Option<usize>,
+    /// Called once, as the first page asked by order id is answered: a test's own step taken
+    /// then, such as filling the run's shared limiter.
+    pub on_by_order: Option<Arc<dyn Fn() + Send + Sync>>,
     /// How many ended orders no run placed, a day older than the model, `GET /user/historic-orders`
     /// lists on every account after the account's own (FBC-qc6y).
     pub earlier_historic: usize,
@@ -1233,6 +1301,11 @@ pub struct QfexModel {
     pub(super) auths_after: usize,
     /// The `get_user_trades` pages asked so far ([`QfexModel::fill_on_trades_page`]).
     pub(super) trades_asked: usize,
+    /// The `get_user_trades` pages asked by order id so far ([`QfexModel::by_order_err`],
+    /// [`Limited::ByOrderPage`]).
+    pub(super) by_order_asked: usize,
+    /// The trade-socket authentications of the run so far ([`QfexModel::auth_fails_from`]).
+    pub(super) auths_seen: usize,
     /// The post-only orders through the touch that arrived ([`QfexModel::silent_after_cross`]).
     pub(super) crossings: usize,
     /// The trade connections a post-only through the touch arrived on
@@ -1339,6 +1412,17 @@ impl Default for QfexModel {
             endless: None,
             earlier_trades: 0,
             earlier_unnumbered: false,
+            history: Vec::new(),
+            by_order_ignores_id: false,
+            by_order_ignores_offset: false,
+            never_placed_rows: false,
+            documented_envelope: false,
+            by_order_err: None,
+            hold_by_order: None,
+            by_order_omits_last: false,
+            long_after_by_order: false,
+            auth_fails_from: None,
+            on_by_order: None,
             earlier_historic: 0,
             historic_problem: false,
             before_trades: None,
@@ -1424,6 +1508,8 @@ impl Default for QfexModel {
             rest_after: 0,
             auths_after: 0,
             trades_asked: 0,
+            by_order_asked: 0,
+            auths_seen: 0,
             crossings: 0,
             crossed_on: Vec::new(),
             first_ioc_on: None,
@@ -1753,10 +1839,12 @@ impl QfexModel {
         // The probe's read of an account's trades before a session asks from start_ts 0
         // (FBC-qc6y): logged apart, so no count of the run's pages counts it.
         let before = kind == "get_user_trades" && v["params"]["start_ts"] == 0;
-        let logged = if before {
-            "trades before"
-        } else {
-            kind.as_str()
+        // A page asked by order id (decision 0164 item 5, FBC-cz6w) names no start_ts.
+        let by_order = kind == "get_user_trades" && v["params"].get("order_id").is_some();
+        let logged = match (before, by_order) {
+            (true, _) => "trades before",
+            (false, true) => "trades by order",
+            (false, false) => kind.as_str(),
         };
         self.event(format!("trade {conn} {logged}"), alone);
         let Frame::Text(text) = frame else {
@@ -1766,6 +1854,10 @@ impl QfexModel {
             "auth" => {
                 let account = v["params"]["account_id"].as_str().map(str::to_owned);
                 self.conns.entry(conn).or_default().account = account;
+                self.auths_seen += 1;
+                if self.auth_fails_from.is_some_and(|n| self.auths_seen > n) {
+                    return Ok(vec![Frame::text(r#"{"type":"auth","result":"failure"}"#)]);
+                }
                 let n = self.auths_after;
                 self.auths_after += usize::from(self.places > 0);
                 if self.places > 0 && self.silent_auth == Some(n) {
@@ -1896,7 +1988,15 @@ impl QfexModel {
                     None => Ok(vec![page]),
                 }
             }
-            "get_user_trades" if before => Ok(vec![Frame::text(self.trades_before(conn, &v))]),
+            "get_user_trades" if before => {
+                let page = Frame::text(self.trades_before(conn, &v));
+                let Some(BeforeTrades::Slow(after)) = self.before_trades else {
+                    return Ok(vec![page]);
+                };
+                self.later(conn, vec![page], after, false);
+                Ok(Vec::new())
+            }
+            "get_user_trades" if by_order => Ok(self.trades_by_order(conn, &v, text)),
             "get_user_trades" if self.trades_err => Ok(vec![Frame::text(format!(
                 r#"{{"type":"Err","error_code":"InvalidRequest","message":"synthetic","incoming_message":{text}}}"#
             ))]),
@@ -3100,9 +3200,80 @@ impl QfexModel {
             }
             row
         });
-        let rows: Vec<Value> = fills.map(row).chain(earlier).collect();
+        let history = self.history_rows();
+        let rows: Vec<Value> = fills.map(row).chain(earlier).chain(history).collect();
         let rows = paged(&rows, &asked);
         serde_json::json!({"user_trades_response": rows}).to_string()
+    }
+
+    /// Every row of [`QfexModel::history`], in its order.
+    fn history_rows(&self) -> Vec<Value> {
+        let rows = self.history.iter().flat_map(|(order, trades)| {
+            trades.iter().map(move |trade| {
+                let mut row = serde_json::json!({
+                    "trade_id": trade, "symbol": SYMBOL, "price": HISTORY_PRICE,
+                    "quantity": Value::from_str(HISTORY_SIZE).expect("a number"), "side": "BUY",
+                    "aggressor_side": "SELL", "order_id": order, "fee": 0.000913,
+                    "order_type": "LIMIT", "tif": "GTC"
+                });
+                let members = row.as_object_mut().expect("an object");
+                for (member, value) in [("order_id", order), ("trade_id", trade)] {
+                    if value.is_empty() {
+                        members.remove(member);
+                    }
+                }
+                row
+            })
+        });
+        rows.collect()
+    }
+
+    /// The answer to a page asked by order id on `conn`, `v` as written, `text` as sent (decision
+    /// 0164 item 5, FBC-cz6w): the rows of [`QfexModel::history`] naming that order, from its
+    /// offset, at most its limit, as QFEX's get_user_trades page documents its `order_id`,
+    /// `offset` and `limit`, unless a knob says otherwise.
+    fn trades_by_order(&mut self, conn: usize, v: &Value, text: &str) -> Vec<Frame> {
+        let asked = self.by_order_asked;
+        self.by_order_asked += 1;
+        if let Some(hook) = self.on_by_order.take() {
+            hook();
+        }
+        if self.rate_limit == Some(Limited::ByOrderPage(asked)) {
+            self.rate_limit = None;
+            return vec![Frame::text(limited(text, 1))];
+        }
+        if self.by_order_err == Some(asked) {
+            let err = r#"{"type":"Err","error_code":"InvalidParameter","message":"synthetic""#;
+            return vec![Frame::text(format!(r#"{err},"incoming_message":{text}}}"#))];
+        }
+        let id = v["params"]["order_id"].as_str().unwrap_or_default();
+        let known = self.history.iter().any(|(order, _)| order == id);
+        let every = self.by_order_ignores_id || (!known && self.never_placed_rows);
+        if self.long_after_by_order {
+            self.positions
+                .values_mut()
+                .for_each(|body| *body = LONG.to_owned());
+        }
+        let rows = self.history_rows().into_iter();
+        let mut rows: Vec<Value> = rows.filter(|r| every || r["order_id"] == id).collect();
+        if self.by_order_omits_last {
+            rows.pop();
+        }
+        let mut at = v.clone();
+        if self.by_order_ignores_offset {
+            at["params"]["offset"] = serde_json::json!(0);
+        }
+        let rows = paged(&rows, &at);
+        let page = match self.documented_envelope {
+            true => serde_json::json!({"user_trades": rows, "count": rows.len()}),
+            false => serde_json::json!({"user_trades_response": rows}),
+        };
+        let frame = Frame::text(page.to_string());
+        if self.hold_by_order == Some(asked) {
+            self.held.push((conn, frame));
+            return Vec::new();
+        }
+        vec![frame]
     }
 
     /// The answer to a page of the probe's read of an account's trades before a session, asked
@@ -3114,7 +3285,7 @@ impl QfexModel {
                 let echo = serde_json::json!({"type": "get_user_trades", "params": v["params"]});
                 limited(&echo.to_string(), 1)
             }
-            Some(BeforeTrades::Endless) => endless_trades(v),
+            Some(BeforeTrades::Endless | BeforeTrades::Slow(_)) => endless_trades(v),
             None => self.trades_page(conn, v),
         }
     }
