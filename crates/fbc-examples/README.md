@@ -12,7 +12,7 @@ program's flags.
 | `testnet_quote` | A plumbing test, not a strategy: keeps one post-only order a side a fixed offset behind the touch through fbc-oms's execution planner, cancel-and-replace only, until Ctrl-C, `--duration` or `--cycles`, then Stops (FBC-elg7). Paradex TESTNET, or with `--mainnet` a supervised short session on Paradex MAINNET (FBC-tyft). See below. |
 | `paradex_testnet_acceptance` | Paradex TESTNET only: FBC-8xr's acceptance run. It writes the evidence report that the snapshot-trust decision (FBC-2f7w) cites (FBC-xji8). |
 | `mainnet_smoke` | Paradex MAINNET, real money: testnet_trade's round trip (one post-only order of `--order-usd`, the operator's own size, well away from the touch, its cancel, Stop) on a separate small account, behind `--mainnet` and `--sole-trader` (FBC-p0aa). It Starts only after a trustworthy resync seeded the market (Paradex's snapshot source is trustworthy, decision 0094) and the account is flat. See below. |
-| `qfex_preprod_probe` | QFEX PRE-PRODUCTION, or with `--production` QFEX PRODUCTION (decision 0143): stage one of decision 0132 item 7's probe (FBC-l931). It arms cancel-on-disconnect once per account and records what answers the arm, placing nothing; with `--hold-secs` it first holds one trade connection that never arms and records each server ping and close (decision 0146). See below. With `--production --place-stages`, the place stages (FBC-9sk2, decision 0148): each named account's drop test, then on each in turn a crossing post-only, a taker IOC whose fill is flattened, and stage three's pages at a page size of 1, its report answering decision 0132's list for each named account. |
+| `qfex_preprod_probe` | QFEX PRE-PRODUCTION, or with `--production` QFEX PRODUCTION (decision 0143): stage one of decision 0132 item 7's probe (FBC-l931). It arms cancel-on-disconnect once per account and records what answers the arm, placing nothing; with `--hold-secs` it first holds one trade connection that never arms and records each server ping and close (decision 0146); with `--production --trades-by-order` it makes the read-only capture of decision 0164 item 5's per-order `get_user_trades` read that decision 0164 item 11 asks for (FBC-cz6w). See below. With `--production --place-stages`, the place stages (FBC-9sk2, decision 0148): each named account's drop test, then on each in turn a crossing post-only, a taker IOC whose fill is flattened, and stage three's pages at a page size of 1, its report answering decision 0132's list for each named account. |
 
 ## md_watch
 
@@ -288,7 +288,9 @@ it sends no command but each session's arm, its resync's reads and its own reads
 `--production --place-stages` it runs FBC-9sk2's place stages on production instead (decision
 0148; [below](#the-place-stages-on-qfex-production---place-stages)). With `--hold-secs` it
 first holds one trade connection that never arms, to record how QFEX keeps it alive (the
-liveness hold, decision 0146; below), and a run may hold without arming.
+liveness hold, decision 0146; below), and a run may hold without arming. With `--production
+--trades-by-order <N>`, a run of its own, it makes the read-only capture of the codec's per-order
+trades read (decision 0164 item 11; [below](#trades-by-order-on-qfex-production---trades-by-order)).
 
 Before anything connects, it refuses:
 
@@ -310,6 +312,8 @@ Before anything connects, it refuses:
   together, and a ledger count not above the fill ceiling; without `--arm`, any of the three;
 - a run with neither `--arm` nor `--hold-secs`, a `--hold-secs` outside 1 to 86400, and a
   `--hold-account` without `--hold-secs`;
+- a `--trades-by-order` outside 1 to 100 or given twice, one without `--production`, and one beside
+  `--arm`, `--place-stages` or `--hold-secs`;
 - an `--evidence-dir` that is not empty.
 
 A refusal names the setting or the variable, never its value. Then:
@@ -724,13 +728,104 @@ not committed. The result speaks for the environment it was measured on only. FB
 owner's production holds there: an hour with no server close, and an earlier run a server
 close ended during a QFEX outage (`first-run/`).
 
+### Trades by order on QFEX production (`--trades-by-order`)
+
+Decision 0164 lets QFEX's codec with no probe mode read a held order's missed fills by its venue
+id, `{"type":"get_user_trades","params":{"limit":L,"offset":O,"order_id":"V"}}` with no `start_ts`
+and no `end_ts` (item 5), and item 11 lets FBC-cnyh's record admit that read on production only
+once an owner-run, read-only capture has sent exactly that request on a socket that never arms.
+QFEX's get_user_trades page documents `order_id`, but production has never been sent it, and it
+answered `start_ts` with an account's earlier trades whatever it said (FBC-qc6y). This step is
+that capture (FBC-cz6w); the owner runs it under FBC-0hkx.
+
+With `--production --trades-by-order <N>` (N from 1 to 100, no default), a run of its own, beside no
+`--arm`, `--place-stages` or `--hold-secs`, so nothing in it arms or places:
+
+1. It reads every account the configuration names, as before a session (decision 0144), and goes on
+   only when each shows no open order and flat positions.
+2. On each named account in turn it opens one trade socket, through the same adapter functions and
+   shared limiter as the read sockets, that sends its authentication and then `get_user_trades`
+   pages alone, one in flight at a time: no arm, no subscription, no place, no cancel. Every frame
+   is charged to the shared limiter first, and one without room is not sent and is recorded.
+3. The whole read: the account's whole trade history from `start_ts` 0 at `--page-size`, as the
+   read before a place stage's session reads it, cut at 60 s or at a full page repeating the page
+   before it. Each distinct order id its rows name is kept in memory, in the order first seen, up
+   to N, with the trade ids it was listed with. The report says whether the read was whole or cut,
+   and, if cut, that each comparison is of the rows read.
+4. For each kept order, decision 0164 item 5's request, its body the adapter's
+   `user_trades_by_order_body` for the order's venue id, byte for byte: first at `--page-size`,
+   then at a page size of 1, each paged by offset to a short page, a full page that gives no new
+   trade id, or its bound (the order's rows in the whole read and one page more), and cut at 60 s.
+5. One page, at `--page-size`, asked for an id the run makes from its own nonce source (QFEX's OS
+   random source) and that no row of the whole read named: an order never placed.
+6. Once the last socket closed, it reads every named account again, as in step 1, each whatever
+   another showed.
+
+A provider rate refusal on a step socket (a `RateLimited` err, a refusal in a frame kept whole read
+in memory, a rise in the shared limiter's rejected count) stops the step and the run, as does an
+account read before it or after it that is not clean. Any other answer that is no page, an err
+among them, ends that read alone, recorded; a page not answered within `--read-wait-ms` ends that
+account's reads, since a later answer could no longer be paired with its request. Ctrl-C from the
+first step socket's opening until the last one's reads end is the step's: it stops the run, and the
+reads after it and the report follow. At any other time Ctrl-C ends the program at once, writing no
+report, as for the hold.
+
+Its section of `report.md`, and `trades_by_order` in `evidence.json` (whose `ticket` is FBC-0hkx),
+give, for each named account, counts, flags, names and fences met alone, never an order id, trade
+id, client id, price, size, amount, fee or time of day: the frames written; the whole read, whole
+or cut, its pages, rows and orders, its envelopes and the most rows one of its pages gave beside
+its limit; the rows on a page asked by `order_id` naming another order or none; at `--page-size`,
+how many orders gave exactly the trade ids the whole read listed and how many differed, by rows
+missing and extra, and whether that whole read was whole; at a page size of 1, among orders the
+whole read listed with two or more rows, how many gave a new row at each next offset, repeated one
+or skipped one, or that no order had two rows; whether the never-placed id's page was read and
+empty, and its rows if not (a page not sent, not answered or answered with no page, an err among
+them, is said no page read, never empty); each envelope the pages asked by `order_id` came in
+(`user_trades` or `user_trades_response`) and how many stated a whole `count`; and the most rows
+one such page gave beside each limit asked. It names what it does not
+measure: how long QFEX's history takes to list a fill (decision 0164 item 12), since it makes none.
+It states as conditions of the run, which the probe cannot check, the hold's two: the owner's steps
+of decision 0159 items 2 to 5, as "Before and after every run" above sets them out, and nothing but
+the probe connecting to or trading on any account of the user from the first read before the step
+to the last read after it (decision 0159 item 8). Its sockets' provider rate refusals are reported
+under "the trades-by-order step", beside the read sockets before it, and those of the reads after
+it under "after the trades-by-order step". It writes no frame and no fixture: its frames are
+journaled nowhere, and its `fixtures/` directory is not written.
+
+The owner runs it on production under those conditions, from the probe's host or from the
+deployment box alike: export that environment's production keys in that shell only, give a fresh
+`--evidence-dir` on that machine, and keep the run's other flags as below. It arms nothing, so
+decision 0159 item 5 asks no proxy of it; the command below goes through one as the hold's does,
+and without `--socks5` it connects directly. Choose N to cover the orders whose rows you want
+compared, at least one with two or more rows:
+
+```text
+export QFEX_PUBLIC_KEY=...             # the primary account's production key
+export QFEX_SECRET_KEY=...
+export QFEX_SUBACCOUNT_ID=...          # when set, read before and after the step, and read by order
+export QFEX_SUBACCOUNT_PUBLIC_KEY=...
+export QFEX_SUBACCOUNT_SECRET_KEY=...
+cargo run -p fbc-examples --example qfex_preprod_probe -- --production \
+    --evidence-dir "$HOME/fbc-qfex-probe/$(date -u +%Y%m%dT%H%M%SZ)" \
+    --trades-by-order <N> --socks5 <HOST:PORT>
+```
+
+Read `report.md` and `evidence.json` before committing them, then commit them under
+`fixtures/qfex/exec-recorded/trades-by-order-production/` beside a README that names each count of
+decision 0164 item 11 and what the run showed (FBC-0hkx). Its journal stays with you. If the capture
+shows QFEX ignoring `order_id` or the offset, FBC-cnyh's record does not admit the read.
+
 The exit status is 0 only when the hold, when asked for, authenticated, had its three
 subscriptions confirmed, received no order or fill frame and ended at its duration, the owner's
 Ctrl-C, a server close or the connection's end, with nothing refusing it, and every account read
-after it showed no open order and flat positions; every session authenticated, wrote its arm,
-saw its outcome with one connection attempt and kept a whole capture; every registry's ledger bounds held; and every file
-was written. Agents never run this program against QFEX, pre-production or production; its
-test (`tests/qfex_preprod_probe.rs`) runs it against a QFEX-shaped conformance stub.
+after it showed no open order and flat positions; the trades-by-order step, when asked for, ran on
+every named account with every record whole (its socket authenticated, its whole read whole, every
+order read at both page sizes to a short page, a page that gave no new row or its bound, and the
+never-placed id's page read) and every account read after it clean; every session authenticated,
+wrote its arm, saw its outcome with one connection attempt and kept a whole capture; every
+registry's ledger bounds held; and every file was written. Agents never run this program against
+QFEX, pre-production or production; its test (`tests/qfex_preprod_probe.rs`) runs it against a
+QFEX-shaped conformance stub.
 
 ### The place stages on QFEX production (`--place-stages`)
 

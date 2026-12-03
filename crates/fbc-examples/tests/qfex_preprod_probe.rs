@@ -92,6 +92,12 @@
 //!   every origin the probe guard refuses still refused before anything connects, decision
 //!   0132's list answered for each named account, the taker IOC's trades read after its session,
 //!   every session and read socket reported, and the whole evidence passing the privacy check.
+//! - with `--production --trades-by-order` (FBC-cz6w, decision 0164 item 11, in
+//!   [`by_order_run`], against the QFEX model's history answered by `order_id` and offset as QFEX
+//!   documents them): a run of its own that arms and places nothing, its frames asked by order id
+//!   byte-equal to the adapter's `user_trades_by_order_body`, each count of 0164 item 11 reported
+//!   with the model honouring `order_id` and with each knob, a provider rate refusal or Ctrl-C
+//!   stopping it, and no id, price or size in its report or evidence.
 //!
 //! The stub answers as QFEX's pages show (each frame below names its page): each account's
 //! positions selected by `x-qfex-requested-account-id`, the authentication reply, the
@@ -111,6 +117,12 @@ mod answers;
 mod answers_run;
 #[path = "../src/auth_qfex.rs"]
 mod auth_qfex;
+// The trades-by-order step (FBC-cz6w; decision 0164 item 11), run against the QFEX model in
+// [`by_order_run`].
+#[path = "../examples/qfex_preprod_probe/by_order.rs"]
+mod by_order;
+#[path = "qfex_preprod_probe/by_order_run.rs"]
+mod by_order_run;
 #[path = "../examples/qfex_preprod_probe/capture.rs"]
 mod capture;
 // The place stages' comparisons of the streams with the reads (FBC-23ch), tested in its own unit

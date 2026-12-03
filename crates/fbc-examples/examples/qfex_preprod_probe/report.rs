@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::capture::{Evidence, SessionRun, has_gap, list, partial_accounts, shown};
 use crate::evidence::privacy_hits;
-use crate::{hold, ledger, market, pager, places, refusals, stage_two};
+use crate::{by_order, hold, ledger, market, pager, places, refusals, stage_two};
 
 /// Where the accounts read came from, and the conditions of every run on every account of the
 /// user, as `evidence.json` says them (decisions 0144 item 3 and 0159 item 8).
@@ -77,6 +77,12 @@ pub fn markdown(ev: &Evidence) -> String {
         false => "",
     };
     let title = match ev.places_asked {
+        false if ev.by_order_asked.is_some() => format!(
+            "# QFEX {} trades by order: decision 0164 item 11's read-only capture\n\n\
+             FBC-cz6w, the step the owner's run FBC-0hkx makes; decisions 0164 items 5 and 11, \
+             0132 items 5 and 7, and 0159.",
+            ev.environment
+        ),
         true => format!(
             "# QFEX {} place stages: the preflight, each named account's drop test, stage two's \
              crossing post-only and taker IOC, and stage three's pages\n\n\
@@ -132,13 +138,18 @@ pub fn markdown(ev: &Evidence) -> String {
          whose capture is partial: {partial}.{writer}\n"
     );
     let (n, names) = (ev.accounts.len(), ev.accounts.join(", "));
-    let (held, around) = match ev.hold_asked {
-        true => (
+    let (held, around) = match (ev.hold_asked, ev.by_order_asked) {
+        (true, _) => (
             " The liveness hold reads them as a session does before it opens, and again after \
              it ends, whatever ended it (decision 0146 item 3).",
             " and around the hold",
         ),
-        false => ("", ""),
+        (false, Some(_)) => (
+            " The trades-by-order step reads them as a session does before it opens, and again \
+             after it ends, whatever ended it, as the hold does.",
+            " and around the trades-by-order step",
+        ),
+        (false, None) => ("", ""),
     };
     let _ = writeln!(
         s,
@@ -198,6 +209,18 @@ pub fn markdown(ev: &Evidence) -> String {
         }
         None => {}
     }
+    match &ev.by_order {
+        Some(run) => by_order::markdown(&mut s, run, ev.environment),
+        None if ev.by_order_asked.is_some() => {
+            let _ = writeln!(
+                s,
+                "## Trades by order (FBC-cz6w, decision 0164 item 11)\n\n\
+                 The run asked for the trades-by-order step, but it did not start: the probe \
+                 stopped before it.\n"
+            );
+        }
+        None => {}
+    }
     if let Some(pre) = &ev.preflight {
         market::markdown(&mut s, pre);
     }
@@ -222,7 +245,8 @@ pub fn markdown(ev: &Evidence) -> String {
     if ev.places_asked {
         crate::answers::markdown(&mut s, ev, &sessions);
     }
-    let asked_none = ev.arms.is_empty() && ev.hold_asked && !ev.places_asked;
+    let asked_only = ev.hold_asked || ev.by_order_asked.is_some();
+    let asked_none = ev.arms.is_empty() && asked_only && !ev.places_asked;
     let _ = writeln!(s, "## The sessions\n");
     match (asked_none, ev.places_asked && sessions.is_empty()) {
         // A place-stage run opens drop session one once its preflight and reads pass.
@@ -303,9 +327,10 @@ pub fn markdown(ev: &Evidence) -> String {
         list(&ev.withheld),
         list(&ev.errors),
         list(&ev.strings),
-        match ev.places_asked {
-            true => PLACES_NOT_MEASURED,
-            false => STAGE_ONE_NOT_MEASURED,
+        match (ev.places_asked, ev.by_order_asked) {
+            (true, _) => PLACES_NOT_MEASURED,
+            (false, Some(_)) => by_order::FILES,
+            (false, None) => STAGE_ONE_NOT_MEASURED,
         },
     );
     s
@@ -360,6 +385,9 @@ fn asked(ev: &Evidence) -> Value {
     if ev.places_asked {
         asked["place_stages"] = Value::Bool(true);
     }
+    if let Some(max) = ev.by_order_asked {
+        asked["trades_by_order"] = Value::from(max);
+    }
     asked
 }
 
@@ -400,11 +428,12 @@ pub fn to_json(ev: &Evidence) -> Value {
         })
         .collect();
     let [normal, safety] = ev.dropped;
-    // A place-stage run is FBC-9sk2's; stage one's and the hold's are FBC-l931's.
-    let ticket = if ev.places_asked {
-        "FBC-9sk2"
-    } else {
-        "FBC-l931"
+    // A place-stage run is FBC-9sk2's; a trades-by-order run fills FBC-0hkx, the owner's run of
+    // it; stage one's and the hold's are FBC-l931's.
+    let ticket = match (ev.places_asked, ev.by_order_asked) {
+        (true, _) => "FBC-9sk2",
+        (false, Some(_)) => by_order::RUN_TICKET,
+        (false, None) => "FBC-l931",
     };
     json!({"ticket": ticket, "started": ev.started, "environment": ev.environment,
         "exec_mode": ev.mode, "target": ev.target, "ok": ev.ok(),
@@ -417,6 +446,7 @@ pub fn to_json(ev: &Evidence) -> Value {
             "count": ev.accounts.len(), "others_checked": false, "note": ACCOUNTS_NOTE},
         "asked": asked(ev),
         "hold": ev.hold.as_ref().map(|held| hold::to_json(held, ev.environment)),
+        "trades_by_order": ev.by_order.as_ref().map(|run| by_order::to_json(run, ev.environment)),
         "place_stages": ev.preflight.as_ref().map(market::to_json),
         "reads": reads,
         "sessions": sessions,

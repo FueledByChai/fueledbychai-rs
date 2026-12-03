@@ -53,6 +53,16 @@
 //! the stop marker. Ctrl-C from the hold's first read to its last is the hold's: it stops the run
 //! before its preflight, with its report and no stop marker.
 //!
+//! With `--trades-by-order <N>` (FBC-cz6w; decision 0164 item 11) it makes, on production alone
+//! and as a run of its own, beside no `--arm`, `--place-stages` or `--hold-secs`, the read-only
+//! capture of decision 0164 item 5's per-order `get_user_trades` read ([`by_order`]): after the
+//! reads of every named account, on each in turn one trade socket that never arms or places reads
+//! the account's whole trade history, then each of up to N orders it names by `order_id` at the
+//! configured page size and at 1, then an id never placed, and every named account is read again;
+//! its report and evidence give counts alone, and it writes no frame and no fixture. Ctrl-C from
+//! its first socket's opening until its last one closed is the step's, as the hold's connection's
+//! is: it stops the run, the reads after it and the report following.
+//!
 //! ```text
 //! export QFEX_PUBLIC_KEY=...       # the primary account's credential, for the environment run on
 //! export QFEX_SECRET_KEY=...
@@ -62,6 +72,8 @@
 //!     --registry-span <S> --ledger-max-age <S> --ledger-max-entries <N>
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- --production \
 //!     --evidence-dir /abs/new/dir --hold-secs <S> --socks5 <HOST:PORT>
+//! cargo run -p fbc-examples --example qfex_preprod_probe -- --production \
+//!     --evidence-dir /abs/new/dir --trades-by-order <N>
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- --production --place-stages \
 //!     --evidence-dir /abs/new/dir --symbol <SYMBOL> --side <buy|sell> --sole-trader \
 //!     --resting-cap-usd <USD> --inventory-cap-usd <USD> --away-bps <BPS> \
@@ -76,6 +88,8 @@
 mod answers;
 #[path = "../../src/auth_qfex.rs"]
 mod auth_qfex;
+// The trades-by-order step (FBC-cz6w; decision 0164 item 11): its counts and its report.
+mod by_order;
 mod capture;
 // The place stages' comparisons of the streams with the reads (FBC-23ch), which the drop sessions
 // take after each step.
@@ -133,9 +147,10 @@ fn ctrl_c() -> impl futures_util::Stream<Item = ()> + Send + 'static {
 }
 
 fn main() -> ExitCode {
-    let (opts, places) = match probe_args::parse(std::env::args().skip(1)) {
-        Ok(Parsed::Run(opts)) => (*opts, None),
-        Ok(Parsed::Places(opts, places)) => (*opts, Some(*places)),
+    let (opts, places, by) = match probe_args::parse(std::env::args().skip(1)) {
+        Ok(Parsed::Run(opts)) => (*opts, None, None),
+        Ok(Parsed::Places(opts, places)) => (*opts, Some(*places), None),
+        Ok(Parsed::ByOrder(opts, by)) => (*opts, None, Some(by)),
         Ok(Parsed::Help) => {
             print!("{}", probe_args::usage());
             return ExitCode::SUCCESS;
@@ -162,31 +177,35 @@ fn main() -> ExitCode {
     // The runtime has one thread, which `stage.rs` relies on to give the hold's connection every
     // press from its opening (`Run::hold`). A stage-one
     // run that holds takes the owner's Ctrl-C during the hold's connection as the hold's
-    // ([`interrupt`]); any other stage-one run, and any interrupt outside that connection, ends
-    // the program at once with status 130, writing no report, as it always has.
-    let (interrupt, presses): (stage::Interrupt, _) = match (&places, opts.hold) {
-        (Some(_), _) => {
+    // ([`interrupt`]), and a trades-by-order run takes it during the step's sockets as the
+    // step's; any other stage-one run, and any interrupt outside that connection or those
+    // sockets, ends the program at once with status 130, writing no report, as it always has.
+    let (interrupt, presses): (stage::Interrupt, _) = match (&places, opts.hold, by) {
+        (Some(_), ..) => {
             let (outside, presses) = interrupt::Presses::channel();
             let (task, interrupt) = interrupt::wire(ctrl_c(), outside);
             runtime.spawn(task);
             (interrupt, presses)
         }
-        (None, Some(_)) => {
+        (None, Some(_), _) | (None, _, Some(_)) => {
             let (task, interrupt) = interrupt::wire(ctrl_c(), || {
                 eprintln!(
-                    "qfex_preprod_probe: interrupted outside the hold's connection: the program \
-                     ends now and writes no report"
+                    "qfex_preprod_probe: interrupted outside the hold's connection or the \
+                     trades-by-order step's sockets: the program ends now and writes no report"
                 );
                 std::process::exit(130);
             });
             runtime.spawn(task);
             (interrupt, interrupt::Presses::none())
         }
-        (None, None) => (Box::pin(std::future::pending()), interrupt::Presses::none()),
+        (None, None, None) => (Box::pin(std::future::pending()), interrupt::Presses::none()),
     };
-    let ran = match &places {
-        None => runtime.block_on(stage::run_until(&opts, &lookup, out, interrupt)),
-        Some(places) => runtime.block_on(stage::run_places_until(
+    let ran = match (&places, by) {
+        (None, None) => runtime.block_on(stage::run_until(&opts, &lookup, out, interrupt)),
+        (None, Some(by)) => runtime.block_on(stage::run_by_order_until(
+            &opts, by, &lookup, out, interrupt,
+        )),
+        (Some(places), _) => runtime.block_on(stage::run_places_until(
             &opts, places, &lookup, out, interrupt, presses,
         )),
     };
