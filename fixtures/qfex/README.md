@@ -200,3 +200,14 @@ recorded, none carries a `SYNTHETIC` marker.
 `crates/venues/fbc-venue-qfex/tests/place_stages_production.rs` holds each README's added
 sections to the run's evidence and frames, and every frame to a fixed list of the strings the
 scrub keeps.
+
+`exec-recorded/trades-by-order-production/` holds the probe's read-only capture on production
+of 2026-12-03 (FBC-cz6w's step, FBC-0hkx; decision 0164 item 11): on the primary account and the
+subaccount, a held order's trades asked by its `order_id` against the account's whole trade
+history, at page sizes of 1000 and 1, and a page asked for an id never placed. It holds the run's
+`report.md` and `evidence.json`, with every size of the accounts' history replaced by `blanked`
+at the owner's choice, and its README, which records what each of item 11's counts showed; no
+frame is kept, since the step journals none, and the journal stays with the owner. Being
+recorded, it carries no `SYNTHETIC` marker.
+`crates/venues/fbc-venue-qfex/tests/trades_by_order_production.rs` holds the README and the
+report to the evidence.
