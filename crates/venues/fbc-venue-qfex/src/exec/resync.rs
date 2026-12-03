@@ -1,7 +1,9 @@
 //! The probe's resync (FBC-jxau, decision 0132 item 5), under either probe mode (decisions 0143
 //! and 0145) and with none (FBC-aecm): one `ResyncBegin` ... `ResyncEnd` bracket, its watermark
 //! the resync call's wall time, built from three reads and pushed only once every read has
-//! answered.
+//! answered. With no probe mode its third read, of missed fills, and the orders it holds are
+//! decision 0164's (below); under either probe mode decision 0132 item 5 and 0147 stand as
+//! written.
 //!
 //! - **Positions.** The resync call itself sends the one signed REST read, `GET /user/positions`
 //!   on the REST origin its mode's guard admitted (`account_reads::positions_request`), its
@@ -30,10 +32,11 @@
 //!   counted, whatever it holds but its `order_id` (decision 0147 item 2). Each other row is read
 //!   as an `order_response` is, but for its status (`private::snapshot`), and one not as
 //!   documented, off the grid or off the step refuses the page.
-//! - **Missed fills.** Once the orders' pages end, and only when the codec has a start time,
-//!   `get_user_trades` pages run the same way from offset 0: `start_ts`, the earlier of the latest
-//!   fill time this codec decoded and the send time of the oldest order a row may be matched
-//!   to (below), rounded down to whole seconds; with neither, nothing is read. The
+//! - **Missed fills, under either probe mode.** Once the orders' pages end, and only when the
+//!   codec has a start time, `get_user_trades` pages run the same way from offset 0: `start_ts`,
+//!   the earlier of the latest fill time this codec decoded and the send time of the oldest
+//!   order a row may be matched to (below), rounded down to whole seconds; with neither, nothing
+//!   is read. The
 //!   [get_user_trades page](https://docs.qfex.com/websocket/channels/trade/get_user_trades) and
 //!   the AsyncAPI give the request's members, `start_ts` an inclusive Unix time in seconds,
 //!   `limit` and `offset`, every one optional; neither states a largest `limit` (1000 is the
@@ -62,6 +65,56 @@
 //!   table does not hold is read for its `trade_id` and `order_id` alone (decision 0147 item 2);
 //!   one on a held symbol not as documented, off the grid or off the step refuses the page. Rows
 //!   are deduplicated by `trade_id`.
+//! - **Missed fills with no probe mode (decision 0164).** QFEX production listed an account's
+//!   earlier trades whatever `start_ts` said, its rows naming no `timestamp` and no
+//!   `client_order_id` (FBC-qc6y, FBC-9sk2), so with no probe mode the read is one held order at
+//!   a time, by its venue id, and the latest fill time starts none.
+//!   - *What the codec keeps of each order it places* (item 2), in its lists of orders placed
+//!     and not seen end and of ended orders kept for a resync, until it forgets it: beside the
+//!     above, its quantity (fixed, since v1 refuses amends); the lots of the live
+//!     `fill_response`s naming its venue id, each `trade_id` counted once; those trade ids heard
+//!     since the last resync that pushed `ResyncEnd`, each with the opening it was heard on; and
+//!     the largest filled part, `quantity` less `quantity_remaining`, a `FILLED` or
+//!     `IOC_PARTIALLY_FILLED` naming it stated (a `CANCELLED` or `IOC_CANCELLED` is not read for
+//!     it).
+//!   - *Owing* (item 3): an order whose end a live update shows stays held, whatever its epoch,
+//!     while its lots heard live fall short of that filled part, as when its `FILLED` came before
+//!     its `fill_response` and the connection dropped between them (FBC-tfxk). A later
+//!     `fill_response` making up the shortfall releases it to decision 0147 item 3's rule, judged
+//!     then; otherwise the first finished resync whose read of it began after it became owing
+//!     forgets it.
+//!   - *The read list* (item 4), fixed when the `get_user_orders` pages end: every order held
+//!     with a venue id, placed on an earlier opening, in the order sent, once per venue id. An
+//!     order with no venue id is counted (`orders_unbound`) and not read, since no row could be
+//!     matched to it. An empty list reads no trades.
+//!   - *The request* (item 5), one page in flight, for one order at a time:
+//!     `{"type":"get_user_trades","params":{"limit":L,"offset":O,"order_id":"V"}}`
+//!     (`account_reads::user_trades_by_order_body`), `V` the venue id as `cancel_order` writes
+//!     it, with no `start_ts` and no `end_ts`, `L` the page size and `O` from 0 by `L`, Safety
+//!     traffic charged as above.
+//!   - *Each row* (item 6), in page order: its `order_id` is read first, and one naming no order
+//!     or another order ends the epoch (`trades_other_order`), nothing else of it decoded; it is
+//!     then decoded as strictly as above, a row not as documented refusing the page; a row on a
+//!     symbol that is not the order's instrument, held or not, ends the epoch
+//!     (`trades_other_symbol`); rows are deduplicated by `trade_id`, each new one pushed as above,
+//!     a trade another order's rows listed in the same resync pushed once; and rows whose lots
+//!     together pass the order's quantity end the epoch (`trades_overfilled`). The frame's own
+//!     checks, as for every trade frame, come before any row is read: a page that is not one JSON
+//!     object, or repeats a member anywhere, a row of another order included, ends the epoch as
+//!     an undecodable frame (`undecodable`), not under `trades_other_order`.
+//!   - *Each order's paging* (item 7): a page shorter than `L` ends its read, and every trade id
+//!     heard on an earlier opening must then be among its rows, or the epoch ends
+//!     (`trades_heard_unlisted`); a full page asks the next offset, and one adding no new
+//!     `trade_id` ends the epoch (`trades_repeated`); each row is at least one size step, so
+//!     asking past `floor(q / L) + 1` pages, `q` the quantity in size steps, or past `u32`'s
+//!     offsets ends the epoch (`trades_past_bound`). An err answering a page settles nothing,
+//!     and the deadline below ends the epoch. The last order's read ending pushes the bracket.
+//!   - *Forgetting* (item 8): as a resync pushes `ResyncEnd` the codec forgets every order it
+//!     holds but those its `get_user_orders` pages listed open and an owing order no read of
+//!     this resync began after it became owing (`orders_forgotten`), and clears the trade ids
+//!     heard; a resync that does not finish forgets nothing. It pushes nothing and ends no order.
+//!   - *The bound* (item 9): one resync asks at most the sum, over its read list, of
+//!     `floor(q / L) + 1` trades pages, whatever the account's history.
 //! - **One read of a kind.** The resync sends a page only while no other read of it is in
 //!   flight, and while its orders' pages run the codec refuses a `get_order` query, whose answer
 //!   is also an `all_orders_response`, `NotSent(Backpressure)` with nothing written. An
@@ -70,6 +123,8 @@
 //! - **Its own deadline.** A timer of `qfex.exec.resync_timeout` asks to reconnect when it fires
 //!   before `ResyncEnd`: a page the session's buckets dropped unwritten, an err answering a page
 //!   (which settles nothing, decision 0134 item 5) and an answer that never comes all end there.
+//!   The consumer sizes it, and its session's `ResyncDeadline`, to cover one round trip per
+//!   request (decision 0164 item 9).
 //! - **What is pushed.** `ResyncBegin`, the open orders, the positions, the replayed fills, then
 //!   `ResyncEnd`, all in the call that read the last answer, with no venue time. The resync ends
 //!   no order. The probe's caps declare `SnapshotSource::Untrustworthy` and
@@ -84,14 +139,15 @@ use std::num::NonZeroU32;
 
 use fbc_core::{
     CidMatch, ClientOrderId, DecodeError, DecodeScope, Effect, Effects, EncodeCtx, ExecEvent,
-    ExecSink, FillEvent, FillId, FillIdent, FillOrigin, HttpFailure, HttpResponse, HttpTag,
-    InstrumentId, Liquidity3, OpKind, RateCharge, Side, SignedLots, SpecTable, TimerTag,
-    TrafficClass, VenueCommand, VenueMeta, VenueOrderId, VenueOrderSnapshot, VenueOrderState,
-    WallNs, WireSlice,
+    ExecSink, FillEvent, FillId, FillIdent, FillKey, FillOrigin, HttpFailure, HttpResponse,
+    HttpTag, InstrumentId, Liquidity3, Lots, OpKind, OrderUpdate, RateCharge, Side, SignedLots,
+    SpecTable, TimerTag, TrafficClass, VenueCommand, VenueMeta, VenueOrderId, VenueOrderSnapshot,
+    VenueOrderState, WallNs, WireSlice,
 };
 
 use super::json::{self, Member, Node};
-use super::{Phase, QfexExec, Sent, TRADE, private};
+use super::private::{Status, TradeAt};
+use super::{Mode, Phase, QfexExec, QfexExecCounts, Sent, TRADE, private};
 use crate::account_reads::{self, AnswerError, PAGE_WEIGHT, PageAsk, PositionRow};
 
 /// The resync's deadline's tag is this, plus the number of the opening it belongs to.
@@ -106,9 +162,16 @@ pub const TRADES_WEIGHT: NonZeroU32 = NonZeroU32::new(5).expect("five is not zer
 /// The order types the enums page calls stop orders.
 const STOP_KINDS: [&str; 2] = ["TAKE_PROFIT", "STOP_LOSS"];
 
+/// A count of lots no order reaches: what an order's lots heard live saturate at.
+const ALL_LOTS: Lots = Lots::new(i64::MAX).expect("i64::MAX is not negative");
+
 /// An order this codec placed, across its epochs, until it sees it end or, for one ended
 /// before its epoch's resync ended, until a resync ends: what a missed fill is matched to, and
-/// the start time of the trades read.
+/// the start time of the trades read. With no probe mode the read list is made of it (decision
+/// 0164 item 4), and an order seen to end is kept past its end only while it is owing (item 3)
+/// or as decision 0147 item 3 keeps it, an owing one a `fill_response` releases judged by that
+/// rule then; every order still held as a resync pushes `ResyncEnd` is then kept or forgotten as
+/// item 8 says.
 pub(super) struct Placed {
     cid: ClientOrderId,
     inst: InstrumentId,
@@ -118,6 +181,31 @@ pub(super) struct Placed {
     opened: u32,
     /// The venue's id for it, once an order update or a page named it with our client id.
     vid: Option<VenueOrderId>,
+    /// Its place among the codec's places, in the order sent (decision 0164 item 4).
+    seq: u64,
+    /// Its quantity, fixed, since v1 refuses amends (decision 0164 item 2).
+    qty: Lots,
+    /// The trade ids of the live `fill_response`s naming its venue id, each once (item 2).
+    credited: HashSet<FillKey>,
+    /// The lots those carried, all told.
+    heard_lots: Lots,
+    /// Those heard since the last resync that pushed `ResyncEnd`, each with the opening it was
+    /// heard on (item 2).
+    heard: Vec<(FillKey, u32)>,
+    /// The largest filled part a `FILLED` or `IOC_PARTIALLY_FILLED` naming it stated (item 2).
+    stated: Lots,
+    /// Owing: its end shown while its lots heard live fell short of `stated` (item 3).
+    owing: bool,
+    /// Whether a read of it began, in the resync in flight, after it became owing (item 8).
+    owing_read: bool,
+}
+
+impl Placed {
+    /// Whether its lots heard live fall short of the filled part an order response stated
+    /// (decision 0164 item 3).
+    fn short(&self) -> bool {
+        self.heard_lots < self.stated
+    }
 }
 
 /// The read of the resync in flight.
@@ -126,11 +214,15 @@ enum Read {
     Orders(PageAsk),
     /// From `start_ts`.
     Trades(u64, PageAsk),
+    /// A page of the trades of the read list's `usize`th order, by its venue id (decision 0164
+    /// item 5).
+    ByOrder(usize, PageAsk),
 }
 
 impl Read {
-    /// The frame that asks for it, Safety traffic as the resync's reads are.
-    fn frame(self) -> Effect {
+    /// The frame that asks for it, `list` the resync's read list: Safety traffic as the resync's
+    /// reads are.
+    fn frame(self, list: &[OrderRead]) -> Effect {
         let (body, weight) = match self {
             Read::Orders(ask) => (account_reads::user_orders_body(ask), PAGE_WEIGHT),
             Read::Trades(start, ask) => (
@@ -139,6 +231,10 @@ impl Read {
                     ask.limit(),
                     ask.offset()
                 ),
+                TRADES_WEIGHT,
+            ),
+            Read::ByOrder(nth, ask) => (
+                account_reads::user_trades_by_order_body(&list[nth].vid, ask),
                 TRADES_WEIGHT,
             ),
         };
@@ -163,13 +259,31 @@ pub struct ResyncEvidence {
     pub full_pages: Vec<PageAsk>,
     /// Every row `GET /user/positions` answered, held or not, once it answered.
     pub positions: Vec<PositionRow>,
-    /// The trades read's start time, in Unix seconds; `None` when nothing was read.
+    /// The trades read's start time, in Unix seconds; `None` when nothing was read, and with no
+    /// probe mode, whose read names an order and no start time (decision 0164 item 5).
     pub start_ts: Option<u64>,
     /// The trades a page listed for an order this codec did not place, or does not know it
-    /// placed: none was pushed.
+    /// placed: none was pushed. Empty with no probe mode, where such a row ends the epoch
+    /// (decision 0164 item 6).
     pub unplaced_trades: Vec<FillId>,
     /// Whether it ended in `ResyncEnd`; otherwise its epoch ended first.
     pub finished: bool,
+}
+
+/// One order of a resync's read list (decision 0164 item 4), and what its read found so far.
+struct OrderRead {
+    vid: VenueOrderId,
+    inst: InstrumentId,
+    /// Our side, which a replayed fill takes.
+    side: Side,
+    qty: Lots,
+    /// The trade ids heard live on an earlier opening since the last `ResyncEnd`: each must be
+    /// among its rows (item 7).
+    earlier: Vec<FillKey>,
+    /// The trade ids its rows listed, each once (item 6).
+    rows: HashSet<FillKey>,
+    /// The lots of those rows, all told.
+    lots: Lots,
 }
 
 /// A resync in flight on the current epoch.
@@ -186,12 +300,68 @@ pub(super) struct Resync {
     trades: HashSet<FillId>,
     fills: Vec<FillEvent>,
     evidence: ResyncEvidence,
+    /// Whether it reads each held order's trades by its venue id: with no probe mode (decision
+    /// 0164).
+    per_order: bool,
+    /// The read list, once the orders' pages ended (decision 0164 item 4).
+    list: Vec<OrderRead>,
 }
 
-/// Why a page ends the epoch: not as documented, a decode error; or paging that cannot end.
+/// Why a page ends the epoch: not as documented, a decode error; paging that cannot end; or,
+/// with no probe mode, a sign that QFEX did not honour the trades read's filter or paging.
 enum Stop {
     Malformed,
     Paging(&'static str),
+    Fence(Fence),
+}
+
+/// A sign, in a page of one order's trades, that QFEX did not honour the filter or the paging
+/// (decision 0164 items 6 and 7): each ends the epoch, counted.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Fence {
+    /// A row naming no order, or another order than the one asked for.
+    OtherOrder,
+    /// A row of the order on a symbol that is not its instrument, held or not.
+    OtherSymbol,
+    /// Rows whose lots together pass the order's quantity.
+    Overfilled,
+    /// The order's last page, with a trade heard live on an earlier opening not among its rows.
+    HeardUnlisted,
+    /// A full page adding no new `trade_id`.
+    Repeated,
+    /// A page past the order's last, `floor(q / L) + 1` pages, or past `u32`'s offsets.
+    PastBound,
+}
+
+impl Fence {
+    /// Why the epoch ends.
+    fn why(self) -> &'static str {
+        match self {
+            Fence::OtherOrder => "QFEX get_user_trades listed a row of another order",
+            Fence::OtherSymbol => {
+                "QFEX get_user_trades listed a row of the order on another symbol"
+            }
+            Fence::Overfilled => "QFEX get_user_trades listed more than the order's quantity",
+            Fence::HeardUnlisted => {
+                "QFEX get_user_trades left out a trade heard live on an earlier connection"
+            }
+            Fence::Repeated => "a full QFEX get_user_trades page added no new trade_id",
+            Fence::PastBound => "QFEX get_user_trades paged past the order's last page",
+        }
+    }
+
+    /// Counts it.
+    fn count(self, counts: &mut QfexExecCounts) {
+        let count = match self {
+            Fence::OtherOrder => &mut counts.trades_other_order,
+            Fence::OtherSymbol => &mut counts.trades_other_symbol,
+            Fence::Overfilled => &mut counts.trades_overfilled,
+            Fence::HeardUnlisted => &mut counts.trades_heard_unlisted,
+            Fence::Repeated => &mut counts.trades_repeated,
+            Fence::PastBound => &mut counts.trades_past_bound,
+        };
+        *count += 1;
+    }
 }
 
 impl From<&'static str> for Stop {
@@ -208,15 +378,76 @@ fn next(ask: PageAsk) -> Result<PageAsk, Stop> {
         .ok_or(Stop::Paging("a QFEX resync page offset past its range"))
 }
 
+/// The next page of an order of `qty` lots after `ask` (decision 0164 item 7): each row is at
+/// least one size step, so its rows fill at most `floor(q / L) + 1` pages, the last at offset
+/// `floor(q / L) * L`; a page past that, or past `u32`'s offsets, is a fence.
+fn next_within(ask: PageAsk, qty: Lots) -> Result<PageAsk, Stop> {
+    let limit = u64::from(ask.limit());
+    let last = qty.get().unsigned_abs() / limit * limit;
+    u64::from(ask.offset())
+        .checked_add(limit)
+        .filter(|offset| *offset <= last)
+        .and_then(|offset| u32::try_from(offset).ok())
+        .and_then(|offset| PageAsk::new(ask.limit(), offset).ok())
+        .ok_or(Stop::Fence(Fence::PastBound))
+}
+
+/// A trade row of an order this codec placed, as the resync pushes it (decision 0132 item 5):
+/// a replayed fill keyed by its `trade_id`, with our side from the order, since the row names
+/// only the aggressor's, and no venue time.
+fn replayed(
+    fill: FillId,
+    vid: VenueOrderId,
+    cid: Option<CidMatch>,
+    at: TradeAt,
+    side: Side,
+) -> FillEvent {
+    FillEvent {
+        ident: FillIdent::Venue {
+            fill,
+            vid: Some(vid),
+            cum_after: None,
+        },
+        origin: FillOrigin::Order { cid, px: at.px },
+        inst: at.inst,
+        side,
+        qty: at.qty,
+        liquidity: Liquidity3::Unknown,
+        fee: at.fee,
+        realized_pnl: None,
+        realized_funding: None,
+        replay: true,
+    }
+}
+
+/// Whether a live fill naming the venue id `named` names the held order bound to `bound`
+/// (decision 0164 item 2): only by a venue id both name, so a fill naming none, or an order no
+/// reply bound, is credited nothing.
+fn names(bound: Option<&VenueOrderId>, named: Option<&VenueOrderId>) -> bool {
+    named.is_some_and(|named| bound == Some(named))
+}
+
+/// A read of the order `vid` began (decision 0164 items 3 and 8): each owing order `held` holds
+/// under it was read after it became owing.
+fn began(vid: &VenueOrderId, held: [&mut Vec<Placed>; 2]) {
+    for order in held.into_iter().flatten() {
+        if order.vid.as_ref() == Some(vid) {
+            order.owing_read |= order.owing;
+        }
+    }
+}
+
 /// Binds the venue id of the order `orders` holds under our client id `cid` on `inst`, when it
-/// names one, and takes it out when `ended`, giving back what it took; an order named by a
-/// venue id already bound to it is the same order.
+/// names one, keeps the largest filled part `stated` names (decision 0164 item 2), and takes it
+/// out when `ended`, giving back what it took; an order named by a venue id already bound to it
+/// is the same order.
 fn track(
     orders: &mut Vec<Placed>,
     cid: Option<CidMatch>,
     vid: Option<&VenueOrderId>,
     inst: InstrumentId,
     ended: bool,
+    stated: Option<Lots>,
 ) -> Vec<Placed> {
     orders
         .extract_if(.., |order| {
@@ -225,6 +456,7 @@ fn track(
                     || order.vid.is_some() && order.vid.as_ref() == vid);
             if ours {
                 order.vid = vid.cloned();
+                order.stated = order.stated.max(stated.unwrap_or(Lots::ZERO));
             }
             ours && ended
         })
@@ -232,6 +464,13 @@ fn track(
 }
 
 impl QfexExec {
+    /// Whether the resync reads each held order's trades by its venue id: with no probe mode
+    /// (decision 0164), and never under either probe mode, where decision 0132 item 5 and 0147
+    /// stand as written.
+    fn per_order(&self) -> bool {
+        matches!(self.mode, Mode::Unprobed(_))
+    }
+
     /// Whether a page of the resync is in flight.
     pub(super) fn resync_reading(&self) -> bool {
         self.resync.as_ref().is_some_and(|r| r.reading.is_some())
@@ -255,6 +494,7 @@ impl QfexExec {
     /// Records a place the codec sent: an order it placed until it sees it end.
     pub(super) fn record_place(&mut self, cmd: &VenueCommand, ctx: &EncodeCtx) {
         if let VenueCommand::Place(order) = cmd {
+            self.places += 1;
             self.placed.push(Placed {
                 cid: order.cid,
                 inst: order.inst,
@@ -262,27 +502,89 @@ impl QfexExec {
                 sent: ctx.wall,
                 opened: self.opens,
                 vid: None,
+                seq: self.places,
+                qty: order.qty,
+                credited: HashSet::new(),
+                heard_lots: Lots::ZERO,
+                heard: Vec::new(),
+                stated: Lots::ZERO,
+                owing: false,
+                owing_read: false,
             });
         }
     }
 
-    /// Reads an order update off the stream for the orders the codec placed: binds the venue
-    /// id it names under our client id, and takes out an order it shows ended, keeping it, with
-    /// the venue id every QFEX order update names, among the ended orders a resync still reads
-    /// when the epoch's resync has not ended and the order was placed on an earlier epoch, and
-    /// forgetting it otherwise.
-    pub(super) fn track_update(&mut self, update: &fbc_core::OrderUpdate) {
+    /// Reads an order update off the stream, its status `status`, for the orders the codec
+    /// placed: binds the venue id it names under our client id, and takes out an order it shows
+    /// ended, keeping it, with the venue id every QFEX order update names, among the ended
+    /// orders a resync still reads when the epoch's resync has not ended and the order was
+    /// placed on an earlier epoch, and forgetting it otherwise.
+    ///
+    /// With no probe mode (decision 0164 items 2 and 3) it also keeps the filled part a `FILLED`
+    /// or `IOC_PARTIALLY_FILLED` states, of an order held ended too, and an order shown ended
+    /// whose lots heard live fall short of it is kept, owing, whatever its epoch.
+    pub(super) fn track_update(&mut self, update: &OrderUpdate, status: Status) {
         let ended = !matches!(
             update.state,
             VenueOrderState::Open | VenueOrderState::Amended { .. }
         );
+        // Item 2: no other status is read for the filled part.
+        let stated = matches!(status, Status::Filled | Status::IocPartiallyFilled)
+            .then_some(update.cum_filled);
         let (cid, vid, inst) = (update.cid, update.vid.as_ref(), update.inst);
-        let gone = track(&mut self.placed, cid, vid, inst, ended);
-        let (resynced, opens) = (self.resynced, self.opens);
+        let gone = track(&mut self.placed, cid, vid, inst, ended, stated);
+        let (resynced, opens, per_order) = (self.resynced, self.opens, self.per_order());
+        if per_order {
+            track(&mut self.ended, cid, vid, inst, false, stated);
+        }
         let unread = gone
             .into_iter()
-            .filter(|order| !resynced && order.opened != opens);
+            .filter(|order| per_order && order.short() || !resynced && order.opened != opens);
         self.ended.extend(unread);
+        if per_order {
+            self.owe();
+        }
+    }
+
+    /// Decision 0164 item 3: each ended order the codec holds whose lots heard live fall short
+    /// of the filled part stated becomes owing, a read of it begun before then not counting.
+    fn owe(&mut self) {
+        for order in self.ended.iter_mut().filter(|o| !o.owing && o.short()) {
+            order.owing = true;
+            order.owing_read = false;
+            self.counts.orders_owing += 1;
+        }
+    }
+
+    /// A live `fill_response`, with no probe mode (decision 0164 item 2): each held order whose
+    /// venue id it names counts its trade id once, with its lots and the opening it was heard
+    /// on; and an owing order whose shortfall it makes up is released to decision 0147 item 3's
+    /// rule (item 3), judged now: kept for a resync when the epoch's resync has not ended and
+    /// the order was placed on an earlier epoch, and forgotten otherwise.
+    pub(super) fn credit_fill(&mut self, fill: &FillEvent) {
+        if !self.per_order() {
+            return;
+        }
+        let (key, opens, resynced) = (fill.key(), self.opens, self.resynced);
+        let named =
+            |order: &&mut Placed| order.inst == fill.inst && names(order.vid.as_ref(), fill.vid());
+        for order in self.placed.iter_mut().chain(&mut self.ended).filter(named) {
+            if order.credited.insert(key.clone()) {
+                order.heard_lots = order.heard_lots.checked_add(fill.qty).unwrap_or(ALL_LOTS);
+                order.heard.push((key.clone(), opens));
+            }
+        }
+        let released: Vec<Placed> = self
+            .ended
+            .extract_if(.., |order| order.owing && !order.short())
+            .collect();
+        let kept = released
+            .into_iter()
+            .filter(|order| !resynced && order.opened != opens);
+        self.ended.extend(kept.map(|order| Placed {
+            owing: false,
+            ..order
+        }));
     }
 
     /// The resync call (decision 0132 item 5): the positions read, the first `get_user_orders`
@@ -316,7 +618,7 @@ impl QfexExec {
             class: TrafficClass::Safety,
             charge: read.charge,
         });
-        fx.push(Read::Orders(ask).frame());
+        fx.push(Read::Orders(ask).frame(&[]));
         fx.push(Effect::Timer {
             tag: TimerTag(RESYNC_TIMER | opens),
             after: settings.resync_timeout(),
@@ -328,7 +630,10 @@ impl QfexExec {
             .map(|order| order.sent.0.div_euclid(1_000_000_000))
             .min()
             .and_then(|secs| u64::try_from(secs).ok());
+        // Decision 0164 item 4: with no probe mode the latest fill time starts no read.
+        let per_order = self.per_order();
         let start_ts = [self.latest_fill_secs, sent].into_iter().flatten().min();
+        let start_ts = start_ts.filter(|_| !per_order);
         self.resync = Some(Resync {
             watermark: ctx.wall,
             positions: None,
@@ -342,6 +647,8 @@ impl QfexExec {
                 start_ts,
                 ..ResyncEvidence::default()
             },
+            per_order,
+            list: Vec::new(),
         });
     }
 
@@ -384,20 +691,42 @@ impl QfexExec {
                 let placed = [&placed[..], &self.ended[..]];
                 resync.trades_page((name, body, top), start, ask, scope, specs, counts, placed)
             }
+            (Read::ByOrder(nth, ask), "user_trades" | "user_trades_response") => {
+                resync.order_trades_page((name, body, top), nth, ask, scope, specs, counts)
+            }
             _ => return None,
         };
         self.counts.private_state += 1;
+        // Decision 0164 item 4: with no probe mode the read list is fixed as the orders' pages
+        // end.
+        let step = match (step, reading) {
+            (Ok(None), Read::Orders(ask)) if resync.per_order => {
+                let held = [&mut self.placed, &mut self.ended];
+                Ok(resync.read_list(held, self.opens, ask, &mut self.counts))
+            }
+            (step, _) => step,
+        };
         Some(match step {
             Ok(next) => {
                 resync.reading = next;
+                if let Some(Read::ByOrder(nth, ask)) = next
+                    && ask.offset() == 0
+                {
+                    began(&resync.list[nth].vid, [&mut self.placed, &mut self.ended]);
+                }
                 match next {
-                    Some(read) => fx.push(read.frame()),
+                    Some(read) => fx.push(read.frame(&resync.list)),
                     None => self.finish(sink),
                 }
                 Ok(())
             }
             Err(Stop::Paging(why)) => {
                 self.end(fx, why);
+                Ok(())
+            }
+            Err(Stop::Fence(fence)) => {
+                fence.count(&mut self.counts);
+                self.end(fx, fence.why());
                 Ok(())
             }
             Err(Stop::Malformed) => {
@@ -460,8 +789,9 @@ impl QfexExec {
     }
 
     /// Pushes the resync's bracket once every read has answered: `ResyncBegin`, the open orders,
-    /// the positions, the replayed fills and `ResyncEnd`. Its trades read matched every ended
-    /// order the codec kept, so it forgets them.
+    /// the positions, the replayed fills and `ResyncEnd`. Under either probe mode its trades
+    /// read matched every ended order the codec kept, so it forgets them; with no probe mode it
+    /// forgets as decision 0164 item 8 says ([`QfexExec::forget`]).
     fn finish(&mut self, sink: &mut dyn ExecSink) {
         let Some(resync) = self
             .resync
@@ -469,7 +799,11 @@ impl QfexExec {
         else {
             return;
         };
-        self.ended.clear();
+        if resync.per_order {
+            self.forget(&resync.orders);
+        } else {
+            self.ended.clear();
+        }
         self.resynced = true;
         let push = |sink: &mut dyn ExecSink, event| sink.push(VenueMeta::NONE, event);
         push(
@@ -503,7 +837,70 @@ impl QfexExec {
     }
 }
 
+impl QfexExec {
+    /// Decision 0164 item 8, as a resync pushes `ResyncEnd`: forgets every order the codec holds
+    /// but those `listed`, the orders its `get_user_orders` pages listed open, and an owing
+    /// order no read of this resync began after it became owing, and clears every trade id
+    /// heard since the last `ResyncEnd`. It pushes nothing and ends no order.
+    fn forget(&mut self, listed: &[VenueOrderSnapshot]) {
+        let keep = |order: &Placed| {
+            let shown = listed.iter().any(|o| order.vid.as_ref() == Some(&o.vid));
+            shown || order.owing && !order.owing_read
+        };
+        let held = self.placed.len() + self.ended.len();
+        self.placed.retain(keep);
+        self.ended.retain(keep);
+        let forgotten = held - self.placed.len() - self.ended.len();
+        self.counts.orders_forgotten += u64::try_from(forgotten).unwrap_or(u64::MAX);
+        for order in self.placed.iter_mut().chain(&mut self.ended) {
+            order.heard.clear();
+        }
+    }
+}
+
 impl Resync {
+    /// Decision 0164 item 4, as the `get_user_orders` pages end at page size `ask`'s: the read
+    /// list, every order `held` holds (those placed and not seen end, then those kept ended)
+    /// with a venue id and placed on an earlier opening than `opens`, in the order sent, once
+    /// per venue id, each with the trade ids heard on an earlier opening since the last
+    /// `ResyncEnd`; an order with no venue id is counted and not read. Its first order's first
+    /// page, `None` when it is empty.
+    fn read_list(
+        &mut self,
+        held: [&mut Vec<Placed>; 2],
+        opens: u32,
+        ask: PageAsk,
+        counts: &mut QfexExecCounts,
+    ) -> Option<Read> {
+        let mut orders: Vec<&mut Placed> = held.into_iter().flatten().collect();
+        orders.sort_by_key(|order| order.seq);
+        for order in orders {
+            order.owing_read = false;
+            let Some(vid) = order.vid.clone() else {
+                counts.orders_unbound += 1;
+                continue;
+            };
+            let earlier = (order.heard.iter())
+                .filter(|(_, on)| *on != opens)
+                .map(|(key, _)| key.clone());
+            match self.list.iter_mut().find(|read| read.vid == vid) {
+                Some(read) => read.earlier.extend(earlier),
+                // None can be placed on the current opening: 0058 holds places until ResyncEnd.
+                None if order.opened == opens => {}
+                None => self.list.push(OrderRead {
+                    vid,
+                    inst: order.inst,
+                    side: order.side,
+                    qty: order.qty,
+                    earlier: earlier.collect(),
+                    rows: HashSet::new(),
+                    lots: Lots::ZERO,
+                }),
+            }
+        }
+        (!self.list.is_empty()).then(|| Read::ByOrder(0, ask.first()))
+    }
+
     /// One `get_user_orders` page answering `ask`: the next read, `None` once the reads are
     /// done.
     fn orders_page(
@@ -540,7 +937,7 @@ impl Resync {
                 counts.unheld_rows += 1;
                 continue;
             };
-            track(placed, order.cid, Some(&order.vid), order.inst, false);
+            track(placed, order.cid, Some(&order.vid), order.inst, false, None);
             match self.orders.iter_mut().find(|kept| kept.vid == order.vid) {
                 Some(kept) => {
                     counts.duplicate_rows += 1;
@@ -606,29 +1003,131 @@ impl Resync {
                 self.evidence.unplaced_trades.push(trade.fill);
                 continue;
             };
-            self.fills.push(FillEvent {
-                ident: FillIdent::Venue {
-                    fill: trade.fill,
-                    vid: Some(trade.vid),
-                    cum_after: None,
-                },
-                origin: FillOrigin::Order {
-                    cid: trade.cid,
-                    px: at.px,
-                },
-                inst: at.inst,
-                side: order.side,
-                qty: at.qty,
-                liquidity: Liquidity3::Unknown,
-                fee: at.fee,
-                realized_pnl: None,
-                realized_funding: None,
-                replay: true,
-            });
+            let fill = replayed(trade.fill, trade.vid, trade.cid, at, order.side);
+            self.fills.push(fill);
         }
         if rows.len() < usize::from(ask.limit()) {
             return Ok(None);
         }
         Ok(Some(Read::Trades(start, next(ask)?)))
+    }
+
+    /// One page of the read list's `nth` order's trades answering `ask` (decision 0164 items 6
+    /// and 7), `page` its envelope's name and body among the frame's top-level members: the next
+    /// read, `None` once the last order's read ended; a fence when a row or the paging shows
+    /// QFEX did not honour the read.
+    fn order_trades_page(
+        &mut self,
+        page: (&str, &Node<'_>, &[Member<'_>]),
+        nth: usize,
+        ask: PageAsk,
+        scope: &DecodeScope<'_>,
+        specs: &SpecTable,
+        counts: &mut super::QfexExecCounts,
+    ) -> Result<Option<Read>, Stop> {
+        let (name, body, top) = page;
+        let rows = private::trade_rows(name, body, top)?;
+        let order = &mut self.list[nth];
+        let mut new = false;
+        for row in rows {
+            // Item 6: its order_id first; nothing else of a row of another order is decoded.
+            let named = (row.members())
+                .and_then(|row| json::get(row, "order_id"))
+                .and_then(Node::str);
+            if named != Some(order.vid.as_str()) {
+                return Err(Stop::Fence(Fence::OtherOrder));
+            }
+            let trade = private::trade(row, scope, specs)?;
+            let Some(at) = trade.at.filter(|at| at.inst == order.inst) else {
+                return Err(Stop::Fence(Fence::OtherSymbol));
+            };
+            if !order.rows.insert(FillKey::Venue(trade.fill.clone())) {
+                counts.duplicate_rows += 1;
+                continue;
+            }
+            new = true;
+            order.lots = (order.lots.checked_add(at.qty))
+                .filter(|lots| *lots <= order.qty)
+                .ok_or(Stop::Fence(Fence::Overfilled))?;
+            // One trade is pushed once in a bracket, whichever orders' rows list it.
+            if self.trades.insert(trade.fill.clone()) {
+                let fill = replayed(trade.fill, trade.vid, trade.cid, at, order.side);
+                self.fills.push(fill);
+            }
+        }
+        if rows.len() < usize::from(ask.limit()) {
+            // Item 7: every trade heard live on an earlier opening is among its rows.
+            if !order.earlier.iter().all(|key| order.rows.contains(key)) {
+                return Err(Stop::Fence(Fence::HeardUnlisted));
+            }
+            let more = nth + 1 < self.list.len();
+            return Ok(more.then(|| Read::ByOrder(nth + 1, ask.first())));
+        }
+        if !new {
+            return Err(Stop::Fence(Fence::Repeated));
+        }
+        Ok(Some(Read::ByOrder(nth, next_within(ask, order.qty)?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(limit: u16, offset: u32) -> PageAsk {
+        PageAsk::new(limit, offset).unwrap()
+    }
+
+    fn within(limit: u16, offset: u32, lots: i64) -> Option<PageAsk> {
+        next_within(ask(limit, offset), Lots::new(lots).unwrap()).ok()
+    }
+
+    /// Decision 0164 item 7: an order of `q` lots read at page size `L` asks at most
+    /// `floor(q / L) + 1` pages, the last at offset `floor(q / L) * L`, and no offset past
+    /// `u32`'s.
+    #[test]
+    fn an_orders_pages_stop_past_floor_q_over_l_plus_one_and_past_u32s_offsets() {
+        // Fewer lots than a page: one page alone.
+        assert_eq!(within(1000, 0, 999), None);
+        // Four lots at two a page: offsets 0, 2 and 4, then none.
+        assert_eq!(within(2, 0, 4), Some(ask(2, 2)));
+        assert_eq!(within(2, 2, 4), Some(ask(2, 4)));
+        assert_eq!(within(2, 4, 4), None);
+        // Five lots at two a page: still three pages, the last holding one row.
+        assert_eq!(within(2, 4, 5), None);
+        // A row a page: q full pages and an empty last.
+        assert_eq!(within(1, 99, 100), Some(ask(1, 100)));
+        assert_eq!(within(1, 100, 100), None);
+        // Past u32's offsets, however many lots the order holds.
+        let many = 10_000_000_000;
+        assert_eq!(
+            within(1000, 4_294_966_000, many),
+            Some(ask(1000, 4_294_967_000))
+        );
+        assert_eq!(within(1000, 4_294_967_000, many), None);
+        assert!(matches!(
+            next_within(ask(1000, 4_294_967_000), Lots::new(many).unwrap()),
+            Err(Stop::Fence(Fence::PastBound))
+        ));
+    }
+
+    /// Decision 0164 item 2: a live fill is credited to a held order only by a venue id both
+    /// name, so a fill naming none credits no order no reply bound, and none it names credits
+    /// one bound to another. Every QFEX `fill_response` names one today (`private::fill`).
+    #[test]
+    fn a_fill_credits_only_an_order_bound_to_the_venue_id_it_names() {
+        let caps = crate::caps::caps();
+        let vid = |wire: &str| {
+            fbc_core::dispatch_market_data(&caps, |scope| scope.venue_order_id(wire)).unwrap()
+        };
+        let (a, b) = (
+            vid("0000000a-0000-4000-8000-00000000000a"),
+            vid("0000000b-0000-4000-8000-00000000000b"),
+        );
+        assert!(names(Some(&a), Some(&a)));
+        assert!(!names(Some(&a), Some(&b)));
+        assert!(!names(None, Some(&a)));
+        assert!(!names(Some(&a), None));
+        assert!(!names(None, None));
     }
 }

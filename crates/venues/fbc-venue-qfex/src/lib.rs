@@ -2,7 +2,8 @@
 //! and authentication (`sign` and `auth`, review paths, decision 0009) and its order-entry codec
 //! ([`exec::QfexExec`]: authentication, private subscriptions, rate feedback, the private state,
 //! the offline v1 order encoder and, under a probe mode or with none, the arm's answer, decision
-//! 0132 item 5's resync and item 8's cancel settlement; FBC-jxau).
+//! 0132 item 5's resync, with none its read of missed fills decision 0164's, and item 8's cancel
+//! settlement; FBC-jxau).
 //!
 //! Order entry is off unless the configuration sets a probe mode ([`probe`]): decision 0132 item
 //! 6's `preprod_probe`, or decision 0143 item 2's `production_probe`, each for the owner-assisted

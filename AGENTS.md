@@ -259,15 +259,16 @@ holds two of them for one pull request. The rules after the three roles bind all
   `tests/conformance.rs`); outside the probe modes, for a configuration with no probe mode, the
   same codec without the probe's fences (`QfexExec::unprobed`, FBC-aecm), which the factory never
   builds: the probe's settings keys read by its rules (`probe::settings`), its trade and REST
-  origins loopback addresses alone (`probe::unprobed`), refusing unsent only what `order.rs`
-  refuses in every mode, the instrument's listed shapes (0136) included, with no place-stage
-  fence (0145, 0148 item 4), built by this crate's tests while the factory keeps `exec: None`
-  (`tests/unprobed.rs`: a test-only factory, guarded as the constructor is, declaring the
-  probe's caps, run against the conformance stub, the named suite included, `caps_truthful`
-  breaching nothing; 0163 item 4 reads those sessions as 0122 item 4's offline synthetic proof,
-  and its item 3 lets the codec with no mode arm and keep its epoch open, until FBC-cnyh's
-  record); in either probe mode (FBC-jxau, 0143 item 4), and with none (FBC-aecm, 0163), the arm
-  answered by its own echo alone
+  origins loopback addresses alone (`probe::unprobed`), refusing unsent only what `order.rs` refuses
+  in every mode, the instrument's listed shapes (0136) included, with no place-stage fence (0145,
+  0148 item 4), its resync reading missed fills by `order_id` as 0164 says (below), built by this
+  crate's tests while the factory keeps `exec: None` (`tests/unprobed.rs`, sharing
+  `tests/unprobed_venue/` with `tests/unprobed_resync.rs`: a test-only factory, guarded as the
+  constructor is, declaring the probe's caps, run against the conformance stub, the named suite
+  included, `caps_truthful` breaching nothing; 0163 item 4 reads those sessions as 0122 item 4's
+  offline synthetic proof, and its item 3 lets the codec with no mode arm and keep its epoch open,
+  until FBC-cnyh's record); in either probe mode (FBC-jxau, 0143 item 4), and with none (FBC-aecm,
+  0163), the arm answered by its own echo alone
   (`src/exec/echo.rs`, `arm_echo`: an ack accepting it at Final, as FBC-291a's capture shows, an
   err rejecting it unless `RateLimited`, which holds every frame budget for its kept hint and
   leaves the arm to its deadline, 0132 item 1, 0147), the private frames decoded into order
@@ -286,9 +287,18 @@ holds two of them for one pull request. The rules after the three roles bind all
   committed bytes), and item 5's resync (`src/exec/resync.rs`): a signed `GET /user/positions`, the
   `get_user_orders` pages deduplicated by order id until a short page, a full page adding no new id
   or its own deadline reconnecting, `get_user_trades` from the start time for the orders it placed
-  as replayed fills, one bracket that seeds no position; FBC-zeb0's rule that a private state frame
-  ends the epoch holding only for the recording-only codec (`tests/probe_settle.rs`,
-  `tests/probe_resync.rs`, sharing `tests/probe_harness/`, with fbc-oms a dev-dependency); its REST
+  as replayed fills (with no probe mode 0164's read instead: once those pages end, each order it
+  holds with a venue id, placed on an earlier opening, in the order sent, read one page at a time by
+  its `order_id` with no start time, `account_reads::user_trades_by_order_body`, every fill its rows
+  list replayed; a row of another order or of the order on another symbol, rows past its quantity, a
+  full page adding no new trade, a page past `floor(q / L) + 1` or a trade heard live on an earlier
+  opening that the read leaves out each ending the epoch, counted; an order shown ended while its
+  fills heard live fall short of the filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated held,
+  owing; and, at each `ResyncEnd`, every order but those the pages listed open and an owing one not
+  read since it became owing forgotten; `tests/unprobed_resync.rs`), one bracket that seeds no
+  position; FBC-zeb0's rule that a private state frame ends the epoch holding only for the
+  recording-only codec (`tests/probe_settle.rs`, `tests/probe_resync.rs`, sharing
+  `tests/probe_harness/`, with fbc-oms a dev-dependency); its REST
   reads' headers from `src/auth`, `TradeAuth::rest_headers`) and the probe's own account reads
   (`src/account_reads.rs`: `GET /user/positions` and a `get_user_orders` page after that account's
   authentication, and `GET /user/subaccounts`, which the probe no longer sends (0144), each built

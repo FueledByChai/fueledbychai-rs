@@ -317,8 +317,10 @@ fn venue_order_id(target: &OrderRef) -> Result<&VenueOrderId, NotSentReason> {
     Ok(id)
 }
 
-/// `value` as a JSON string, escaped: a venue symbol comes from the venue.
-fn json_string(value: &str) -> String {
+/// `value` as a JSON string, escaped: a venue symbol comes from the venue. The resync's read of
+/// one order's trades writes the order's venue id with it, as `cancel_order` does (decision 0164
+/// item 5, `account_reads::user_trades_by_order_body`).
+pub(crate) fn json_string(value: &str) -> String {
     serde_json::to_string(value).expect("a string serializes")
 }
 
