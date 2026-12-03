@@ -3,12 +3,13 @@
 //! market's adding side for the consumer's cooldown and cancels them by explicit reference in
 //! a cancel-many, in every market state, a disarmed market included. Above the consumer's level
 //! limit it escalates to an instrument cancel-all, only while the registry holds the market's
-//! exclusive lease, a trustworthy resync requested after the latest order-entry epoch end the
-//! consumer reported has shown the account's open orders (FBC-9svb) and no order not ours is in
-//! view (the snapshot's included); otherwise the explicit cancels repeat on each resync. No
-//! foreign-namespace order is ever cancelled. From an untrustworthy snapshot source it acts
-//! only on the orders a live account event also showed. An escalation's cancel-all built before
-//! an order-entry epoch end is refused at submit after it (decision 0161).
+//! exclusive lease, the account's open orders are viewed (a trustworthy resync requested at
+//! least the venue's lag bound after the latest report that the stream is live, made since the
+//! latest order-entry epoch end the consumer reported; FBC-9svb, decision 0165) and no order not
+//! ours is in view (the snapshot's included); otherwise the explicit cancels repeat on each
+//! resync. No foreign-namespace order is ever cancelled. From an untrustworthy snapshot source
+//! it acts only on the orders a live account event also showed. An escalation's cancel-all
+//! built before an order-entry epoch end is refused at submit after it (decision 0161).
 //!
 //! The values are the owner's first test values: a $50 inventory cap on a synthetic market
 //! where one lot is worth $1, so 50 lots; the resting cap is set past any order here.
@@ -155,6 +156,9 @@ fn seeded(pos: i64) -> Registry {
 /// [`seeded`], on a venue whose order caps are `venue`.
 fn seeded_on(venue: &OrderCaps, pos: i64) -> Registry {
     let mut reg = arm::named(Registry::with_caps(caps()));
+    // Requested at the stream's live report: the account's open orders viewed where the lag
+    // bound is zero (decision 0165).
+    arm::stream_live(&mut reg, MonoNs(1_000));
     let report = resync_on(&mut reg, venue, 1_000, vec![], pos);
     assert_eq!(report.seeded.len(), 2, "{report:?}");
     assert!(report.orphans.is_empty());
@@ -645,8 +649,10 @@ fn after_an_epoch_end_the_escalation_waits_for_a_trustworthy_resync_requested_af
     assert_eq!(plan.orphans, orphans);
     assert_explicit(&plan, &names, Some(CancelAllRefusal::NotViewed));
 
-    // A trustworthy resync requested before the end and answered after it, and an
-    // untrustworthy one requested after it, restore nothing.
+    // The next epoch's stream is reported live at 2 600 (decision 0165): a trustworthy resync
+    // requested before the end and answered after it, and an untrustworthy one requested after
+    // it, restore nothing.
+    arm::stream_live(&mut reg, MonoNs(2_600));
     for (source, at) in [
         (SnapshotSource::Trustworthy, 2_400),
         (SnapshotSource::Untrustworthy, 2_700),
@@ -656,7 +662,8 @@ fn after_an_epoch_end_the_escalation_waits_for_a_trustworthy_resync_requested_af
         assert_explicit(&plan, &names, Some(CancelAllRefusal::NotViewed));
     }
 
-    // A trustworthy resync requested after the end restores the view: the cancel-all.
+    // A trustworthy resync requested at least the venue's lag bound (zero here) after the next
+    // live report restores the view: the cancel-all (decision 0165).
     resync_at(&mut reg, SnapshotSource::Trustworthy, 3_000, shown(), 0);
     let plan = reg.cancel_orphans(INST, &cfg(), &venue(), MonoNs(3_100));
     assert_eq!(plan.orphans, orphans);
@@ -696,7 +703,9 @@ fn an_escalated_cancel_all_built_before_an_epoch_end_is_refused_at_submit_after_
     let explicit = escalated(reg.cancel_orphans(INST, &cfg(), &venue(), MonoNs(2_600)));
     assert!(explicit.is_none());
 
-    // One built after a trustworthy resync requested after the end goes through.
+    // One built after the next report and a trustworthy resync requested the lag bound (zero
+    // here) after it goes through (decision 0165).
+    arm::stream_live(&mut reg, MonoNs(3_000));
     resync_at(&mut reg, SnapshotSource::Trustworthy, 3_000, shown(), 0);
     let after = escalated(reg.cancel_orphans(INST, &cfg(), &venue(), MonoNs(3_100))).unwrap();
     let after = reg.authorize(arm::TEST_ACCT, after).unwrap().hand_over();

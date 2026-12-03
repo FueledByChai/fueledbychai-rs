@@ -1,10 +1,12 @@
 //! The glue between the order-entry session and fbc-oms, as a consumer writes it: an
 //! [`ExecHandler`] that routes every event into the account's [`Registry`] (order updates under
 //! the venue's sequence, fills through the [`FillLedger`], the `Resync*` events collected into
-//! one [`ResyncSnapshot`] applied at `ResyncEnd`), and the one path commands take to the
-//! session, so the registry knows which request each answer names. What the session reported is
-//! kept in order in [`Glue::notes`], which the tests read, with each change of whether the
-//! session takes places ([`ExecOrders::may_place`]) as it is handed the event that made it.
+//! one [`ResyncSnapshot`] applied at `ResyncEnd`, the account's private stream reported live at
+//! each authentication and each epoch's end at its last envelope, decisions 0161 and 0165), and
+//! the one path commands take to the session, so the registry knows which request each answer
+//! names. What the session reported is kept in order in [`Glue::notes`], which the tests read,
+//! with each change of whether the session takes places ([`ExecOrders::may_place`]) as it is
+//! handed the event that made it.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -77,6 +79,9 @@ pub struct Glue {
     planned: VecDeque<Vec<Item>>,
     collecting: Option<ResyncSnapshot>,
     authenticated_at: Option<MonoNs>,
+    /// The receive time of the last envelope the session handed the glue: where each epoch's
+    /// end is reported to the registry (decision 0161).
+    last_recv: Option<MonoNs>,
     origin: Instant,
     /// The session's orders, watched for [`Note::Placing`] once [`Glue::watch`] hands them over.
     orders: Option<ExecOrders>,
@@ -98,6 +103,7 @@ impl Glue {
             planned: VecDeque::new(),
             collecting: None,
             authenticated_at: None,
+            last_recv: None,
             origin: Instant::now(),
             orders: None,
             placing: false,
@@ -121,6 +127,12 @@ impl Glue {
             self.placing = placing;
             self.notes.push(Note::Placing(placing));
         }
+    }
+
+    /// When the session last reported its socket authenticated: the stream's live report, and
+    /// the request time of the resync the session asks next.
+    pub fn authenticated_at(&self) -> Option<MonoNs> {
+        self.authenticated_at
     }
 
     /// Now, on the monotonic clock from the glue's origin and on the wall clock.
@@ -273,6 +285,7 @@ impl Glue {
 
     fn on_event(&mut self, env: Envelope<ExecEvent>) {
         let now = env.stamp.recv_mono;
+        self.last_recv = Some(now);
         let key = OrderKey {
             venue: env.venue_seq,
             ingest: env.stamp.ingest_seq,
@@ -346,6 +359,9 @@ impl Glue {
             ExecEvent::Conn { state, .. } => {
                 if state == ConnState::Authenticated {
                     self.authenticated_at = Some(now);
+                    // The stream is live from the codec's report, before the epoch's resync is
+                    // applied (decision 0165 items 3 and 7).
+                    self.reg.order_entry_stream_live(now);
                 }
                 self.notes.push(Note::Conn(state));
             }
@@ -397,6 +413,11 @@ impl ExecHandler for GlueHandler {
 
     fn on_epoch_end(&mut self, key: ConnKey) {
         let mut glue = self.0.borrow_mut();
+        // The end, at the last envelope's receive time, as fbc-live's link reports it: the view
+        // of the account's open orders and the live report are cleared until the next
+        // authentication and a resync requested the lag bound after it (decisions 0161, 0165).
+        let at = glue.last_recv.unwrap_or(MonoNs(0));
+        glue.reg.order_entry_epoch_ended(at);
         glue.notes.push(Note::EpochEnd(key));
         glue.note_placing();
         glue.changed.notify_waiters();

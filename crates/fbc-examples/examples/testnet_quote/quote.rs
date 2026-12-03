@@ -56,8 +56,9 @@
 //! accepted and the resync has ended, the loop cancels every other order of ours still open on
 //! the market and waits until all of them ended before it places ([`Driver::sweep`], through
 //! fbc-live's [`Sweep`]): an instrument cancel-all when fbc-oms builds one under 0005's I7 guard,
-//! which needs a trustworthy resync (Paradex's is, decision 0094), otherwise explicit cancels of
-//! each order of ours, never an account cancel-all.
+//! which needs the account's open orders viewed, otherwise explicit cancels of each order of
+//! ours, never an account cancel-all. On Paradex's 6 s snapshot lag bound no resync the session
+//! asks views them (decision 0165), so every sweep and Stop cancel our orders explicitly.
 //!
 //! **Stop** (kill switch on, every order of ours on the market cancelled, the session closed):
 //! on the interrupt (Ctrl-C), at `--duration` or `--cycles`, and on anything the loop does not

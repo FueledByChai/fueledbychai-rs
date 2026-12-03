@@ -65,7 +65,9 @@
 //!   given again that cover its held leases differently), no event has shown an order not
 //!   ours on the market since, and the consumer reported no order-entry epoch end of the
 //!   registry's account since ([`Registry::order_entry_epoch_ended`]: an order not ours placed
-//!   while the stream was down is in no view it was built under; decision 0161). A change of
+//!   while the stream was down is in no view it was built under; decision 0161), nor a live
+//!   report later than the one the view it was built under was restored from
+//!   ([`Registry::order_entry_stream_live`], decision 0165 item 3). A change of
 //!   the market's state that leaves those as they were (the kill switch, its lift, Flatten or
 //!   Wind-down on the armed market) does not hold it back: the kill switch must not keep our
 //!   orders resting (0012; Reviewer B's RB94-1);
@@ -228,8 +230,9 @@ pub(crate) struct Guard {
     /// instrument cancel-all.
     pub(crate) foreign: Option<Watch>,
     /// The count of order-entry epoch ends the consumer reported for the registry's account
-    /// ([`Registry::order_entry_epoch_ended`]), at build: an instrument cancel-all (decision
-    /// 0161).
+    /// ([`Registry::order_entry_epoch_ended`]), with every live report that cleared the view
+    /// ([`Registry::order_entry_stream_live`]), at build: an instrument cancel-all (decisions
+    /// 0161, 0165 item 3).
     pub(crate) ends: Option<Watch>,
 }
 
@@ -371,11 +374,13 @@ pub enum StaleAuthorization {
     /// cancel-all was built, as the consumer reported it
     /// ([`Registry::order_entry_epoch_ended`]): an order not ours placed while the account's
     /// private stream was down is in no view the cancel-all was built under, and it would
-    /// reach it (0005's I4 and I7, decision 0161). Authorized before the end or after it, it
-    /// stays refused once a trustworthy resync restores the view. One built after that resync
-    /// goes through unless, since its build, the registry's hold of the market's exclusive lease
-    /// changed, an order not ours was seen on its market or another end was reported (decision
-    /// 0161 item 4).
+    /// reach it (0005's I4 and I7, decision 0161). A live report later than the one the view it
+    /// was built under was restored from ([`Registry::order_entry_stream_live`]) refuses it too,
+    /// as an end does: on one connection it means an end went unreported (decision 0165 item 3).
+    /// Authorized before the end or after it, it stays refused once a trustworthy resync
+    /// restores the view. One built after that resync goes through unless, since its build, the
+    /// registry's hold of the market's exclusive lease changed, an order not ours was seen on its
+    /// market, or another end or a later live report was reported (decision 0161 item 4).
     EpochEnded(InstrumentId),
     /// A fill or a resync moved the market's inventory since a place, a batch or an amend was
     /// built in Exit, which Exit sized against the market's position then (decision 0066),

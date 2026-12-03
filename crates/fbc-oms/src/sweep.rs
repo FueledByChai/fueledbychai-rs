@@ -52,24 +52,36 @@
 //! pass's floor (the lag bound plus the consumer's resync bound, decision 0157 item 3) before
 //! its `now`.
 //!
-//! **Viewed.** The account's open orders are viewed from the first trustworthy resync on, until
-//! an order-entry connection epoch ends: an order not ours placed while the account's private
-//! stream was down never reaches the view, so after the end only a trustworthy resync requested
-//! after it shows the account's open orders again (FBC-9svb). The consumer reports each end
-//! through [`Registry::order_entry_epoch_ended`], from its `ExecHandler::on_epoch_end`, with the
-//! last `recv_mono` of the envelopes the session handed it before the end, of any of its
-//! connections, which is never earlier than the ended epoch's own last envelope and is that
-//! envelope's on a session of one connection: decision 0039 gives an epoch's end no stamp of its
-//! own, and that value is the same in replay. A resync requested at or before the latest end
-//! reported restores nothing, even one answered after it, and a resync from an untrustworthy
-//! source never does. Until a resync restores it, the cancel everything is explicit
-//! ([`CancelAllRefusal::NotViewed`]), and so is the orphan escalation (`src/orphans.rs`). An
-//! instrument cancel-all built before an end is refused at submit once the end is reported,
-//! authorized before it or after, and stays refused after the view is restored
+//! **Viewed** (decision 0165). An order not ours placed while the account's private stream was
+//! not live reaches no order event, and a snapshot may miss an order sent less than the venue's
+//! snapshot lag bound before it was requested (decision 0109). So the account's open orders are
+//! viewed only once both hold: the consumer has reported the stream live since the latest
+//! order-entry epoch end ([`Registry::order_entry_stream_live`]), and a trustworthy resync
+//! requested at least the venue's lag bound (`OrderCaps::snapshot_lag_bound`) after the latest
+//! such report has been applied. "At least" is inclusive, and an instant past the clock's end is
+//! never reached. A snapshot requested at R lists every order sent before R less the bound, and
+//! a stream live since L shows every order placed after L, so R at or after L plus the bound
+//! leaves none out. A fresh registry holds no report, so nothing is viewed after a start until
+//! both hold; a resync from an untrustworthy source never views. [`Registry::account_view`]
+//! says which ([`AccountView`]).
+//!
+//! The consumer reports each end through [`Registry::order_entry_epoch_ended`], from its
+//! `ExecHandler::on_epoch_end`, with the last `recv_mono` of the envelopes the session handed it
+//! before the end, of any of its connections, which is never earlier than the ended epoch's own
+//! last envelope and is that envelope's on a session of one connection: decision 0039 gives an
+//! epoch's end no stamp of its own, and that value is the same in replay. Every end clears the
+//! view and the live report; a report at or before the latest end changes nothing, and of the
+//! reports after it the latest counts. A report later than the one the view was restored from
+//! clears the view too, and voids every instrument cancel-all built before it, as an end does:
+//! on one connection it means an end went unreported (decision 0165 item 3). Until a resync
+//! restores it, the cancel everything is explicit ([`CancelAllRefusal::NotViewed`]), and so is
+//! the orphan escalation (`src/orphans.rs`); every cancel still goes out (0012). An instrument
+//! cancel-all built before an end, or before such a later report, is refused at submit once it is
+//! reported, authorized before it or after, and stays refused after the view is restored
 //! ([`StaleAuthorization::EpochEnded`](crate::StaleAuthorization::EpochEnded), decision 0161). One
 //! built after that resync goes through unless, since its build, the registry's hold of the
-//! market's exclusive lease changed, an order not ours was seen on its market or another end was
-//! reported (decision 0161 item 4).
+//! market's exclusive lease changed, an order not ours was seen on its market, or another end or
+//! a later live report was reported (decision 0161 item 4, decision 0165 item 3).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -78,15 +90,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fbc_core::{
-    CancelScope, ClientOrderId, InstrumentId, MonoNs, OrderCaps, OrderUpdate, Support,
-    VenueCommand, VenueOrderId, VenueOrderState,
+    CancelScope, ClientOrderId, InstrumentId, MonoNs, OrderCaps, OrderUpdate, SnapshotSource,
+    Support, VenueCommand, VenueOrderId, VenueOrderState,
 };
 
 use crate::grant::{Counters, Guard, Watch};
 use crate::permit::{CancelPlan, PermittedCommand};
 use crate::record::{OrdState, OrderRecord};
 use crate::registry::Registry;
-use crate::retain::reached;
+use crate::retain::{reached, reached_at};
 
 /// What the kill switch's cancel everything built for one market
 /// ([`Registry::cancel_everything`]).
@@ -122,9 +134,12 @@ pub enum CancelAllRefusal {
     /// The registry does not hold the market's exclusive lease: the market is disarmed, or the
     /// lease names given since no longer cover the lease it holds (0005's I7).
     NoExclusiveLease,
-    /// No trustworthy resync has shown the account's open orders yet, or none requested after
-    /// the latest order-entry epoch end the consumer reported
-    /// ([`Registry::order_entry_epoch_ended`]), so what else rests on the market is not known.
+    /// The account's open orders are not viewed (decision 0165): no trustworthy resync
+    /// requested at least the venue's snapshot lag bound after the consumer last reported the
+    /// account's private stream live ([`Registry::order_entry_stream_live`]), since the latest
+    /// order-entry epoch end it reported ([`Registry::order_entry_epoch_ended`]), has shown
+    /// them, so what else rests on the market is not known. [`Registry::account_view`] says
+    /// what is missing.
     NotViewed,
     /// An order not ours is in view on the market (0005's I7).
     ForeignInView,
@@ -138,8 +153,9 @@ impl fmt::Display for CancelAllRefusal {
                 "the market's exclusive lease is not held under the current lease names"
             }
             CancelAllRefusal::NotViewed => {
-                "no trustworthy resync has shown the account's open orders yet, or none requested \
-                 after the latest order-entry connection end the consumer reported"
+                "no trustworthy resync requested at least the venue's snapshot lag bound after \
+                 the account's private stream was last reported live has shown the account's \
+                 open orders since the latest order-entry connection end the consumer reported"
             }
             CancelAllRefusal::ForeignInView => {
                 "an order of another namespace or system is in view on the market"
@@ -150,17 +166,39 @@ impl fmt::Display for CancelAllRefusal {
 
 impl std::error::Error for CancelAllRefusal {}
 
-/// The orders not ours in view, per market, whether a trustworthy resync has shown the
-/// account's open orders since the latest order-entry epoch end, and how many ends the consumer
-/// reported.
+/// Whether the account's open orders are viewed ([`Registry::account_view`], decision 0165
+/// item 8), and if not, what would view them.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum AccountView {
+    /// Viewed: the kill switch's cancel everything and the orphan escalation may build an
+    /// instrument cancel-all, as 0005's I7 allows.
+    Viewed,
+    /// Not viewed, and the consumer has reported the account's private stream live neither
+    /// since the start nor since the latest order-entry epoch end
+    /// ([`Registry::order_entry_stream_live`]): no resync views the account until it does.
+    NotLive,
+    /// Not viewed: a trustworthy resync requested at or after this instant, the latest live
+    /// report plus the venue's snapshot lag bound, would view the account.
+    From(MonoNs),
+    /// Not viewed, and no resync can view the account: the venue's snapshot is not trustworthy,
+    /// or the latest live report plus its lag bound lies past the clock's end.
+    Never,
+}
+
+/// The orders not ours in view, per market, whether the account's open orders are viewed
+/// (decision 0165), and how many ends the consumer reported.
 #[derive(Debug, Default)]
 pub(crate) struct ForeignView {
     viewed: bool,
-    /// The latest order-entry epoch end the consumer reported: only a trustworthy resync
-    /// requested after it views the account's open orders.
+    /// The latest report that the account's private stream is live, made after the latest
+    /// order-entry epoch end; `None` since the start or that end (decision 0165 item 3).
+    live: Option<MonoNs>,
+    /// The latest order-entry epoch end the consumer reported: a live report at or before it
+    /// changes nothing.
     ended: Option<MonoNs>,
-    /// How many order-entry epoch ends the consumer reported, every call counted: an
-    /// instrument cancel-all built before one is refused at submit (decision 0161).
+    /// How many order-entry epoch ends the consumer reported, every call counted, and every
+    /// live report that cleared the view: an instrument cancel-all built before one is refused
+    /// at submit (decisions 0161, 0165 item 3).
     ends: Arc<AtomicU64>,
     by_market: HashMap<InstrumentId, HashSet<VenueOrderId>>,
     /// Markets on which an order not ours was seen with no venue id.
@@ -234,18 +272,58 @@ pub struct NotOursShown {
 
 impl ForeignView {
     /// A trustworthy resync requested at `requested_at` showed the account's open orders: viewed
-    /// unless it was requested at or before the latest order-entry epoch end.
-    pub(crate) fn viewed(&mut self, requested_at: MonoNs) {
-        if self.ended.is_none_or(|end| requested_at > end) {
+    /// when it was requested at least the venue's lag `bound` after the latest live report, never
+    /// with none since the latest end, nor when that instant lies past the clock's end (decision
+    /// 0165 item 1). The report comes after the latest end, so such a request does too.
+    pub(crate) fn viewed(&mut self, requested_at: MonoNs, bound: Duration) {
+        if self
+            .live
+            .is_some_and(|live| reached(requested_at, live, bound))
+        {
             self.viewed = true;
         }
     }
 
-    /// An order-entry epoch ended at `at`: the account's open orders are not viewed until a
-    /// trustworthy resync requested after the latest end reported; every instrument cancel-all
-    /// built before it is refused at submit (decision 0161).
+    /// The account's private stream was reported live at `at` (decision 0165 item 3): kept when
+    /// later than the latest end and the latest report since it; a later report than the one the
+    /// view was restored from clears the view and counts as an end does, so every instrument
+    /// cancel-all built before it is refused at submit. Each was built under the view, which an
+    /// end or such a report cleared since, so counting only while the view is held voids them
+    /// all.
+    fn stream_live(&mut self, at: MonoNs) {
+        if self.ended.is_some_and(|end| at <= end) || self.live.is_some_and(|live| at <= live) {
+            return;
+        }
+        self.live = Some(at);
+        if self.viewed {
+            self.viewed = false;
+            self.ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the account's open orders are viewed, under the venue's order caps `caps`
+    /// (decision 0165 item 8).
+    fn account_view(&self, caps: &OrderCaps) -> AccountView {
+        if self.viewed {
+            AccountView::Viewed
+        } else if caps.snapshot_source != SnapshotSource::Trustworthy {
+            AccountView::Never
+        } else {
+            match self.live {
+                None => AccountView::NotLive,
+                Some(live) => reached_at(live, caps.snapshot_lag_bound)
+                    .map_or(AccountView::Never, AccountView::From),
+            }
+        }
+    }
+
+    /// An order-entry epoch ended at `at`: the account's open orders are not viewed, and the
+    /// live report is cleared, until a report after the latest end and a trustworthy resync
+    /// requested the venue's lag bound after it; every instrument cancel-all built before it is
+    /// refused at submit (decisions 0161, 0165).
     fn epoch_ended(&mut self, at: MonoNs) {
         self.viewed = false;
+        self.live = None;
         // Every instrument cancel-all built before it is refused at submit, a late end
         // included (decision 0161).
         self.ends.fetch_add(1, Ordering::SeqCst);
@@ -529,12 +607,15 @@ impl Registry {
     /// `recv_mono` of the envelopes the session handed it before the end, of any of its
     /// connections (never earlier than the ended epoch's own last envelope, and that envelope's
     /// on a session of one connection; decision 0039 gives the end no stamp of its own, and that
-    /// value is the same in replay). From it the account's open orders are not viewed, so the
-    /// kill switch's cancel everything and the orphan escalation build no instrument
-    /// cancel-all ([`CancelAllRefusal::NotViewed`]), until a trustworthy resync requested after
-    /// the latest end reported shows them again: an order not ours placed while the stream was
-    /// down is in no earlier snapshot. An end earlier than one already reported leaves the
-    /// latest end where it is, but still clears the view.
+    /// value is the same in replay). From it the account's open orders are not viewed and the
+    /// live report is cleared, so the kill switch's cancel everything and the orphan escalation
+    /// build no instrument cancel-all ([`CancelAllRefusal::NotViewed`]), until the stream is
+    /// reported live after the latest end ([`Registry::order_entry_stream_live`]) and a
+    /// trustworthy resync requested at least the venue's snapshot lag bound after that report
+    /// shows them again (decision 0165): an order not ours placed while the stream was down is
+    /// on no stream and may be in no snapshot requested sooner. An end earlier than one already
+    /// reported leaves the latest end where it is, but still clears the view and the live
+    /// report.
     ///
     /// It also stamps every order not ours shown resting, and every venue id kept as ended, not
     /// yet stamped with the latest end reported (decision 0158 item 5). The consumer reports
@@ -559,18 +640,53 @@ impl Registry {
         self.foreign.ended
     }
 
+    /// The account's private stream is live (decision 0165 item 3): the consumer calls it once
+    /// the stream is live on every connection that carries the account's events (decision
+    /// 0115), and before it applies that epoch's resync, with `at` on the shard's clock, no
+    /// earlier than the receive time of the codec's report that the stream is live
+    /// (`ConnState::Authenticated`, decision 0165 item 4). fbc-live's link calls it at each
+    /// `Conn { Authenticated }`.
+    ///
+    /// The registry keeps the latest report made after the latest order-entry epoch end
+    /// ([`Registry::order_entry_epoch_ended`]); a report at or before that end, or at or before
+    /// the latest report since it, changes nothing. Only a trustworthy resync requested at least
+    /// the venue's snapshot lag bound after the report kept views the account's open orders
+    /// ([`Registry::account_view`]). A report later than the one the view was restored from
+    /// clears the view, and voids every instrument cancel-all built before it, as an end does
+    /// ([`StaleAuthorization::EpochEnded`](crate::StaleAuthorization::EpochEnded), decision 0161):
+    /// on one connection it means an end went unreported.
+    pub fn order_entry_stream_live(&mut self, at: MonoNs) {
+        self.reap_dropped();
+        self.foreign.stream_live(at);
+    }
+
+    /// Whether the account's open orders are viewed, on a venue whose order caps are `caps`
+    /// (decision 0165 item 8): [`AccountView::Viewed`]; otherwise [`AccountView::Never`] when
+    /// the venue's snapshot is not trustworthy, [`AccountView::NotLive`] with no live report
+    /// since the start or the latest order-entry epoch end, or [`AccountView::From`] the instant
+    /// a trustworthy resync requested at or after it would view them, the latest live report
+    /// plus the venue's snapshot lag bound ([`AccountView::Never`] when that lies past the
+    /// clock's end). While they are not viewed the kill switch's cancel everything and the
+    /// orphan escalation say [`CancelAllRefusal::NotViewed`].
+    pub fn account_view(&self, caps: &OrderCaps) -> AccountView {
+        self.foreign.account_view(caps)
+    }
+
     /// The kill switch's cancel everything for `market` on a venue whose order caps are `caps`
     /// (decision 0012), built in every market state: an instrument cancel-all only when the
-    /// venue has one, the registry holds the market's exclusive lease, a trustworthy resync
-    /// requested after the latest order-entry epoch end the consumer reported
-    /// ([`Registry::order_entry_epoch_ended`], which the consumer must call at each end) has
-    /// shown the account's open orders and no order not ours is in view on the market, with
-    /// the explicit cancels of our PendingNew and Unknown orders on it, which it can miss;
+    /// venue has one, the registry holds the market's exclusive lease, the account's open orders
+    /// are viewed ([`Registry::account_view`]: a trustworthy resync requested at least the
+    /// venue's snapshot lag bound after the account's private stream was last reported live,
+    /// [`Registry::order_entry_stream_live`], since the latest order-entry epoch end the consumer
+    /// reported, [`Registry::order_entry_epoch_ended`], which the consumer must call at each end;
+    /// decision 0165) and no order not ours is in view on the market, with the explicit cancels
+    /// of our PendingNew and Unknown orders on it, which it can miss;
     /// otherwise the cancels of our orders on the market that are not terminal, in client id
     /// order, each by explicit reference as [`Registry::cancel_many`] builds them, a cancel in
     /// flight included. Never an account cancel-all. Built again after each resync for every
     /// market it names ([`ResyncReport::cancel_everything`](crate::ResyncReport)). One built
-    /// before a later order-entry epoch end is refused at submit (decision 0161).
+    /// before a later order-entry epoch end, or before a later live report that cleared the view,
+    /// is refused at submit (decisions 0161, 0165 item 3).
     pub fn cancel_everything(
         &mut self,
         market: InstrumentId,

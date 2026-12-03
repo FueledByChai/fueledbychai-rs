@@ -10,10 +10,10 @@ error[E0599]: no variant, associated function, or constant named `Cancel` found 
 15 |     gateway.submit_control(acct, ControlCommand::Cancel(cancel), ctx, t);
    |                                                  ^^^^^^ variant, associated function, or constant not found in `ControlCommand`
 
-error[E0277]: the trait bound `ControlCommand: From<VenueCommand>` is not satisfied
+error[E0277]: the trait bound `ControlCommand: std::convert::From<VenueCommand>` is not satisfied
   --> tests/ui_authorization/control_carries_no_order.rs:16:57
    |
 16 |     gateway.submit_control(acct, VenueCommand::FeeQuery.into(), ctx, t);
-   |                                                         ^^^^ the trait `From<VenueCommand>` is not implemented for `ControlCommand`
+   |                                                         ^^^^ the trait `std::convert::From<VenueCommand>` is not implemented for `ControlCommand`
    |
    = note: required for `VenueCommand` to implement `Into<ControlCommand>`

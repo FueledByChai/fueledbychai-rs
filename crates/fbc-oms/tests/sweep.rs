@@ -3,15 +3,17 @@
 //!
 //! The kill switch's "cancel everything" for a market ([`Registry::cancel_everything`]) is an
 //! instrument cancel-all only while the registry holds the market's exclusive lease, a
-//! trustworthy resync has shown the account's open orders and no foreign-namespace,
+//! trustworthy resync requested at least the venue's lag bound after the stream was reported
+//! live has shown the account's open orders (decision 0165) and no foreign-namespace,
 //! non-canonical or unattributed order is in view on the market; otherwise it cancels our
 //! orders on the market by explicit reference in a cancel-many, and no foreign-namespace
 //! order is ever cancelled. Every resync names the Killed markets, whose cancel everything goes
 //! out again, the orders whose cancel is in flight included. An order-entry connection epoch's
-//! end the consumer reports keeps it explicit until a trustworthy resync requested after the
-//! end (FBC-9svb). No account-scope cancel-all is ever built, in any state. An own-namespace
-//! fill arriving in Killed or Cancel-only for an order whose cancel is in flight moves the
-//! inventory once; a foreign-namespace or non-canonical one is flagged and moves nothing.
+//! end the consumer reports keeps it explicit until the stream is reported live again and such a
+//! resync is applied (FBC-9svb, decision 0165). No account-scope cancel-all is ever built, in
+//! any state. An own-namespace fill arriving in Killed or Cancel-only for an order whose cancel
+//! is in flight moves the inventory once; a foreign-namespace or non-canonical one is flagged
+//! and moves nothing.
 //!
 //! The values are the owner's first test values: a $50 inventory cap on a synthetic market
 //! where one lot is worth $1, so 50 lots; the resting cap is set past any order here.
@@ -118,9 +120,11 @@ fn resync_from(
 }
 
 /// A named registry under the caps whose first trustworthy resync seeded `INST` long `LONG`
-/// and `OTHER` flat, showing no order.
+/// and `OTHER` flat, showing no order, requested at the stream's live report: the account's
+/// open orders viewed (the lag bound is zero; decision 0165).
 fn viewed() -> Registry {
     let mut reg = arm::named(Registry::with_caps(caps()));
+    arm::stream_live(&mut reg, MonoNs(1_000));
     resync_from(&mut reg, SnapshotSource::Trustworthy, 1_000, vec![]);
     assert_eq!(reg.position(INST), Some(SignedLots(LONG)));
     reg
@@ -1025,7 +1029,9 @@ fn an_epoch_end_keeps_the_cancel_everything_explicit_until_a_trustworthy_resync_
         assert_explicit(&reg, &case, out, CancelAllRefusal::NotViewed, &[bid, ask]);
     }
 
-    // An untrustworthy resync requested after it restores nothing.
+    // The next epoch's stream is reported live at 2 500 (decision 0165): an untrustworthy
+    // resync requested after it restores nothing.
+    arm::stream_live(&mut reg, MonoNs(2_500));
     resync_from(&mut reg, SnapshotSource::Untrustworthy, 2_500, shown());
     let out = reg.cancel_everything(INST, &venue());
     let why = CancelAllRefusal::NotViewed;
@@ -1036,11 +1042,13 @@ fn an_epoch_end_keeps_the_cancel_everything_explicit_until_a_trustworthy_resync_
     assert_cancel_all("restored", reg.cancel_everything(INST, &venue()));
 
     // An end reported late, earlier than the latest, leaves the latest where it is but still
-    // clears the view, which a trustworthy resync requested after the latest restores.
+    // clears the view and the live report, which a report and a trustworthy resync requested
+    // after the latest restore.
     reg.order_entry_epoch_ended(MonoNs(1_800));
     assert_eq!(reg.order_entry_epoch_end(), Some(MonoNs(2_000)));
     let out = reg.cancel_everything(INST, &venue());
     assert_explicit(&reg, "late", out, CancelAllRefusal::NotViewed, &[bid, ask]);
+    arm::stream_live(&mut reg, MonoNs(3_500));
     resync_from(&mut reg, SnapshotSource::Trustworthy, 3_500, shown());
     assert_cancel_all("restored again", reg.cancel_everything(INST, &venue()));
 
@@ -1070,12 +1078,16 @@ fn every_refusal_says_why_no_cancel_all_was_built() {
 }
 
 #[test]
-fn the_not_viewed_refusal_names_both_its_causes() {
-    // A registry with no epoch end reported refuses it too, when no trustworthy resync has
-    // shown the account's open orders yet, so the text names that cause as well as the end.
+fn the_not_viewed_refusal_names_the_live_report_the_lag_bound_and_the_end() {
+    // A registry with no epoch end reported refuses it too, with no live report or no
+    // trustworthy resync requested the venue's lag bound after it, so the text names each
+    // (decision 0165 item 10).
     let text = CancelAllRefusal::NotViewed.to_string();
     for cause in [
-        "has shown the account's open orders yet",
+        "trustworthy resync",
+        "snapshot lag bound",
+        "reported live",
+        "has shown the account's open orders",
         "order-entry connection end",
     ] {
         assert!(text.contains(cause), "{cause:?} in {text:?}");

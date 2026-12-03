@@ -75,9 +75,10 @@ impl RetentionConfig {
     ///
     /// The resync bound, with the venue's snapshot lag bound, floors the age at which an ended
     /// record may be forgotten (decision 0157 item 3). For fbc-live's link, whose snapshots take
-    /// the receive time of the socket's authentication as their `requested_at`, it covers the
-    /// sum of three times (item 8): the rest of the authenticating turn up to the session's ask
-    /// for the resync (the handler's work on that input, the codec's frames and the arm, and
+    /// the receive time of the order connection's authentication as their `requested_at`
+    /// (decision 0165 item 5), it covers the sum of three times (item 8): the rest of the
+    /// authenticating turn up to the session's ask for the resync (the handler's work on that
+    /// input, the codec's frames and the arm, and
     /// the frames the effects below add, each write bounded by the session's `WriteStall`
     /// window; the HTTP results and timer firings taken while a write waits, which reach the
     /// codec and the handler; and, on a shard host, the host's other work while a write waits,
@@ -206,10 +207,16 @@ fn within(spans: &Spans, cid: ClientOrderId) -> bool {
 /// clock's end is never reached, so a floor or an age that would end there holds for good,
 /// even at the clock's last instant.
 pub(crate) fn reached(now: MonoNs, stamp: MonoNs, after: Duration) -> bool {
+    reached_at(stamp, after).is_some_and(|at| now >= at)
+}
+
+/// The first instant [`reached`] holds at for `stamp` and `after`: `after` past `stamp`, or
+/// `None` when that lies past the clock's end, which is never reached.
+pub(crate) fn reached_at(stamp: MonoNs, after: Duration) -> Option<MonoNs> {
     u64::try_from(after.as_nanos())
         .ok()
         .and_then(|after| stamp.0.checked_add(after))
-        .is_some_and(|at| now.0 >= at)
+        .map(MonoNs)
 }
 
 /// Widens `cid`'s namespace's span in `spans` to its sequence.

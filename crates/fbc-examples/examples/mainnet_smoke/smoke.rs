@@ -18,7 +18,9 @@
 //! the order priced and sized, login, cancel-on-disconnect, the resync (it must be trustworthy
 //! and the account flat on the market, [`crate::trade::start_refusal`]), Start, one post-only
 //! order well away from the touch, its ack, its cancel, the cancel's ack, and Stop (the kill
-//! switch and, after a trustworthy resync, an instrument cancel-all of the market).
+//! switch and the cancels of our orders still open, by venue id: no resync the session asks views
+//! the account's open orders on Paradex's 6 s snapshot lag bound, so fbc-oms builds no instrument
+//! cancel-all, decision 0165).
 
 use std::time::{Duration, Instant};
 

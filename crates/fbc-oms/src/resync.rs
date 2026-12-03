@@ -109,6 +109,12 @@ pub struct ResyncSnapshot {
     pub watermark: WallNs,
     /// The request's `EncodeCtx.mono`, on the shard's monotonic clock the fill ledger's `now`
     /// is on: every fill applied at or before it reached us before the resync was asked.
+    ///
+    /// For the account's view (decision 0165) and the lift of an order not ours shown resting
+    /// (decision 0158), a value earlier than the request's `EncodeCtx.mono` only fails closed;
+    /// its other uses keep decisions 0055 and 0157 item 8 (decision 0165 item 6). fbc-live's
+    /// link takes the receive time of the order connection's authentication that preceded the
+    /// request (decision 0165 item 5).
     pub requested_at: MonoNs,
     /// The open orders (`ResyncOrder`).
     pub orders: Vec<VenueOrderSnapshot>,
@@ -689,6 +695,11 @@ impl Registry {
     /// under a venue id no order of ours not ended Lost or never sent holds, shows its order
     /// resting, unless its venue id is kept as ended and the row is not from a trustworthy
     /// snapshot requested at least the lag bound after the end's stamp (decision 0158).
+    ///
+    /// From a trustworthy source requested at least the venue's lag bound after the latest
+    /// report that the account's private stream is live ([`Registry::order_entry_stream_live`])
+    /// since the latest order-entry epoch end, it views the account's open orders; from any
+    /// other, or with no such report, it does not ([`Registry::account_view`], decision 0165).
     pub fn resync(
         &mut self,
         cfg: &LadderConfig,
@@ -775,8 +786,9 @@ impl Registry {
         }
 
         // The orders not ours it shows open come into view, from any source; only a
-        // trustworthy one shows the account's open orders (FBC-gzm), and only when requested
-        // after the latest order-entry epoch end (FBC-9svb).
+        // trustworthy one shows the account's open orders (FBC-gzm), and only when requested at
+        // least the venue's lag bound after the latest live report since the latest order-entry
+        // epoch end (decision 0165).
         for o in &snap.orders {
             if o.state == VenueOrderState::Open && self.not_ours(o) {
                 self.foreign.open(o.inst, Some(&o.vid));
@@ -784,7 +796,8 @@ impl Registry {
         }
         self.shown_by_snapshot(caps, snap, &mut report);
         if !report.untrustworthy {
-            self.foreign.viewed(snap.requested_at);
+            self.foreign
+                .viewed(snap.requested_at, caps.snapshot_lag_bound);
         }
 
         self.register_shown(snap, key, &mut report);

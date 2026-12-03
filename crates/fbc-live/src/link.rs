@@ -35,9 +35,10 @@
 //!   grow with the run's length, and one that never takes keeps every refusal, as before. The
 //!   `Resync*` events are collected into one [`ResyncSnapshot`] and applied at `ResyncEnd`
 //!   ([`Registry::resync`]); its `requested_at` is the receive time of the event reporting the
-//!   socket authenticated, which comes before the session asks for the resync. A snapshot the
-//!   registry refuses is noted as refused ([`Note::ResyncRefused`]): the session opened its
-//!   gate at `ResyncEnd` all the same, so the consumer must not place on it.
+//!   order connection's socket authenticated, which comes before the session asks for the resync
+//!   on it (decision 0165 item 5, below). A snapshot the registry refuses is noted as refused
+//!   ([`Note::ResyncRefused`]): the session opened its gate at `ResyncEnd` all the same, so the
+//!   consumer must not place on it.
 //!   An order event of an order in our namespace that the registry does not hold is noted as
 //!   such ([`Note::Orphan`]): Stop would not cancel it nor the run count its fills. That
 //!   includes an order the registry forgot ([`Link::retain_ended`]).
@@ -58,12 +59,31 @@
 //!   the session handed the link before it, of any of its connections (the clock's origin,
 //!   `MonoNs(0)`, before the first), never earlier than the ended epoch's own last envelope and
 //!   that envelope's on a session of one connection, so no instrument cancel-all is built until
-//!   a trustworthy resync requested after it, and one built before it is refused at submit
-//!   (decision 0161). That instant is also no earlier than the arrival of every order event and
-//!   snapshot the link has applied to the registry before the call, on its one session, so it
-//!   stamps the orders not ours shown resting as decision 0158 item 5 asks. A resync's request time
-//!   is the latest authentication of any connection, so the link serves sessions of one order-entry
-//!   connection, which is what every venue here plans.
+//!   the stream is reported live again and a trustworthy resync requested at least the venue's
+//!   snapshot lag bound after that report has been applied (decision 0165, below), and one built
+//!   before the end is refused at submit (decision 0161). That instant is also no earlier than the
+//!   arrival of every order event and snapshot the link has applied to the registry before the
+//!   call, on its one session, so it stamps the orders not ours shown resting as decision 0158
+//!   item 5 asks.
+//! - **The stream live** (decision 0165). At each `Conn { Authenticated }` the link reports the
+//!   account's private stream live to the registry ([`Registry::order_entry_stream_live`]) at its
+//!   `recv_mono`, the latest counting, before the resync the session asks next is applied. A
+//!   resync's `requested_at` is the authentication of the order connection's open epoch, the one
+//!   the session asks the resync on: of the connection epochs the link holds open (an epoch's
+//!   authentication no longer counts once its end is reported), the one with the lowest
+//!   connection number, since the session stamps endpoint `i` of its plan `conn + i` (decision
+//!   0115), whichever connection's input carries the resync's events. On a session of one
+//!   connection it is that report itself: on a venue whose snapshot lag bound is not zero no
+//!   resync the session asks views the account's open orders, and the cancel everything and the
+//!   orphan escalation stay explicit (decision 0165 item 7); on a zero bound the epoch's own
+//!   resync views them. On a session of several connections each connection's authentication is
+//!   a report, the latest counting, so it fails closed: a resync of the order connection
+//!   requested before another connection's authentication views nothing, and a later
+//!   authentication on any connection clears a view and voids every instrument cancel-all built
+//!   under it (decision 0165 item 3). On a zero bound a view taken before another connection
+//!   first authenticates holds until that authentication, so a cancel-all sent before it could
+//!   reach an order that connection's stream had not yet shown; the link serves sessions of one
+//!   order-entry connection, which is what every venue here plans.
 //! - **Unprotected orders** ([`ExecHandler::on_unprotected`], decision 0080): the orders of
 //!   ours a connection's resync showed resting from an earlier connection or run, which its
 //!   cancel-on-disconnect may not cover, are cancelled at once: a Safety cancel per order, built
@@ -192,8 +212,9 @@
 //!   there, so the handles the command holds pin the orders it names until the registry owes
 //!   their answers (decision 0157 item 3d).
 //!   The link's snapshots take the receive time of the socket's authentication as their
-//!   `requested_at`, so the configuration's resync bound must cover the time from that
-//!   authentication to the `ResyncEnd` the link applies, which is the sum of three times: the
+//!   `requested_at` (the order connection's, on a session of several), so the configuration's
+//!   resync bound must cover the time from that authentication to the `ResyncEnd` the link
+//!   applies, which is the sum of three times: the
 //!   rest of the turn that took the authentication, up to the session's ask for the resync (the
 //!   handler's work on that input; the codec's frames and the arm the session writes, and the
 //!   frames the effects below add, each write bounded by the session's `WriteStall` window; the
@@ -805,6 +826,10 @@ pub struct Link {
     collecting: Option<ResyncSnapshot>,
     /// When the socket was last reported authenticated.
     authenticated_at: Option<MonoNs>,
+    /// When each connection epoch not yet ended was reported authenticated: a resync's
+    /// `requested_at` is the order connection's, the lowest connection number (decision 0165
+    /// item 5).
+    authenticated: HashMap<ConnKey, MonoNs>,
     /// The receive time of the last envelope the session handed the link.
     last_recv: Option<MonoNs>,
     /// The current connection: whether it authenticated, whether the codec closed it, and the
@@ -858,6 +883,7 @@ impl Link {
             answered: HashMap::new(),
             collecting: None,
             authenticated_at: None,
+            authenticated: HashMap::new(),
             last_recv: None,
             epoch_authenticated: false,
             epoch_closed: false,
@@ -1852,7 +1878,18 @@ impl Link {
                 });
             }
             ExecEvent::ResyncBegin { watermark } => {
-                let requested_at = self.authenticated_at.unwrap_or(now);
+                // The order connection's authentication: the session asks the resync on that
+                // connection's epoch, and stamps it its lowest connection number (endpoint `i`
+                // of the plan is `conn + i`, decision 0115), whichever input carries the resync's
+                // events (decision 0165 item 5). Ties, which the session's ends never leave, go
+                // to the earlier authentication, which only fails closed for the view (item 6).
+                let requested_at = self
+                    .authenticated
+                    .iter()
+                    .min_by_key(|(key, at)| (key.conn, **at, key.epoch))
+                    .map(|(_, at)| *at)
+                    .or(self.authenticated_at)
+                    .unwrap_or(now);
                 self.collecting = Some(ResyncSnapshot {
                     watermark,
                     requested_at,
@@ -1874,7 +1911,11 @@ impl Link {
                 match state {
                     ConnState::Authenticated => {
                         self.authenticated_at = Some(now);
+                        self.authenticated.insert(env.stamp.conn, now);
                         self.epoch_authenticated = true;
+                        // The stream is live from the codec's report (decision 0165 items 3 and
+                        // 4), before the resync the session asks next is applied.
+                        self.reg.order_entry_stream_live(now);
                     }
                     ConnState::Closed => self.epoch_closed = true,
                     _ => {}
@@ -2016,10 +2057,12 @@ impl Link {
         }
     }
 
-    /// Connection epoch `key` ended ([`ExecHandler::on_epoch_end`]): reported to the registry at
-    /// the last envelope's receive time (module documentation), noted with why
-    /// ([`Note::EpochEnd`]), and the next starts unauthenticated with nothing said.
+    /// Connection epoch `key` ended ([`ExecHandler::on_epoch_end`]): its authentication no
+    /// longer counts for a resync's request time, it is reported to the registry at the last
+    /// envelope's receive time (module documentation), noted with why ([`Note::EpochEnd`]), and
+    /// the next starts unauthenticated with nothing said.
     pub fn on_epoch_end(&mut self, key: ConnKey) {
+        self.authenticated.remove(&key);
         self.reg
             .order_entry_epoch_ended(self.last_recv.unwrap_or(MonoNs(0)));
         let why = match (self.epoch_error.take(), self.epoch_closed) {

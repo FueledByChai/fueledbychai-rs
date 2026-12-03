@@ -347,11 +347,15 @@ pub trait ExecHandler {
     /// here, at each end, with the last `recv_mono` of the envelopes this handler was given
     /// before it, of any of the session's connections: never earlier than the ended epoch's own
     /// last envelope, and that envelope's on a session of one connection. The end carries no
-    /// stamp of its own (0039), and that value is the same in replay. Until a trustworthy resync
-    /// requested after it, the registry builds no instrument cancel-all, since an order of
-    /// another engine placed while the connection was down is in no earlier snapshot
-    /// (FBC-9svb). An instrument cancel-all built before the end, authorized or not, is refused
-    /// at submit from then on, `NotSent(StaleAuthorization)` (decision 0161).
+    /// stamp of its own (0039), and that value is the same in replay. The end clears the
+    /// account's view: the registry builds no instrument cancel-all until the consumer reports
+    /// the private stream live again
+    /// ([`Registry::order_entry_stream_live`](fbc_oms::Registry::order_entry_stream_live)) and
+    /// a trustworthy resync requested at least the venue's snapshot lag bound after that report
+    /// is applied, since an order of another engine placed while the connection was down is in
+    /// no earlier snapshot and on no stream (decision 0165). An instrument cancel-all built
+    /// before the end, authorized or not, is refused at submit from then on,
+    /// `NotSent(StaleAuthorization)` (decision 0161).
     fn on_epoch_end(&mut self, key: ConnKey) {
         let _ = key;
     }

@@ -220,8 +220,9 @@ pub struct Oms {
 
 impl Oms {
     /// A registry under lease names of an account of its own, its caps configuring the toy's
-    /// market, after a trustworthy resync that showed the market flat with one resting buy of
-    /// ours, `V-1`, and the owner's Start on it: armed, Quoting. It then places a buy of its own
+    /// market, after the account's private stream was reported live and a trustworthy resync
+    /// requested then showed the market flat with one resting buy of ours, `V-1`, and the
+    /// owner's Start on it: armed, Quoting. It then places a buy of its own
     /// that the venue acknowledged as `V-2` (an order a resync showed is never amended): the
     /// registry is told the acknowledgement directly, as no session here wrote that order.
     pub fn armed() -> Oms {
@@ -279,6 +280,9 @@ impl Oms {
             venue: None,
             ingest: 1,
         };
+        // The account's private stream reported live at the resync's request, which views the
+        // account's open orders on the toy's zero lag bound (decision 0165).
+        reg.order_entry_stream_live(MonoNs(1_000));
         reg.resync(&ladder, &caps, &snap, key).unwrap();
         let dir = lease_dir();
         let market = MarketLease::acquire(&dir, "toy", &account, &symbol).unwrap();
@@ -367,9 +371,10 @@ impl Oms {
     }
 
     /// The kill switch's instrument cancel-all of the toy's market, built and authorized: the
-    /// toy has one, the registry holds the market's exclusive lease, a resync showed the
-    /// account's open orders and no order not ours is in view (0005's I7), and every order of
-    /// ours on it is acknowledged, so no explicit cancel comes with it.
+    /// toy has one, the registry holds the market's exclusive lease, a trustworthy resync
+    /// requested at the stream's live report showed the account's open orders (the toy's lag
+    /// bound is zero; decision 0165) and no order not ours is in view (0005's I7), and every
+    /// order of ours on it is acknowledged, so no explicit cancel comes with it.
     pub fn cancel_all(&mut self) -> Authorization {
         let CancelEverything::CancelAll {
             command,
