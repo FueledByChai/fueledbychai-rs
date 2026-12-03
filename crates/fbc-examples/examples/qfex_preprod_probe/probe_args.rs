@@ -692,6 +692,11 @@ pub struct StepHooks {
     /// way, as one over a slow network is, during which a test presses Ctrl-C; on loopback every
     /// close finishes at once.
     pub step_close_wait: Option<(usize, Duration)>,
+    /// On each account, the step's first drawn never-placed id the first order the whole read
+    /// kept, in place of one from the run's nonce source (FBC-beva): a draw the redraw must pass
+    /// over, which no run meets in practice, since a random version-4 UUID's colliding with an
+    /// order id is not expected.
+    pub never_listed: bool,
 }
 
 /// How [`StepHooks::uncertain_step_write`] ends the write it queued.

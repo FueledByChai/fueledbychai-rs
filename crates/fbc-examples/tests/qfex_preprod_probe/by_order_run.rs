@@ -633,6 +633,60 @@ async fn on_a_model_honouring_order_id_each_count_is_reported_and_nothing_arms_o
 }
 
 #[tokio::test]
+async fn a_never_placed_id_the_whole_read_names_is_drawn_again() {
+    // FBC-beva: the step's first drawn never-placed id is A, the first order the whole read
+    // kept (a test hook, since a random version-4 UUID's colliding with an order id is not
+    // expected). The step draws again, so the page asked for the never-placed id names another
+    // id, which no row of the whole read names, and it comes back empty, as an unhooked run's
+    // does: the report and the evidence give that id's page, never A's rows.
+    let (dir, _removed) = temp_dir("by-order-never-listed");
+    let venue = Venue::start(history()).await;
+    let listed = |t: &mut probe_args::StepHooks| t.never_listed = true;
+    let ev = ran_hooked(&venue, argv(&dir, &venue, "100"), &environment(), listed).await;
+    let by = ev.by_order.as_ref().unwrap();
+    assert!(by.ok() && ev.ok(), "{by:#?}");
+    for a in &by.accounts {
+        assert_eq!(a.orders[0].whole_rows, 3, "{a:#?}");
+        let read = Never::Read {
+            end: End::Short,
+            rows: 0,
+        };
+        assert_eq!(a.never, read, "{}", a.account);
+    }
+    for frames in step_sockets(&venue) {
+        assert_bodies(&frames);
+        // The one id asked that is none of the model's: A was passed over, not asked again.
+        let never = never_placed(&frames);
+        assert!(!never.eq_ignore_ascii_case(A), "{never}");
+        assert_eq!(asked_by_order(&frames), honoured(&never));
+    }
+    // The report and the evidence give the redrawn id's empty page, as an unhooked run's.
+    let (report, json) = outputs(&dir);
+    let (plain_dir, _plain_removed) = temp_dir("by-order-never-plain");
+    let plain = Venue::start(history()).await;
+    ran(&plain, &plain_dir, "100", &environment()).await;
+    let (plain_report, plain_json) = outputs(&plain_dir);
+    let never_lines = |r: &str| -> Vec<String> {
+        (r.lines())
+            .filter(|l| l.starts_with("- The never-placed id: "))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(never_lines(&report).len(), 2, "{report}");
+    assert_eq!(never_lines(&report), never_lines(&plain_report));
+    let nevers = |j: &Value| -> Vec<Value> {
+        (j["trades_by_order"]["accounts"].as_array().unwrap().iter())
+            .map(|a| a["never_placed"].clone())
+            .collect()
+    };
+    assert_eq!(nevers(&json), nevers(&plain_json));
+    for never in nevers(&json) {
+        assert_eq!(never["rows"], 0, "{never}");
+        assert_eq!(never["empty"], true, "{never}");
+    }
+}
+
+#[tokio::test]
 async fn a_venue_ignoring_order_id_shows_rows_of_other_orders() {
     let (dir, _removed) = temp_dir("by-order-ignores-id");
     // A row naming no order after A's and B's.
