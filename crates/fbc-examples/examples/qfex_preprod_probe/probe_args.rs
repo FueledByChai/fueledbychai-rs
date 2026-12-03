@@ -667,6 +667,10 @@ pub struct TestHooks {
     /// item 11's local cause, which no answer of the QFEX model reaches, since a cancel is
     /// refused locally only for an order whose venue id is not known.
     pub refuse_stop_cancels: bool,
+    /// The start the run's mint takes its floor from ([`crate::places::RunLeases::open`]) in
+    /// place of now on the wall clock (FBC-uply): the digits of the client ids it mints follow
+    /// from that floor, so a test asserting which characters an `ACK` echoed fixes it.
+    pub mint_start: Option<fbc_core::WallNs>,
 }
 
 /// What a trades-by-order test asks of the step beyond its command line ([`ByOrder::test`]), as
