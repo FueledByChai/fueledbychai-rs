@@ -236,7 +236,15 @@ holds two of them for one pull request. The rules after the three roles bind all
   trades and the order book), its order-entry capabilities (`src/exec`, 0054) and its factory
   (`src/factory.rs`, market data and order entry, 0072),
   `crates/venues/fbc-venue-binance-usdm` with its market-data-only factory and codec,
-  `crates/venues/fbc-venue-qfex` with its read-only public MDS factory and codec (0117) and,
+  `crates/venues/fbc-venue-qfex` with its read-only public MDS factory and codec (0117), under
+  `qfex.exec.mode` `production_supervised` (0166; no probe mode, read by `probe::exec_mode`)
+  QFEX order entry on production for owner-supervised sessions on one account
+  (`production_probe`'s guard; the probe's settings with `qfex.exec.rpc_timeout` at least the
+  1.5 s risk window; `qfex.exec.production_places` refused; the probe's caps with a trustworthy
+  resync and a 6 s lag bound, `exec::supervised_exec_caps`, at `Record`; the one trade socket;
+  and the codec with no probe mode under three fences, `QfexExec::supervised`: one connection
+  epoch per codec, an empty and flat start, a cancel's update filling nothing; held by
+  `tests/supervised.rs` and, against the conformance stub, `tests/supervised_session.rs`), and,
   under `qfex.exec.mode` `preprod_probe` or `production_probe` alone, a host-guarded probe's
   order entry (`src/probe.rs`: each mode names its `Environment` and admits exactly that
   environment's three origins, QFEX's pre-production ones under `preprod_probe` (0132 item 6)
@@ -256,19 +264,20 @@ holds two of them for one pull request. The rules after the three roles bind all
   other mode or none a configuration error naming the key, never its value (FBC-qnv1, 0148 item 4);
   so `caps_truthful` there breaches exactly the placement control and the post-only IOC conflict,
   with the key or without (`tests/probe_mode.rs`, `tests/probe_resync.rs`,
-  `tests/conformance.rs`); outside the probe modes, for a configuration with no probe mode, the
-  same codec without the probe's fences (`QfexExec::unprobed`, FBC-aecm), which the factory never
+  `tests/conformance.rs`); outside the probe modes, for a configuration with no mode, the same
+  codec without the probe's fences (`QfexExec::unprobed`, FBC-aecm), which the factory never
   builds: the probe's settings keys read by its rules (`probe::settings`), its trade and REST
   origins loopback addresses alone (`probe::unprobed`), refusing unsent only what `order.rs` refuses
   in every mode, the instrument's listed shapes (0136) included, with no place-stage fence (0145,
   0148 item 4), its resync reading missed fills by `order_id` as 0164 says (below), built by this
-  crate's tests while the factory keeps `exec: None` (`tests/unprobed.rs`, sharing
+  crate's tests while the factory keeps `exec: None` with no mode (`tests/unprobed.rs`, sharing
   `tests/unprobed_venue/` with `tests/unprobed_resync.rs`: a test-only factory, guarded as the
   constructor is, declaring the probe's caps, run against the conformance stub, the named suite
   included, `caps_truthful` breaching nothing; 0163 item 4 reads those sessions as 0122 item 4's
   offline synthetic proof, and its item 3 lets the codec with no mode arm and keep its epoch open,
-  until FBC-cnyh's record); in either probe mode (FBC-jxau, 0143 item 4), and with none (FBC-aecm,
-  0163), the arm answered by its own echo alone
+  items 3 and 4 excluding `production_supervised`, 0166 item 15); in either probe mode (FBC-jxau,
+  0143 item 4), with none (FBC-aecm, 0163) and under `production_supervised` (0166), the arm
+  answered by its own echo alone
   (`src/exec/echo.rs`, `arm_echo`: an ack accepting it at Final, as FBC-291a's capture shows, an
   err rejecting it unless `RateLimited`, which holds every frame budget for its kept hint and
   leaves the arm to its deadline, 0132 item 1, 0147), the private frames decoded into order

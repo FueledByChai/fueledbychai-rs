@@ -1,0 +1,1433 @@
+//! FBC-cnyh: decision 0166's three fences on the codec `production_supervised` builds, and a
+//! rehearsal of the mode on QFEX's factory against the conformance stub.
+//!
+//! - **Fence (a): one connection epoch per codec.** A second or later `on_open` asks for no
+//!   nonce, writes nothing, the authentication included, ends its epoch and is counted, so the
+//!   codec never authenticates, arms, resyncs or places again; under `preprod_probe` and with no
+//!   probe mode the same opening authenticates again (0163 item 2). On the wire, a session whose
+//!   first connection the stub closes opens a second one that carries no frame.
+//! - **Fence (b): an empty and flat start.** The resync ends its epoch before `ResyncEnd`,
+//!   counted, when its `get_user_orders` page lists any row (an order of ours or not, a TWAP, a
+//!   stop-kind row, a row on a symbol not held), or a row of its `GET /user/positions`, on any
+//!   symbol, counts an open order or states a non-zero position, long or short, whichever answer
+//!   comes first; an empty page beside flat rows, an unheld flat one included, pushes the bracket
+//!   with no position. With no probe mode the same inputs still end in `ResyncEnd`. On the wire
+//!   the session never may place and its registry, seeded by nothing, refuses Start.
+//! - **Fence (c): no filled part from a cancel.** The order update of a `CANCELLED` or an
+//!   `IOC_CANCELLED` carries `cum_filled` 0, after 0162 item 2 has read the frame: a post-only's
+//!   `CANCELLED` stating a part filled before any `fill_response` still accepts the place at
+//!   Final. A `FILLED` or `IOC_PARTIALLY_FILLED` stating a part still carries it. With no probe
+//!   mode the very same frames carry `quantity` less `quantity_remaining` on the cancels too, and
+//!   nothing else differs, the counts included.
+//! - **The session's refusals** (0121, 0122): an `ExecSession` under the mode is refused without
+//!   the account-wide authority and for another account than the configuration binds.
+//! - **The rehearsal.** On a registry declared neither a testnet run nor a probe's (no hand
+//!   seed), Start is refused before the resync and arms after it, the session's flat start
+//!   seeding the market flat; a post-only buy fills whole as a maker; a post-only sell the venue
+//!   cancels with `quantity_remaining` 0 reaches the handler as `Canceled(Venue)` with no
+//!   outcome and leaves the order owing nothing (fbc-live's `fills_behind`, `cum_venue` above
+//!   `cum_fills`, false); the owner's Flatten takes the market to Exit, which admits a reducing
+//!   post-only sell of the whole position; and Kill's cancel by venue id ends it. The same flat
+//!   snapshot under the probe's caps leaves Start refused (0055, 0067).
+//!
+//! The rules the record leaves to the consumer and the owner (its items 9 and 10: one account,
+//! no reconnect, the empty start checked in QFEX's app, the proxy, the span, the two shapes) are
+//! not the library's and are not claimed here. Every key, account, id and frame here is
+//! synthetic, built from the shapes QFEX's pages show and the conformance stub's model.
+
+#[allow(dead_code)]
+mod probe_harness;
+
+#[path = "conformance/setup.rs"]
+mod setup;
+
+#[allow(dead_code)]
+#[path = "clustered_move/glue.rs"]
+mod glue;
+
+#[allow(dead_code)]
+mod unprobed_venue;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fbc_conformance::{
+    Frame, HttpReply, HttpRouter, PathPattern, Responded, Responder, StubServer, WsScript,
+};
+use fbc_core::{
+    AccountKey, AckLevel, CancelReason, Channel, CidMatch, CidMint, ClientOrderId, ConnKey,
+    CtxCall, Effect, Envelope, ExecCodec, ExecEvent, Lots, MarketLease, MonoNs, NamespaceLease,
+    NewOrder, NotSentReason, OrderCaps, OrderKind, RpcId, Side, SignedLots, SnapshotSource,
+    SpecTable, SubmitHandle, SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig, VenueFactory,
+    VenueOrderState, WallNs,
+};
+use fbc_oms::{
+    Admission, ArmRefusal, CancelChoice, EntryState, ExitKind, FillLedger, LeaseKeys, Leases,
+    LedgerConfig, MarketCapsConfig, OrderKey, PreTradeCaps, Registry, ResyncSnapshot,
+};
+use fbc_runtime::http::Method;
+use fbc_runtime::{
+    AccountWideCodAuthority, ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionError,
+    ReconnectPacing,
+};
+use fbc_venue_qfex::Qfex;
+use fbc_venue_qfex::auth::TradeAuth;
+use fbc_venue_qfex::exec::{ARM, QfexExec, TRADE, probe_exec_caps, supervised_exec_caps};
+use fbc_venue_qfex::probe::{KEY_EXEC_MODE, PREPROD_PROBE, PRODUCTION_SUPERVISED};
+use serde_json::Value;
+
+use glue::{Glue, GlueHandler};
+use probe_harness::{
+    ARM_ON, AUTHENTICATED, NS, ORDER_ROW, Out, SUB, Step, ack, cids, epoch, gtc, order_frame,
+    position_frame, quoted, refused, row, run_twice_on, secrets, wire_cid, with,
+};
+use unprobed_venue::{Dir, ladder, session_config, setup_cfg};
+
+// ----- The codec under the mode, input by input -----
+
+/// The conformance setup's made-up instrument, as a frame names it.
+const XMPL: &str = r#""XMPL-USD""#;
+/// A symbol no spec table here holds.
+const UNHELD: &str = r#""ZZZZ-USD""#;
+/// `GET /user/positions`: the account flat.
+const FLAT: &str = r#"{"balance":{},"positions":[]}"#;
+/// An empty `get_user_orders` page.
+const EMPTY_PAGE: &str = r#"{"all_orders_response":{"orders":[],"twaps":[]}}"#;
+/// The venue order ids of the places below.
+const ORDERS: [&str; 5] = [
+    "2f05173c-992a-426b-bcaf-6b341644bb62",
+    "3a16284d-0a3b-437c-8d0b-7c452755cc73",
+    "4b27395e-1b4c-448d-9e1c-8d563866dd84",
+    "5c384a6f-2c5d-459e-af3d-9e674977ee95",
+    "6d495b70-3d6e-46af-b04e-af7858880fa6",
+];
+
+/// The mode on the probe harness's loopback origins, for the subaccount.
+fn supervised_cfg() -> VenueConfig {
+    with(
+        probe_harness::loopback(SUB),
+        KEY_EXEC_MODE,
+        PRODUCTION_SUPERVISED,
+    )
+}
+
+/// The codec the mode builds, directly.
+fn supervised() -> QfexExec {
+    let cfg = supervised_cfg();
+    QfexExec::supervised(TradeAuth::new(&cfg, secrets()).unwrap(), &cfg).unwrap()
+}
+
+/// The `preprod_probe` codec on the same loopback origins.
+fn preprod() -> QfexExec {
+    probe_harness::probe_on(&probe_harness::loopback(SUB))
+}
+
+/// The codec with no probe mode on the same loopback origins (FBC-aecm).
+fn unprobed() -> QfexExec {
+    unprobed_venue::unprobed_codec(&unprobed_venue::unprobed(SUB))
+}
+
+/// The spec table the codec tests read against: the conformance setup's `XMPL-USD`, under the
+/// instrument id the probe harness's commands name.
+fn table() -> SpecTable {
+    setup::specs()
+}
+
+/// Our `n`th place of 1.00 at 200.50, of the shape `post_only` and `tif` give.
+fn place(n: usize, post_only: bool, tif: Tif) -> VenueCommand {
+    VenueCommand::Place(NewOrder {
+        cid: cids()[n],
+        post_only,
+        tif,
+        ..gtc()
+    })
+}
+
+/// An `order_response` of our `n`th order under the venue id `vid`, at 200.50 on `XMPL-USD`,
+/// with `changes`.
+fn ours(n: usize, vid: &str, changes: &[(&str, Option<&str>)]) -> Step {
+    let (cid, vid) = (quoted(&wire_cid(n)), quoted(vid));
+    let mut all = vec![
+        ("client_order_id", Some(cid.as_str())),
+        ("order_id", Some(vid.as_str())),
+        ("price", Some("200.5")),
+        ("symbol", Some(XMPL)),
+    ];
+    all.extend_from_slice(changes);
+    Step::Frame(order_frame(&all))
+}
+
+/// Epoch 1 authenticated, armed, its arm answered, and its resync's flat positions and empty
+/// page: `ResyncEnd` at its last step, [`STARTED`] steps in all.
+fn started() -> Vec<Step> {
+    let mut steps = epoch(1);
+    steps.extend([
+        Step::Encode(ARM_ON, 1),
+        Step::frame(&ack(ARM)),
+        Step::Resync(2),
+        Step::Http {
+            nth: 0,
+            status: 200,
+            body: FLAT.to_owned(),
+        },
+        Step::frame(EMPTY_PAGE),
+    ]);
+    steps
+}
+
+const STARTED: usize = 10;
+
+/// Whether `out` holds an event `pick` takes.
+fn has(out: &Out, pick: impl Fn(&ExecEvent) -> bool) -> bool {
+    out.events.iter().any(|(_, e)| pick(e))
+}
+
+/// Whether any of `outs` holds an event `pick` takes.
+fn any(outs: &[Out], pick: impl Fn(&ExecEvent) -> bool + Copy) -> bool {
+    outs.iter().any(|out| has(out, pick))
+}
+
+fn accepted(ack: AckLevel) -> SubmitOutcome {
+    SubmitOutcome::Accepted { ack }
+}
+
+/// Whether `out` answers request `rpc` with `want`, and nothing else answers it there.
+fn answers(out: &Out, rpc: u64, want: SubmitOutcome) -> bool {
+    let of: Vec<&SubmitOutcome> = (out.events.iter())
+        .filter_map(|(_, e)| match e {
+            ExecEvent::Outcome {
+                rpc: r, outcome, ..
+            } if *r == RpcId(rpc) => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    of == [&want]
+}
+
+/// The one order update `out` pushed.
+fn update(out: &Out) -> &fbc_core::OrderUpdate {
+    let updates: Vec<_> = (out.events.iter())
+        .filter_map(|(_, e)| match e {
+            ExecEvent::Order(u) => Some(u),
+            _ => None,
+        })
+        .collect();
+    let [only] = updates.as_slice() else {
+        panic!("{out:?}");
+    };
+    only
+}
+
+/// Fence (a): under the mode a second opening writes nothing, neither the authentication nor
+/// its deadline's timer, ends its epoch and is counted, and so does every later one; on the
+/// closed epoch an auth reply is no reply, the arm and a place are refused `Disconnected` and a
+/// resync ends the epoch. The same steps under `preprod_probe` and with no probe mode send the
+/// authentication again and read the reply. Each run is journaled and replayed.
+#[test]
+fn fence_a_a_second_opening_writes_nothing_ends_its_epoch_and_is_counted() {
+    let mut steps = started();
+    steps.extend([
+        Step::Open(2),
+        Step::frame(AUTHENTICATED),
+        Step::Encode(ARM_ON, 3),
+        Step::Encode(place(0, true, Tif::Gtc), 4),
+        Step::Resync(5),
+        Step::Open(3),
+    ]);
+    let at = STARTED;
+    let (codec, outs, _) = run_twice_on(&table(), supervised, &steps);
+    assert!(has(&outs[at - 1], |e| *e == ExecEvent::ResyncEnd));
+    for open in [at, at + 5] {
+        assert!(outs[open].events.is_empty(), "{:?}", outs[open]);
+        assert!(
+            matches!(
+                outs[open].effects.as_slice(),
+                [Effect::Reconnect { stream: TRADE, .. }]
+            ),
+            "{:?}",
+            outs[open]
+        );
+    }
+    assert!(outs[at + 1].reconnects(), "{:?}", outs[at + 1]);
+    assert!(
+        (outs[at + 1].effects.iter()).all(|e| matches!(e, Effect::Reconnect { .. })),
+        "no subscription sent"
+    );
+    assert_eq!(outs[at + 2], refused(NotSentReason::Disconnected));
+    assert_eq!(outs[at + 3], refused(NotSentReason::Disconnected));
+    assert!(outs[at + 4].reconnects(), "{:?}", outs[at + 4]);
+    let counts = codec.counts();
+    assert_eq!(counts.openings_refused, 2);
+    assert_eq!((counts.resyncs, counts.resyncs_unfinished), (1, 0));
+    assert_eq!(counts.places_accepted, 0);
+    // The first opening asks for the authentication's nonces; once it has opened, a later one
+    // asks for none, so a refused opening reserves nothing and no nonce source can end the
+    // session before the fence does.
+    assert_eq!(
+        supervised().nonces_for(CtxCall::Open(TRADE)),
+        TradeAuth::NONCES
+    );
+    assert_eq!(codec.nonces_for(CtxCall::Open(TRADE)), 0);
+
+    // Under preprod_probe and with no probe mode the second opening authenticates again, and
+    // the reply sends the three subscriptions (0163 item 2).
+    for make in [preprod as fn() -> QfexExec, unprobed] {
+        let (codec, outs, _) = run_twice_on(&table(), make, &steps);
+        assert_eq!(codec.nonces_for(CtxCall::Open(TRADE)), TradeAuth::NONCES);
+        let opening = &outs[at].effects;
+        assert!(
+            matches!(
+                opening.as_slice(),
+                [
+                    Effect::Send {
+                        stream: TRADE,
+                        rpc: None,
+                        ..
+                    },
+                    Effect::Timer { .. }
+                ]
+            ),
+            "{opening:?}"
+        );
+        let sends = (outs[at + 1].effects.iter())
+            .filter(|e| matches!(e, Effect::Send { .. }))
+            .count();
+        assert_eq!(sends, 3);
+        assert_eq!(codec.counts().openings_refused, 0);
+    }
+}
+
+/// A `get_user_orders` page listing `orders` and `twaps`.
+fn page(orders: &[String], twaps: &[&str]) -> String {
+    format!(
+        r#"{{"all_orders_response":{{"orders":[{}],"twaps":[{}]}}}}"#,
+        orders.join(","),
+        twaps.join(",")
+    )
+}
+
+/// A row of a page: [`ORDER_ROW`] on `XMPL-USD`, with `changes`.
+fn order_row(changes: &[(&str, Option<&str>)]) -> String {
+    let mut all = vec![("symbol", Some(XMPL))];
+    all.extend_from_slice(changes);
+    row(ORDER_ROW, &all)
+}
+
+/// `GET /user/positions` answering `rows`.
+fn positions(rows: &[&str]) -> String {
+    format!(r#"{{"balance":{{}},"positions":[{}]}}"#, rows.join(","))
+}
+
+/// The pages fence (b) refuses: each lists one row.
+fn listing_pages() -> Vec<(&'static str, String)> {
+    let cid = quoted(&wire_cid(0));
+    vec![
+        (
+            "an order of ours",
+            page(&[order_row(&[("client_order_id", Some(&cid))])], &[]),
+        ),
+        ("an order not ours", page(&[order_row(&[])], &[])),
+        (
+            "a TWAP",
+            page(
+                &[],
+                &[r#"{"twap_id":"00000000-0000-4000-8000-0000000000aa"}"#],
+            ),
+        ),
+        (
+            "a stop-kind row",
+            page(&[order_row(&[("type", Some(r#""TAKE_PROFIT""#))])], &[]),
+        ),
+        (
+            "a row on a symbol not held",
+            page(&[order_row(&[("symbol", Some(UNHELD))])], &[]),
+        ),
+    ]
+}
+
+/// The positions answers fence (b) refuses: each counts an open order or states a position.
+fn unflat_positions() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "a held row counting an open order",
+            positions(&[r#"{"symbol":"XMPL-USD","position":0,"open_orders":1}"#]),
+        ),
+        (
+            "an unheld row counting open orders",
+            positions(&[r#"{"symbol":"ZZZZ-USD","position":0,"open_orders":2}"#]),
+        ),
+        (
+            "a non-zero position on a symbol not held",
+            positions(&[r#"{"symbol":"ZZZZ-USD","position":1.5,"open_orders":0}"#]),
+        ),
+        (
+            "a non-zero position on a held symbol",
+            positions(&[r#"{"symbol":"XMPL-USD","position":0.01,"open_orders":0}"#]),
+        ),
+        (
+            "a short position on a symbol not held",
+            positions(&[r#"{"symbol":"ZZZZ-USD","position":-1.5,"open_orders":0}"#]),
+        ),
+        (
+            "a short position on a held symbol",
+            positions(&[r#"{"symbol":"XMPL-USD","position":-0.01,"open_orders":0}"#]),
+        ),
+    ]
+}
+
+/// Epoch 1 authenticated and armed, then its resync's answers: `body` to the positions read and
+/// `page` as its page, the positions first when `positions_first`.
+fn resync_with(page: &str, body: &str, positions_first: bool) -> Vec<Step> {
+    let mut steps = epoch(1);
+    steps.extend([
+        Step::Encode(ARM_ON, 1),
+        Step::frame(&ack(ARM)),
+        Step::Resync(2),
+    ]);
+    let http = Step::Http {
+        nth: 0,
+        status: 200,
+        body: body.to_owned(),
+    };
+    match positions_first {
+        true => steps.extend([http, Step::frame(page)]),
+        false => steps.extend([Step::frame(page), http]),
+    }
+    steps
+}
+
+/// Fence (b): under the mode each listing page and each positions answer that counts an open
+/// order or states a position, long or short, ends the epoch before `ResyncBegin`, counted, with
+/// the positions answer before or after the page, and nothing seeds; an empty page beside flat
+/// positions, an unheld flat row among them, pushes the bracket with no position. With no probe
+/// mode the very same inputs end in `ResyncEnd`, which shows the fence is the mode's. Each run is
+/// journaled and replayed.
+#[test]
+fn fence_b_a_resync_listing_any_row_or_counting_an_order_or_a_position_ends_before_resync_end() {
+    let resync_end = |e: &ExecEvent| *e == ExecEvent::ResyncEnd;
+    let begin = |e: &ExecEvent| matches!(e, ExecEvent::ResyncBegin { .. });
+    let mut cases = Vec::new();
+    for (what, listing) in listing_pages() {
+        cases.push((what, listing, FLAT.to_owned(), true));
+    }
+    for (what, body) in unflat_positions() {
+        cases.push((what, EMPTY_PAGE.to_owned(), body, false));
+    }
+    for (what, page, body, listed) in &cases {
+        for positions_first in [true, false] {
+            let steps = resync_with(page, body, positions_first);
+            let (codec, outs, _) = run_twice_on(&table(), supervised, &steps);
+            let say = format!("{what}, positions first: {positions_first}");
+            assert!(!any(&outs, resync_end), "{say}: {outs:#?}");
+            assert!(!any(&outs, begin), "{say}");
+            assert!(outs.iter().any(Out::asks_to_reconnect), "{say}");
+            let counts = codec.counts();
+            let (listing, unflat) = if *listed { (1, 0) } else { (0, 1) };
+            assert_eq!(counts.start_listed, listing, "{say}");
+            assert_eq!(counts.start_not_flat, unflat, "{say}");
+            assert_eq!((counts.resyncs, counts.resyncs_unfinished), (0, 1), "{say}");
+            let evidence = codec.last_resync().unwrap();
+            assert!(!evidence.finished, "{say}");
+            if !*listed {
+                assert_eq!(evidence.positions.len(), 1, "{say}");
+            }
+            // With no probe mode the same answers push the bracket.
+            let (_, outs, _) = run_twice_on(&table(), unprobed, &steps);
+            assert!(any(&outs, resync_end), "{say}: with no probe mode");
+        }
+    }
+
+    // An empty page beside flat positions, an unheld flat row among them, starts.
+    let flat_unheld = positions(&[r#"{"symbol":"ZZZZ-USD","position":0,"open_orders":0}"#]);
+    for (body, unheld) in [(FLAT.to_owned(), 0), (flat_unheld, 1)] {
+        for positions_first in [true, false] {
+            let steps = resync_with(EMPTY_PAGE, &body, positions_first);
+            let (codec, outs, _) = run_twice_on(&table(), supervised, &steps);
+            let last = outs.last().unwrap();
+            let kinds: Vec<&ExecEvent> = last.events.iter().map(|(_, e)| e).collect();
+            assert!(
+                matches!(
+                    kinds.as_slice(),
+                    [ExecEvent::ResyncBegin { .. }, ExecEvent::ResyncEnd]
+                ),
+                "{kinds:?}"
+            );
+            let counts = codec.counts();
+            assert_eq!((counts.start_listed, counts.start_not_flat), (0, 0));
+            assert_eq!((counts.resyncs, counts.unheld_rows), (1, unheld));
+            assert!(codec.last_resync().unwrap().finished);
+        }
+    }
+}
+
+/// Fence (c): under the mode a `CANCELLED` no cancel of ours named, its place final, pushes
+/// `Canceled(Venue)` with `cum_filled` 0 and no outcome; a post-only's `CANCELLED` stating a part
+/// filled and a part left, before any `fill_response`, accepts the place at Final, as 0162 item 2
+/// reads the frame, and its update carries `cum_filled` 0; and an `IOC_CANCELLED` stating a part
+/// filled accepts its place at Final with `cum_filled` 0. The fence stops at those two statuses:
+/// a `FILLED` and an `IOC_PARTIALLY_FILLED` stating a part, before any `fill_response`, carry
+/// `quantity` less `quantity_remaining` under the mode too, which fbc-oms keeps against the
+/// `CANCELLED` or `IOC_CANCELLED` ending the remainder, and each such order, its fills unheard,
+/// goes owing (decision 0164 item 3, the codec with no probe mode's). With no probe mode the
+/// same frames carry `quantity` less `quantity_remaining` on the cancels too, and every other
+/// result, event, effect and count is the same: the fence is the only change.
+#[test]
+fn fence_c_a_cancels_update_carries_no_filled_part_and_0162_item_2_still_reads_it() {
+    let (alo, ioc) = (Some(r#""ALO""#), Some(r#""IOC""#));
+    let status = |s: &str| quoted(s);
+    let (cancelled, ioc_cancelled) = (status("CANCELLED"), status("IOC_CANCELLED"));
+    let mut steps = started();
+    steps.extend([
+        // A post-only GTC: its ACK, its instrument's position, then a CANCELLED stating
+        // nothing left, which no cancel of ours named.
+        Step::Encode(place(0, true, Tif::Gtc), 3),
+        ours(0, ORDERS[0], &[("type", alo)]),
+        Step::Frame(position_frame(&[
+            ("symbol", Some(XMPL)),
+            ("position", Some("0")),
+        ])),
+        ours(
+            0,
+            ORDERS[0],
+            &[
+                ("type", alo),
+                ("status", Some(&cancelled)),
+                ("quantity_remaining", Some("0")),
+            ],
+        ),
+        // A post-only GTC: its ACK, then, with no position after it, a CANCELLED stating 0.6
+        // filled and 0.4 left, before any fill_response.
+        Step::Encode(place(1, true, Tif::Gtc), 4),
+        ours(1, ORDERS[1], &[("type", alo)]),
+        ours(
+            1,
+            ORDERS[1],
+            &[
+                ("type", alo),
+                ("status", Some(&cancelled)),
+                ("quantity_remaining", Some("0.4")),
+            ],
+        ),
+        // A limit IOC ended with half of it filled.
+        Step::Encode(place(2, false, Tif::Ioc), 5),
+        ours(
+            2,
+            ORDERS[2],
+            &[
+                ("status", Some(&ioc_cancelled)),
+                ("quantity_remaining", Some("0.5")),
+                ("time_in_force", Some(r#""IOC""#)),
+            ],
+        ),
+        // A limit IOC whose FILLED states 0.7 filled and 0.3 left, before any fill_response,
+        // then a CANCELLED ending the remainder (QFEX's documented IOC remainder, decision 0164
+        // item 2).
+        Step::Encode(place(3, false, Tif::Ioc), 6),
+        ours(
+            3,
+            ORDERS[3],
+            &[
+                ("status", Some(&status("FILLED"))),
+                ("quantity_remaining", Some("0.3")),
+                ("time_in_force", ioc),
+            ],
+        ),
+        ours(
+            3,
+            ORDERS[3],
+            &[
+                ("status", Some(&cancelled)),
+                ("quantity_remaining", Some("0.3")),
+                ("time_in_force", ioc),
+            ],
+        ),
+        // A limit IOC whose IOC_PARTIALLY_FILLED states 0.6 filled and 0.4 left, before any
+        // fill_response, then an IOC_CANCELLED ending the remainder.
+        Step::Encode(place(4, false, Tif::Ioc), 7),
+        ours(
+            4,
+            ORDERS[4],
+            &[
+                ("status", Some(&status("IOC_PARTIALLY_FILLED"))),
+                ("quantity_remaining", Some("0.4")),
+                ("time_in_force", ioc),
+            ],
+        ),
+        ours(
+            4,
+            ORDERS[4],
+            &[
+                ("status", Some(&ioc_cancelled)),
+                ("quantity_remaining", Some("0.4")),
+                ("time_in_force", ioc),
+            ],
+        ),
+    ]);
+    let at = STARTED;
+    let (codec, outs, _) = run_twice_on(&table(), supervised, &steps);
+    // The first place: Provisional, Final on its position, then the venue's cancel alone.
+    assert!(answers(&outs[at + 1], 3, accepted(AckLevel::Provisional)));
+    assert!(answers(&outs[at + 2], 3, accepted(AckLevel::Final)));
+    let gone = update(&outs[at + 3]);
+    assert_eq!(
+        outs[at + 3].events.len(),
+        1,
+        "no outcome: {:?}",
+        outs[at + 3]
+    );
+    assert_eq!(gone.state, VenueOrderState::Canceled(CancelReason::Venue));
+    assert_eq!(gone.cid, Some(CidMatch::Ours(cids()[0])));
+    assert_eq!(gone.cum_filled, Lots::ZERO);
+    // The second: Provisional, then Final on the CANCELLED stating a part filled (0162 item 2),
+    // its update filled nothing.
+    assert!(answers(&outs[at + 5], 4, accepted(AckLevel::Provisional)));
+    assert!(answers(&outs[at + 6], 4, accepted(AckLevel::Final)));
+    let part = update(&outs[at + 6]);
+    assert_eq!(part.state, VenueOrderState::Canceled(CancelReason::Venue));
+    assert_eq!(part.cum_filled, Lots::ZERO);
+    // The IOC: Final, its update filled nothing.
+    assert!(answers(&outs[at + 8], 5, accepted(AckLevel::Final)));
+    let ioc = update(&outs[at + 8]);
+    assert_eq!(ioc.state, VenueOrderState::Canceled(CancelReason::Unfilled));
+    assert_eq!(ioc.cum_filled, Lots::ZERO);
+    // The fence stops at the cancels: a FILLED and an IOC_PARTIALLY_FILLED stating a part, each
+    // its place's Final, carry quantity less quantity_remaining (0.70 and 0.60 in lots of
+    // 0.01), and the CANCELLED and IOC_CANCELLED ending each remainder carry 0, which fbc-oms's
+    // larger part leaves at the stated one.
+    let lots = |n| Lots::new(n).unwrap();
+    for (step, rpc, filled) in [(at + 10, 6, lots(70)), (at + 13, 7, lots(60))] {
+        assert!(
+            answers(&outs[step], rpc, accepted(AckLevel::Final)),
+            "step {step}"
+        );
+        let stated = update(&outs[step]);
+        assert_eq!(stated.state, VenueOrderState::Open, "step {step}");
+        assert_eq!(stated.cum_filled, filled, "step {step}");
+    }
+    for (step, reason) in [
+        (at + 11, CancelReason::Venue),
+        (at + 14, CancelReason::Unfilled),
+    ] {
+        let ended = update(&outs[step]);
+        assert_eq!(outs[step].events.len(), 1, "no outcome: {:?}", outs[step]);
+        assert_eq!(
+            ended.state,
+            VenueOrderState::Canceled(reason),
+            "step {step}"
+        );
+        assert_eq!(ended.cum_filled, Lots::ZERO, "step {step}");
+    }
+    let counts = codec.counts();
+    assert_eq!(counts.places_refused, 0);
+    // Both ended with the part stated and no fill heard: owing (decision 0164 item 3).
+    assert_eq!(counts.orders_owing, 2);
+
+    // With no probe mode the same frames state quantity less quantity_remaining: 1.00, 0.60,
+    // 0.50, 0.70 and 0.60 in lots of 0.01; and nothing else differs, the counts included.
+    let (plain_codec, plain, _) = run_twice_on(&table(), unprobed, &steps);
+    for (step, filled) in [
+        (at + 3, lots(100)),
+        (at + 6, lots(60)),
+        (at + 8, lots(50)),
+        (at + 11, lots(70)),
+        (at + 14, lots(60)),
+    ] {
+        assert_eq!(update(&plain[step]).cum_filled, filled, "step {step}");
+    }
+    assert_eq!(plain_codec.counts(), counts);
+    let fenced: Vec<Out> = plain
+        .into_iter()
+        .map(|mut out| {
+            for (_, e) in out.events.iter_mut() {
+                if let ExecEvent::Order(u) = e
+                    && matches!(u.state, VenueOrderState::Canceled(_))
+                {
+                    u.cum_filled = Lots::ZERO;
+                }
+            }
+            out
+        })
+        .collect();
+    assert_eq!(fenced, outs);
+}
+
+// ----- Against the conformance stub -----
+
+/// What the stub's venue remembers: each order it accepted, by its venue id, and how many.
+#[derive(Default)]
+struct Book {
+    orders: HashMap<String, Value>,
+    adds: u64,
+}
+
+/// An `order_response` of `params`, an `add_order`'s, under `vid` and `status`, with
+/// `remaining` left, in the members the place stages captured (`setup::order_response`'s).
+fn order_response(params: &Value, vid: &str, status: &str, remaining: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"order_response":{{"request_id":"0000ffff-0000-4000-8000-00000000beef","#,
+            r#""order_margin":0,"account_order_margin":0,"order_id":"{vid}","symbol":{symbol},"#,
+            r#""status":"{status}","quantity":{quantity},"price":{price},"take_profit":0,"#,
+            r#""stop_loss":0,"side":{side},"type":{kind},"time_in_force":{tif},"#,
+            r#""user_id":"0000ffff-0000-4000-8000-00000000a11c","client_order_id":{cid},"#,
+            r#""quantity_remaining":{remaining},"update_time":1760000000.5,"trade_id":null,"#,
+            r#""reduce_only":false,"order_origin":"PORT"}}}}"#,
+        ),
+        vid = vid,
+        symbol = params["symbol"],
+        status = status,
+        quantity = params["quantity"],
+        price = params["price"],
+        side = params["side"],
+        kind = params["order_type"],
+        tif = params["order_time_in_force"],
+        cid = params["client_order_id"],
+        remaining = remaining,
+    )
+}
+
+/// A `position_response` of `symbol` at `position` with `open` orders open.
+fn position_response(symbol: &Value, position: &str, open: u32) -> String {
+    format!(
+        concat!(
+            r#"{{"position_response":{{"id":"0000ffff-0000-4000-8000-0000000000d1","#,
+            r#""symbol":{symbol},"position":{position},"margin_alloc":0,"realised_pnl":0,"#,
+            r#""unrealised_pnl":0,"net_funding":0,"open_orders":{open},"open_quantity":0,"#,
+            r#""leverage":0,"margin":0,"maintenance_margin":0,"average_price":0,"#,
+            r#""margin_mode":"cross"}}}}"#,
+        ),
+        symbol = symbol,
+        position = position,
+        open = open,
+    )
+}
+
+/// The `fill_response` of `params`'s whole quantity, under `vid`, as a maker's.
+fn fill_response(params: &Value, vid: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"fill_response":{{"trade_id":"77777777-7777-4777-8777-777777777777","#,
+            r#""user_id":"0000ffff-0000-4000-8000-00000000a11c","symbol":{symbol},"#,
+            r#""price":{price},"quantity":{quantity},"side":{side},"aggressor_side":"SELL","#,
+            r#""order_id":"{vid}","fee":0,"order_type":{kind},"tif":{tif},"#,
+            r#""order_price":{price},"client_order_id":{cid},"remaining_quantity":0,"#,
+            r#""take_profit":0,"stop_loss":0,"execution_type":"NEW","#,
+            r#""timestamp":1760000001.5,"realised_pnl":0}}}}"#,
+        ),
+        symbol = params["symbol"],
+        price = params["price"],
+        quantity = params["quantity"],
+        side = params["side"],
+        vid = vid,
+        kind = params["order_type"],
+        tif = params["order_time_in_force"],
+        cid = params["client_order_id"],
+    )
+}
+
+impl Book {
+    /// An `add_order`: the first filled whole as a maker; the second cancelled by the venue
+    /// with nothing left stated; any later one acknowledged and resting. Each with the
+    /// position frames QFEX sent after each order's changes in the place stages' captures.
+    fn add(&mut self, params: &Value) -> Responded {
+        self.adds += 1;
+        let vid = format!("{:08x}-5eed-4000-8000-{:012x}", self.adds, self.adds);
+        self.orders.insert(vid.clone(), params.clone());
+        let (symbol, qty) = (&params["symbol"], params["quantity"].to_string());
+        let ack = order_response(params, &vid, "ACK", &qty);
+        let frames = match self.adds {
+            1 => vec![
+                ack,
+                position_response(symbol, "0", 1),
+                fill_response(params, &vid),
+                order_response(params, &vid, "FILLED", "0"),
+                position_response(symbol, &qty, 0),
+            ],
+            2 => vec![
+                ack,
+                position_response(symbol, "0.02", 1),
+                order_response(params, &vid, "CANCELLED", "0"),
+                position_response(symbol, "0.02", 0),
+            ],
+            _ => vec![ack, position_response(symbol, "0.02", 1)],
+        };
+        Ok(frames.into_iter().map(Frame::text).collect())
+    }
+
+    /// A `cancel_order` by venue id: the order cancelled with all of it left.
+    fn cancel(&mut self, params: &Value) -> Responded {
+        let vid = params["order_id"].as_str().ok_or("no order_id")?;
+        let order = self.orders.get(vid).ok_or(format!("no order {vid}"))?;
+        let qty = order["quantity"].to_string();
+        Ok(vec![
+            Frame::text(order_response(order, vid, "CANCELLED", &qty)),
+            Frame::text(position_response(&order["symbol"], "0.02", 0)),
+        ])
+    }
+}
+
+/// One connection's answers, by each frame's `type`: the authentication, each subscription's
+/// confirmation, the arm's ack echoing it, `page` for every `get_user_orders`, and each place
+/// and cancel as the [`Book`] answers it.
+fn responder(page: String, book: Arc<Mutex<Book>>) -> Responder {
+    Responder::new(move |frame| {
+        let Frame::Text(text) = frame else {
+            return Err("a binary frame from the client".into());
+        };
+        let req: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+        match req["type"].as_str().unwrap_or("") {
+            "auth" => Ok(vec![Frame::text(AUTHENTICATED)]),
+            "subscribe" => {
+                let channel = req["params"]["channels"][0].as_str().ok_or("no channel")?;
+                Ok(vec![Frame::text(format!(
+                    r#"{{"subscribed":"{channel}"}}"#
+                ))])
+            }
+            "cancel_on_disconnect" => Ok(vec![Frame::text(format!(
+                r#"{{"ack":{{"incoming_message":{text}}}}}"#
+            ))]),
+            "get_user_orders" => Ok(vec![Frame::text(page.clone())]),
+            "add_order" => book.add(&req["params"]),
+            "cancel_order" => book.cancel(&req["params"]),
+            other => Err(format!("not a request the stub answers: {other}")),
+        }
+    })
+}
+
+/// The stub: every connection answered by [`responder`] with `page`, and `GET /user/positions`
+/// answered with `positions`.
+async fn stub(page: &str, positions: &str) -> (StubServer, fbc_conformance::Pusher) {
+    let (page, book) = (page.to_owned(), Arc::new(Mutex::new(Book::default())));
+    let (script, pusher) =
+        WsScript::serving(move |_conn| responder(page.clone(), Arc::clone(&book)));
+    let body = positions.as_bytes().to_vec();
+    let router = HttpRouter::new().route_fn(
+        Method::GET,
+        PathPattern::exact("/user/positions"),
+        move |_| HttpReply {
+            status: 200,
+            body: body.clone(),
+        },
+    );
+    (StubServer::start(script, router).await.unwrap(), pusher)
+}
+
+/// The conformance setup's account under `mode`, every origin at the stub.
+fn session_cfg(server: &StubServer, mode: &str) -> VenueConfig {
+    let ws = server.ws_url("");
+    let mut cfg = setup_cfg(&ws, &server.http_url(""), &ws);
+    cfg.insert(KEY_EXEC_MODE, mode);
+    cfg
+}
+
+/// The lease label this file's registries name.
+const LABEL: &str = "cnyh";
+
+/// The account's registry for `XMPL-USD`, bound to `acct`, as a consumer under the mode builds
+/// one: its caps, its lease names, no resync of its own, no testnet or probe declaration.
+fn fresh_registry(order: &OrderCaps, acct: AccountKey) -> Registry {
+    let symbol = setup::spec().venue_symbol;
+    let keys = LeaseKeys::new(Qfex.id(), LABEL, order).with_market(setup::XMPL, symbol);
+    let cap = Some(Lots::new(1_000).unwrap());
+    let limits = MarketCapsConfig {
+        inventory: cap,
+        resting: cap,
+    };
+    let pre = PreTradeCaps::new()
+        .with_market(setup::XMPL, limits)
+        .unwrap();
+    let mut reg = Registry::with_caps(pre).with_lease_keys(keys);
+    reg.bind_account(acct).unwrap();
+    reg
+}
+
+/// A directory of the test's own named `name`, emptied, removed when dropped.
+fn dir(name: &str) -> Dir {
+    let dir =
+        Dir(std::env::temp_dir().join(format!("fbc-qfex-cnyh-{name}-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    dir
+}
+
+/// What the session's handler heard, in order.
+#[derive(Clone, Default)]
+struct Heard(Rc<RefCell<Vec<ExecEvent>>>);
+
+impl Heard {
+    fn events(&self) -> Vec<ExecEvent> {
+        self.0.borrow().clone()
+    }
+
+    fn any(&self, pick: impl Fn(&ExecEvent) -> bool) -> bool {
+        self.0.borrow().iter().any(pick)
+    }
+}
+
+/// The session's handler: what it heard, each fill through the account's fill ledger into the
+/// registry, as a consumer routes one, and every other event through the glue.
+struct Handler {
+    heard: Heard,
+    glue: GlueHandler,
+    ledger: Rc<RefCell<FillLedger>>,
+    ended: Rc<RefCell<Vec<ConnKey>>>,
+}
+
+impl ExecHandler for Handler {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.heard.0.borrow_mut().push(env.body.clone());
+        let ExecEvent::Fill(fill) = &env.body else {
+            return self.glue.on_exec(env);
+        };
+        let mut ledger = self.ledger.borrow_mut();
+        let mut glue = self.glue.0.borrow_mut();
+        let routed = match ledger.admit(fill, None, env.stamp.recv_mono) {
+            Admission::Apply(fill) => glue.reg.apply_fill(fill).map(|_| ()),
+            other => {
+                let why = format!("a fill not admitted: {other:?}");
+                return glue.problems.push(why);
+            }
+        };
+        if let Err(e) = routed {
+            glue.problems.push(format!("a fill refused: {e:?}"));
+        }
+    }
+
+    fn on_epoch_end(&mut self, key: ConnKey) {
+        self.ended.borrow_mut().push(key);
+    }
+
+    fn on_submitted(&mut self, handle: SubmitHandle) {
+        self.glue.submitted(handle);
+    }
+}
+
+/// A session against the stub and what it shows.
+struct Run {
+    heard: Heard,
+    glue: Rc<RefCell<Glue>>,
+    ended: Rc<RefCell<Vec<ConnKey>>>,
+}
+
+impl Run {
+    /// What went wrong so far in a rehearsal: a problem the glue met, an epoch that ended, or
+    /// an answer refusing a request or leaving it unknown.
+    fn trouble(&self) -> Option<String> {
+        let problems = self.glue.borrow().problems.clone();
+        if !problems.is_empty() {
+            return Some(format!("the glue's problems: {problems:?}"));
+        }
+        let ended = self.ended.borrow().clone();
+        if !ended.is_empty() {
+            return Some(format!("epochs ended: {ended:?}"));
+        }
+        self.heard.0.borrow().iter().find_map(|e| match e {
+            ExecEvent::Outcome {
+                outcome: SubmitOutcome::Accepted { .. },
+                ..
+            } => None,
+            ExecEvent::Outcome { .. } | ExecEvent::AsyncReject { .. } => Some(format!("{e:?}")),
+            _ => None,
+        })
+    }
+
+    /// Lets the session run until `done`, failing after 30 s, and at once on
+    /// [`Run::trouble`] when `strict`, each time with everything the handler heard.
+    async fn until(&self, what: &str, strict: bool, done: impl Fn() -> bool) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !done() {
+            let late = tokio::time::Instant::now() >= end;
+            let trouble = strict.then(|| self.trouble()).flatten();
+            let why = trouble.or_else(|| late.then(|| "not within 30 s".to_owned()));
+            if let Some(why) = why {
+                panic!("{what}: {why}\nheard: {:#?}", self.heard.events());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// A session of QFEX's factory under `cfg`'s mode against the stub, with `pacing` when given,
+/// its registry fresh: the session, its control, its order handle and what it shows.
+fn open_session(
+    cfg: &VenueConfig,
+    pacing: Option<ReconnectPacing>,
+) -> (
+    ExecSession<Handler>,
+    ExecControl,
+    ExecOrders,
+    Run,
+    AccountKey,
+) {
+    let mut config = session_config(&Qfex, cfg);
+    if let Some(pacing) = pacing {
+        config.pacing = pacing;
+    }
+    let acct = config.acct;
+    let order = Qfex.caps(cfg).unwrap().exec.unwrap().order;
+    let glue = Rc::new(RefCell::new(Glue::new(
+        fresh_registry(&order, acct),
+        order,
+        ladder(),
+    )));
+    let ledger = LedgerConfig {
+        max_age: Duration::from_secs(3_600),
+        max_entries: 1_000,
+    };
+    let ledger = FillLedger::new(ledger, glue::wall_now()).unwrap();
+    let run = Run {
+        heard: Heard::default(),
+        glue: Rc::clone(&glue),
+        ended: Rc::new(RefCell::new(Vec::new())),
+    };
+    let handler = Handler {
+        heard: run.heard.clone(),
+        glue: GlueHandler(glue),
+        ledger: Rc::new(RefCell::new(ledger)),
+        ended: Rc::clone(&run.ended),
+    };
+    let (session, control) = ExecSession::new(config, handler).unwrap();
+    let orders = session.orders();
+    (session, control, orders, run, acct)
+}
+
+/// The `type` of each frame `conn` of the stub received.
+fn kinds(server: &StubServer, conn: usize) -> Vec<String> {
+    (server.connections()[conn].received.iter())
+        .map(|f| match f {
+            Frame::Text(t) => {
+                let v: Value = serde_json::from_str(t).unwrap();
+                v["type"].as_str().unwrap().to_owned()
+            }
+            Frame::Binary(_) => panic!("a binary frame"),
+        })
+        .collect()
+}
+
+/// The opening's six frames, sorted: the authentication, the three subscriptions, the arm and
+/// the resync's page.
+const OPENING: [&str; 6] = [
+    "auth",
+    "cancel_on_disconnect",
+    "get_user_orders",
+    "subscribe",
+    "subscribe",
+    "subscribe",
+];
+
+/// Fence (a) on the wire: under the mode, once the stub closes the session's first connection,
+/// the session opens a second as its pacing allows, on which the codec writes nothing, not even
+/// the authentication: the epoch ends at once and no arm, resync or place is sent again. Under
+/// `preprod_probe` the same script's second connection opens with the authentication.
+#[tokio::test]
+async fn fence_a_on_the_wire_the_second_connection_carries_no_frame() {
+    let day = Duration::from_secs(86_400);
+    let ms = Duration::from_millis(1);
+    let pacing = ReconnectPacing::new(ms, ms, 2, day, Duration::from_secs(10)).unwrap();
+    for mode in [PRODUCTION_SUPERVISED, PREPROD_PROBE] {
+        let (server, pusher) = stub(EMPTY_PAGE, FLAT).await;
+        let cfg = session_cfg(&server, mode);
+        let (mut session, control, orders, run, _) = open_session(&cfg, Some(pacing));
+        let mut control = Some(control);
+        let script = async {
+            run.until("the session may place", true, || orders.may_place())
+                .await;
+            pusher.close(0).await.unwrap();
+            match mode {
+                PRODUCTION_SUPERVISED => {
+                    run.until("two epochs' ends", false, || run.ended.borrow().len() >= 2)
+                        .await;
+                    assert!(!orders.may_place());
+                }
+                _ => {
+                    run.until("the second connection's first frame", false, || {
+                        let conns = server.connections();
+                        conns.len() >= 2 && !conns[1].received.is_empty()
+                    })
+                    .await;
+                }
+            }
+            drop(control.take());
+        };
+        let (ran, ()) = tokio::join!(session.run(), script);
+        ran.unwrap();
+        drop(session);
+
+        let mut opening = kinds(&server, 0);
+        opening.sort_unstable();
+        assert_eq!(opening, OPENING, "{mode}");
+        let conns = server.connections();
+        assert_eq!(conns.len(), 2, "{mode}");
+        if mode == PREPROD_PROBE {
+            assert_eq!(kinds(&server, 1)[0], "auth");
+            continue;
+        }
+        assert!(conns[1].received.is_empty(), "{:?}", conns[1].received);
+        assert_eq!(run.ended.borrow().len(), 2);
+        let ends = run.heard.events();
+        let resyncs = ends.iter().filter(|e| **e == ExecEvent::ResyncEnd).count();
+        assert_eq!(resyncs, 1);
+        let outcomes = ends
+            .iter()
+            .filter(|e| matches!(e, ExecEvent::Outcome { .. }))
+            .count();
+        assert_eq!(outcomes, 1, "the arm's alone: {ends:#?}");
+        assert!(run.glue.borrow().problems.is_empty());
+    }
+}
+
+/// Fence (b) on the wire: under the mode, for each listing page and each positions answer
+/// counting an open order or stating a position, long or short, the session's first epoch ends
+/// with no `ResyncEnd`, on its one connection: the session never may place (decision 0058), and
+/// its registry, seeded by nothing, refuses Start for the position unknown (0055), so no order
+/// can be built, and the stub hears no `add_order`. An empty page beside flat positions lets the
+/// session place and the registry Start, seeded flat.
+#[tokio::test]
+async fn fence_b_on_the_wire_a_session_starting_unflat_never_may_place() {
+    let dir = dir("fence-b");
+    let symbol = setup::spec().venue_symbol;
+    let mut cases = Vec::new();
+    for (what, listing) in listing_pages() {
+        cases.push((what, listing, FLAT.to_owned()));
+    }
+    for (what, body) in unflat_positions() {
+        cases.push((what, EMPTY_PAGE.to_owned(), body));
+    }
+    cases.push(("empty and flat", EMPTY_PAGE.to_owned(), FLAT.to_owned()));
+    for (what, page, body) in &cases {
+        let passes = *what == "empty and flat";
+        let (server, _pusher) = stub(page, body).await;
+        let cfg = session_cfg(&server, PRODUCTION_SUPERVISED);
+        let (mut session, control, orders, run, _) = open_session(&cfg, None);
+        let mut control = Some(control);
+        let mut may_place = None;
+        let mut start_refused = None;
+        let script = async {
+            match passes {
+                true => run.until(what, true, || orders.may_place()).await,
+                false => {
+                    run.until(what, false, || !run.ended.borrow().is_empty())
+                        .await
+                }
+            }
+            // Whether the session may place, and whether the registry Starts, while the session
+            // still runs.
+            may_place = Some(orders.may_place());
+            let lease = MarketLease::acquire(&dir.0, Qfex.id(), LABEL, &symbol).unwrap();
+            let mut g = run.glue.borrow_mut();
+            start_refused = Some(g.reg.start(setup::XMPL, Leases::market(lease)).err());
+            drop(g);
+            drop(control.take());
+        };
+        let (ran, ()) = tokio::join!(session.run(), script);
+        ran.unwrap();
+        drop(session);
+
+        let resync_end = run.heard.any(|e| *e == ExecEvent::ResyncEnd);
+        assert_eq!(resync_end, passes, "{what}");
+        assert_eq!(may_place, Some(passes), "{what}");
+        let unknown = Some(ArmRefusal::PositionUnknown(setup::XMPL));
+        let refusal = if passes { None } else { unknown };
+        assert_eq!(start_refused, Some(refusal), "{what}");
+        let conns = server.connections();
+        assert_eq!(conns.len(), 1, "{what}");
+        let sent = kinds(&server, 0);
+        assert!(!sent.iter().any(|k| k == "add_order"), "{what}: {sent:?}");
+        assert!(run.glue.borrow().problems.is_empty(), "{what}");
+        if passes {
+            assert_eq!(run.glue.borrow().resyncs, 1);
+        } else {
+            assert_eq!(run.glue.borrow().resyncs, 0, "{what}");
+        }
+    }
+}
+
+/// A handler hearing nothing: [`ExecSession::new`] refuses before it is used.
+struct Quiet;
+
+impl ExecHandler for Quiet {
+    fn on_exec(&mut self, _env: Envelope<ExecEvent>) {}
+}
+
+/// Decisions 0121 and 0122 under the mode: an `ExecSession` on QFEX's factory is refused without
+/// the account-wide authority, with one for another account, and for another account than the
+/// configuration binds; with both it is built. With no mode the factory takes no orders.
+#[tokio::test]
+async fn a_session_under_the_mode_needs_the_account_wide_authority_and_the_bound_account() {
+    let cfg = setup_cfg(
+        "ws://127.0.0.1:9001",
+        "http://127.0.0.1:9002",
+        "ws://127.0.0.1:9003",
+    );
+    let bare = cfg.clone();
+    let cfg = with(cfg, KEY_EXEC_MODE, PRODUCTION_SUPERVISED);
+    let other = AccountKey::new(2);
+
+    let mut config = session_config(&Qfex, &cfg);
+    config.account_wide_cod_authority = None;
+    let refused = ExecSession::new(config, Quiet);
+    assert!(matches!(
+        refused,
+        Err(ExecSessionError::AccountWideCodAuthority)
+    ));
+    let mut config = session_config(&Qfex, &cfg);
+    config.account_wide_cod_authority = Some(AccountWideCodAuthority::new(other));
+    let refused = ExecSession::new(config, Quiet);
+    assert!(matches!(
+        refused,
+        Err(ExecSessionError::AccountWideCodAuthority)
+    ));
+    let mut config = session_config(&Qfex, &cfg);
+    config.acct = other;
+    config.account_wide_cod_authority = Some(AccountWideCodAuthority::new(other));
+    let refused = ExecSession::new(config, Quiet);
+    assert!(matches!(refused, Err(ExecSessionError::AccountBinding)));
+    assert!(ExecSession::new(session_config(&Qfex, &cfg), Quiet).is_ok());
+
+    let mut config = session_config(&Qfex, &cfg);
+    config.cfg = bare;
+    let refused = ExecSession::new(config, Quiet);
+    assert!(matches!(refused, Err(ExecSessionError::NoOrderEntry)));
+}
+
+/// Our post-only GTC of `lots` at `px` ticks on `XMPL-USD`.
+fn post_only(cid: ClientOrderId, side: Side, lots: i64, px: i64, reducing: bool) -> NewOrder {
+    NewOrder {
+        cid,
+        inst: setup::XMPL,
+        side,
+        qty: Lots::new(lots).unwrap(),
+        kind: OrderKind::Limit { px: Ticks(px) },
+        tif: Tif::Gtc,
+        channel: Channel::Public,
+        post_only: true,
+        reduce_only: false,
+        reducing,
+    }
+}
+
+/// Builds `new` through the registry's one pre-trade path, authorizes it and submits it.
+fn submit(glue: &Rc<RefCell<Glue>>, orders: &ExecOrders, acct: AccountKey, new: NewOrder) -> RpcId {
+    let auth = {
+        let mut g = glue.borrow_mut();
+        let cmd = g.reg.place(new).unwrap();
+        g.reg.authorize(acct, cmd).unwrap()
+    };
+    glue.borrow_mut().submit(orders, auth)
+}
+
+/// The rehearsal (the module documentation): a registry with no run declaration, seeded flat by
+/// the session's start, Starts, trades, Flattens and Kills with no hand seed.
+#[tokio::test]
+async fn a_rehearsal_seeds_flat_starts_flattens_and_kills_with_no_hand_seed() {
+    let (server, _pusher) = stub(EMPTY_PAGE, FLAT).await;
+    let cfg = session_cfg(&server, PRODUCTION_SUPERVISED);
+    let dir = dir("rehearsal");
+    let order = Qfex.caps(&cfg).unwrap().exec.unwrap().order;
+    assert_eq!(order.snapshot_source, SnapshotSource::Trustworthy);
+    let (mut session, control, orders, run, acct) = open_session(&cfg, None);
+    let symbol = setup::spec().venue_symbol;
+    let lease = || MarketLease::acquire(&dir.0, Qfex.id(), LABEL, &symbol).unwrap();
+    let xmpl = setup::XMPL;
+    // Before any resync the position is unknown: no Start.
+    let before = run
+        .glue
+        .borrow_mut()
+        .reg
+        .start(xmpl, Leases::market(lease()));
+    assert_eq!(before.err(), Some(ArmRefusal::PositionUnknown(xmpl)));
+
+    let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
+    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let cids: Vec<ClientOrderId> = (0..3).map(|_| mint.mint().unwrap()).collect();
+    let glue = Rc::clone(&run.glue);
+    let terminal = |cid: ClientOrderId| {
+        let glue = Rc::clone(&glue);
+        move || {
+            glue.borrow()
+                .reg
+                .get(cid)
+                .is_some_and(|r| r.state().is_terminal())
+        }
+    };
+    let final_of = |rpc: RpcId| {
+        let heard = run.heard.clone();
+        move || {
+            heard.any(|e| {
+                matches!(e, ExecEvent::Outcome { rpc: r, outcome, .. }
+                    if *r == rpc && *outcome == accepted(AckLevel::Final))
+            })
+        }
+    };
+    let mut control = Some(control);
+    let mut rpcs = Vec::new();
+    let script = async {
+        run.until("the session may place", true, || orders.may_place())
+            .await;
+        {
+            let mut g = glue.borrow_mut();
+            assert_eq!(g.resyncs, 1);
+            assert_eq!(g.reg.position(xmpl), Some(SignedLots(0)));
+            g.reg.start(xmpl, Leases::market(lease())).unwrap();
+            assert_eq!(g.reg.entry(xmpl).state(), EntryState::Quoting);
+        }
+        // A post-only buy of 2 lots, filled whole as a maker.
+        let buy = submit(
+            &glue,
+            &orders,
+            acct,
+            post_only(cids[0], Side::Buy, 2, 20_050, false),
+        );
+        run.until("the buy's fill", true, || {
+            terminal(cids[0])() && glue.borrow().reg.inventory(xmpl) == SignedLots(2)
+        })
+        .await;
+        // A post-only sell of 1 lot, which the venue cancels with nothing left stated.
+        let sell = submit(
+            &glue,
+            &orders,
+            acct,
+            post_only(cids[1], Side::Sell, 1, 20_100, false),
+        );
+        run.until("the venue's cancel", true, terminal(cids[1]))
+            .await;
+        {
+            let mut g = glue.borrow_mut();
+            let rec = g.reg.get(cids[1]).unwrap();
+            // fbc-live's fills_behind: cum_venue above cum_fills. Nothing is owed.
+            assert_eq!((rec.cum_venue(), rec.cum_fills()), (Lots::ZERO, Lots::ZERO));
+            assert!(rec.cum_venue() <= rec.cum_fills());
+            // The owner's Flatten: Exit, with no hand seed.
+            g.reg.flatten(xmpl, Leases::none()).unwrap();
+            assert_eq!(
+                g.reg.entry(xmpl).state(),
+                EntryState::Exit(ExitKind::Flatten)
+            );
+        }
+        // Exit admits a reducing post-only sell of the whole position.
+        let reducing = post_only(cids[2], Side::Sell, 2, 20_100, true);
+        let reducing = submit(&glue, &orders, acct, reducing);
+        run.until("the reducing order's final phase", true, final_of(reducing))
+            .await;
+        // Kill, then its cancel by venue id, which ends the order.
+        let cancel = {
+            let mut g = glue.borrow_mut();
+            g.reg.kill(xmpl);
+            let CancelChoice::Send(cmd) = g.reg.cancellable(cids[2]).unwrap().cancel(&order) else {
+                panic!("the cancel waits for an acknowledgement");
+            };
+            g.reg.authorize(acct, cmd).unwrap()
+        };
+        let cancelled = glue.borrow_mut().submit(&orders, cancel);
+        run.until("the reducing order's end", true, terminal(cids[2]))
+            .await;
+        run.until("the cancel's answer", true, final_of(cancelled))
+            .await;
+        rpcs = vec![buy, sell, reducing, cancelled];
+        drop(control.take());
+    };
+    let (ran, ()) = tokio::join!(session.run(), script);
+    ran.unwrap();
+    drop(session);
+    let [_, sell, ..] = rpcs[..] else {
+        panic!("the script did not finish");
+    };
+
+    // The venue's cancel reached the handler as Canceled(Venue), filled nothing, and answered
+    // no request: the sell's outcomes are its ACK's and its position's alone.
+    let events = run.heard.events();
+    let venue_cancel = events.iter().find_map(|e| match e {
+        ExecEvent::Order(u)
+            if u.cid == Some(CidMatch::Ours(cids[1]))
+                && matches!(u.state, VenueOrderState::Canceled(_)) =>
+        {
+            Some(u)
+        }
+        _ => None,
+    });
+    let venue_cancel = venue_cancel.expect("the venue's cancel");
+    assert_eq!(
+        venue_cancel.state,
+        VenueOrderState::Canceled(CancelReason::Venue)
+    );
+    assert_eq!(venue_cancel.cum_filled, Lots::ZERO);
+    let of_sell: Vec<&SubmitOutcome> = (events.iter())
+        .filter_map(|e| match e {
+            ExecEvent::Outcome { rpc, outcome, .. } if *rpc == sell => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        of_sell,
+        [&accepted(AckLevel::Provisional), &accepted(AckLevel::Final)]
+    );
+
+    // The registry: long the buy's 2 lots, every order ended, nothing the glue could not apply.
+    let g = run.glue.borrow();
+    assert!(g.problems.is_empty(), "{:?}", g.problems);
+    assert_eq!(g.reg.inventory(xmpl), SignedLots(2));
+    assert_eq!(g.reg.position(xmpl), Some(SignedLots(2)));
+    assert_eq!(
+        g.reg.get(cids[0]).unwrap().cum_fills(),
+        Lots::new(2).unwrap()
+    );
+    assert!(
+        cids.iter()
+            .all(|cid| g.reg.get(*cid).unwrap().state().is_terminal())
+    );
+    assert_eq!(g.reg.entry(xmpl).state(), EntryState::Killed);
+
+    // The stub: the opening, then three places and one cancel naming the third by venue id.
+    let sent = kinds(&server, 0);
+    let mut opening = sent[..6].to_vec();
+    opening.sort_unstable();
+    assert_eq!(opening, OPENING);
+    assert_eq!(
+        sent[6..],
+        ["add_order", "add_order", "add_order", "cancel_order"]
+    );
+    assert_eq!(server.connections().len(), 1);
+}
+
+/// The contrast the flip makes (0055, 0067): the very flat snapshot the session's start gives
+/// seeds the market and lets Start arm under the supervised caps, and seeds nothing under the
+/// probe's untrustworthy caps, where Start stays refused with no hand seed.
+#[test]
+fn a_flat_snapshot_seeds_under_the_supervised_caps_and_not_under_the_probes() {
+    let dir = dir("contrast");
+    let symbol = setup::spec().venue_symbol;
+    let flat = ResyncSnapshot {
+        watermark: WallNs(1_000),
+        requested_at: MonoNs(1_000),
+        orders: Vec::new(),
+        positions: Vec::new(),
+    };
+    let key = OrderKey {
+        venue: None,
+        ingest: 1,
+    };
+    for (order, seeds) in [
+        (supervised_exec_caps().order, true),
+        (probe_exec_caps().order, false),
+    ] {
+        let mut reg = fresh_registry(&order, AccountKey::new(1));
+        reg.resync(&ladder(), &order, &flat, key).unwrap();
+        let lease = MarketLease::acquire(&dir.0, Qfex.id(), LABEL, &symbol).unwrap();
+        let started = reg.start(setup::XMPL, Leases::market(lease));
+        if seeds {
+            assert!(started.is_ok(), "{started:?}");
+            assert_eq!(reg.position(setup::XMPL), Some(SignedLots(0)));
+            reg.disarm(setup::XMPL);
+        } else {
+            assert_eq!(
+                started.err(),
+                Some(ArmRefusal::PositionUnknown(setup::XMPL))
+            );
+            assert_eq!(reg.position(setup::XMPL), None);
+        }
+    }
+}
