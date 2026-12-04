@@ -1,12 +1,13 @@
 //! QFEX's order and fill capabilities under decision 0132 item 6's pre-production probe mode
-//! and decision 0143 item 2's production one, and only there on the factory (decisions 0003,
-//! 0015, 0054): each value cites the page it is read from, and where the pages are silent the
-//! value is the one under which the OMS and the planner do less. Every other configuration
-//! declares `exec: None` (decisions 0117, 0122). The codec with no probe mode (FBC-aecm) is
-//! held to these caps by a factory of its tests' own (`tests/unprobed.rs`), which declares them
-//! for it; there no departure below applies, and `caps_truthful` breaches nothing. FBC-cnyh's
-//! record decides the caps the factory is to declare for it, the resync's snapshot source among
-//! them.
+//! and decision 0143 item 2's production one, and, with two values changed, under decision
+//! 0166's `production_supervised` ([`supervised_exec_caps`]), and only there on the factory
+//! (decisions 0003, 0015, 0054): each value cites the page it is read from, and where the pages
+//! are silent the value is the one under which the OMS and the planner do less. Every other
+//! configuration declares `exec: None` (decisions 0117, 0122). The codec with no probe mode
+//! (FBC-aecm) is held to these caps by a factory of its tests' own (`tests/unprobed.rs`), which
+//! declares them for it; there no departure below applies, and `caps_truthful` breaches nothing.
+//! Decision 0166 declares them for that codec under `production_supervised` with the resync's
+//! snapshot trustworthy and a 6 s lag bound (its items 5 to 7), every other value as below.
 //!
 //! Every value matches what this crate's encoder does (`order.rs` and [`super::QfexExec`]), so
 //! a command these caps leave out is refused unsent for the reason they give, and one they
@@ -57,6 +58,36 @@ use super::ids::CLIENT_ID_FORMAT;
 /// (`places-production/`'s `-019-` and `-020-`). The 1 s margin is eight times the longest
 /// answer measured past the hold (124 ms) and six times the slowest post-only `ACK` (161 ms).
 pub const RISK_REJECT_WINDOW: Duration = Duration::from_millis(1_500);
+
+/// The snapshot lag bound under `production_supervised` (decision 0166 item 7, augmenting
+/// decision 0109): an upper bound, not a measured lag. Every comparison of the place-stage run
+/// agreed at its first read, the largest ending 2199 ms after its submit, speed bump included
+/// (`fixtures/qfex/exec-recorded/drop-production/evidence.json`, its `first_agreed_ms`), and 6 s
+/// is over 2.7 times that, Paradex's bound too; a longer bound only keeps an ended order counting
+/// longer (0109's Alternatives).
+pub const SUPERVISED_SNAPSHOT_LAG_BOUND: Duration = Duration::from_secs(6);
+
+/// What order entry offers under `production_supervised` (decision 0166 item 5): the probe's
+/// caps ([`probe_exec_caps`]), every value with its citation, but for the resync's snapshot
+/// source and its lag bound. Its ceiling stays `Readiness::Record` (`src/caps.rs`).
+pub fn supervised_exec_caps() -> ExecCaps {
+    let probe = probe_exec_caps();
+    ExecCaps {
+        order: OrderCaps {
+            // Decision 0166 item 6, amending decision 0132 item 5's declaration as 0094 did: one
+            // snapshot a process, read after the arm before any place (fence (a)), its page
+            // empty and its REST positions counting no open order and no position (fence (b)),
+            // as 10 of 10 resyncs of the place-stage run showed (`fixtures/qfex/exec-recorded/
+            // drop-production/report.md`).
+            snapshot_source: SnapshotSource::Trustworthy,
+            // Decision 0166 item 7: 6 s, over 2.7 times the largest first agreeing read of the
+            // place-stage run (`drop-production/evidence.json`'s `first_agreed_ms`).
+            snapshot_lag_bound: SUPERVISED_SNAPSHOT_LAG_BOUND,
+            ..probe.order
+        },
+        ..probe
+    }
+}
 
 /// What the probe's order entry offers and what its fills report, every field declared.
 pub fn probe_exec_caps() -> ExecCaps {
@@ -115,7 +146,7 @@ pub fn probe_exec_caps() -> ExecCaps {
             // drop-production/README.md`): an armed connection's graceful close cancelled X,
             // and its abrupt drop cancelled Y. Its reach over an earlier connection's orders and
             // whether arming cancels open orders were not measured, so `AccountWide` stands on
-            // decision 0132 item 6 (FBC-cnyh weighs it).
+            // decision 0132 item 6, as decision 0166 item 8 keeps it.
             cancel_on_disconnect: CancelOnDisconnect::AccountWide {
                 offers_disarm: false,
             },
@@ -149,14 +180,16 @@ pub fn probe_exec_caps() -> ExecCaps {
             // zero `update_time`, so they cannot say either: not measured (FBC-jdj7).
             ordering_key: OrderingKey::None,
             // Decision 0132 item 5: offset pages with no as-of time, count or has-more field.
+            // Decision 0166 item 6 declares it trustworthy under `production_supervised` alone,
+            // on an empty and flat start (`supervised_exec_caps`).
             snapshot_source: SnapshotSource::Untrustworthy,
             // Decision 0132 item 5's three reads: `get_user_orders` pages, REST positions and
             // trade pages.
             snapshot_reads: SnapshotReads::Separate,
             // The Unknown ladder reads it only from a trustworthy source (decision 0109), and
-            // zero leaves 0157's retention floor at the consumer's resync bound; item 5's later
-            // record measures it before any flip (the place stages' evidence holds the
-            // comparisons' lag, which FBC-cnyh weighs).
+            // zero leaves 0157's retention floor at the consumer's resync bound. Decision 0166
+            // item 7 sets 6 s under `production_supervised` alone, from the place stages'
+            // comparisons (`supervised_exec_caps`); under either probe mode it stays zero.
             snapshot_lag_bound: Duration::ZERO,
             // The AsyncAPI's `OrderResponse` echoes the order `type` (so ALO), and every
             // `order_response` and page row the place stages captured carries `type` (`ALO` or
