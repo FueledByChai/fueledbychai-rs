@@ -5,8 +5,9 @@
 //! new one is placed, the old order counted as resting and as exposure until it is terminal
 //! and the new one from when it is built; a level whose order is PendingNew or Unknown is
 //! occupied until it is terminal; and no place or amend is built for a market in Cancel-only
-//! or Killed, or for an item over a cap, while cancels still are; and in Exit every order on a
-//! side that does not reduce the position is cancelled.
+//! or Killed, or for an item over a cap, while cancels still are; and in Exit every order the
+//! planner holds that Exit's admission would refuse as it rests is cancelled, at each pass and
+//! by `on_fill` (0168).
 //!
 //! The values are the owner's first test values: a $50 inventory cap on a synthetic market
 //! where one lot is worth $1, so 50 lots; the resting cap is $11 per side, 11 lots, where a
@@ -21,21 +22,23 @@ mod venue;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
-use arm::{leases, start};
-use common::{cid, fill, fill_id, lease_dir, lots, order_caps, placement, vid};
+use arm::{leases, place_issued, start};
+use common::{
+    cid, fill, fill_id, ident, lease_dir, lots, no_fee, order_caps, placement, venue_fill, vid,
+};
 use fbc_core::{
     AccountKey, AckLevel, AmendAck, AmendCaps, AmendQty, Bps, CancelReason, Channel, CidMatch,
-    CidMint, ClientOrderId, ExchNs, ExchTsKind, FillIdent, InstrumentId, ItemRef, Lots, MonoNs,
-    Namespace, NamespaceLease, NotSentReason, OrderCaps, OrderKind, OrderRef, OrderUpdate, RefKind,
-    Reject, RejectKind, RpcId, Side, SignedLots, SubmitOutcome, TagSet, Ticks, Tif, VenueCommand,
-    VenueOrderState, WallNs,
+    CidMint, ClientOrderId, ExchNs, ExchTsKind, FillEvent, FillIdent, InstrumentId, ItemRef, Lots,
+    MonoNs, Namespace, NamespaceLease, NewOrder, NotSentReason, OrderCaps, OrderKind, OrderRef,
+    OrderUpdate, PxExact, RefKind, Reject, RejectKind, RpcId, Side, SignedLots, SubmitOutcome,
+    TagSet, Ticks, Tif, VenueCommand, VenueFillKind, VenueOrderState, WallNs,
 };
 use fbc_oms::{
     Admission, AmendRefusal, CapRefusal, DesiredBook, DesiredQuote, ExecutionPlanner, ExitRefusal,
     FillLedger, FillRouted, FillTime, HeldReason, Intent, LadderConfig, LedgerConfig,
     MarketCapsConfig, OmsError, OrdState, OrderKey, OrderOp, Plan, PlanError, PlanRefusal,
     PlannerConfig, PlannerConfigError, PreTradeCaps, ReduceFallback, Refused, Registry,
-    ResyncSnapshot, Stage, StateRefusal,
+    ResyncSnapshot, Stage, StateRefusal, TestnetRun,
 };
 
 const INST: InstrumentId = InstrumentId::new(1);
@@ -102,16 +105,7 @@ fn ladder_cfg() -> LadderConfig {
 /// A named registry under the inventory cap and the resting cap `resting` on `INST`, whose
 /// first trustworthy resync showed no order and seeded `INST` at `pos`, armed and Quoting.
 fn quoting(resting: i64, pos: i64) -> Registry {
-    let caps = PreTradeCaps::new()
-        .with_market(
-            INST,
-            MarketCapsConfig {
-                inventory: Some(lots(CAP)),
-                resting: Some(lots(resting)),
-            },
-        )
-        .unwrap();
-    let mut reg = arm::named(Registry::with_caps(caps));
+    let mut reg = arm::named(Registry::with_caps(market_caps(resting)));
     let snap = ResyncSnapshot {
         watermark: WallNs(1_000),
         requested_at: MonoNs(1_000),
@@ -122,6 +116,19 @@ fn quoting(resting: i64, pos: i64) -> Registry {
         .unwrap();
     start(&mut reg, INST);
     reg
+}
+
+/// The inventory cap and the resting cap `resting` on `INST`.
+fn market_caps(resting: i64) -> PreTradeCaps {
+    PreTradeCaps::new()
+        .with_market(
+            INST,
+            MarketCapsConfig {
+                inventory: Some(lots(CAP)),
+                resting: Some(lots(resting)),
+            },
+        )
+        .unwrap()
 }
 
 fn key(n: u64) -> OrderKey {
@@ -1480,74 +1487,726 @@ fn a_market_in_exit_has_every_order_cancelled_while_its_position_is_unknown() {
     // Long 10, a reduce-only ask and a bid resting, then Flatten; a fill that falls between
     // the resync's request and its answer, of an order the snapshot did not show, leaves the
     // position unknown (decision 0055): no side can be said to reduce it, so both are
-    // cancelled.
-    let caps = PreTradeCaps::new()
-        .with_market(
-            INST,
-            MarketCapsConfig {
-                inventory: Some(lots(CAP)),
-                resting: Some(lots(WIDE)),
+    // cancelled, by the next pass or by `on_fill` as the fill lands (decision 0168 item 2).
+    for on_fill in [false, true] {
+        let caps = PreTradeCaps::new()
+            .with_market(
+                INST,
+                MarketCapsConfig {
+                    inventory: Some(lots(CAP)),
+                    resting: Some(lots(WIDE)),
+                },
+            )
+            .unwrap();
+        let mut reg = arm::named(Registry::with_caps(caps));
+        let early = cid();
+        reg.insert(placement(early, 10_000, 1)).unwrap();
+        let snap = ResyncSnapshot {
+            watermark: WallNs(1_000),
+            requested_at: MonoNs(1_000),
+            orders: vec![],
+            positions: vec![(INST, SignedLots(10))],
+        };
+        reg.resync(&ladder_cfg(), &amending(), &snap, key(1))
+            .unwrap();
+        start(&mut reg, INST);
+        let mut mint = mint();
+        let mut p = planner();
+        let quoted = book().with(Side::Buy, 0, quote(9_990, 5)).with(
+            Side::Sell,
+            0,
+            reducing(quote(10_010, 5)),
+        );
+        open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+        flatten(&mut reg);
+        let straddling = fill(
+            Some(early),
+            FillIdent::Venue {
+                fill: fill_id("x"),
+                vid: Some(vid("g")),
+                cum_after: Some(lots(1)),
             },
+            Side::Buy,
+            1,
+            false,
+        );
+        let time = Some(FillTime {
+            exch: ExchNs(1_500),
+            kind: ExchTsKind::MatchingEngine,
+            aligned: WallNs(1_500),
+        });
+        let mut l = FillLedger::new(
+            LedgerConfig {
+                max_age: Duration::from_secs(3600),
+                max_entries: 1_000,
+            },
+            WallNs(0),
         )
         .unwrap();
-    let mut reg = arm::named(Registry::with_caps(caps));
-    let early = cid();
-    reg.insert(placement(early, 10_000, 1)).unwrap();
-    let snap = ResyncSnapshot {
-        watermark: WallNs(1_000),
-        requested_at: MonoNs(1_000),
-        orders: vec![],
-        positions: vec![(INST, SignedLots(10))],
-    };
-    reg.resync(&ladder_cfg(), &amending(), &snap, key(1))
-        .unwrap();
-    start(&mut reg, INST);
+        match l.admit(&straddling, time, MonoNs(1_100)) {
+            Admission::Apply(a) => assert_eq!(reg.apply_fill(a), Ok(FillRouted::Unsettled(early))),
+            other => panic!("expected the fill accepted, got {other:?}"),
+        }
+        assert_eq!(reg.position(INST), None);
+        let plan = if on_fill {
+            p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap()
+        } else {
+            plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER)
+        };
+        assert_eq!(
+            shape(&plan),
+            vec![
+                (Stage::Cancel, "cancel", Side::Buy, 0),
+                (Stage::Cancel, "cancel", Side::Sell, 0),
+            ],
+            "on_fill {on_fill}"
+        );
+        assert!(refused(&plan).is_empty());
+    }
+}
+
+/// Decision 0168 items 1 to 3 (FBC-mfcm), long and short alike: an ordinary order on the side
+/// that reduces the position, placed while Quoting before the owner's Flatten, is one Exit's
+/// admission refuses as it rests. The first pass in Exit cancels it, though the book still
+/// wants its level, so the cancel carries no removal reason; while that cancel is in flight
+/// nothing more is built; once the order has ended its level is refused as any ordinary place
+/// in Exit is. The marked order beside it, within the position, is left as it is.
+#[test]
+fn in_exit_an_unmarked_order_from_before_exit_on_the_reducing_side_is_cancelled_at_the_first_pass()
+{
+    for (pos, side, px0, px1) in [
+        (10, Side::Sell, 10_010, 10_020),
+        (-10, Side::Buy, 9_990, 9_980),
+    ] {
+        let mut reg = quoting(WIDE, pos);
+        let mut mint = mint();
+        let mut p = planner();
+        let quoted = book()
+            .with(side, 0, quote(px0, 4))
+            .with(side, 1, reducing(quote(px1, 3)))
+            .with_removal(side, Some(9));
+        open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+        let ordinary = p.order_at(ACCT, INST, side, 0).unwrap();
+        let marked = p.order_at(ACCT, INST, side, 1).unwrap();
+        flatten(&mut reg);
+        let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+        assert_eq!(shape(&plan), vec![(Stage::Cancel, "cancel", side, 0)]);
+        assert_eq!(plan.commands[0].cid, ordinary);
+        assert_eq!(
+            plan.commands[0].removal, None,
+            "{side:?}: the level is still wanted"
+        );
+        assert!(refused(&plan).is_empty(), "{side:?}: {:?}", refused(&plan));
+        assert_eq!(p.order_at(ACCT, INST, side, 1), Some(marked));
+        // Its cancel in flight, nothing more is built, refused or held.
+        let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+        assert!(plan.commands.is_empty(), "{side:?}: {:?}", shape(&plan));
+        assert!(refused(&plan).is_empty() && held(&plan).is_empty());
+        // Ended, its level is refused as any ordinary place in Exit is.
+        cancelled(&mut reg, ordinary, side, &venue_id(side, 0), 10);
+        let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+        assert!(plan.commands.is_empty(), "{side:?}: {:?}", shape(&plan));
+        assert_eq!(
+            refused(&plan),
+            vec![(
+                side,
+                0,
+                PlanRefusal::Place(OmsError::State(StateRefusal::Exit(ExitRefusal::Ordinary {
+                    inst: INST,
+                    side
+                })))
+            )]
+        );
+        assert_eq!(reg.get(marked).unwrap().state(), OrdState::Open);
+        assert_eq!(p.order_at(ACCT, INST, side, 1), Some(marked));
+    }
+}
+
+/// Decision 0168 items 1 to 3 and choice (a1) (FBC-mfcm): long 10, marked asks of 6 and 6
+/// placed while Quoting. In Exit each is judged against the side's total of 12, past the
+/// position, so the first pass cancels both. Once both have ended, the level that fits is
+/// placed again within the position and the other refused, and the pass after builds nothing
+/// more: no level is cancelled and placed again while nothing changes.
+#[test]
+fn in_exit_orders_from_before_exit_whose_side_would_cross_zero_are_all_cancelled_at_the_first_pass_and_placed_again_within_the_position()
+ {
+    let mut reg = quoting(WIDE, 10);
     let mut mint = mint();
     let mut p = planner();
-    let quoted =
-        book()
-            .with(Side::Buy, 0, quote(9_990, 5))
-            .with(Side::Sell, 0, reducing(quote(10_010, 5)));
-    open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
-    flatten(&mut reg);
-    let straddling = fill(
-        Some(early),
-        FillIdent::Venue {
-            fill: fill_id("x"),
-            vid: Some(vid("g")),
-            cum_after: Some(lots(1)),
-        },
-        Side::Buy,
+    let quoted = book().with(Side::Sell, 0, reducing(quote(10_010, 6))).with(
+        Side::Sell,
         1,
-        false,
+        reducing(quote(10_020, 6)),
     );
-    let time = Some(FillTime {
-        exch: ExchNs(1_500),
-        kind: ExchTsKind::MatchingEngine,
-        aligned: WallNs(1_500),
-    });
-    let mut l = FillLedger::new(
+    open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+    let a0 = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+    let a1 = p.order_at(ACCT, INST, Side::Sell, 1).unwrap();
+    flatten(&mut reg);
+    let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+    assert_eq!(
+        shape(&plan),
+        vec![
+            (Stage::Cancel, "cancel", Side::Sell, 0),
+            (Stage::Cancel, "cancel", Side::Sell, 1),
+        ]
+    );
+    let cids: Vec<ClientOrderId> = plan.commands.iter().map(|c| c.cid).collect();
+    assert_eq!(cids, vec![a0, a1]);
+    assert!(refused(&plan).is_empty(), "{:?}", refused(&plan));
+    cancelled(&mut reg, a0, Side::Sell, &venue_id(Side::Sell, 0), 10);
+    cancelled(&mut reg, a1, Side::Sell, &venue_id(Side::Sell, 1), 11);
+    let crosses = vec![(
+        Side::Sell,
+        1,
+        PlanRefusal::Place(OmsError::State(StateRefusal::Exit(
+            ExitRefusal::CrossesZero {
+                inst: INST,
+                side: Side::Sell,
+                total: Some(lots(12)),
+                position: lots(10),
+            },
+        ))),
+    )];
+    let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+    assert_eq!(
+        shape(&plan),
+        vec![(Stage::Reducing, "place", Side::Sell, 0)]
+    );
+    match plan.commands[0].auth.command() {
+        VenueCommand::Place(o) => assert_eq!(o.qty, lots(6)),
+        other => panic!("expected a place, got {other:?}"),
+    }
+    assert_eq!(refused(&plan), crosses);
+    ack(&mut reg, plan.commands[0].cid, "v-new");
+    let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+    assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+    assert_eq!(refused(&plan), crosses);
+}
+
+/// Decision 0168 items 1 and 7: marked asks of 6 and 4 placed while Quoting, within the long
+/// 10, are ones Exit's admission admits as they rest; the first pass in Exit leaves them.
+#[test]
+fn in_exit_marked_orders_from_before_exit_within_the_position_are_left_as_they_are() {
+    let mut reg = quoting(WIDE, 10);
+    let mut mint = mint();
+    let mut p = planner();
+    let quoted = book().with(Side::Sell, 0, reducing(quote(10_010, 6))).with(
+        Side::Sell,
+        1,
+        reducing(quote(10_020, 4)),
+    );
+    let opened = open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+    flatten(&mut reg);
+    let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+    assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+    assert!(refused(&plan).is_empty() && held(&plan).is_empty());
+    for c in &opened.commands {
+        assert_eq!(reg.get(c.cid).unwrap().state(), OrdState::Open);
+    }
+}
+
+/// Decision 0168 item 1, the pass's mark: long 10, an ordinary ask of 4 and an ask of 5
+/// classified reducing placed while Quoting. The Exit book classifies the first's level
+/// reducing: the pass marks the order and judges it as any marked order, within the position,
+/// so keeps it. A liquidation of 2 then leaves the side's 9 past the long 8, and the next pass
+/// cancels both.
+#[test]
+fn in_exit_an_unmarked_order_whose_level_the_exit_book_classifies_is_kept_within_the_position_and_cancelled_past_it()
+ {
+    let mut reg = quoting(WIDE, 10);
+    let mut l = ledger();
+    let mut mint = mint();
+    let mut p = planner();
+    let classified = |q: DesiredQuote| DesiredQuote {
+        reducing: true,
+        ..q
+    };
+    let quoted = book().with(Side::Sell, 0, quote(10_010, 4)).with(
+        Side::Sell,
+        1,
+        classified(quote(10_020, 5)),
+    );
+    open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+    let l0 = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+    let l1 = p.order_at(ACCT, INST, Side::Sell, 1).unwrap();
+    assert!(!reg.get(l0).unwrap().reduces());
+    flatten(&mut reg);
+    let exit = quoted.with(Side::Sell, 0, classified(quote(10_010, 4)));
+    let plan = plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER);
+    assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+    assert!(refused(&plan).is_empty(), "{:?}", refused(&plan));
+    assert!(reg.get(l0).unwrap().reduces());
+    let routed = apply_after_seed(&mut reg, &mut l, &liquidation("LIQ:4", 2));
+    assert!(matches!(routed, FillRouted::Venue { .. }), "{routed:?}");
+    assert_eq!(reg.position(INST), Some(SignedLots(8)));
+    let plan = plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER);
+    assert_eq!(
+        shape(&plan),
+        vec![
+            (Stage::Cancel, "cancel", Side::Sell, 0),
+            (Stage::Cancel, "cancel", Side::Sell, 1),
+        ]
+    );
+    let cids: Vec<ClientOrderId> = plan.commands.iter().map(|c| c.cid).collect();
+    assert_eq!(cids, vec![l0, l1]);
+}
+
+fn ledger() -> FillLedger {
+    FillLedger::new(
         LedgerConfig {
             max_age: Duration::from_secs(3600),
             max_entries: 1_000,
         },
         WallNs(0),
     )
-    .unwrap();
-    match l.admit(&straddling, time, MonoNs(1_100)) {
-        Admission::Apply(a) => assert_eq!(reg.apply_fill(a), Ok(FillRouted::Unsettled(early))),
+    .unwrap()
+}
+
+/// Admits `f` as a fill matched after the seed's watermark and applies it.
+fn apply_after_seed(reg: &mut Registry, l: &mut FillLedger, f: &FillEvent) -> FillRouted {
+    let time = Some(FillTime {
+        exch: ExchNs(1_500),
+        kind: ExchTsKind::MatchingEngine,
+        aligned: WallNs(1_500),
+    });
+    match l.admit(f, time, MonoNs(1_100)) {
+        Admission::Apply(a) => reg.apply_fill(a).unwrap(),
         other => panic!("expected the fill accepted, got {other:?}"),
     }
-    assert_eq!(reg.position(INST), None);
+}
+
+/// The venue's liquidation of `qty` lots of the long (decision 0120), named `fid`.
+fn liquidation(fid: &str, qty: i64) -> FillEvent {
+    venue_fill(
+        VenueFillKind::Liquidation,
+        fid,
+        None,
+        Side::Sell,
+        qty,
+        PxExact::new(100, 0),
+        no_fee(),
+    )
+}
+
+/// A fill that moves the position while no order of ours on its side held it (decision 0168's
+/// Context).
+#[derive(Copy, Clone, Debug)]
+enum Unheld {
+    /// A change the venue made itself to the position (decision 0120).
+    Venue,
+    /// An own fill under our namespace's client id of an order the registry does not hold.
+    Untracked,
+    /// A late fill of an order the registry already ended, beyond what its updates stated.
+    LateOnEnded,
+}
+
+const UNHELD: [Unheld; 3] = [Unheld::Venue, Unheld::Untracked, Unheld::LateOnEnded];
+
+/// [`quoting`] seeded by hand at `pos` on a declared owner-assisted testnet run (decision
+/// 0067), the one registry a hand seed arms: every own fill after the seed moves the position,
+/// an untracked one included, which a snapshot seed would place in its snapshot by absence
+/// (decision 0055).
+fn hand_seeded(resting: i64, pos: i64) -> Registry {
+    let mut reg = arm::named(
+        Registry::with_caps(market_caps(resting)).for_testnet_run(TestnetRun::owner_assisted()),
+    );
+    reg.seed_position(INST, SignedLots(pos)).unwrap();
+    start(&mut reg, INST);
+    reg
+}
+
+/// A registry long 10 on which `kind`'s fill moves the position: seeded by hand for an
+/// untracked own fill, by its first resync otherwise.
+fn registry_for(kind: Unheld) -> Registry {
+    match kind {
+        Unheld::Untracked => hand_seeded(WIDE, 10),
+        Unheld::Venue | Unheld::LateOnEnded => quoting(WIDE, 10),
+    }
+}
+
+/// Prepares `reg` for an unheld fill of `kind` and returns it, a sale of `qty`, with the client
+/// id it is routed by: for a late fill, an ordinary ask of `qty` placed while Quoting,
+/// acknowledged and then ended cancelled with nothing filled, so it no longer counts on its
+/// side.
+fn unheld_sell(reg: &mut Registry, kind: Unheld, qty: i64) -> (FillEvent, ClientOrderId) {
+    match kind {
+        Unheld::Venue => (liquidation("LIQUIDATION:1", qty), cid()),
+        Unheld::Untracked => {
+            let stray = cid();
+            let f = fill(Some(stray), ident("f-stray"), Side::Sell, qty, false);
+            (f, stray)
+        }
+        Unheld::LateOnEnded => {
+            let ended = cid();
+            let order = NewOrder {
+                side: Side::Sell,
+                ..placement(ended, 10_030, qty)
+            };
+            place_issued(reg, order);
+            ack(reg, ended, "v-ended");
+            cancelled(reg, ended, Side::Sell, "v-ended", 5);
+            let f = fill(Some(ended), ident("f-late"), Side::Sell, qty, false);
+            (f, ended)
+        }
+    }
+}
+
+/// Whether `kind`'s fill was routed as such a fill is.
+fn routed_as(kind: Unheld, routed: &FillRouted, c: ClientOrderId) -> bool {
+    match kind {
+        Unheld::Venue => {
+            *routed
+                == FillRouted::Venue {
+                    kind: VenueFillKind::Liquidation,
+                    in_snapshot: false,
+                }
+        }
+        Unheld::Untracked => *routed == FillRouted::OursUntracked(c),
+        Unheld::LateOnEnded => matches!(routed, FillRouted::Ours(o, _) if *o == c),
+    }
+}
+
+/// Decision 0168 items 2 and 3 (FBC-mfcm): long 10 in Exit, marked asks of 5 and 5 resting,
+/// within the position. A fill no order of the side held (the venue's, an own untracked one, or
+/// a late one of an ended order) sells 2: the side's 10 is past the long 8. Run as the fill
+/// lands, `on_fill` cancels both; with both cancels in flight it builds nothing, and once one
+/// is refused it builds that one again. Left to the next pass, the pass cancels both. Either
+/// way, once both have ended the level that fits is placed again within the position and the
+/// other refused.
+#[test]
+fn in_exit_marked_orders_an_unheld_fill_leaves_past_the_position_are_cancelled_when_the_fill_lands_and_at_the_next_pass()
+ {
+    for kind in UNHELD {
+        for on_fill in [true, false] {
+            let mut reg = registry_for(kind);
+            let (f, c) = unheld_sell(&mut reg, kind, 2);
+            let mut l = ledger();
+            let mut mint = mint();
+            let mut p = planner();
+            flatten(&mut reg);
+            let exit = book().with(Side::Sell, 0, reducing(quote(10_010, 5))).with(
+                Side::Sell,
+                1,
+                reducing(quote(10_020, 5)),
+            );
+            open_book(&mut p, &exit, &mut reg, &amending(), &mut mint);
+            let a0 = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+            let a1 = p.order_at(ACCT, INST, Side::Sell, 1).unwrap();
+            let routed = apply_after_seed(&mut reg, &mut l, &f);
+            assert!(routed_as(kind, &routed, c), "{kind:?}: {routed:?}");
+            assert_eq!(reg.position(INST), Some(SignedLots(8)), "{kind:?}");
+            let both = vec![
+                (Stage::Cancel, "cancel", Side::Sell, 0),
+                (Stage::Cancel, "cancel", Side::Sell, 1),
+            ];
+            if on_fill {
+                let plan = p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap();
+                assert_eq!(shape(&plan), both, "{kind:?}");
+                let cids: Vec<ClientOrderId> = plan.commands.iter().map(|c| c.cid).collect();
+                assert_eq!(cids, vec![a0, a1], "{kind:?}");
+                for (n, cmd) in plan.commands.iter().enumerate() {
+                    assert_eq!(cmd.removal, None);
+                    assert!(
+                        reg.cancel_sent(cmd.cid, RpcId(50 + n as u64), LATER)
+                            .unwrap()
+                    );
+                }
+                // Both cancelling, nothing is built again.
+                let plan = p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap();
+                assert!(plan.commands.is_empty(), "{kind:?}: {:?}", shape(&plan));
+                assert!(plan.awaiting_ack.is_empty());
+                // A cancel the venue answered without ending the order is built again.
+                refuse_cancel(&mut reg, a0, RpcId(50), &cancel_rejected());
+                let plan = p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap();
+                assert_eq!(
+                    shape(&plan),
+                    vec![(Stage::Cancel, "cancel", Side::Sell, 0)],
+                    "{kind:?}"
+                );
+                assert_eq!(plan.commands[0].cid, a0);
+                assert!(reg.cancel_sent(a0, RpcId(60), LATER).unwrap());
+                let plan = plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER);
+                assert!(plan.commands.is_empty(), "{kind:?}: {:?}", shape(&plan));
+                assert!(
+                    refused(&plan).is_empty() && held(&plan).is_empty(),
+                    "{kind:?}"
+                );
+            } else {
+                let plan = plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER);
+                assert_eq!(shape(&plan), both, "{kind:?}");
+                let cids: Vec<ClientOrderId> = plan.commands.iter().map(|c| c.cid).collect();
+                assert_eq!(cids, vec![a0, a1], "{kind:?}");
+            }
+            cancelled(&mut reg, a0, Side::Sell, &venue_id(Side::Sell, 0), 20);
+            cancelled(&mut reg, a1, Side::Sell, &venue_id(Side::Sell, 1), 21);
+            let plan = plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER);
+            assert_eq!(
+                shape(&plan),
+                vec![(Stage::Reducing, "place", Side::Sell, 0)],
+                "{kind:?}"
+            );
+            assert_eq!(
+                refused(&plan),
+                vec![(
+                    Side::Sell,
+                    1,
+                    PlanRefusal::Place(OmsError::State(StateRefusal::Exit(
+                        ExitRefusal::CrossesZero {
+                            inst: INST,
+                            side: Side::Sell,
+                            total: Some(lots(10)),
+                            position: lots(8),
+                        }
+                    )))
+                )],
+                "{kind:?}"
+            );
+        }
+    }
+}
+
+/// Decision 0168 item 2, the same judgement in `on_fill`: long 10 in Exit, marked asks of 4 and
+/// 4 resting. An own untracked fill selling 10 flattens the position, and a liquidation selling
+/// 12 flips it short 2, the asks then adding to it: either way `on_fill` cancels both.
+#[test]
+fn on_fill_in_exit_cancels_every_order_once_a_fill_flattens_the_position_and_the_old_reducing_side_once_one_flips_it()
+ {
+    let exit = book().with(Side::Sell, 0, reducing(quote(10_010, 4))).with(
+        Side::Sell,
+        1,
+        reducing(quote(10_020, 4)),
+    );
+    for (mut reg, kind, qty, after) in [
+        (hand_seeded(WIDE, 10), Unheld::Untracked, 10, 0),
+        (quoting(WIDE, 10), Unheld::Venue, 12, -2),
+    ] {
+        let (f, c) = unheld_sell(&mut reg, kind, qty);
+        let mut l = ledger();
+        let mut mint = mint();
+        let mut p = planner();
+        flatten(&mut reg);
+        open_book(&mut p, &exit, &mut reg, &amending(), &mut mint);
+        let routed = apply_after_seed(&mut reg, &mut l, &f);
+        assert!(routed_as(kind, &routed, c), "{kind:?}: {routed:?}");
+        assert_eq!(reg.position(INST), Some(SignedLots(after)));
+        let plan = p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap();
+        assert_eq!(
+            shape(&plan),
+            vec![
+                (Stage::Cancel, "cancel", Side::Sell, 0),
+                (Stage::Cancel, "cancel", Side::Sell, 1),
+            ],
+            "{kind:?}"
+        );
+    }
+}
+
+/// Decision 0168 item 3: long 10 in Exit, marked asks of 6 and 4 built and not yet
+/// acknowledged, on a venue that cancels by venue id only. A liquidation of 2 leaves them past
+/// the long 8: `on_fill` builds no cancel yet and lists both as waiting for the
+/// acknowledgement, and lists them again while it has not landed. Once both are acknowledged,
+/// the next pass builds both cancels; and so does `on_fill`, run on a later fill (a
+/// liquidation of 1, long 7) before any pass, though the orders' mark that their cancel waited
+/// for the acknowledgement is still set: no order Exit refuses is left with no cancel built.
+#[test]
+fn on_fill_in_exit_lists_a_cancel_that_waits_for_the_acknowledgement() {
+    for later_on_fill in [false, true] {
+        let mut reg = quoting(WIDE, 10);
+        let mut l = ledger();
+        let mut mint = mint();
+        let mut p = planner();
+        flatten(&mut reg);
+        let exit = book().with(Side::Sell, 0, reducing(quote(10_010, 6))).with(
+            Side::Sell,
+            1,
+            reducing(quote(10_020, 4)),
+        );
+        let plan = plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, MonoNs(0));
+        let cids: Vec<ClientOrderId> = plan.commands.iter().map(|c| c.cid).collect();
+        assert_eq!(cids.len(), 2);
+        // A gateway takes both over, so they stay counted until their outcomes (decision 0152).
+        for c in plan.commands {
+            drop(c.auth.hand_over());
+        }
+        apply_after_seed(&mut reg, &mut l, &liquidation("LIQ:7", 2));
+        assert_eq!(reg.position(INST), Some(SignedLots(8)));
+        for _ in 0..2 {
+            let plan = p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap();
+            assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+            assert_eq!(plan.awaiting_ack, cids);
+        }
+        ack(&mut reg, cids[0], "v-0");
+        ack(&mut reg, cids[1], "v-1");
+        let plan = if later_on_fill {
+            assert!(
+                cids.iter()
+                    .all(|&c| reg.get(c).unwrap().cancel_awaits_ack())
+            );
+            apply_after_seed(&mut reg, &mut l, &liquidation("LIQ:8", 1));
+            assert_eq!(reg.position(INST), Some(SignedLots(7)));
+            p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap()
+        } else {
+            plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER)
+        };
+        assert_eq!(
+            shape(&plan),
+            vec![
+                (Stage::Cancel, "cancel", Side::Sell, 0),
+                (Stage::Cancel, "cancel", Side::Sell, 1),
+            ],
+            "later on_fill {later_on_fill}"
+        );
+        let cancels: Vec<ClientOrderId> = plan.commands.iter().map(|c| c.cid).collect();
+        assert_eq!(cancels, cids);
+        assert!(plan.awaiting_ack.is_empty());
+        assert!(plan.commands.iter().all(|c| c.removal.is_none()));
+    }
+}
+
+/// Decision 0168 item 6: long 10, a reduce-only ask of 6 the planner does not hold (placed
+/// directly) and the planner's marked ask of 6, both placed while Quoting. In Exit the side's 12
+/// is past the position: the planner cancels its own ask and leaves the other, then refuses
+/// its level past the position until the other has ended, and places it again after.
+#[test]
+fn in_exit_an_order_the_planner_does_not_hold_is_left_and_the_planners_order_beside_it_is_cancelled()
+ {
+    let mut reg = quoting(WIDE, 10);
+    let mut mint = mint();
+    let mut p = planner();
+    let direct = cid();
+    let order = NewOrder {
+        side: Side::Sell,
+        reduce_only: true,
+        reducing: true,
+        ..placement(direct, 10_030, 6)
+    };
+    place_issued(&mut reg, order);
+    ack(&mut reg, direct, "v-direct");
+    let quoted = book().with(Side::Sell, 0, reducing(quote(10_010, 6)));
+    open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+    let ours = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+    flatten(&mut reg);
+    let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+    assert_eq!(shape(&plan), vec![(Stage::Cancel, "cancel", Side::Sell, 0)]);
+    assert_eq!(plan.commands[0].cid, ours);
+    assert_eq!(reg.get(direct).unwrap().state(), OrdState::Open);
+    cancelled(&mut reg, ours, Side::Sell, &venue_id(Side::Sell, 0), 10);
+    let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+    assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+    assert_eq!(
+        refused(&plan),
+        vec![(
+            Side::Sell,
+            0,
+            PlanRefusal::Place(OmsError::State(StateRefusal::Exit(
+                ExitRefusal::CrossesZero {
+                    inst: INST,
+                    side: Side::Sell,
+                    total: Some(lots(12)),
+                    position: lots(10),
+                }
+            )))
+        )]
+    );
+    cancelled(&mut reg, direct, Side::Sell, "v-direct", 11);
     let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
     assert_eq!(
         shape(&plan),
-        vec![
-            (Stage::Cancel, "cancel", Side::Buy, 0),
-            (Stage::Cancel, "cancel", Side::Sell, 0),
-        ]
+        vec![(Stage::Reducing, "place", Side::Sell, 0)]
     );
-    assert!(refused(&plan).is_empty());
+    assert!(refused(&plan).is_empty(), "{:?}", refused(&plan));
+}
+
+/// Decision 0168 item 2 and its Consequences' third cost: long 10, an ordinary ask of 4 placed
+/// while Quoting, then the owner's Flatten. `on_fill`, run before any pass, reads no desired
+/// book, so judges the order's mark as it stands: unmarked, it is cancelled, with no removal
+/// reason, though a pass whose Exit book classified its level would have marked and kept it.
+#[test]
+fn on_fill_in_exit_before_any_pass_cancels_an_unmarked_order_from_before_exit() {
+    let mut reg = quoting(WIDE, 10);
+    let mut mint = mint();
+    let mut p = planner();
+    let quoted = book().with(Side::Sell, 0, quote(10_010, 4));
+    open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+    let ordinary = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+    assert!(!reg.get(ordinary).unwrap().reduces());
+    flatten(&mut reg);
+    let plan = p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap();
+    assert_eq!(shape(&plan), vec![(Stage::Cancel, "cancel", Side::Sell, 0)]);
+    assert_eq!(plan.commands[0].cid, ordinary);
+    assert_eq!(plan.commands[0].removal, None);
+}
+
+/// Decision 0168 item 1, what an order brings: its own `OrderRecord::exposure`, the fills its
+/// updates reported that the inventory does not hold yet included. Long 10 in Exit, marked asks
+/// of 5 and 5 resting. An update of the first reports 2 filled before its fill event, so it
+/// rests 3 but may still move the position by 5; a liquidation of 2 then leaves the long 8.
+/// Judged at what it rests, the first would fit beside the second (3 + 5); at its exposure the
+/// side's 10 is past the position, so `on_fill`, or else the next pass, cancels both.
+#[test]
+fn in_exit_an_order_is_judged_at_its_exposure_with_the_fills_its_updates_reported_not_at_what_it_rests()
+ {
+    for on_fill in [false, true] {
+        let mut reg = quoting(WIDE, 10);
+        let mut l = ledger();
+        let mut mint = mint();
+        let mut p = planner();
+        flatten(&mut reg);
+        let exit = book().with(Side::Sell, 0, reducing(quote(10_010, 5))).with(
+            Side::Sell,
+            1,
+            reducing(quote(10_020, 5)),
+        );
+        open_book(&mut p, &exit, &mut reg, &amending(), &mut mint);
+        let a0 = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+        let a1 = p.order_at(ACCT, INST, Side::Sell, 1).unwrap();
+        let part = update(
+            a0,
+            Side::Sell,
+            &venue_id(Side::Sell, 0),
+            VenueOrderState::Open,
+            2,
+        );
+        reg.apply_update(&part, key(5));
+        let rec = reg.get(a0).unwrap();
+        assert_eq!((rec.resting(), rec.exposure()), (lots(3), lots(5)));
+        assert_eq!(reg.position(INST), Some(SignedLots(10)));
+        apply_after_seed(&mut reg, &mut l, &liquidation("LIQ:9", 2));
+        assert_eq!(reg.position(INST), Some(SignedLots(8)));
+        let plan = if on_fill {
+            p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap()
+        } else {
+            plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER)
+        };
+        assert_eq!(
+            shape(&plan),
+            vec![
+                (Stage::Cancel, "cancel", Side::Sell, 0),
+                (Stage::Cancel, "cancel", Side::Sell, 1),
+            ],
+            "on_fill {on_fill}"
+        );
+        let cids: Vec<ClientOrderId> = plan.commands.iter().map(|c| c.cid).collect();
+        assert_eq!(cids, vec![a0, a1]);
+    }
+}
+
+/// Decision 0168 item 7: outside Exit, `on_fill` builds no cancel for Exit's rule, even for
+/// marked orders whose side's 12 is past the long 10.
+#[test]
+fn on_fill_outside_exit_cancels_nothing_for_exit_s_rule() {
+    let mut reg = quoting(WIDE, 10);
+    let mut mint = mint();
+    let mut p = planner();
+    let quoted = book().with(Side::Sell, 0, reducing(quote(10_010, 6))).with(
+        Side::Sell,
+        1,
+        reducing(quote(10_020, 6)),
+    );
+    open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+    let plan = p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap();
+    assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+    assert!(plan.awaiting_ack.is_empty());
 }
 
 #[test]

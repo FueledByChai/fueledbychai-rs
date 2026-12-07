@@ -29,12 +29,13 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use arm::{leases, start};
-use common::{fill, fill_id, lease_dir, lots, order_caps, rejected, vid};
+use common::{fill, fill_id, lease_dir, lots, no_fee, order_caps, rejected, venue_fill, vid};
 use fbc_core::{
     AccountKey, AckLevel, Bps, CancelReason, Channel, CidMatch, CidMint, ClientOrderId, ExchNs,
     ExchTsKind, Feature, FillIdent, InstrumentId, ItemRef, MonoNs, Namespace, NamespaceLease,
-    NewOrder, OrderCaps, OrderKind, OrderUpdate, RefKind, RejectKind, RpcId, Side, SignedLots,
-    SubmitOutcome, TagSet, Ticks, Tif, VenueCommand, VenueOrderState, WallNs,
+    NewOrder, OrderCaps, OrderKind, OrderUpdate, PxExact, RefKind, RejectKind, RpcId, Side,
+    SignedLots, SubmitOutcome, TagSet, Ticks, Tif, VenueCommand, VenueFillKind, VenueOrderState,
+    WallNs,
 };
 use fbc_oms::{
     Admission, CROSSING_LEVEL, CapRefusal, CrossingIntent, DesiredBook, DesiredQuote, Downgrade,
@@ -699,26 +700,31 @@ fn a_crossing_intent_is_admitted_in_exit_on_the_reducing_side_only() {
     assert_crossing(placed(&plan.commands[0]), Side::Buy, 10_100, 5, Tif::Ioc);
 }
 
+/// Decision 0168 items 1 and 5 (FBC-mfcm): long 10 while Quoting, an ordinary ask of 8 rests
+/// (it adds nothing to the clip, as it is not a reducer). In Exit it is one Exit's admission
+/// refuses as it rests, so the first pass cancels it; the crossing of 10 beside it would leave
+/// the side's orders crossing zero, so Exit's admission refuses it that pass: Exit's rule is
+/// never bypassed. Once the ask has ended, the crossing is built at its full size, and the
+/// ordinary level is refused as any ordinary place in Exit is.
 #[test]
-fn a_crossing_intent_in_exit_beside_an_ordinary_order_on_its_side_is_refused_by_exit() {
-    // Long 10 while Quoting: an ordinary ask of 8 rests (it adds nothing to the clip, as it is
-    // not a reducer). In Exit, the crossing of 10 would leave the side's orders crossing zero,
-    // so Exit's admission refuses it: Exit's rule is never bypassed.
+fn a_crossing_intent_in_exit_beside_an_ordinary_order_is_crossed_once_the_planner_has_cancelled_it()
+{
     let caps = ioc_venue(&[]);
     let mut reg = quoting(10);
     let mut mint = mint();
     let mut p = planner();
     let ask = book().with(Side::Sell, 0, limit(10_010, 8));
     let plan = plan_and_send(&mut p, &ask, &mut reg, &caps, &mut mint, MonoNs(0));
-    ack(&mut reg, plan.commands[0].cid, "a1");
+    let a = plan.commands[0].cid;
+    ack(&mut reg, a, "a1");
     flatten(&mut reg);
     let desired = ask.with_crossing(Side::Sell, cross(9_900, 10, 1));
     let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, LATER);
-    assert!(
-        !shape(&plan).iter().any(|s| s.4),
-        "no crossing command: {:?}",
-        shape(&plan)
+    assert_eq!(
+        shape(&plan),
+        vec![(Stage::Cancel, "cancel", Side::Sell, 0, false)]
     );
+    assert_eq!(plan.commands[0].cid, a);
     assert_eq!(
         refused_crossing(&plan),
         vec![(
@@ -733,6 +739,144 @@ fn a_crossing_intent_in_exit_beside_an_ordinary_order_on_its_side_is_refused_by_
             )))
         )]
     );
+    ended(
+        &mut reg,
+        a,
+        Side::Sell,
+        "a1",
+        VenueOrderState::Canceled(CancelReason::Requested),
+        2,
+    );
+    let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, LATER2);
+    assert_eq!(
+        shape(&plan),
+        vec![(Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true)]
+    );
+    assert_crossing(placed(&plan.commands[0]), Side::Sell, 9_900, 10, Tif::Ioc);
+    assert!(refused_crossing(&plan).is_empty(), "{:?}", plan.refused);
+    let ordinary: Vec<(Side, u16, PlanRefusal)> = plan
+        .refused
+        .iter()
+        .filter(|r| !r.crossing)
+        .map(|r| (r.side, r.level, r.why.clone()))
+        .collect();
+    assert_eq!(
+        ordinary,
+        vec![(
+            Side::Sell,
+            0,
+            PlanRefusal::Place(OmsError::State(StateRefusal::Exit(ExitRefusal::Ordinary {
+                inst: INST,
+                side: Side::Sell,
+            })))
+        )]
+    );
+}
+
+/// Decision 0168 item 5's last sentence: long 10 while Quoting, an ordinary ask of 2 rests. In
+/// Exit the first pass cancels it, and a crossing of 8, whose total with it fits within the
+/// position, is built in that same pass beside it, at its full size; nothing is refused.
+#[test]
+fn a_crossing_intent_in_exit_that_fits_beside_an_ordinary_order_is_built_in_the_pass_that_cancels_it()
+ {
+    let caps = ioc_venue(&[]);
+    let mut reg = quoting(10);
+    let mut mint = mint();
+    let mut p = planner();
+    let ask = book().with(Side::Sell, 0, limit(10_010, 2));
+    let plan = plan_and_send(&mut p, &ask, &mut reg, &caps, &mut mint, MonoNs(0));
+    let a = plan.commands[0].cid;
+    ack(&mut reg, a, "a1");
+    flatten(&mut reg);
+    let desired = ask.with_crossing(Side::Sell, cross(9_900, 8, 1));
+    let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, LATER);
+    assert_eq!(
+        shape(&plan),
+        vec![
+            (Stage::Cancel, "cancel", Side::Sell, 0, false),
+            (Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true),
+        ]
+    );
+    assert_eq!(plan.commands[0].cid, a);
+    assert_eq!(plan.commands[0].removal, None);
+    assert_crossing(placed(&plan.commands[1]), Side::Sell, 9_900, 8, Tif::Ioc);
+    assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+}
+
+/// Decision 0168 items 1, 2 and 5, amending 0110 point 5: long 10 in Exit, the crossing IOC of
+/// 10 built and acknowledged. A liquidation of 3 (decision 0120) leaves it past the long 7, so
+/// Exit's admission refuses it as it rests: `on_fill`, run as the fill lands, or else the next
+/// pass cancels it, the intent still wanted; with that cancel in flight the pass builds nothing
+/// more. Its attempt stays spent: once it has ended, the same attempt builds nothing.
+#[test]
+fn in_exit_a_live_crossing_order_a_venue_fill_leaves_past_the_position_is_cancelled() {
+    for on_fill in [false, true] {
+        let caps = ioc_venue(&[]);
+        let mut reg = quoting(10);
+        let mut l = ledger();
+        let mut mint = mint();
+        let mut p = planner();
+        flatten(&mut reg);
+        let desired = book().with_crossing(Side::Sell, cross(9_900, 10, 1));
+        let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, LATER);
+        assert_eq!(
+            shape(&plan),
+            vec![(Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true)]
+        );
+        let x = plan.commands[0].cid;
+        sent(plan);
+        ack(&mut reg, x, "x1");
+        let liq = venue_fill(
+            VenueFillKind::Liquidation,
+            "LIQUIDATION:1",
+            None,
+            Side::Sell,
+            3,
+            PxExact::new(9_950, 0),
+            no_fee(),
+        );
+        let time = Some(FillTime {
+            exch: ExchNs(1_500),
+            kind: ExchTsKind::MatchingEngine,
+            aligned: WallNs(1_500),
+        });
+        match l.admit(&liq, time, MonoNs(1_100)) {
+            Admission::Apply(a) => {
+                reg.apply_fill(a).unwrap();
+            }
+            other => panic!("expected the fill accepted, got {other:?}"),
+        }
+        assert_eq!(reg.position(INST), Some(SignedLots(7)));
+        let plan = if on_fill {
+            let plan = p.on_fill(&mut reg, &caps, ACCT, INST).unwrap();
+            assert!(reg.cancel_sent(x, RpcId(77), LATER2).unwrap());
+            plan
+        } else {
+            plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, LATER2)
+        };
+        assert_eq!(
+            shape(&plan),
+            vec![(Stage::Cancel, "cancel", Side::Sell, CROSSING_LEVEL, true)],
+            "on_fill {on_fill}"
+        );
+        assert_eq!(plan.commands[0].cid, x);
+        assert_eq!(plan.commands[0].removal, None);
+        // Its cancel in flight, nothing more is built, refused or held.
+        let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, LATER2);
+        assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+        assert!(plan.refused.is_empty() && plan.held.is_empty(), "{plan:?}");
+        ended(
+            &mut reg,
+            x,
+            Side::Sell,
+            "x1",
+            VenueOrderState::Canceled(CancelReason::Requested),
+            3,
+        );
+        let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, LATER3);
+        assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+        assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+    }
 }
 
 #[test]

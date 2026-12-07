@@ -27,9 +27,10 @@
 //!   before the new order is placed, so the old order counts as resting and as exposure until
 //!   it is terminal and the new one from when it is built (0005's I6; 0158 item 2);
 //! - a level no longer wanted (or wanted at quantity zero) has its order cancelled;
-//! - in a market in Exit, an order on a side that does not reduce the position (either side
-//!   while the position is flat or unknown) is cancelled, wanted or not: Exit builds nothing
-//!   there, so the planner never leaves it resting nor tries to amend it (0063).
+//! - in a market in Exit, every order the planner holds that Exit's admission would refuse as
+//!   it rests (on the side that adds, the position flat or unknown, unmarked, or its side past
+//!   the position) is cancelled, wanted or not, at each pass and by
+//!   [`ExecutionPlanner::on_fill`], and never amended (0063, 0168).
 //!
 //! Each side may also carry a [`CrossingIntent`], a reduce-only exit that crosses at a price
 //! cap (a disaster stop, a news flatten window, the operator's Flatten), at no level: it is
@@ -56,11 +57,12 @@
 //! are built in that order, so each is judged with the earlier ones counted. A place or amend
 //! the market's state or a cap refuses is never built and is reported ([`Refused`]); the
 //! planner never falls back from an amend refused at its build to a cancel, and nothing it
-//! emits bypasses a check. The one cancel in place of an amend is 0158's, chosen when the pass
-//! decides, before it builds anything: an order the refusal would refuse as it rests beside an
-//! order not ours shown resting is cancelled when the consumer moves it, on a venue that amends
-//! too and under an orphan cooldown too, while an order it admits as it rests keeps its amend,
-//! built or reported refused ([`PlanRefusal::Amend`]).
+//! emits bypasses a check. The cancels in place of an amend are chosen when the pass decides,
+//! before it builds anything: in Exit, Exit's (0168), every order Exit's admission would refuse
+//! as it rests, whether the consumer moves it or not, never amended; and 0158's, an order the
+//! refusal would refuse as it rests beside an order not ours shown resting, cancelled when the
+//! consumer moves it, on a venue that amends too and under an orphan cooldown too. An order
+//! neither rule cancels keeps its amend, built or reported refused ([`PlanRefusal::Amend`]).
 //!
 //! Each pass takes the venue's facts as the consumer states them ([`PlanVenue`]; decision
 //! 0111): no place or amend is built for a market whose trading status, account mode or market
@@ -113,7 +115,6 @@ use fbc_core::{
     TradingStatus, VenueCommand, VenueMode,
 };
 
-use crate::entry::EntryState;
 use crate::gates::{Batching, PlanVenue, RateView, venue_refusal};
 use crate::grant::Authorization;
 use crate::permit::{self, AmendRefusal, CancelChoice, PermitRefusal, PermittedCommand};
@@ -140,7 +141,8 @@ pub struct CrossingIntent {
     /// The consumer's opaque tag, as [`DesiredQuote::tag`].
     pub tag: u16,
     /// The consumer's attempt, counted up: at most one order is planned per attempt, so an
-    /// order that ended (filled, its unfilled rest expired, or refused by the venue) is not
+    /// order that ended (filled, its unfilled rest expired, refused by the venue, or cancelled
+    /// in Exit once Exit's admission refused it as it rests, decision 0168 item 5) is not
     /// crossed again until the consumer names a later attempt, which is planned once the
     /// previous order is terminal; an attempt older than the last one built is never planned
     /// ([`PlanRefusal::StaleAttempt`]). An attempt refused before anything was built (by the
@@ -255,8 +257,9 @@ impl DesiredBook {
     /// went away: copied onto every cancel the planner builds for a level of `side` the book
     /// no longer wants (absent, or wanted at quantity zero; [`Planned::removal`]), kept on the
     /// order ([`OrderRecord::removal`]) and carried by the audit sink's verdicts. A cancel the
-    /// planner builds for a level still wanted (a replace, or Exit's on the side that adds)
-    /// carries none. fbc-oms gives it no meaning (0001; 0098).
+    /// planner builds for a level still wanted (a replace, or Exit's of an order its admission
+    /// would refuse as it rests; decision 0168) carries none. fbc-oms gives it no meaning (0001;
+    /// 0098).
     pub fn set_removal(&mut self, side: Side, reason: Option<u16>) {
         self.removal[usize::from(Level::new(side, 0).side)] = reason;
     }
@@ -1002,16 +1005,6 @@ impl ExecutionPlanner {
         // An order seen terminal frees its level.
         free_terminal(slots, reg, &mut self.fired, (acct, market));
 
-        // In Exit, the side that reduces the known position; none while it is flat or unknown,
-        // when every order adds to it (0063).
-        let exit_reduces = matches!(reg.entry(market).state(), EntryState::Exit(_)).then(|| {
-            reg.position(market).and_then(|pos| match pos.0.signum() {
-                1 => Some(Side::Sell),
-                -1 => Some(Side::Buy),
-                _ => None,
-            })
-        });
-
         let mut actions: Vec<(Stage, Level, Action)> = Vec::new();
         // Orders whose level is wanted again with no cancel in flight: a removal cancel built
         // for them and never reported sent ended nothing, so they keep no reason (0098).
@@ -1100,9 +1093,11 @@ impl ExecutionPlanner {
                 cid: slot.cid,
                 why,
             };
-            // In Exit, an order on a side that does not reduce the position is cancelled
-            // whatever the book wants there: Exit builds nothing on that side (0063).
-            let adds_in_exit = exit_reduces.is_some_and(|reduces| reduces != Some(at.side()));
+            // In Exit, an order Exit's admission would refuse as it rests (on the side that
+            // adds, the position flat or unknown, unmarked, or its side past the position) is
+            // cancelled whatever the book wants at its level, and never amended. Its mark is
+            // read after the pass recorded its level's quote above (0063, 0168).
+            let exit_refused = reg.exit_refuses(slot.cid).is_some();
             // An emulated reduce-only order rests at most what is left to reduce; one resting
             // more would take the position past zero, and is cancelled at once, whatever its
             // age or the book (FBC-01w).
@@ -1113,7 +1108,7 @@ impl ExecutionPlanner {
             let overshoots = room.is_some_and(|room| rec.resting() > room);
             // A synthetic IOC is cancelled at once, whatever the book wants (FBC-01w).
             let Some(f) = fitted.as_ref().filter(|_| {
-                !slot.replacing && !adds_in_exit && !slot.mode.synth_ioc && !overshoots
+                !slot.replacing && !exit_refused && !slot.mode.synth_ioc && !overshoots
             }) else {
                 if overshoots && fitted.is_some() {
                     slot.replacing = true;
@@ -1173,7 +1168,8 @@ impl ExecutionPlanner {
                 continue;
             }
             // A live crossing order ends by itself (an IOC) or by its cancel (a synthetic
-            // one, above): never amended or replaced (0110).
+            // one, or one Exit's admission refuses as it rests, above): never amended or
+            // replaced (0110, 0168 item 5).
             if at.crossing {
                 out.plan.held.push(hold(HeldReason::Crossing));
                 continue;
@@ -1565,18 +1561,32 @@ impl ExecutionPlanner {
     }
 
     /// The check to run after every fill on `market` for `acct`, and after every order update
-    /// there that reports a fill before its fill event (design §4.10 step 4): the
-    /// cancel of each emulated reduce-only order the planner holds there that now rests more
-    /// than is left to reduce, so it never takes the position past zero. What is left is the
-    /// position's size on the side the order reduces (none while the position is flat,
-    /// unknown or on the order's side), less the fills on that side the venue reported on
-    /// order updates that the inventory does not hold yet, less what the other orders reducing
-    /// it on that side may have resting, a cancel in flight included until it is terminal. An order with a
-    /// cancel in flight or waiting for its acknowledgement is skipped; a cancel that waits for
-    /// the acknowledgement is listed in [`Plan::awaiting_ack`] and carried through by the
-    /// next [`Self::plan`] pass, which runs the same check. Nothing is placed or amended, and
-    /// the level, if still wanted, is placed again at the smaller size once the order is
-    /// terminal. Refused as a pass is ([`PlanError`]) through a registry other than the
+    /// there that reports a fill before its fill event (design §4.10 step 4). It builds only
+    /// cancels; nothing is placed or amended:
+    ///
+    /// - in a market in Exit, first the cancel of each order the planner holds there that
+    ///   Exit's admission would refuse as it rests, each order's mark judged as it stands, since
+    ///   it reads no desired book (decision 0168 items 1 and 2);
+    /// - then the cancel of each emulated reduce-only order the planner holds there, but those
+    ///   Exit's rule has just cancelled, that now rests more than is left to reduce, so it never
+    ///   takes the position past zero. What is left is the position's size on the side the
+    ///   order reduces (none while the position is flat, unknown or on the order's side), less
+    ///   the fills on that side the venue reported on order updates that the inventory does not
+    ///   hold yet, less what the other orders reducing it on that side may have resting, a
+    ///   cancel in flight included until it is terminal.
+    ///
+    /// Exit's rule skips an order whose cancel is in flight; the overshoot check skips one
+    /// whose cancel is in flight or waits for its acknowledgement. A cancel that waits for the
+    /// acknowledgement is listed in [`Plan::awaiting_ack`] and carried through by the next
+    /// [`Self::plan`] pass, which runs the same checks; Exit's rule lists it again at each call
+    /// while the acknowledgement has not landed, and builds it once it has. The level, if
+    /// still wanted, is placed again once the order is terminal, judged as any place is (an
+    /// emulated one at the smaller size).
+    ///
+    /// For a market in Exit, the consumer runs it after every fill on that market and every
+    /// order update there that reports one, and submits what it returns; a consumer that cannot
+    /// tell which market a fill moved runs it for every market of the account in Exit (decision
+    /// 0168 item 2). Refused as a pass is ([`PlanError`]) through a registry other than the
     /// account's; like every mutating call on `reg`, it first releases the places whose
     /// commands were dropped unspent (decision 0084).
     pub fn on_fill(
@@ -1591,7 +1601,8 @@ impl ExecutionPlanner {
         let mut out = Out::single(caps, market);
         if let Some(slots) = self.slots.get_mut(&(acct, market)) {
             free_terminal(slots, reg, &mut self.fired, (acct, market));
-            overshoot_cancels(slots, reg, caps, acct, market, &[], &mut out);
+            let cancelling = exit_cancels(slots, reg, caps, acct, &mut out);
+            overshoot_cancels(slots, reg, caps, acct, market, &cancelling, &mut out);
         }
         Ok(out.plan)
     }
@@ -1870,6 +1881,35 @@ fn cancel_overshot(
         cancelling.push(cid);
         cancel_now(reg, caps, acct, at, cid, out);
     }
+}
+
+/// Builds into `plan` the cancel of each order in `slots` that Exit's admission would refuse as
+/// it rests ([`Registry::exit_refuses`]; none outside Exit), but those whose cancel is in
+/// flight, and returns the orders it cancelled (decision 0168 items 2 and 3). Each cancel
+/// carries no removal reason. One that still waits for the acknowledgement is listed in
+/// [`Plan::awaiting_ack`] again, as a pass lists it; one whose acknowledgement has landed is
+/// built, though the order is still marked as waiting for it
+/// ([`OrderRecord::cancel_awaits_ack`], which a cancel built or sent, or the order's end,
+/// clears).
+fn exit_cancels(
+    slots: &mut BTreeMap<Level, Slot>,
+    reg: &mut Registry,
+    caps: &OrderCaps,
+    acct: AccountKey,
+    out: &mut Out<'_>,
+) -> Vec<ClientOrderId> {
+    let mut cancelling = Vec::new();
+    for (&at, slot) in slots.iter_mut() {
+        if let Some(rec) = reg.get(slot.cid)
+            && !matches!(rec.intent(), Intent::PendingCancel { .. })
+            && reg.exit_refuses(slot.cid).is_some()
+        {
+            slot.cancels_sent = rec.cancels_sent();
+            cancelling.push(slot.cid);
+            cancel_now(reg, caps, acct, at, slot.cid, out);
+        }
+    }
+    cancelling
 }
 
 /// Builds into `plan` the cancel of each emulated reduce-only order in `slots` that rests more

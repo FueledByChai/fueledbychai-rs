@@ -274,10 +274,12 @@
 //! refused at its build is reported, never followed by a cancel); a level whose order is
 //! PendingNew or Unknown, or has a command in flight, is occupied until it settles
 //! ([`HeldReason`]); a place or amend the market's state or a cap refuses is never built
-//! ([`PlanRefusal`]). Each level carries the consumer's opaque tag ([`DesiredQuote::tag`])
-//! and each side an optional removal reason ([`DesiredBook::removal`]): every place and amend
-//! built for a level carries its tag, every cancel of a level the book no longer wants its
-//! side's reason ([`Planned`]), and the order keeps both for the audit sink's verdicts;
+//! ([`PlanRefusal`]). In Exit it cancels each order it holds that Exit's admission would refuse
+//! as it rests, at each pass and in [`ExecutionPlanner::on_fill`] (decision 0168). Each level
+//! carries the consumer's opaque tag ([`DesiredQuote::tag`]) and each side an optional removal
+//! reason ([`DesiredBook::removal`]): every place and amend built for a level carries its tag,
+//! every cancel of a level the book no longer wants its side's reason ([`Planned`]), and the
+//! order keeps both for the audit sink's verdicts;
 //! fbc-oms gives them no meaning (decisions 0001, 0098; `tests/tags.rs`). Each pass takes the
 //! venue's facts as the consumer states them, with no default ([`PlanVenue`]; decision 0111;
 //! `tests/gates.rs`): nothing the market's trading status or a venue mode refuses is built,

@@ -16,7 +16,9 @@ use fbc_core::{
 
 use crate::audit::{Audit, AuditSink};
 use crate::caps::{Adds, CapRefusal, Exposure, PreTradeCaps};
-use crate::entry::{Admits, CodProbeRun, Entries, StateRefusal, TestnetRun};
+use crate::entry::{
+    Admits, CodProbeRun, Entries, EntryState, ExitRefusal, StateRefusal, TestnetRun,
+};
 use crate::grant::{Counters, Guard, IssueRefusal, Watch};
 use crate::ladder;
 use crate::ledger::AcceptedFill;
@@ -777,6 +779,18 @@ impl Registry {
             && !self
                 .exposure(placed.inst, placed.side, &[placed.cid])
                 .admit_beside_not_ours(rec.exposure(), placed.reduce_only)
+    }
+
+    /// Why Exit's admission would refuse our order `cid` as it rests (decision 0168): its market
+    /// is in Exit, and 0063's rules, judged on the order's mark ([`OrderRecord::reduces`]), its
+    /// own [`OrderRecord::exposure`] and every other order of ours on its side at its exposure,
+    /// refuse it. `None` otherwise, or when the registry does not hold it.
+    pub(crate) fn exit_refuses(&self, cid: ClientOrderId) -> Option<ExitRefusal> {
+        let rec = self.orders.get(&cid)?;
+        let placed = rec.placed();
+        matches!(self.entries.entry(placed.inst).state(), EntryState::Exit(_))
+            .then(|| self.exposure(placed.inst, placed.side, &[cid]))
+            .and_then(|side| side.admit_exit(rec.reduces(), rec.exposure()).err())
     }
 
     /// Whether a place or batch item on `exposure`'s side bringing `qty` (carrying the venue's
