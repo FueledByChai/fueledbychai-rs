@@ -885,24 +885,30 @@ holds two of them for one pull request. The rules after the three roles bind all
     (the lowest connection number it holds open, whichever input carries the resync), the
     account's private stream reported live at each `Conn { Authenticated }` before that epoch's
     resync is applied, 0165, each epoch's end reported at its last `recv_mono`, FBC-9svb
-    (`tests/link_epoch_end.rs`, a lag bound of 250 ms and two connections among its cases); the
-    one path commands take to the session, `Link::submit`; each place's and batch place item's
-    nonce its send receipt names for its item recorded as its order's placement nonce
-    (`Registry::placement_nonce_used`), none for a place not sent, an amend or a cancel, a refusal
-    a `Note::Problem` naming the order and its kind, never the nonce, so on a venue whose caps
-    name that reference (the conformance toy's batch cancel and query) fbc-oms names an order by
-    it before its acknowledgement, FBC-o0f0, 0057, 0155, `tests/paths.rs` and `tests/sweep.rs`;
+    (`tests/link_epoch_end.rs`, a lag bound of 250 ms and two connections among its cases); the one
+    path the commands the link sends take to the session, `Link::submit`, and the same record made
+    of a shard host's ladder command from `Decide::submitted` (`Link::host_submitted`, the
+    registry's account's order commands only, control commands and another account's left
+    unrecorded) and undone from `Decide::withdrawn` (`Link::host_withdrew`, which hands back whole a
+    withdrawal it left unrecorded, for the consumer to pass on), FBC-0vjl, 0155, 0167,
+    `tests/shard_ladder.rs`; each place's and batch place item's nonce its send receipt names for
+    its item recorded as its order's placement nonce (`Registry::placement_nonce_used`), none for a
+    place not sent, an amend or a cancel, a refusal a `Note::Problem` naming the order and its kind,
+    never the nonce, so on a venue whose caps name that reference (the conformance toy's batch
+    cancel and query) fbc-oms names an order by it before its acknowledgement, FBC-o0f0, 0057, 0155,
+    `tests/paths.rs` and `tests/sweep.rs`;
     a Safety cancel for each unprotected order the registry holds open, 0080; `Coverage` of the
     orders a cancel of ours covers, so an order of ours a cancel not ours ends is noted,
     FBC-aoh5, and `Link::cancels_not_ours_seen` true from the first one noted on, never false
     again, `Link::forget` keeping it, FBC-21g6;
     `Link::live_on`, the orders of ours on a market it holds live in the order it learnt them, and
-    `Link::is_cancel_on(rpc, inst)`, whether a request it holds is a cancel on that market (a
-    cancel or a cancel-many naming an order of ours on it, ended since or not, by the market
-    fbc-oms built the cancel from, or a cancel-all of it, which the link records at submit), its
-    Safety cancels included, false once released or dropped, FBC-132g; each request's items held
-    until `Link::release`, or dropped by `Link::forget` once every item is answered for good
-    (accepted at `Final`, refused or not sent) or answered once its order ended (a cancel-all by
+    `Link::is_cancel_on(rpc, inst)`, whether a request it holds is a cancel on that market (a cancel
+    or a cancel-many naming an order of ours on it, ended since or not, by the market fbc-oms built
+    the cancel from, or a cancel-all of it, which the link records at submit or at
+    `Link::host_submitted`), its Safety cancels included, false once released or dropped, FBC-132g;
+    each request's items held until `Link::release` (or `Link::host_withdrew`, for a ladder command
+    the host took back), or dropped by `Link::forget` once every item is answered for good (accepted
+    at `Final`, refused or not sent) or answered once its order ended (a cancel-all by
     any answer) and the `Coverage` waits on no answer to it (`Coverage::waits_on`: no order end
     held on it and no live order it covers unaccepted; until then it is kept, so its later answer
     still routes as ours), at the forget after the one that took the request's last note, so the
@@ -931,11 +937,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     handler's five entry points public methods of it, and `LinkHandler`, which hands each call on
     and then calls the consumer's wake, a closure. It reads no clock but its session's shard clock
     (FBC-y7lq, 0155 item 3): the link times each submission it sends on the `ExecOrders::now` of the
-    session it was last attached to or submitted through (`Link::now`, `None` before either), an
-    `ExecOrders` on another clock noted as a `Note::Problem` and read from then on, its submission
-    still going; its `clippy.toml` disallows the std `Instant` and `SystemTime` reads and
-    `fbc_runtime::SystemWallClock`. And `src/not_ours.rs` (FBC-21g6, 0155 item 2), FBC-aoh5's
-    classifier moved from `testnet_quote` with its behaviour: `CancelsNotOurs`, one per market,
+    session it was last attached to or submitted through, or the shard host submitted a ladder
+    command it recorded through (`Link::now`, `None` before any), an `ExecOrders` on another clock
+    noted as a `Note::Problem` and read from then on, its submission still going; its `clippy.toml`
+    disallows the std `Instant` and `SystemTime` reads and `fbc_runtime::SystemWallClock`. And
+    `src/not_ours.rs` (FBC-21g6, 0155 item 2), FBC-aoh5's classifier moved from `testnet_quote` with
+    its behaviour: `CancelsNotOurs`, one per market,
     under the consumer's `NotOursConfig::new(span, window)` (each refused zero, no `Default`), told
     each order of ours placed, each place that never rested and the orders not ended, and
     classifying each cancel not ours (`on_cancel`) as `NotOurs::SameEvent`, `First` or `Repeat`,
@@ -964,7 +971,15 @@ holds two of them for one pull request. The rules after the three roles bind all
     through a toy `ExecSession`'s `ExecOrders` it never runs), a unit test of the kinds it names,
     `tests/manifest.rs`, which holds its normal dependencies to those three (0155 item 1),
     `tests/link_clock.rs` (sends timed on the session's stamps on a paused runtime against the
-    conformance stub, and a second clock noted), `tests/replay_clock.rs` (two closed-loop replays
+    conformance stub, and a second clock noted), `tests/shard_ladder.rs` (on a paused runtime
+    against the conformance stub's serving script, the toy's session the one member of a shard
+    host: a ladder place and cancel recorded by `Link::host_submitted`, their outcomes routed as
+    ours, the place's send time and placement nonce recorded and the place live, the cancel
+    covering its order, a protective cancel behind one command in progress against the two it
+    waits behind when the decide pass sends through `Link::submit`, a ladder place reported not
+    sent after a kill switch, a control command and another account's place left unrecorded,
+    that account's request id one the link holds, each handed back whole when taken back, and a
+    place taken back undone; FBC-0vjl, 0167), `tests/replay_clock.rs` (two closed-loop replays
     through a `Link`, on SimVenue, with the same send times and notes, and the same orders
     forgotten at the same passes of `Link::retain_ended` (0157); 0155 item 4),
     `tests/retention.rs` (an ended order behind on its fills kept for the stream check, a

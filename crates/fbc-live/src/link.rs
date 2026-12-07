@@ -1,17 +1,26 @@
 //! The glue between one account's order-entry session and fbc-oms (FBC-x69b, decision 0155
 //! item 2): an [`ExecHandler`] that routes every event the session hands it into the account's
-//! [`Registry`], and the one path the consumer's commands take to the session, so the registry
-//! knows which request each answer names. It depends on fbc-core, fbc-oms and fbc-runtime only,
-//! and FBC-umqi moved it here whole, with its behaviour. The handler's five entry points are
-//! public methods of [`Link`] ([`Link::on_exec`], [`Link::on_epoch_end`],
-//! [`Link::on_submitted`], [`Link::on_unprotected`], [`Link::on_decode_error`]), for a
-//! consumer's own handler; [`LinkHandler`] hands each call on, then calls the consumer's wake.
+//! [`Registry`], and the one path the commands the link sends take to the session, with the
+//! same record made of a shard host's ladder commands, so the registry knows which request each
+//! answer names. It depends on fbc-core, fbc-oms and fbc-runtime only, and FBC-umqi moved it
+//! here whole, with its behaviour. The handler's five entry points are public methods of
+//! [`Link`] ([`Link::on_exec`], [`Link::on_epoch_end`], [`Link::on_submitted`],
+//! [`Link::on_unprotected`], [`Link::on_decode_error`]), for a consumer's own handler;
+//! [`LinkHandler`] hands each call on, then calls the consumer's wake.
 //!
 //! - **Submitting.** [`Link::submit`] hands an fbc-oms [`Authorization`] to the session's
-//!   [`ExecOrders`] and remembers, under the request id it was given, the order each item of
-//!   the command names: a placement by its client id, a cancel by its client id (or the one the
-//!   registry holds for its venue id), an amend by the order it names with its new price and
-//!   total.
+//!   [`ExecOrders`] and remembers, under the request id it was given, the order each item of the
+//!   command names: a placement by its client id, a cancel by its client id (or the one the
+//!   registry holds for its venue id), an amend by the order it names with its new price and total.
+//!   A command a shard host submits from its ladder (decisions 0100 and 0167) is remembered alike:
+//!   the consumer hands [`Link::host_submitted`] each [`LadderSubmission`] from
+//!   `Decide::submitted`, and the link records an order command for the registry's account under
+//!   the request id the host was given, through the same steps as [`Link::submit`], leaving a
+//!   control command and another account's unrecorded; from `Decide::withdrawn`,
+//!   [`Link::host_withdrew`] undoes the record of one the host took back before its session encoded
+//!   it, withdrawing its authorization from the registry (decision 0152), and hands back whole a
+//!   withdrawal it left unrecorded, for the consumer to pass on. A request submitted here, below,
+//!   is one [`Link::submit`] sent or one [`Link::host_submitted`] recorded.
 //! - **What became of a submission** ([`ExecHandler::on_submitted`]): sent, the placement's send
 //!   time ([`Registry::placement_sent`]), the cancel in flight ([`Registry::cancel_sent`]) or the
 //!   amend in flight ([`Registry::amend_sent`]) is recorded; not sent, every item's order is told
@@ -24,21 +33,21 @@
 //!   problem ([`Note::Problem`]) naming the order and the refusal's kind, never the nonce.
 //! - **Events.** A request's outcome goes to the order each of its items names
 //!   ([`Registry::on_outcome`]); an outcome naming a request not submitted here is the session's
-//!   own (its cancel-on-disconnect arm) and is only noted. An order event is applied under the
-//!   venue's sequence with the ingest order as tiebreak ([`Registry::apply_update`]); a fill goes
-//!   through the [`FillLedger`] and, accepted, to [`Registry::apply_fill`], and one the ledger
-//!   refuses for its time (`BeyondHorizon` or `Untimed`: it may have applied the fill and
-//!   forgotten it, or nothing shows the fill newer than its watermark) is also kept in
-//!   [`Link::fill_refusals`], for a consumer that stops on one (decision 0132 item 7), until
-//!   [`Link::take_fill_refusals`] hands it over (FBC-2dr2): a consumer that runs for long takes
-//!   them as it reads them, so the list holds only the refusals since its last take and does not
-//!   grow with the run's length, and one that never takes keeps every refusal, as before. The
-//!   `Resync*` events are collected into one [`ResyncSnapshot`] and applied at `ResyncEnd`
-//!   ([`Registry::resync`]); its `requested_at` is the receive time of the event reporting the
-//!   order connection's socket authenticated, which comes before the session asks for the resync
-//!   on it (decision 0165 item 5, below). A snapshot the registry refuses is noted as refused
-//!   ([`Note::ResyncRefused`]): the session opened its gate at `ResyncEnd` all the same, so the
-//!   consumer must not place on it.
+//!   own (its cancel-on-disconnect arm, or a shard host's ladder command the link left unrecorded)
+//!   and is only noted. An order event is applied under the venue's sequence with the ingest order
+//!   as tiebreak ([`Registry::apply_update`]); a fill goes through the [`FillLedger`] and,
+//!   accepted, to [`Registry::apply_fill`], and one the ledger refuses for its time
+//!   (`BeyondHorizon` or `Untimed`: it may have applied the fill and forgotten it, or nothing shows
+//!   the fill newer than its watermark) is also kept in [`Link::fill_refusals`], for a consumer
+//!   that stops on one (decision 0132 item 7), until [`Link::take_fill_refusals`] hands it over
+//!   (FBC-2dr2): a consumer that runs for long takes them as it reads them, so the list holds only
+//!   the refusals since its last take and does not grow with the run's length, and one that never
+//!   takes keeps every refusal, as before. The `Resync*` events are collected into one
+//!   [`ResyncSnapshot`] and applied at `ResyncEnd` ([`Registry::resync`]); its `requested_at` is
+//!   the receive time of the event reporting the order connection's socket authenticated, which
+//!   comes before the session asks for the resync on it (decision 0165 item 5, below). A snapshot
+//!   the registry refuses is noted as refused ([`Note::ResyncRefused`]): the session opened its
+//!   gate at `ResyncEnd` all the same, so the consumer must not place on it.
 //!   An order event of an order in our namespace that the registry does not hold is noted as
 //!   such ([`Note::Orphan`]): Stop would not cancel it nor the run count its fills. That
 //!   includes an order the registry forgot ([`Link::retain_ended`]).
@@ -128,77 +137,78 @@
 //!   keeps compiling; the tombstone's report that it was sent and its answer are ordinary notes.
 //! - **Undecodable input** ([`ExecHandler::on_decode_error`]): noted as a problem as it is
 //!   read, so a consumer stops trading on what it may have missed.
-//! - **Cancels not ours** (FBC-aoh5, the owner's 2026-10-18 mainnet session: a Java instance on
-//!   the same account cancelled every order on its ticker it did not place). An order of ours
-//!   that an order event ends `Canceled(Requested)` (a user cancel, which a venue may report
-//!   without saying who sent it) while no cancel of
-//!   ours covers it is noted ([`Note::CancelNotOurs`], with the venue's time on the event) after
-//!   its [`Note::Order`]. A cancel of ours covers an order from the moment the session reports
-//!   it sent, in flight or answered, until the venue refuses it for that order (or it turns
-//!   out not sent after all): a cancel or cancel-many naming it (a replace's, a sweep's, Stop's,
-//!   or a Safety cancel of [`ExecHandler::on_unprotected`]), or a cancel-all of its market (or
-//!   of the account) submitted while the order was ours and not ended. A refused one (a cancel
-//!   refused for its rate, waiting to be sent again) covers nothing from its refusal on, so
-//!   another program's cancel of the order, still live, is not ours (Codex r4309154204 on PR
-//!   #159); an Unknown one still may land, and still covers. An order a user cancel ends while
-//!   only requests of ours not yet answered cover it is held until they are: one accepted, the
-//!   cancel was ours; all refused (the venue answering `AlreadyTerminal`, `NotFound` or for its
-//!   rate after another program's cancel, its order event read first), it is noted then, after
-//!   the refusal's [`Note::Outcome`] (Codex r4310042612 on PR #159). An answer to a cancel-all
-//!   for the whole request, or for its item naming no client id, accepts or refuses it for every
-//!   order it covers; one naming an order, for that order alone. Submitted but not
-//!   yet reported sent, it is only pending and covers nothing: the session decodes a frame
-//!   waiting in a turn before it writes what was queued, so another program's cancel read then
-//!   is not ours (Codex r4308625182 on PR #159), and one reported not sent wrote nothing (Codex
-//!   r4308561813). The session reports a request sent before it writes its first byte, so the
-//!   venue's end of an order by our cancel always comes after its cover. Only the event that
-//!   ends the order counts (a late duplicate of it is not), so one order is noted at most once.
-//!   Once one is noted, [`Link::cancels_not_ours_seen`] holds for the link's life, through
-//!   [`Link::forget`] too. Each consumer decides what it means; [`crate::not_ours`] classifies
-//!   them under the owner's rule.
-//! - **Live orders.** [`Link::live_on`] gives the orders of ours on a market the link holds
-//!   live: placed here, shown open by a resync or told unprotected, and not ended in the
-//!   registry, in the order the link learnt them. They are what a cancel-all of ours covers, and
-//!   what [`crate::sweep`] cancels.
+//! - **Cancels not ours** (FBC-aoh5, the owner's 2026-10-18 mainnet session: a Java instance on the
+//!   same account cancelled every order on its ticker it did not place). An order of ours that an
+//!   order event ends `Canceled(Requested)` (a user cancel, which a venue may report without saying
+//!   who sent it) while no cancel of ours covers it is noted ([`Note::CancelNotOurs`], with the
+//!   venue's time on the event) after its [`Note::Order`]. A cancel of ours covers an order from
+//!   the moment the session reports it sent, in flight or answered, until the venue refuses it for
+//!   that order (or it turns out not sent after all): a cancel or cancel-many naming it (a
+//!   replace's, a sweep's, Stop's, a Safety cancel of [`ExecHandler::on_unprotected`], or one from
+//!   a shard host's ladder that the link recorded, [`Link::host_submitted`]), or a cancel-all of
+//!   its market (or of the account) submitted, or recorded from the ladder, while the order was
+//!   ours and not ended. A refused one (a cancel refused for its rate, waiting to be sent again)
+//!   covers nothing from its refusal on, so another program's cancel of the order, still live, is
+//!   not ours (Codex r4309154204 on PR #159); an Unknown one still may land, and still covers. An
+//!   order a user cancel ends while only requests of ours not yet answered cover it is held until
+//!   they are: one accepted, the cancel was ours; all refused (the venue answering
+//!   `AlreadyTerminal`, `NotFound` or for its rate after another program's cancel, its order event
+//!   read first), it is noted then, after the refusal's [`Note::Outcome`] (Codex r4310042612 on PR
+//!   #159). An answer to a cancel-all for the whole request, or for its item naming no client id,
+//!   accepts or refuses it for every order it covers; one naming an order, for that order alone.
+//!   Submitted but not yet reported sent, it is only pending and covers nothing: the session
+//!   decodes a frame waiting in a turn before it writes what was queued, so another program's
+//!   cancel read then is not ours (Codex r4308625182 on PR #159), and one reported not sent wrote
+//!   nothing (Codex r4308561813). The session reports a request sent before it writes its first
+//!   byte, so the venue's end of an order by our cancel always comes after its cover. Only the
+//!   event that ends the order counts (a late duplicate of it is not), so one order is noted at
+//!   most once. Once one is noted, [`Link::cancels_not_ours_seen`] holds for the link's life,
+//!   through [`Link::forget`] too. Each consumer decides what it means; [`crate::not_ours`]
+//!   classifies them under the owner's rule.
+//! - **Live orders.** [`Link::live_on`] gives the orders of ours on a market the link holds live:
+//!   placed here or by a ladder command the link recorded ([`Link::host_submitted`]), shown open by
+//!   a resync or told unprotected, and not ended in the registry, in the order the link learnt
+//!   them. They are what a cancel-all of ours covers, and what [`crate::sweep`] cancels.
 //! - **Requests held** (FBC-mu68, decision 0155 items 2 and 5). The link holds the items of each
-//!   request submitted here, and what each cancel cancels, so later answers route to its orders.
-//!   It drops a request when the consumer releases it ([`Link::release`]), or at a
-//!   [`Link::forget`] once every item of it is answered in full and an earlier forget took the
-//!   last note naming it: each forget first drops every request so answered that no note left
-//!   names, then takes its notes. An item is answered in full by a final answer to it or to the
-//!   whole request (accepted at `AckLevel::Final`, refused, or a report that it was not sent), or
-//!   by any answer once its order has ended in the registry: an acceptance at
-//!   `AckLevel::Provisional` or `Unknown` keeps it while its order lives, since fbc-oms reads the
-//!   answer that may follow (a two-phase venue's final acceptance of a place or an amend, decision
-//!   0092; the answer to an amend or a cancel gone Unknown). A request naming no order (a
-//!   cancel-all) is answered in full by its first answer, as fbc-oms reads none. An answer naming
-//!   an item past the request's items answers none. A request answered in full is still kept
+//!   request submitted here or recorded from a shard host's ladder ([`Link::host_submitted`]), and
+//!   what each cancel cancels, so later answers route to its orders. It drops a request when the
+//!   consumer releases it ([`Link::release`]), when the host takes back a ladder command it
+//!   recorded ([`Link::host_withdrew`]), or at a [`Link::forget`] once every item of it is answered
+//!   in full and an earlier forget took the last note naming it: each forget first drops every
+//!   request so answered that no note left names, then takes its notes. An item is answered in full
+//!   by a final answer to it or to the whole request (accepted at `AckLevel::Final`, refused, or a
+//!   report that it was not sent), or by any answer once its order has ended in the registry: an
+//!   acceptance at `AckLevel::Provisional` or `Unknown` keeps it while its order lives, since
+//!   fbc-oms reads the answer that may follow (a two-phase venue's final acceptance of a place or
+//!   an amend, decision 0092; the answer to an amend or a cancel gone Unknown). A request naming no
+//!   order (a cancel-all) is answered in full by its first answer, as fbc-oms reads none. An answer
+//!   naming an item past the request's items answers none. A request answered in full is still kept
 //!   while the link's coverage of cancels not ours waits on an answer to it
 //!   ([`Coverage::waits_on`]): an order of ours a user cancel ended while it covered the order
 //!   unanswered, held on it, or a live order it covers that the venue has not accepted it for (a
 //!   cancel-all answered `Unknown`), whose end by a user cancel would be. Its later answer then
-//!   still routes as ours and reaches the coverage, so a refusal notes the order's end as a
-//!   cancel not ours (Codex on PR #303). That wait has no bound: a cancel whose held order end
-//!   is never answered (answered `Unknown` at its deadline, say, and its connection then ended)
-//!   is kept for the link's life, as the held end is, unless the consumer releases it. A
-//!   request whose last note a forget takes is
-//!   still held until the next forget, so the consumer reads the notes that forget handed it
-//!   against the link as it was ([`crate::sweep::Sweep::observe`] reads [`Link::is_cancel_on`]
-//!   of a refusal for its rate, which may be its request's last answer). A request with an item
-//!   not answered in full is kept, and so is every request while a note naming it is left: a
-//!   consumer that never forgets its notes keeps them, and the requests they name, until it
-//!   releases them. A later answer to a dropped request is noted as the session's own, as after
-//!   a release ([`Note::Outcome`] with `ours` false, which a consumer tells from its session's
-//!   cancel-on-disconnect arm by the request ids [`Link::submit`] gave it).
-//! - **Cancels.** [`Link::is_cancel_on`] says whether a request submitted here and not yet
-//!   released ([`Link::release`]) or dropped ([`Link::forget`]) is a cancel on a market: a
-//!   cancel or a cancel-many naming an order of ours on it, each order's market as fbc-oms built
-//!   the cancel from its record, or a cancel-all of it, a Safety cancel of
-//!   [`ExecHandler::on_unprotected`] included.
-//!   [`crate::sweep`] reads it of each refusal for its rate, so another market's cancels make
-//!   nothing due in a sweep of one market, though the consumer's hold, which records each refusal
-//!   for its rate the consumer reads, another market's included, still delays its resend (decision
-//!   0155 item 5).
+//!   still routes as ours and reaches the coverage, so a refusal notes the order's end as a cancel
+//!   not ours (Codex on PR #303). That wait has no bound: a cancel whose held order end is never
+//!   answered (answered `Unknown` at its deadline, say, and its connection then ended) is kept for
+//!   the link's life, as the held end is, unless the consumer releases it. A request whose last
+//!   note a forget takes is still held until the next forget, so the consumer reads the notes that
+//!   forget handed it against the link as it was ([`crate::sweep::Sweep::observe`] reads
+//!   [`Link::is_cancel_on`] of a refusal for its rate, which may be its request's last answer). A
+//!   request with an item not answered in full is kept, and so is every request while a note naming
+//!   it is left: a consumer that never forgets its notes keeps them, and the requests they name,
+//!   until it releases them. A later answer to a dropped request is noted as the session's own, as
+//!   after a release ([`Note::Outcome`] with `ours` false, which a consumer tells from its
+//!   session's cancel-on-disconnect arm by the request ids [`Link::submit`] gave it and
+//!   [`Link::host_submitted`] recorded).
+//! - **Cancels.** [`Link::is_cancel_on`] says whether a request submitted here or recorded from a
+//!   shard host's ladder ([`Link::host_submitted`]), and not yet released ([`Link::release`],
+//!   [`Link::host_withdrew`]) or dropped ([`Link::forget`]), is a cancel on a market: a cancel or a
+//!   cancel-many naming an order of ours on it, each order's market as fbc-oms built the cancel
+//!   from its record, or a cancel-all of it, a Safety cancel of [`ExecHandler::on_unprotected`]
+//!   included. [`crate::sweep`] reads it of each refusal for its rate, so another market's cancels
+//!   make nothing due in a sweep of one market, though the consumer's hold, which records each
+//!   refusal for its rate the consumer reads, another market's included, still delays its resend
+//!   (decision 0155 item 5).
 //! - **Notes.** Everything the consumer may wait on is appended to [`Link::notes`], in order.
 //! - **Retention** (FBC-6pdo, decision 0157). [`Link::retain_ended`] runs fbc-oms's retention
 //!   pass ([`Registry::retain_ended`]) under the link's order caps, at the consumer's time on
@@ -236,21 +246,21 @@
 //!   An outcome naming a forgotten order of a request the link still holds is noted as ours,
 //!   with no problem: fbc-oms answers it as a terminal record's.
 //!
-//! - **The clock** (decision 0155 item 3). The link reads no clock of its own. Times on the
-//!   shard's monotonic clock are taken from each event's stamp; a submission's send time, which
-//!   carries no stamp, from [`Link::now`]: the shard clock, its
-//!   [`IngestClock`](fbc_runtime::IngestClock), of the session whose [`ExecOrders`] the link was
-//!   last attached to ([`Link::attach`]) or submitted through ([`Link::submit`]), read through
-//!   [`ExecOrders::now`] as that session reads it. A submission is timed on the clock last
-//!   taken, since its [`SubmitHandle`] names no session: the reporting session's whenever the
-//!   link's sessions share one clock, as every sample's do. An [`ExecOrders`] on another clock
-//!   is noted as a problem ([`Note::Problem`]) and its clock read from then on; its submission
-//!   still goes, so no cancel is held back. In a closed-loop replay that clock is
-//!   [`IngestClock::replayed`](fbc_runtime::IngestClock::replayed), so two replays of one
-//!   journal record the same send times (decision 0155 item 4). A fill's venue time is its
-//!   aligned wall time, unadjusted (no clock-skew estimate yet), which a replayed fill's
-//!   admission and a fill's placement against a seed read (fbc-oms's resync; decisions 0055,
-//!   0095 and 0155 item 3).
+//! - **The clock** (decision 0155 item 3). The link reads no clock of its own. Times on the shard's
+//!   monotonic clock are taken from each event's stamp; a submission's send time, which carries no
+//!   stamp, from [`Link::now`]: the shard clock, its [`IngestClock`](fbc_runtime::IngestClock), of
+//!   the session whose [`ExecOrders`] the link was last attached to ([`Link::attach`]) or submitted
+//!   through ([`Link::submit`]), or the shard host submitted a ladder command it recorded through
+//!   ([`Link::host_submitted`], the session's [`LadderSubmission::orders`]), read through
+//!   [`ExecOrders::now`] as that session reads it. A submission is timed on the clock last taken,
+//!   since its [`SubmitHandle`] names no session: the reporting session's whenever the link's
+//!   sessions share one clock, as every sample's do. An [`ExecOrders`] on another clock is noted as
+//!   a problem ([`Note::Problem`]) and its clock read from then on; its submission still goes, so
+//!   no cancel is held back. In a closed-loop replay that clock is
+//!   [`IngestClock::replayed`](fbc_runtime::IngestClock::replayed), so two replays of one journal
+//!   record the same send times (decision 0155 item 4). A fill's venue time is its aligned wall
+//!   time, unadjusted (no clock-skew estimate yet), which a replayed fill's admission and a fill's
+//!   placement against a seed read (fbc-oms's resync; decisions 0055, 0095 and 0155 item 3).
 
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
@@ -269,7 +279,7 @@ use fbc_oms::{
     LadderConfig, LadderResolution, LadderStep, OrdState, OrderKey, OrderOp, OutcomeApplied,
     Registry, ResyncReport, ResyncSnapshot, Retained, RetentionConfig, Routed, TerminalKind,
 };
-use fbc_runtime::{ExecHandler, ExecOrders};
+use fbc_runtime::{ExecHandler, ExecOrders, LadderSubmission, LadderWithdrawal, Unsubmitted};
 
 /// Something the session reported, as the glue saw it. A resync's report is the largest note;
 /// the notes are the consumer's records, kept whole rather than boxed (FBC-5orj grew the report by
@@ -279,10 +289,12 @@ use fbc_runtime::{ExecHandler, ExecOrders};
 pub enum Note {
     /// A stream's state changed.
     Conn(ConnState),
-    /// The outcome of a request: `ours` when submitted through [`Link::submit`] and still held
-    /// ([`Link::release`], [`Link::forget`]), otherwise the session's own request (its
-    /// cancel-on-disconnect arm) or a later answer to one of ours the link no longer holds, which
-    /// a consumer tells apart by the request ids [`Link::submit`] gave it, not by its releases.
+    /// The outcome of a request: `ours` when submitted through [`Link::submit`] or recorded by
+    /// [`Link::host_submitted`] and still held ([`Link::release`], [`Link::host_withdrew`],
+    /// [`Link::forget`]), otherwise the session's own request (its cancel-on-disconnect arm, or
+    /// a ladder command the link left unrecorded) or a later answer to one of ours the link no
+    /// longer holds, which a consumer tells apart by the request ids [`Link::submit`] gave it
+    /// and [`Link::host_submitted`] recorded, not by its releases.
     Outcome {
         rpc: RpcId,
         /// The item it answers, `None` for the whole request.
@@ -783,6 +795,18 @@ impl Cancels {
     }
 }
 
+/// What the link records of an order command under the request id its submission is given
+/// ([`Link::submit`], [`Link::host_submitted`]), read from the command (by [`Link::submit`]
+/// before it submits it; by [`Link::host_submitted`] from the copy the shard host took before
+/// submitting it): the order each item names, the scope of a cancel-all, what a cancel cancels
+/// on, and the orders it places with their markets.
+struct Recording {
+    items: Vec<Item>,
+    scope: Option<CancelScope>,
+    cancels: Option<Cancels>,
+    placed: Vec<(ClientOrderId, InstrumentId)>,
+}
+
 /// How far one item of a request submitted here was answered ([`Link::forget`]), each answer
 /// raising it, never lowering it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1015,7 +1039,8 @@ impl Link {
     }
 
     /// How many places (requests whose items are placements) and cancels (cancels,
-    /// cancel-manys, cancel-alls) submitted here the session reported sent, those in notes
+    /// cancel-manys, cancel-alls) submitted here ([`Link::submit`]) or recorded from a shard
+    /// host's ladder ([`Link::host_submitted`]) the session reported sent, those in notes
     /// [`Link::forget`] took included; an amend is neither.
     pub fn sent_counts(&self) -> (usize, usize) {
         let (places, cancels) = self.counted(&self.notes);
@@ -1131,14 +1156,15 @@ impl Link {
         );
     }
 
-    /// Whether request `rpc`, submitted through [`Link::submit`] and not yet released
-    /// ([`Link::release`]) or dropped ([`Link::forget`]), is a cancel on market `inst`: an
+    /// Whether request `rpc`, submitted through [`Link::submit`] or recorded by
+    /// [`Link::host_submitted`], and not yet released ([`Link::release`],
+    /// [`Link::host_withdrew`]) or dropped ([`Link::forget`]), is a cancel on market `inst`: an
     /// explicit cancel (a cancel or a cancel-many) naming at least one order of ours on `inst`,
     /// whether that order ended since or not, each order's market as fbc-oms built the cancel
     /// from its record, or a cancel-all of `inst`, a Safety cancel of
     /// [`ExecHandler::on_unprotected`] included. A place, a batch place or an amend is not, nor
-    /// a cancel naming no order on `inst`. False for a request the link never submitted, has
-    /// released, or has dropped: a consumer hands each note to a sweep running
+    /// a cancel naming no order on `inst`. False for a request the link never submitted or
+    /// recorded, has released, or has dropped: a consumer hands each note to a sweep running
     /// ([`crate::sweep::Sweep::observe`]) before it releases the note's request, and before its
     /// next [`Link::forget`], which drops a request answered in full whose last note the forget
     /// before took (module documentation).
@@ -1172,10 +1198,11 @@ impl Link {
     }
 
     /// The orders of ours on `inst` the link holds live (decision 0155 item 2): placed through
-    /// [`Link::submit`], shown open by a resync or told unprotected, and not ended in the
-    /// registry, in the order the link learnt them (a resync's in the order it showed them), so
-    /// a sweep's explicit cancels name them in the order the consumer met them. A command the
-    /// consumer handed the session another way is not among them. What a sweep cancels and
+    /// [`Link::submit`] or by a ladder command [`Link::host_submitted`] recorded, shown open by
+    /// a resync or told unprotected, and not ended in the registry, in the order the link learnt
+    /// them (a resync's in the order it showed them), so a sweep's explicit cancels name them in
+    /// the order the consumer met them. A command the consumer handed the session another way,
+    /// or a ladder command the link did not record, is not among them. What a sweep cancels and
     /// waits on ([`crate::sweep`]).
     pub fn live_on(&self, inst: InstrumentId) -> Vec<ClientOrderId> {
         let reg = &self.reg;
@@ -1222,7 +1249,8 @@ impl Link {
         taken
     }
 
-    /// What became of request `rpc`, submitted here, once every item is answered: not sent;
+    /// What became of request `rpc`, submitted here ([`Link::submit`]) or recorded from a shard
+    /// host's ladder ([`Link::host_submitted`]), once every item is answered: not sent;
     /// the whole request's outcome; or, item by item, `Accepted` (at the first item's level)
     /// when every item was accepted and otherwise the first item's outcome that was not. `None`
     /// while an item is unanswered, so a batch is never judged by its first item alone, and once
@@ -1265,8 +1293,9 @@ impl Link {
         })
     }
 
-    /// The orders request `rpc`, submitted here, names, until it is released ([`Link::release`])
-    /// or dropped ([`Link::forget`], module documentation): none after.
+    /// The orders request `rpc`, submitted here ([`Link::submit`]) or recorded from a shard
+    /// host's ladder ([`Link::host_submitted`]), names, until it is released ([`Link::release`],
+    /// [`Link::host_withdrew`]) or dropped ([`Link::forget`], module documentation): none after.
     pub fn cids_of(&self, rpc: RpcId) -> Vec<ClientOrderId> {
         let items = self.sent.get(&rpc).map_or(&[][..], Vec::as_slice);
         items.iter().map(|it| Link::op(*it, rpc).0).collect()
@@ -1291,8 +1320,9 @@ impl Link {
     }
 
     /// Now on the shard clock of the session the link was last attached to or submitted
-    /// through, on its monotonic clock from the clock's origin and on the wall clock
-    /// ([`ExecOrders::now`], decision 0155 item 3): `None` before the first attach or submit.
+    /// through ([`Link::submit`] or [`Link::host_submitted`]), on its monotonic clock from the
+    /// clock's origin and on the wall clock ([`ExecOrders::now`], decision 0155 item 3): `None`
+    /// before the first attach, submit or recorded ladder command.
     /// The link times each request it submits by it; a consumer may read it for what it times
     /// on the session's clock, such as a planner's pass.
     pub fn now(&self) -> Option<(MonoNs, WallNs)> {
@@ -1315,28 +1345,144 @@ impl Link {
     /// or why it was not submitted (nothing was then remembered). A cancel covers the orders it
     /// names, and a cancel-all every live order of ours on its market now, once the session
     /// reports it sent (module documentation): until then it is pending. The link times its
-    /// sends on `orders`' shard clock from then on ([`Link::now`]).
+    /// sends on `orders`' shard clock from then on ([`Link::now`]). A command the shard host
+    /// submits from its ladder is recorded alike by [`Link::host_submitted`].
     pub fn submit(&mut self, orders: &ExecOrders, auth: Authorization) -> Result<RpcId, String> {
-        let items = self.items_of(auth.command())?;
-        let scope = match auth.command() {
+        let recording = self.recording(auth.command())?;
+        self.take_clock(orders);
+        let rpc = orders.submit(auth).map_err(|e| format!("{e:?}"))?;
+        self.record(rpc, recording);
+        Ok(rpc)
+    }
+
+    /// Records a command the shard host submitted from its ladder (decisions 0100 and 0167) as
+    /// [`Link::submit`] records one it sends, under the request id the host was given, through
+    /// the same two steps: the consumer calls it from
+    /// [`Decide::submitted`](fbc_runtime::Decide::submitted) with the [`LadderSubmission`] it is
+    /// handed, which comes before the command's session takes it, reports it or journals
+    /// anything of it (decision 0167 item 2). So the session's report and every answer to the
+    /// request route to the orders it names, a place's send time and placement nonce are recorded
+    /// at that report, the orders it places are among [`Link::live_on`]'s, and a cancel covers the
+    /// orders it names, or a cancel-all every live order of ours on its market now, once the
+    /// session reports it sent ([`Link::is_cancel_on`], module documentation). The shard host's
+    /// ladder is not fbc-oms's Unknown ladder ([`Link::ladder`]).
+    ///
+    /// - `Ok(true)`: recorded. From then on the link times its sends on the shard clock of the
+    ///   session the host submitted the command through ([`LadderSubmission::orders`],
+    ///   [`Link::now`]), as it does on that of a session [`Link::submit`] submits through
+    ///   (decision 0155 item 3, as 0167's Consequences read it).
+    /// - `Ok(false)`, nothing recorded: a control command (a cancel-on-disconnect arm, a dead-man
+    ///   refresh, a query or a fee query), which the link does not model, so its outcome is noted
+    ///   as the session's own ([`Note::Outcome`] with `ours` false) and a query's answer reaches
+    ///   neither the registry nor a [`LadderNote`]: fbc-oms's Unknown ladder sends its queries
+    ///   through [`Link::ladder`]. Or a command for another account than the registry's
+    ///   ([`Registry::account`]): request ids are unique only per account (decision 0057), so
+    ///   another account's request never enters this link, and a consumer with a link per account
+    ///   hands each submission to its account's.
+    /// - `Err(why)`, nothing recorded: an amend, a cancel or a cancel-many naming an order by its
+    ///   venue id alone, which the registry does not map, as [`Link::submit`] refuses one before
+    ///   submitting it. The host has already submitted it, so it goes out unrecorded, the
+    ///   session's own to the link: its outcomes are noted with `ours` false. A command this
+    ///   link's registry built and authorized never gets it, since its target is held while the
+    ///   authorization lives (decision 0157).
+    ///
+    /// The link checks the account, not which registry built the command: a place, or a cancel
+    /// or an amend by client id, that another registry of the same account built is recorded as
+    /// [`Link::submit`] would record it, and held for answers that reach another link. So a
+    /// consumer hands each submission to the link whose registry built the command. One that
+    /// calls this from `Decide::submitted` calls [`Link::host_withdrew`] from `Decide::withdrawn`
+    /// (decision 0167 item 6): otherwise a command the host takes back stays held for an answer
+    /// that never comes. It submits nothing from `Decide::submitted`: a command submitted there
+    /// is queued behind the ladder command, and a protective cancel a handler submits while they
+    /// go out waits behind both, past the bound of one command in progress (decisions 0002 and
+    /// 0100 item 5; 0167 item 3). The call runs before the ladder command's encode, so it stays
+    /// short: a cancel-all's coverage reads the live orders, as [`Link::submit`]'s does.
+    pub fn host_submitted(&mut self, submission: &LadderSubmission<'_>) -> Result<bool, String> {
+        if is_control(submission.command()) || self.reg.account() != Some(submission.account()) {
+            return Ok(false);
+        }
+        let recording = self.recording(submission.command())?;
+        self.take_clock(submission.orders());
+        self.record(submission.rpc(), recording);
+        Ok(true)
+    }
+
+    /// Undoes what [`Link::host_submitted`] recorded of a command the shard host took back, its
+    /// session or the run having ended before the session encoded it (decision 0167 item 5): the
+    /// consumer calls it from [`Decide::withdrawn`](fbc_runtime::Decide::withdrawn) with the
+    /// [`LadderWithdrawal`] it is handed, under the account and request id `Decide::submitted`
+    /// named. Nothing of the command reached a codec, so nothing answers it: the link no longer
+    /// holds its request ([`Link::release`]), which covers no order, and the authorization is
+    /// withdrawn from the registry at once ([`Registry::withdraw`], decision 0152), so a place's
+    /// orders end not sent (`StaleAuthorization`) and leave [`Link::live_on`], and an amend's
+    /// build is released. It then returns `None`, as it does for an order command of the
+    /// registry's account that `host_submitted` refused to record (`Err`): that command's
+    /// authorization is withdrawn alike, or, built by another registry, dropped, and that
+    /// registry releases what it holds at its next mutating call (0152).
+    ///
+    /// It hands the withdrawal back whole (`Some`), changing nothing here, for what
+    /// `host_submitted` left unrecorded as not the link's: a control command, or a command for
+    /// another account than the registry's. The consumer passes it on, to its account's link or
+    /// to `Decide::unsubmitted` (`LadderWithdrawal::into_command`), as `Decide::withdrawn`'s
+    /// default would (decisions 0100 item 7 and 0167 item 5). A consumer that calls
+    /// `host_submitted` from `Decide::submitted` calls this from `Decide::withdrawn` (0167 item
+    /// 6). The shard host's ladder is not fbc-oms's Unknown ladder ([`Link::ladder`]).
+    #[must_use = "a withdrawal handed back is the consumer's to pass on"]
+    pub fn host_withdrew(&mut self, withdrawal: LadderWithdrawal) -> Option<LadderWithdrawal> {
+        let control = matches!(withdrawal.command(), Unsubmitted::Control(_));
+        if control || self.reg.account() != Some(withdrawal.account()) {
+            return Some(withdrawal);
+        }
+        let rpc = withdrawal.rpc();
+        if let Unsubmitted::Authorized(auth) = withdrawal.into_command() {
+            // A cancel's pending coverage cleared: never reported sent, it would cover nothing,
+            // and nothing else removes it before its orders end (`Coverage::retain`).
+            self.covered.reported(rpc, false);
+            self.release(rpc);
+            self.reg.withdraw(auth);
+        }
+        None
+    }
+
+    /// What the link records of `cmd` once its submission is given a request id: the order each
+    /// item names, or why it names none the registry holds.
+    fn recording(&self, cmd: &VenueCommand) -> Result<Recording, String> {
+        let items = self.items_of(cmd)?;
+        let scope = match cmd {
             VenueCommand::CancelAll(scope) => Some(*scope),
             _ => None,
         };
         // Each market a cancel cancels on, from the command fbc-oms authorized.
-        let cancels = match auth.command() {
+        let cancels = match cmd {
             VenueCommand::Cancel(c) => Some(Cancels::Orders(vec![c.inst])),
             VenueCommand::CancelMany(cs) => {
                 Some(Cancels::Orders(cs.iter().map(|c| c.inst).collect()))
             }
             _ => scope.map(Cancels::All),
         };
-        let placed: Vec<(ClientOrderId, InstrumentId)> = match auth.command() {
+        let placed: Vec<(ClientOrderId, InstrumentId)> = match cmd {
             VenueCommand::Place(o) => vec![(o.cid, o.inst)],
             VenueCommand::PlaceBatch(os) => os.iter().map(|o| (o.cid, o.inst)).collect(),
             _ => Vec::new(),
         };
-        self.take_clock(orders);
-        let rpc = orders.submit(auth).map_err(|e| format!("{e:?}"))?;
+        Ok(Recording {
+            items,
+            scope,
+            cancels,
+            placed,
+        })
+    }
+
+    /// Records `recording` under request `rpc`, just submitted: a cancel pending on the orders
+    /// it names, a cancel-all on every live order of ours on its market now, until the session
+    /// reports it sent; the orders it places live; its items, and what a cancel cancels on.
+    fn record(&mut self, rpc: RpcId, recording: Recording) {
+        let Recording {
+            items,
+            scope,
+            cancels,
+            placed,
+        } = recording;
         let named = items.iter().filter_map(|item| match item {
             Item::Cancel(cid) => Some(*cid),
             _ => None,
@@ -1362,7 +1508,6 @@ impl Link {
         if let Some(cancels) = cancels {
             self.cancels.insert(rpc, cancels);
         }
-        Ok(rpc)
     }
 
     /// One pass of fbc-oms's Unknown ladder at `now`, the consumer's timer's time on the
@@ -1583,8 +1728,8 @@ impl Link {
     pub fn on_submitted(&mut self, handle: SubmitHandle) {
         let SubmitHandle { rpc, receipt } = handle;
         let items = self.sent.get(&rpc).cloned().unwrap_or_default();
-        // Only a request submitted here holds items, and submitting took a clock: before any,
-        // no item is timed, so the clock's origin stands for none.
+        // Only a request submitted here holds items, and submitting or recording it took a clock:
+        // before any, no item is timed, so the clock's origin stands for none.
         let (mono, wall) = self.now().unwrap_or((MonoNs(0), WallNs(0)));
         for (idx, item) in items.into_iter().enumerate() {
             let (cid, op) = Link::op(item, rpc);
@@ -2095,6 +2240,24 @@ fn describe_fill(routed: &FillRouted) -> String {
 }
 
 /// A command's kind, without its contents.
+/// Whether `cmd` affects no order, so no fbc-oms authorization carries it: a control command,
+/// which the link does not model ([`Link::host_submitted`]). Every kind is named, so a new one
+/// is classed here before it compiles.
+fn is_control(cmd: &VenueCommand) -> bool {
+    match cmd {
+        VenueCommand::Place(_)
+        | VenueCommand::PlaceBatch(_)
+        | VenueCommand::Amend(_)
+        | VenueCommand::Cancel(_)
+        | VenueCommand::CancelMany(_)
+        | VenueCommand::CancelAll(_) => false,
+        VenueCommand::ArmCancelOnDisconnect(_)
+        | VenueCommand::RefreshDeadMan
+        | VenueCommand::Query(_)
+        | VenueCommand::FeeQuery => true,
+    }
+}
+
 fn kind(cmd: &VenueCommand) -> &'static str {
     match cmd {
         VenueCommand::Place(_) => "place",
