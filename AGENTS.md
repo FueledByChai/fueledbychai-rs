@@ -726,9 +726,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     the slot or is dropped (0157), every command built through the one pre-trade path and the
     permits and emitted as an
     `Authorization`, cancels then reducing orders then amends then adds, in Exit every order
-    on a side that does not reduce the position cancelled, each level's opaque consumer tag
-    copied onto its places and amends and each side's optional removal reason onto the cancels
-    of its levels no longer wanted, both kept on the order and carried by the audit sink's
+    it holds that Exit's admission would refuse as it rests (on the side that adds, the
+    position flat or unknown, unmarked, or its side past the position) cancelled, wanted or
+    not, never amended, at each pass and by `ExecutionPlanner::on_fill` (0168;
+    `tests/planner.rs`, `tests/crossing.rs`), each level's opaque consumer tag copied onto its
+    places and amends and each side's optional removal reason onto the cancels of its levels no
+    longer wanted, both kept on the order and carried by the audit sink's
     verdicts (0098; `tests/tags.rs`), each quote first fitted to the venue's `OrderCaps` by
     generic fallbacks reported as `Planned::downgrades` (RPI to public, a synthetic IOC
     cancelled at once, emulated or kept reduce-only per the quote's `ReduceFallback`), an

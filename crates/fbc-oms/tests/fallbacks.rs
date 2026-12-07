@@ -1470,6 +1470,80 @@ fn in_exit_an_emulated_order_whose_quote_becomes_ordinary_is_still_amended_as_a_
     }
 }
 
+/// Decision 0168 item 2, amending 0106 rule 6: long 10 in Exit, an emulated exit of 10 rests.
+/// A liquidation of 4 leaves it past the long 6, so Exit's admission refuses it as it rests and
+/// it rests more than is left to reduce: `on_fill` cancels it once, the overshoot check skipping
+/// the order Exit's rule cancelled. That cancel dropped unsent, the next pass builds it again,
+/// once.
+#[test]
+fn in_exit_on_fill_cancels_an_emulated_order_exit_refuses_and_that_overshoots_once() {
+    let mut reg = quoting(10);
+    let mut l = ledger();
+    let mut mint = mint();
+    let mut p = planner();
+    let caps = conflicting(&[(Feature::PostOnly, Feature::ReduceOnly)]);
+    Registry::flatten(&mut reg, INST, Leases::none()).unwrap();
+    let desired = book().with(
+        Side::Sell,
+        0,
+        maker_exit(10_010, 10, ReduceFallback::EmulateReduceOnly),
+    );
+    let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, MonoNs(0));
+    let emulated = plan.commands[0].cid;
+    assert_emulated(placed(&plan.commands[0]), 10);
+    ack(&mut reg, emulated, "v0");
+    assert!(
+        p.on_fill(&mut reg, &caps, ACCT, INST)
+            .unwrap()
+            .commands
+            .is_empty()
+    );
+    let liq = venue_fill(
+        VenueFillKind::Liquidation,
+        "LIQUIDATION:1",
+        None,
+        Side::Sell,
+        4,
+        PxExact::new(10_010, 0),
+        no_fee(),
+    );
+    let time = Some(FillTime {
+        exch: ExchNs(1_500),
+        kind: ExchTsKind::MatchingEngine,
+        aligned: WallNs(1_500),
+    });
+    match l.admit(&liq, time, MonoNs(1_100)) {
+        Admission::Apply(a) => {
+            reg.apply_fill(a).unwrap();
+        }
+        other => panic!("expected the fill accepted, got {other:?}"),
+    }
+    assert_eq!(reg.position(INST), Some(SignedLots(6)));
+    let cancels = p.on_fill(&mut reg, &caps, ACCT, INST).unwrap().commands;
+    assert_eq!(
+        cancels.len(),
+        1,
+        "{:?}",
+        cancels.iter().map(|c| c.cid).collect::<Vec<_>>()
+    );
+    assert_eq!(cancels[0].cid, emulated);
+    assert_eq!(cancels[0].stage, Stage::Cancel);
+    assert!(matches!(cancels[0].auth.command(), VenueCommand::Cancel(_)));
+    drop(cancels);
+    let pass = p
+        .plan(
+            &desired,
+            &mut reg,
+            &venue::of(&caps),
+            ACCT,
+            &mut mint,
+            LATER,
+        )
+        .unwrap();
+    assert_eq!(shape(&pass), vec![(Stage::Cancel, "cancel", Side::Sell, 0)]);
+    assert_eq!(pass.commands[0].cid, emulated);
+}
+
 /// A post-only ask of `qty` at `px` without the venue flag, classified reducing or not.
 fn post_only_ask(px: i64, qty: i64, reducing: bool) -> DesiredQuote {
     DesiredQuote {

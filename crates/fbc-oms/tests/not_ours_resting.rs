@@ -1904,40 +1904,32 @@ fn an_order_the_refusal_admits_as_it_rests_keeps_its_amend_which_is_reported_ref
 }
 
 #[test]
-fn in_exit_a_moved_order_past_the_position_is_cancelled_beside_an_order_not_ours() {
-    // Long 10, an ordinary ask of 12 placed in Quoting, then the owner's Flatten. Moved, its
-    // amend is refused by Exit's admission and reported, the ask left as it is (0065 item 8),
-    // unless an order not ours is shown resting: then the planner cancels it (0158's amendment
-    // of 0065).
+fn in_exit_an_ordinary_order_past_the_position_is_cancelled_at_the_first_pass_with_or_without_an_order_not_ours()
+ {
+    // Long 10, an ordinary ask of 12 placed in Quoting, then the owner's Flatten. Exit's
+    // admission refuses it as it rests, unmarked and past the position, so the first pass
+    // cancels it whether the consumer moves it or not, and whether or not an order not ours is
+    // shown resting (decision 0168 item 1, and item 8's augmentation of 0158).
     for held in [false, true] {
-        let caps = venue();
-        let mut reg = seeded(10);
-        let mut mint = mint();
-        let mut p = planner();
-        let first = book().with(Side::Sell, 0, limit(110, 12));
-        let a = placed_by(&mut p, &first, &mut reg, &caps, &mut mint, "a-1");
-        reg.flatten(INST, fbc_oms::Leases::none()).unwrap();
-        if held {
-            show(&mut reg, None, Some("x"), VenueOrderState::Open);
-        }
-        let moved = book().with(Side::Sell, 0, limit(112, 12));
-        let pass = plan_one(&mut p, &moved, &mut reg, &caps, &mut mint, ms(500));
-        if held {
+        for px in [110, 112] {
+            let caps = venue();
+            let mut reg = seeded(10);
+            let mut mint = mint();
+            let mut p = planner();
+            let first = book().with(Side::Sell, 0, limit(110, 12));
+            let a = placed_by(&mut p, &first, &mut reg, &caps, &mut mint, "a-1");
+            reg.flatten(INST, fbc_oms::Leases::none()).unwrap();
+            if held {
+                show(&mut reg, None, Some("x"), VenueOrderState::Open);
+            }
+            let next = book().with(Side::Sell, 0, limit(px, 12));
+            let pass = plan_one(&mut p, &next, &mut reg, &caps, &mut mint, ms(500));
             assert_eq!(
                 shape(&pass),
-                vec![(Stage::Cancel, "cancel", Side::Sell, 0, false, 1)]
+                vec![(Stage::Cancel, "cancel", Side::Sell, 0, false, 1)],
+                "held {held}, px {px}"
             );
             assert_eq!(pass.commands[0].cid, a);
-        } else {
-            assert!(pass.commands.is_empty(), "{:?}", shape(&pass));
-            assert!(
-                matches!(
-                    refusals(&pass)[..],
-                    [(Side::Sell, 0, PlanRefusal::Amend(_))]
-                ),
-                "{:?}",
-                pass.refused
-            );
         }
     }
 }
