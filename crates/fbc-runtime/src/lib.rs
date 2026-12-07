@@ -217,7 +217,10 @@ pub use session::{
     MdControl, MdCounters, MdHandler, MdSession, MdSessionConfig, Outbox, SessionError,
 };
 pub use session_core::{IngestClock, TickToWire};
-pub use shard::{Changed, Decide, Ladder, Member, ShardError, ShardHost, Unsubmitted};
+pub use shard::{
+    Changed, Decide, Ladder, LadderSubmission, LadderWithdrawal, Member, ShardError, ShardHost,
+    Unsubmitted,
+};
 pub use stall::{WriteStall, WriteStallError};
 pub use tcp::Tcp;
 pub use transport::Transport;

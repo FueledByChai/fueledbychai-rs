@@ -34,14 +34,16 @@ use exec_toy::INST_A;
 use fbc_core::{
     AccountKey, AssetSym, CidMatch, ClientOrderId, EndpointPlan, Envelope, ExecEvent, FillEvent,
     FillIdent, FillOrigin, InstrumentId, Liquidity3, Lots, MdEvent, MdTransport, MonoNs,
-    NotSentReason, RpcId, Side, SubmitHandle, Ticks, TrafficClass, VenueConfig, WallNs, WireUrl,
+    NotSentReason, RpcId, Side, SubmitHandle, Ticks, TrafficClass, VenueCommand, VenueConfig,
+    WallNs, WireUrl,
 };
 use fbc_journal::{JournalSink, Record, Recorded};
 use fbc_oms::{Admission, ControlCommand, FillLedger, FillRouted, LedgerConfig};
 use fbc_runtime::{
     Changed, Connector, Decide, ExecHandler, ExecOrders, ExecSession, ExecSessionError,
-    IngestClock, Journal, Ladder, Liveness, MdSession, MdSessionConfig, MdVenue, MdVenueConfig,
-    Member, ProxyConfig, ReconnectPacing, ShardError, ShardHost, Unsubmitted, WriteStall,
+    IngestClock, Journal, Ladder, LadderSubmission, LadderWithdrawal, Liveness, MdSession,
+    MdSessionConfig, MdVenue, MdVenueConfig, Member, ProxyConfig, ReconnectPacing, ShardError,
+    ShardHost, Unsubmitted, WriteStall,
 };
 
 /// The price of the toy's trade the market-data server sends with its upgrade answer.
@@ -687,7 +689,27 @@ async fn a_members_error_ends_the_run_at_once_and_a_run_ends_once_every_member_h
     assert_eq!(host.passes(), 0);
 }
 
-/// What a decide pass of the hand-back test decided and was handed back.
+/// What reached a decide pass of the hand-back tests from the host, in order (decision 0167).
+#[derive(Clone, Debug, PartialEq)]
+enum Handed {
+    /// `Decide::unsubmitted`, with the control command it carried (`None` for an authorization).
+    Unsubmitted(Option<ControlCommand>),
+    /// `Decide::submitted`: the account, request id and command it named.
+    Submitted(AccountKey, RpcId, VenueCommand),
+    /// `Decide::withdrawn`: the account and request id it named, and the control command it
+    /// carried (`None` for an authorization).
+    Withdrawn(AccountKey, RpcId, Option<ControlCommand>),
+}
+
+/// The control command `command` carries, if it carries one.
+fn control_of(command: &Unsubmitted) -> Option<ControlCommand> {
+    match command {
+        Unsubmitted::Control(cmd) => Some(cmd.clone()),
+        Unsubmitted::Authorized(_) => None,
+    }
+}
+
+/// What a decide pass of the hand-back test decided, was handed over and was handed back.
 struct HandBack {
     passes: Rc<RefCell<Vec<Vec<InstrumentId>>>>,
     unsubmitted: Rc<RefCell<Vec<Unsubmitted>>>,
@@ -696,6 +718,12 @@ struct HandBack {
     ended: ExecOrders,
     /// The orders of a session that never runs: what is submitted to it stays there.
     unrun: ExecOrders,
+    /// Every call the host made of it, in order.
+    handed: Vec<Handed>,
+    /// The commands handed back withdrawn.
+    withdrawn: Vec<Unsubmitted>,
+    /// The command of the place it planned for the session that never runs.
+    placed: Option<VenueCommand>,
 }
 
 impl Decide for HandBack {
@@ -705,19 +733,38 @@ impl Decide for HandBack {
             return;
         }
         ladder.push_control(&self.ended, ControlCommand::FeeQuery);
-        ladder.push(&self.unrun, self.oms.place()).unwrap();
+        let place = self.oms.place();
+        self.placed = Some(place.command().clone());
+        ladder.push(&self.unrun, place).unwrap();
         ladder.push_control(&self.unrun, ControlCommand::RefreshDeadMan);
         assert_eq!(ladder.len(), 3);
     }
 
     fn unsubmitted(&mut self, command: Unsubmitted) {
+        self.handed.push(Handed::Unsubmitted(control_of(&command)));
         self.unsubmitted.borrow_mut().push(command);
+    }
+
+    fn submitted(&mut self, submission: LadderSubmission<'_>) {
+        let (account, rpc) = (submission.account(), submission.rpc());
+        let command = submission.command().clone();
+        self.handed.push(Handed::Submitted(account, rpc, command));
+    }
+
+    fn withdrawn(&mut self, withdrawal: LadderWithdrawal) {
+        let control = control_of(withdrawal.command());
+        let (account, rpc) = (withdrawal.account(), withdrawal.rpc());
+        self.handed.push(Handed::Withdrawn(account, rpc, control));
+        self.withdrawn.push(withdrawal.into_command());
     }
 }
 
 /// A ladder command whose session has ended when its turn comes, and every command the run's
-/// end leaves, are handed back unsubmitted, an authorization unspent, and counted; an
-/// authorization for another account than the session's is never planned.
+/// end leaves, are handed back unsubmitted, an authorization unspent, and counted, with no
+/// request id; the one the run's end leaves submitted and not taken is handed over at its
+/// submission and handed back withdrawn, under the account and request id it was handed over
+/// with (decision 0167 items 4 to 6); an authorization for another account than the session's is
+/// never planned.
 #[tokio::test]
 async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_handed_back_and_another_accounts_is_never_planned()
  {
@@ -784,6 +831,9 @@ async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_hande
         oms,
         ended: ended.orders(),
         unrun: unrun.orders(),
+        handed: Vec::new(),
+        withdrawn: Vec::new(),
+        placed: None,
     };
     let (watch, back) = (Rc::clone(&decide.passes), Rc::clone(&decide.unsubmitted));
     let script = async move {
@@ -810,17 +860,32 @@ async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_hande
     let members = vec![Member::md_venue(&mut md)];
     let (ran, _peer) = tokio::join!(host.run(members, &mut decide), script);
     ran.unwrap();
+    // The ended session's command, never submitted; the place, handed over and then withdrawn
+    // under the same account and request id, the first the session that never runs gives; and
+    // the command the run's end left, never submitted.
+    let place = decide.placed.clone().unwrap();
+    let want = [
+        Handed::Unsubmitted(Some(ControlCommand::FeeQuery)),
+        Handed::Submitted(armed_oms::ACCT, RpcId(1), place),
+        Handed::Withdrawn(armed_oms::ACCT, RpcId(1), None),
+        Handed::Unsubmitted(Some(ControlCommand::RefreshDeadMan)),
+    ];
+    assert_eq!(decide.handed, want);
     let back = decide.unsubmitted.borrow();
     assert!(
         matches!(
             back[..],
             [
                 Unsubmitted::Control(ControlCommand::FeeQuery),
-                Unsubmitted::Authorized(_),
                 Unsubmitted::Control(ControlCommand::RefreshDeadMan)
             ]
         ),
         "{back:?}"
+    );
+    let withdrawn = &decide.withdrawn;
+    assert!(
+        matches!(withdrawn[..], [Unsubmitted::Authorized(_)]),
+        "{withdrawn:?}"
     );
     assert_eq!(host.unsubmitted(), 3);
     assert_eq!(
@@ -871,13 +936,19 @@ impl fbc_core::NonceSource for ShortOnce {
 }
 
 /// A decide pass that, once its session takes places, plans one place and makes the session's
-/// nonce source short, keeping what it is handed back.
+/// nonce source short, keeping what it is handed over and back.
 struct ShortPlace {
     orders: ExecOrders,
     oms: Oms,
     short: Arc<std::sync::atomic::AtomicBool>,
     planned: bool,
     unsubmitted: Vec<Unsubmitted>,
+    /// Every call the host made of it, in order.
+    handed: Vec<Handed>,
+    /// The commands handed back withdrawn.
+    withdrawn: Vec<Unsubmitted>,
+    /// The command of the place it planned.
+    placed: Option<VenueCommand>,
 }
 
 impl Decide for ShortPlace {
@@ -887,17 +958,52 @@ impl Decide for ShortPlace {
         }
         self.planned = true;
         self.short.store(true, std::sync::atomic::Ordering::Relaxed);
-        ladder.push(&self.orders, self.oms.place()).unwrap();
+        let place = self.oms.place();
+        self.placed = Some(place.command().clone());
+        ladder.push(&self.orders, place).unwrap();
     }
 
     fn unsubmitted(&mut self, command: Unsubmitted) {
+        self.handed.push(Handed::Unsubmitted(control_of(&command)));
         self.unsubmitted.push(command);
+    }
+
+    fn submitted(&mut self, submission: LadderSubmission<'_>) {
+        let (account, rpc) = (submission.account(), submission.rpc());
+        let command = submission.command().clone();
+        self.handed.push(Handed::Submitted(account, rpc, command));
+    }
+
+    fn withdrawn(&mut self, withdrawal: LadderWithdrawal) {
+        let control = control_of(withdrawal.command());
+        let (account, rpc) = (withdrawal.account(), withdrawal.rpc());
+        self.handed.push(Handed::Withdrawn(account, rpc, control));
+        self.withdrawn.push(withdrawal.into_command());
+    }
+}
+
+/// A journal sink that keeps the request id each encode context it is offered names.
+#[derive(Default)]
+struct Contexts(Vec<Option<RpcId>>);
+
+impl JournalSink for Contexts {
+    fn record(&mut self, _: TrafficClass, _: WallNs, record: &Record) -> Recorded {
+        if let Record::EncodeCtx { rpc, .. } = record {
+            self.0.push(*rpc);
+        }
+        Recorded::Ok
+    }
+
+    fn omit(&mut self, _: TrafficClass, _: WallNs) -> Recorded {
+        Recorded::Ok
     }
 }
 
 /// Codex P1 r4309350872 on PR #164: a ladder command its session took and then failed to
 /// encode, its nonce source reserving another count, which ends the session with nothing
-/// reported (0057), is handed back to the consumer: it reaches the consumer once.
+/// reported (0057), is handed back to the consumer: it reaches the consumer once, handed over
+/// at its submission and then withdrawn under the same account and request id, which no
+/// context the session journaled names (decision 0167 items 5 and 6).
 #[tokio::test(start_paused = true)]
 async fn a_ladder_command_whose_session_fails_before_reporting_it_is_handed_back() {
     let (thaw, frozen) = std::sync::mpsc::channel::<()>();
@@ -924,12 +1030,17 @@ async fn a_ladder_command_whose_session_fails_before_reporting_it_is_handed_back
         }
     }
     let (mut exec, _control) = ExecSession::new(config, Log(Rc::clone(&log))).unwrap();
+    let contexts = Rc::new(RefCell::new(Contexts::default()));
+    exec.set_journal(Journal::new(Rc::clone(&contexts)));
     let mut decide = ShortPlace {
         orders: exec.orders(),
         oms: Oms::armed(),
         short,
         planned: false,
         unsubmitted: Vec::new(),
+        handed: Vec::new(),
+        withdrawn: Vec::new(),
+        placed: None,
     };
     let watch = Rc::clone(&log);
     let script = async move {
@@ -959,15 +1070,27 @@ async fn a_ladder_command_whose_session_fails_before_reporting_it_is_handed_back
         "{ran:?}"
     );
     assert!(log.borrow().1.is_empty(), "{:?}", log.borrow().1);
+    // Handed over with the request id after the session's arm's, then withdrawn under it.
+    let (place, rpc) = (decide.placed.clone().unwrap(), RpcId(2));
+    let want = [
+        Handed::Submitted(armed_oms::ACCT, rpc, place),
+        Handed::Withdrawn(armed_oms::ACCT, rpc, None),
+    ];
+    assert_eq!(decide.handed, want);
+    assert!(decide.unsubmitted.is_empty(), "{:?}", decide.unsubmitted);
     assert!(
-        matches!(decide.unsubmitted[..], [Unsubmitted::Authorized(_)]),
+        matches!(decide.withdrawn[..], [Unsubmitted::Authorized(_)]),
         "{:?}",
-        decide.unsubmitted
+        decide.withdrawn
     );
     assert_eq!(host.unsubmitted(), 1);
+    // The arm's context names its request; none names the withdrawn one.
+    let named = &contexts.borrow().0;
+    assert!(named.contains(&Some(RpcId(1))), "{named:?}");
+    assert!(!named.contains(&Some(rpc)), "{named:?}");
     // Given back unspent, though the session took it over before failing: withdrawn, it
     // releases its place (decision 0152).
-    let Some(Unsubmitted::Authorized(auth)) = decide.unsubmitted.pop() else {
+    let Some(Unsubmitted::Authorized(auth)) = decide.withdrawn.pop() else {
         unreachable!("matched above");
     };
     assert!(decide.oms.reg.withdraw(auth));
