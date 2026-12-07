@@ -571,9 +571,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     a poll of every member between two, so what a handler submits meanwhile goes first and every
     remaining command is re-checked at its encode; a submission made while a handler is handed
     an input's events is attributed to that input, on whichever session; a ladder command never
-    submitted, or withdrawn unencoded when the run or its session ends, is handed back
-    (`Decide::unsubmitted`); a member's error ends the run and every dropped member's orders
-    (`tests/shard_host.rs`);
+    submitted is handed back (`Decide::unsubmitted`); each one it submits is handed to the
+    consumer with its account, request id and command before any member runs again
+    (`Decide::submitted`, `LadderSubmission`), and one withdrawn unencoded when the run or its
+    session ends is handed back with its account and request id (`Decide::withdrawn`,
+    `LadderWithdrawal`, by default to `Decide::unsubmitted`; 0167, `tests/ladder_ids.rs`); a
+    member's error ends the run and every dropped member's orders (`tests/shard_host.rs`);
     `ConsumerInputs` carries the consumer's own inputs into the shard (0103): a bounded ring
     (`InputSender`, `Send` and `Sync`, from the consumer's capacity with no default) its other
     threads push opaque operator commands and reloads into, which refuses a push when full
