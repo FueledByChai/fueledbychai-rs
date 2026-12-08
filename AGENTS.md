@@ -241,9 +241,10 @@ holds two of them for one pull request. The rules after the three roles bind all
   QFEX order entry on production for owner-supervised sessions on one account
   (`production_probe`'s guard; the probe's settings with `qfex.exec.rpc_timeout` at least the
   1.5 s risk window; `qfex.exec.production_places` refused; the probe's caps with a trustworthy
-  resync and a 6 s lag bound, `exec::supervised_exec_caps`, at `Record`; the one trade socket;
-  and the codec with no probe mode under three fences, `QfexExec::supervised`: one connection
-  epoch per codec, an empty and flat start, a cancel's update filling nothing; held by
+  resync and a 6 s lag bound, `exec::supervised_exec_caps`, at `Record`, no on-demand resync in this
+  mode or any other (`resync_on_demand` `Unsupported` in `probe_exec_caps`, 0171 item 2); the one
+  trade socket; and the codec with no probe mode under three fences, `QfexExec::supervised`: one
+  connection epoch per codec, an empty and flat start, a cancel's update filling nothing; held by
   `tests/supervised.rs` and, against the conformance stub, `tests/supervised_session.rs`), and,
   under `qfex.exec.mode` `preprod_probe` or `production_probe` alone, a host-guarded probe's
   order entry (`src/probe.rs`: each mode names its `Environment` and admits exactly that
@@ -389,6 +390,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     `None` for a market-data-only venue, which declares no fill source or fee sign (0015).
     An `ExecCaps` also states `max_conn_lifetime`, the longest the venue keeps an order-entry
     connection, `None` where it states none (0160).
+    An `OrderCaps` states `resync_on_demand`, `Native` where the venue's codec serves a resync
+    asked after its epoch's first `ResyncEnd` under `ExecCodec::resync`'s contract (0171 item 2);
+    such a codec pushes `ExecEvent::ResyncFailed { watermark }` once for one whose HTTP read
+    failed or was refused, answering no request (0171 item 6).
     Each `CancelOnDisconnect` variant that takes an arm (`PerConnection`,
     `AccountWide { offers_disarm }`, `DeadMan`) states `offers_disarm`, whether the venue
     offers a disarm, `ArmCancelOnDisconnect(false)`; `None` takes neither (0141).
@@ -542,6 +547,18 @@ holds two of them for one pull request. The rules after the three roles bind all
     reconnects through the pacing; its firing calls no codec, so the journal holds only the
     epoch's `Closed`, where decoder replay ends it (FBC-nwpr, 0013, 0053, 0058;
     `tests/exec_ready.rs`, `tests/exec_held.rs`, `tests/exec_replay.rs`);
+    on a venue declaring `resync_on_demand` `Native`, `ExecOrders::resync` asks a resync of the
+    current epoch once its arm and its own resync have settled, one at a time, else refused at once
+    with nothing written (`ResyncRefusal`: `Ended`, `Unsupported`, `NotReady`, `InFlight`, or
+    `RateBudget` while the buckets would refuse its reads), and the session asks the codec at the
+    end of the next turn the epoch places, never once rotating, stopped or draining: its reads
+    charged together as Normal traffic, the handler told `ExecHandler::on_resync`
+    (`OnDemandResync::Asked` with its context's `mono` and `wall`, or `Unwritten`, nothing of it
+    written), 0058's gate neither closed nor reopened, its `ResyncEnd` or `ResyncFailed` ending it,
+    the `ResyncDeadline` ending the epoch as a drop (`ExecCounters::on_demand_timeouts`), its
+    request lapsing with its epoch or a drain asked before it is asked (a drain brought as its reads
+    are built writing them whole, a stop then writing none and telling nothing), and decoder replay
+    telling its context by the record after it (0171, `tests/exec_on_demand_resync.rs`);
     each connection it drives hears the consumer's `Liveness` (no default, zeros refused):
     one that receives nothing, pings, pongs and close frames included, within the silence
     window from its epoch's open or its last message ends that epoch as a drop, with no close
@@ -663,8 +680,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     never placed or amended again; resyncs (0055; `src/resync.rs`, `tests/resync.rs`): the
     first seeds each market's position once and registers our open orders it shows, the
     position unknown until then, a fill straddling the snapshot counted once, later ones
-    compared and reported, never overwriting the inventory, and none seeding a market while its
-    snapshot shows an open order with no client id under a venue id no order the registry holds
+    compared and reported, never overwriting the inventory (a resync asked mid-epoch applied by
+    `Registry::resync_on_demand`, which views nothing and sets no price, total or ordering key of
+    an order it shows, its report's `on_demand` set, 0171 item 9), and none seeding a market while
+    its snapshot shows an open order with no client id under a venue id no order the registry holds
     had, a forgotten order of ours included (0157), each such order reported
     (`ResyncReport::without_cid`, 0154), and each order not ours that held a market and that it
     shows gone named (`ResyncReport::not_ours_lifted`); while an order not ours (another
@@ -710,10 +729,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     `src/sweep.rs`, `tests/sweep.rs`): the kill switch's cancel everything an instrument
     cancel-all only under the held market lease with no order not ours in view and the
     account's open orders viewed (0165, `tests/view_restore.rs` with its proptest oracle; the
-    orphan escalation alike): a trustworthy resync requested at least the venue's snapshot lag
-    bound after the latest report that the account's private stream is live
-    (`Registry::order_entry_stream_live`), inclusive and never past the clock's end, applied
-    since the latest order-entry epoch end the consumer reports
+    orphan escalation alike): a trustworthy resync of an epoch's own (never an on-demand one, 0171
+    item 9) requested at least the venue's snapshot lag bound after the latest report that the
+    account's private stream is live (`Registry::order_entry_stream_live`), inclusive and never past
+    the clock's end, applied since the latest order-entry epoch end the consumer reports
     (`Registry::order_entry_epoch_ended`, at the `recv_mono` of the last envelope before it, as
     fbc-live's link does; FBC-9svb), which clears the view and the report, a report at or
     before it changing nothing and none since a start viewing nothing, `Registry::account_view`
@@ -815,7 +834,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     and answering after the consumer's `SimLatency`, fees from the consumer's `FeeBook`, all from
     a `SimConfig` with no `Default`, and a resync answered with the resting orders and the
     positions the fills imply, 0049, answers ordered by the stood-in venue's key with realized
-    P&L and funding on fills where it declares them and derived fills as order updates, 0050;
+    P&L and funding on fills where it declares them and derived fills as order updates, 0050, a
+    resync asked as it holds one unanswered replacing it, whose answer it ignores, 0171 item 2;
     a prune or a clear of one side moving no simulated order in its queue under any bracket, and
     an order to rest on a side the book shows no level of refused like unknown depth, 0124;
     crossing orders meeting SimVenue's own resting orders under the stood-in venue's
@@ -863,7 +883,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     through its code table and venue modes, decoded through `DecodeScope`; and its answers: order
     queries answered with the query's rpc, a request's items answered in separate frames held
     and pushed in one call (`on_rpc_timeout` pushing `Unknown` only for the unanswered ones), a
-    resync answered in frames and pushed whole at its end, and an authentication whose token
+    resync answered in frames and pushed whole at its end (an on-demand one served, the late answer
+    of one it replaced skipped and never an error, and a failed or refused read of its REST variant
+    pushing `ResyncFailed` and asking no retry, 0171 item 2), and an authentication whose token
     `redact_inbound` names; and its factory, `ToyFactory`; and its market data, `ToyMd`: two
     book channels on one connection kept apart, a snapshot frame decoded whole or not at all, a
     book id outside its declared channels refused with nothing sent, a `rest_anchor` channel
@@ -903,10 +925,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     through the `FillLedger`, each fill it refuses for its time kept in `Link::fill_refusals`
     until `Link::take_fill_refusals` hands it over, in order, one refused after a take held for
     the next and every one kept by a link never taken, FBC-2dr2, `tests/fill_refusals.rs`;
-    resyncs applied at `ResyncEnd`, each requested at the order connection's authentication
-    (the lowest connection number it holds open, whichever input carries the resync), the
-    account's private stream reported live at each `Conn { Authenticated }` before that epoch's
-    resync is applied, 0165, each epoch's end reported at its last `recv_mono`, FBC-9svb
+    resyncs applied at `ResyncEnd`, the epoch's own requested at the order connection's
+    authentication (the lowest connection number it holds open, whichever input carries the
+    resync), an on-demand one at its ask's time (0171 item 10), the account's private stream
+    reported live at each `Conn { Authenticated }` before that epoch's resync is applied, 0165,
+    each epoch's end reported at its last `recv_mono`, FBC-9svb
     (`tests/link_epoch_end.rs`, a lag bound of 250 ms and two connections among its cases); the one
     path the commands the link sends take to the session, `Link::submit`, and the same record made
     of a shard host's ladder command from `Decide::submitted` (`Link::host_submitted`, the
@@ -954,10 +977,16 @@ holds two of them for one pull request. The rules after the three roles bind all
     was sent; what was sent and what answered it noted as `LadderNote`s apart from `Link::notes`,
     until `Link::take_ladder_notes`, so a consumer's match on every `Note` compiles, while each
     request's report of being sent, a tombstone's answer and a problem recording a query stay
-    ordinary notes, FBC-2cv0; venue text shown
-    through `shown` and `described`, whose limits stay fixed, 0155 item 8), the session
-    handler's five entry points public methods of it, and `LinkHandler`, which hands each call on
-    and then calls the consumer's wake, a closure. It reads no clock but its session's shard clock
+    ordinary notes, FBC-2cv0; an on-demand resync asked through `Link::resync`, which records the
+    request, its state given by `Link::on_demand` (`OnDemand`: `Requested`, `Asked`, `Answered`,
+    `Failed`, `Unwritten` or `Lapsed`, the order connection's epoch end lapsing one not answered),
+    the first snapshot after the order connection's latest authentication the epoch's own and a
+    later one applied through `Registry::resync_on_demand` at the held ask's time when its watermark
+    is the ask's, otherwise noted as a problem and applied nowhere, 0171 item 10; venue text shown
+    through `shown` and `described`, whose limits stay fixed, 0155 item 8), the session handler's
+    six entry points public methods of it, the sixth `Link::on_resync`, which records the session's
+    report of an ask whoever requested it, and `LinkHandler`, which hands each call on and then
+    calls the consumer's wake, a closure. It reads no clock but its session's shard clock
     (FBC-y7lq, 0155 item 3): the link times each submission it sends on the `ExecOrders::now` of the
     session it was last attached to or submitted through, or the shard host submitted a ladder
     command it recorded through (`Link::now`, `None` before any), an `ExecOrders` on another clock
@@ -989,7 +1018,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     again, at the `now` its caller passes; it keeps no timeout and reads no clock, and its module
     gives Stop's order, which the consumer runs. Its tests: `tests/link_epoch_end.rs`,
     `tests/coverage.rs` and `tests/shown.rs`,
-    moved from the samples' tests, `tests/handler.rs`, `tests/paths.rs` (the paths no sample walks,
+    moved from the samples' tests, `tests/handler.rs`, `tests/on_demand_resync.rs` (an on-demand
+    resync through the link on a paused runtime against the conformance stub, a place sent while it
+    runs, its snapshot applied at its ask, a lagging venue left unviewed, a decoder replay noting
+    the same, and a session's answer read by `resync_reading` against the inventory and read again
+    at the watch's time, and on built envelopes a snapshot no ask explains, a failed read, an
+    unwritten one and a lapsed one; 0171 item 10), `tests/paths.rs` (the paths no sample walks,
     through a toy `ExecSession`'s `ExecOrders` it never runs), a unit test of the kinds it names,
     `tests/manifest.rs`, which holds its normal dependencies to those three (0155 item 1),
     `tests/link_clock.rs` (sends timed on the session's stamps on a paused runtime against the
@@ -1066,10 +1100,13 @@ holds two of them for one pull request. The rules after the three roles bind all
     `ZeroReread`, no `Default`), whose `judge` says `Next::Done` with a `Verdict` (`Agrees`, or
     `Cleared` or `Persists` after the re-read, naming no reaction) or `Next::ReadAgainAt` the
     first reading's time plus the wait for a mismatch or an unread answer; `fills_in`, `fill_seen`
-    and `resync_disagreements` (`testnet.rs` re-exporting it) over the link's notes. The read is
-    the consumer's: it reads no venue and no clock. Its test, `tests/positions.rs`, holds each
+    and `resync_disagreements` (`testnet.rs` re-exporting it; an on-demand resync's `Desync` left
+    out for a `PositionWatch` to judge, 0171 item 10) over the link's notes, and `resync_reading`,
+    an applied resync's check of a market as a `Reading` at its `ResyncEnd`'s receive time. The read
+    is the consumer's: it reads no venue and no clock. Its test, `tests/positions.rs`, holds each
     verdict, an unread answer first and on the re-read, the re-read's time, a zero wait refused,
-    `shown`, the notes' counts and `resync_disagreements` on each `PositionCheck` and an
+    `shown`, the notes' counts and `resync_disagreements` on each `PositionCheck`, an on-demand
+    one's `Desync` left out, `resync_reading` on each check and a watch a later one clears, and an
     unsettled fill. And `src/reconcile.rs` (FBC-1awz, 0094's condition, 0155 items 2 and 3),
     `testnet_quote`'s stream check moved with its behaviour: `unreconciled(registry, streamed,
     inventory, watched, ended)` says `Unreconciled::Position` for a position the venue's stream
@@ -1890,7 +1927,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     to the hand-built `rest-*.json` responses in `fixtures/paradex/exec/`); the read-only
     private-stream codec, an `ExecCodec` that logs in, authenticates its socket, subscribes the
     private channels once per connection, decodes them, resyncs over REST with the token in a
-    redacted header and refuses every command (`src/exec/read_only.rs`, 0061, 0071); its
+    redacted header (an on-demand one served: one that replaces a resync it asked on-demand and left
+    unanswered has that one's answers ignored, and a read of it that fails or is refused pushes
+    `ResyncFailed`, asks no reconnect and has its other read's answer ignored, 0171 item 2, held in
+    `tests/exec_codec.rs`) and refuses every command (`src/exec/read_only.rs`, 0061, 0071); its
     order-entry commands encoded as the socket's signed JSON-RPC frames (`order.create`,
     `order.create_batch`, `order.modify`, `order.cancel`, `order.cancel_batch`,
     `order.cancel_all`, `order.cancel_on_disconnect`) from the command and `EncodeCtx` only
@@ -1907,7 +1947,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     orders not viewed on Paradex's own caps after the start or after the reconnect's end (its
     glue reporting each end and each authentication as the stream live), the kill switch's
     cancel everything explicit and no `order.cancel_all` written, an order not ours no snapshot
-    lists left open (0165); the named conformance suite
+    lists left open (0165), and an on-demand resync read with the session's token, a failed one
+    keeping the epoch (0171, `tests/exec_read_only.rs` too); the named conformance suite
     (`tests/conformance.rs`, FBC-6oj) on `ParadexFactory`, its fixtures in
     `fixtures/paradex/conformance/` and what they assume in `tests/conformance/setup.rs`; the
     SimVenue stand-in (`tests/sim_stand_in.rs`, FBC-2zxk, `fbc-sim` as a dev-dependency so

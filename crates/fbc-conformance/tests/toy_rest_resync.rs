@@ -298,6 +298,70 @@ fn a_resync_over_rest_is_retried_on_an_http_failure_or_another_status_at_the_ret
     assert_eq!((result, pushed), (Ok(()), resynced(wm)));
 }
 
+/// Decision 0171 item 2 (b) and (d): a resync over REST asked after the connection's first
+/// resync was pushed is asked once; a failed read or another status pushes one `ResyncFailed`
+/// carrying its watermark and asks no retry, and a body it cannot decode whole is a decode error
+/// with nothing pushed and no retry. The next one is asked and answered.
+#[test]
+fn an_on_demand_rest_resync_that_fails_pushes_resync_failed_and_retries_nothing() {
+    let mut rig = Rig::rest();
+    rig.resync(WM);
+    let (result, pushed, _) = rig.answer(HttpTag(1), &body(WM));
+    assert_eq!((result, pushed), (Ok(()), resynced(WM)));
+    let whole = body(WM);
+    let failures = [
+        Err(HttpFailure::NotSent),
+        Err(HttpFailure::TimedOut),
+        Err(HttpFailure::Lost),
+        Ok(HttpResponse {
+            status: 500,
+            headers: &[],
+            body: whole.as_bytes(),
+        }),
+    ];
+    let mut tag = 1;
+    for (n, resp) in (1..).zip(failures) {
+        tag += 1;
+        let wm = WM + n;
+        assert_eq!(rig.resync(wm), [asked(tag, wm)]);
+        let (result, pushed, fx) = rig.http(HttpTag(tag), resp);
+        let failed = ExecEvent::ResyncFailed {
+            watermark: WallNs(wm),
+        };
+        assert_eq!(result, Ok(()), "{resp:?}");
+        assert_eq!(pushed, [(VenueMeta::NONE, failed)], "{resp:?}");
+        assert!(fx.is_empty(), "{resp:?}");
+        // Ended, it waits for nothing: a late answer, or a timer under its tag, does nothing.
+        let (result, pushed, fx) = rig.answer(HttpTag(tag), &body(wm));
+        assert_eq!((result, pushed, fx), (Ok(()), Vec::new(), Vec::new()));
+        assert!(rig.timer(TimerTag(tag), wm + 1).is_empty());
+    }
+    // A body it cannot decode whole: refused, nothing pushed, no retry.
+    tag += 1;
+    let wm = WM + 10;
+    assert_eq!(rig.resync(wm), [asked(tag, wm)]);
+    let (result, pushed, fx) = rig.answer(HttpTag(tag), &body(wm).replace("rsend", "kind"));
+    assert_eq!(result, Err(DecodeError::Malformed("kind")));
+    assert!(pushed.is_empty() && fx.is_empty());
+    assert!(rig.timer(TimerTag(tag), wm + 1).is_empty());
+    let (result, pushed, fx) = rig.answer(HttpTag(tag), &body(wm));
+    assert_eq!((result, pushed, fx), (Ok(()), Vec::new(), Vec::new()));
+    // The next is asked and answered whole.
+    tag += 1;
+    let wm = WM + 11;
+    assert_eq!(rig.resync(wm), [asked(tag, wm)]);
+    let (result, pushed, _) = rig.answer(HttpTag(tag), &body(wm));
+    assert_eq!((result, pushed), (Ok(()), resynced(wm)));
+    // A reconnect makes the next resync the epoch's own again: a failure retries it.
+    rig.open(EXEC_STREAM);
+    tag += 1;
+    let wm = WM + 12;
+    assert_eq!(rig.resync(wm), [asked(tag, wm)]);
+    let (result, pushed, fx) = rig.http(HttpTag(tag), Err(HttpFailure::Lost));
+    assert_eq!((result, pushed), (Ok(()), Vec::new()));
+    assert_eq!(fx, retry(tag));
+}
+
 #[test]
 fn a_resync_over_rest_pushes_nothing_from_a_body_it_cannot_decode_whole() {
     let lines: Vec<String> = body(WM).lines().map(str::to_owned).collect();

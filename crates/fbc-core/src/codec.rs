@@ -1119,7 +1119,25 @@ pub trait ExecCodec: Send {
     /// The runtime calls it only when no event answering `rpc` was pushed before the deadline.
     fn on_rpc_timeout(&mut self, rpc: RpcId, sink: &mut dyn ExecSink);
     /// Read the venue's open orders and positions (reads only), reported as the `Resync*`
-    /// events.
+    /// events: a `ResyncBegin` carrying `ctx.wall` as its watermark, the rows, and a
+    /// `ResyncEnd`.
+    ///
+    /// The session calls it once per epoch once the order connection is authenticated, and
+    /// again on that epoch only after the codec has pushed the epoch's first `ResyncEnd`, and
+    /// only where the caps declare `OrderCaps::resync_on_demand` `Native`. On such an on-demand
+    /// call the codec (decision 0171 item 2):
+    /// - (a) starts a read that replaces any resync it holds unanswered, and takes no answer of
+    ///   an earlier call's read for a later call's;
+    /// - (b) asks reads that are all frames on the order connection's stream, or all HTTP
+    ///   requests, and asks none for it afterwards (no retry, no next page);
+    /// - (c) pushes its answer whole from one input: a `ResyncBegin` carrying that call's
+    ///   `ctx.wall` as its watermark, its rows, and its `ResyncEnd`;
+    /// - (d) on an HTTP read that fails or comes back with a status other than success, pushes
+    ///   [`ExecEvent::ResyncFailed`] once, asks no reconnect, and ignores the answers to its
+    ///   other reads, which are then no decode error; an answer that does not decode is a
+    ///   decode error with nothing pushed (decision 0014 item 2);
+    /// - (e) forgets nothing of the orders it placed when it ends;
+    /// - (f) holds nothing that acts later of a read the session never wrote.
     fn resync(&mut self, ctx: &EncodeCtx, fx: &mut Effects);
     /// The credentials in `input`, a frame or a response this codec is about to be handed (an
     /// authentication response's token, a cookie, a frame echoing a key), which the journal

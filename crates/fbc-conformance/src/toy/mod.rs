@@ -255,6 +255,13 @@ pub fn caps_for(fill_ids: FillIds) -> VenueCaps {
                 snapshot_reads: SnapshotReads::OneInstant,
                 // The toy answers its resync from its own state, in frames or one request: it never lags.
                 snapshot_lag_bound: Duration::ZERO,
+                // A resync asked mid-epoch, after the connection's first `ResyncEnd`: each call
+                // of `ask_resync` and `ask_rest_resync` (`session.rs`) replaces the resync it
+                // holds, and a frame answer for another watermark is refused, so no earlier
+                // call's answer is taken for a later one. Over REST such a read that fails or
+                // comes back with another status pushes `ResyncFailed` and asks no retry
+                // (decision 0171 item 2).
+                resync_on_demand: Support::Native,
                 events_echo_flags: true,
                 sign_cost_hint_us: 0,
             },

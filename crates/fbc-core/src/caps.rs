@@ -130,6 +130,14 @@ pub struct OrderCaps {
     /// 0157 item 3). A venue cites its measured lag, with margin. Zero for a snapshot answered
     /// from the venue's own state at once.
     pub snapshot_lag_bound: Duration,
+    /// Whether the session may ask the venue's codec for a resync mid-epoch, after the
+    /// connection's first `ResyncEnd` (decision 0171 item 2). `Native` means the codec meets
+    /// [`ExecCodec::resync`](crate::ExecCodec::resync)'s contract for such a call: it replaces
+    /// a resync it holds unanswered, reads once, pushes its answer whole under that call's
+    /// watermark or one `ExecEvent::ResyncFailed`, asks no reconnect for it and forgets none of
+    /// its orders. `Unsupported` means the session refuses `ExecOrders::resync` before any codec
+    /// call.
+    pub resync_on_demand: Support,
     /// Order events carry the order's flags (post-only, reduce-only) back.
     pub events_echo_flags: bool,
     /// The expected cost of signing one order, in microseconds.
@@ -1021,6 +1029,7 @@ pub(crate) mod testing {
                     snapshot_source: SnapshotSource::None,
                     snapshot_reads: SnapshotReads::OneInstant,
                     snapshot_lag_bound: Duration::ZERO,
+                    resync_on_demand: Support::Unsupported,
                     events_echo_flags: false,
                     sign_cost_hint_us: 0,
                 },

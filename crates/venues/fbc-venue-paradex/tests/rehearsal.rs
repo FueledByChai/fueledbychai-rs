@@ -23,6 +23,11 @@
 //! engine that no `GET /orders` read lists and no frame shows, which a cancel-all of the market
 //! would reach, is still open at the end.
 //!
+//! **On demand** (decision 0171). A resync the consumer asks mid-epoch reads `GET /orders` and
+//! `GET /positions` with the session's token on the epoch's own login; a failed read of it is
+//! `ResyncFailed` with the epoch kept, and the glue applies an answered one through
+//! `Registry::resync_on_demand` at its asked time.
+//!
 //! The values are the owner's first test values on BTC-USD-PERP at about 60000 on its 0.00001
 //! size step (a lot is about $0.60): $11 resting per side (18 lots) and $50 inventory (83 lots).
 
@@ -49,9 +54,9 @@ use common::secrets::{credential_needles, synthetic};
 use fbc_conformance::{Step, WsScript};
 use fbc_core::{
     AccountKey, AckLevel, Bps, Channel, CidMint, ClientOrderId, ConnState, InstrumentId, Lots,
-    MarketLease, Namespace, NamespaceLease, NewOrder, NonceBlock, NonceSource, OrderCaps,
+    MarketLease, MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock, NonceSource, OrderCaps,
     OrderKind, Secret, Secrets, Side, SignedLots, SizeStep, SpecTable, SubmitOutcome, Ticks, Tif,
-    TradingStatus, VenueConfig, VenueFactory, VenueMode, VenueSymbol, encode_cid,
+    TradingStatus, VenueConfig, VenueFactory, VenueMode, VenueSymbol, WallNs, encode_cid,
 };
 use fbc_journal::{
     JournalWriter, NonceSourceId, RedactionKey, SinkConfig, WriterThread, journal_queue,
@@ -65,7 +70,7 @@ use fbc_oms::{
 };
 use fbc_runtime::{
     Connector, ExecControl, ExecOrders, ExecSession, ExecSessionConfig, IngestClock, Journal,
-    ProxyConfig, RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
+    OnDemandResync, ProxyConfig, RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
 };
 use fbc_venue_paradex::ParadexFactory;
 use fbc_venue_paradex::auth::{
@@ -669,6 +674,147 @@ async fn a_refused_login_reaches_the_consumer_with_its_status_and_paradexs_error
     assert_eq!(signatures.len(), 2);
     // The venue echoed the first login's account and signature; the consumer was shown neither.
     secrets_absent(refused, &signatures, "the refusal the consumer was shown");
+    let traced = trace_output();
+    assert!(
+        traced.contains(LIVE),
+        "the capture missed this thread's records"
+    );
+    secrets_absent(&traced, &signatures, "the TRACE output");
+}
+
+/// The on-demand resyncs the glue was told were asked, and those that failed, in order.
+fn on_demand(g: &Glue) -> (Vec<OnDemandResync>, Vec<WallNs>) {
+    let asked = g.notes.iter().filter_map(|n| match n {
+        Note::OnDemand(report) => Some(*report),
+        _ => None,
+    });
+    let failed = g.notes.iter().filter_map(|n| match n {
+        Note::ResyncFailed(watermark) => Some(*watermark),
+        _ => None,
+    });
+    (asked.collect(), failed.collect())
+}
+
+/// Decision 0171 on Paradex's own caps against the stub: once the epoch places, the consumer asks
+/// two resyncs mid-epoch. Each reads `GET /orders` and `GET /positions` with the session's token,
+/// with no second login, connection or authentication, nothing written on the socket and no
+/// `order.cancel_all`. The first, its `GET /orders` answered 500, is `ResyncFailed` under its
+/// watermark, the epoch kept and placing; the second is applied by fbc-oms's
+/// `Registry::resync_on_demand` at its asked time and agrees with the inventory at its watermark.
+/// No token, login signature or key in the TRACE output or the journal.
+#[tokio::test]
+async fn on_demand_resyncs_read_with_the_sessions_token_and_a_failed_one_keeps_the_epoch() {
+    capture::install();
+    log::debug!(target: "rehearsal", "{LIVE}");
+    let book: Shared = Arc::new(Mutex::new(Book::default()));
+    // One connection: the opening six, and nothing else written on it.
+    let stub = Stub::start(&book, &[6]);
+    let Wired {
+        glue,
+        mut session,
+        orders,
+        control,
+        writer,
+        journal,
+    } = wire(&stub, registry());
+
+    let (g, asking) = (Rc::clone(&glue), orders.clone());
+    let script = async move {
+        let glue = g;
+        until_ready(&glue, &asking, 1).await;
+        assert_eq!(lock(&book).reads.len(), 2);
+        // The first, its orders read refused by the venue.
+        lock(&book).failing_order_reads = 1;
+        assert_eq!(asking.resync(), Ok(()));
+        until(&glue, "the first on-demand resync failed", |g| {
+            !on_demand(g).1.is_empty()
+        })
+        .await;
+        assert!(asking.may_place());
+        // Both of its reads reached the venue before the next is asked.
+        let deadline = tokio::time::Instant::now() + STEP;
+        while lock(&book).reads.len() < 4 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the reads within the step"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The second, answered and applied.
+        assert_eq!(asking.resync(), Ok(()));
+        until(&glue, "the second on-demand resync applied", |g| {
+            resyncs(g) == 2
+        })
+        .await;
+        assert!(asking.may_place());
+        tokio::time::timeout(STEP, stub.finished())
+            .await
+            .expect("the opening six within the step")
+            .unwrap();
+        drop(control);
+        (stub, book)
+    };
+    let (stub, book) = drive(&mut session, script).await;
+    let signatures = lock(&book).login_signatures.clone();
+    // The journal holds the resyncs' reads and the login's answer, and no credential.
+    writer.close().unwrap();
+    let journaled = String::from_utf8_lossy(&journal_bytes(&journal)).into_owned();
+    assert!(
+        journaled.contains("jwt_token"),
+        "the login answer is journaled"
+    );
+    assert!(
+        journaled.contains("/v1/positions"),
+        "the reads are journaled"
+    );
+    secrets_absent(&journaled, &signatures, "the journal");
+
+    let g = glue.borrow();
+    assert!(problems(&g).is_empty(), "{:?}", problems(&g));
+    // Asked twice, each told with the watermark its snapshot or its failure carries.
+    let (asked, failed) = on_demand(&g);
+    let walls: Vec<(MonoNs, WallNs)> = asked
+        .iter()
+        .map(|r| match r {
+            OnDemandResync::Asked { at, wall } => (*at, *wall),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let [(_, first), (at, second)] = walls[..] else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(failed, [first]);
+    let applied: Vec<_> = g
+        .notes
+        .iter()
+        .filter_map(|n| match n {
+            Note::Resynced { report, snapshot } => Some((report, snapshot)),
+            _ => None,
+        })
+        .collect();
+    let [(own, _), (report, snapshot)] = applied[..] else {
+        panic!("{applied:?}")
+    };
+    assert!(!own.on_demand);
+    assert!(report.on_demand);
+    assert_eq!((snapshot.watermark, snapshot.requested_at), (second, at));
+    let agrees = PositionCheck::Agrees {
+        inst: INST,
+        position: SignedLots(0),
+    };
+    assert_eq!(report.checks, [agrees]);
+    // No connection ended, one login, the opening six alone on the socket.
+    assert!(!g.notes.iter().any(|n| matches!(n, Note::EpochEnd(_))));
+    assert_eq!(stub.connections().len(), 1);
+    assert_eq!(signatures.len(), 1);
+    opening(&stub.methods(0));
+    assert!(!stub.methods(0).iter().any(|m| m == "order.cancel_all"));
+    // Three resyncs, two reads each, every one with the session's token.
+    let reads = lock(&book).reads.clone();
+    let of = |path: &str| reads.iter().filter(|(p, _)| p == path).count();
+    assert_eq!((of("/v1/orders"), of("/v1/positions")), (3, 3));
+    let token = format!("Bearer {TOKEN}");
+    assert!(reads.iter().all(|(_, header)| *header == token));
     let traced = trace_output();
     assert!(
         traced.contains(LIVE),

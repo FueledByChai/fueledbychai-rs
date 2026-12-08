@@ -75,11 +75,13 @@ use crate::wire::{
 /// asks no login, and an order-entry session arms and resyncs only once its codec says so.
 ///
 /// A resync (decision 0049) is one frame asking the engine for its resting orders and
-/// positions, one at a time, whose one-frame answer it decodes into the `Resync*` events. A
-/// close loses a resync still in flight (0097), so each open forgets the one unanswered, and
-/// an answer to one asked on an earlier connection, delivered on the next, is dropped: told
-/// apart by the request number the answer echoes, never by the wall clock, which may repeat or
-/// step back across a reconnect.
+/// positions, whose one-frame answer it decodes into the `Resync*` events. One asked while
+/// another is unanswered replaces it (decision 0171 item 2): the answer to any resync below the
+/// latest asked is dropped, reporting nothing, before or after the latest is answered. A close
+/// loses a resync still in flight (0097), so each open forgets the one unanswered, and an
+/// answer to one asked on an earlier connection, delivered on the next, is dropped: told apart
+/// by the request number the answer echoes, never by the wall clock, which may repeat or step
+/// back across a reconnect.
 #[derive(Clone, Debug)]
 pub struct SimCodec {
     /// Whether the engine can say what the stood-in venue's events say ([`modelled`]).
@@ -500,6 +502,8 @@ impl SimCodec {
     /// watermark, the request's wall time; a position past an `i64` of lots is refused, never
     /// wrapped. One asked on an earlier connection is dropped, reporting nothing: its snapshot
     /// predates the close, and a real stream would have lost it (Codex r4308961548 on PR #162).
+    /// One a later call replaced is dropped too, before or after the later one is answered
+    /// (decision 0171 item 2).
     fn resync_answer(
         &mut self,
         wm: WallNs,
@@ -510,7 +514,9 @@ impl SimCodec {
     ) -> Result<Vec<ExecEvent>, DecodeError> {
         match self.resync_at {
             Some(asked) if asked == (req, wm) => {}
-            _ if req < self.connection_first => return Ok(Vec::new()),
+            _ if req < self.connection_first || req.saturating_add(1) < self.resyncs => {
+                return Ok(Vec::new());
+            }
             None => return Err(DecodeError::Malformed("no resync asked for")),
             Some(_) => return Err(DecodeError::Malformed("resync for another request")),
         }
@@ -839,14 +845,11 @@ impl ExecCodec for SimCodec {
 
     /// Asks the engine for its resting orders and positions (decision 0049): one frame,
     /// stamped with the call's time, whose wall time is the answer's watermark, and numbered,
-    /// the answer echoing the number. A read, so it
-    /// awaits no RPC deadline; while one is unanswered another call asks nothing. The stream
-    /// loses it, or its answer reaches the next connection, only across a close (0097), and
-    /// the next open forgets it.
+    /// the answer echoing the number. A read, so it awaits no RPC deadline; a call while one is
+    /// unanswered replaces it, the earlier one's answer dropped (decision 0171 item 2). The
+    /// stream loses it, or its answer reaches the next connection, only across a close (0097),
+    /// and the next open forgets it.
     fn resync(&mut self, ctx: &EncodeCtx, fx: &mut Effects) {
-        if self.resync_at.is_some() {
-            return;
-        }
         let req = self.resyncs;
         self.resyncs += 1;
         self.resync_at = Some((req, ctx.wall));

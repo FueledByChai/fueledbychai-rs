@@ -32,7 +32,15 @@
 //!   its `Closed`, as every drop does, since that firing called no codec and took no stamp, so
 //!   the journal holds no record of it and the replay is given no deadline;
 //! - a context journaled with no request id that follows no opening and no timer firing is the
-//!   resync's, asked on the order connection's open epoch (0058, 0138 item 3), and one with a
+//!   resync's, asked on the order connection's open epoch (0058, 0138 item 3): an on-demand
+//!   resync's when that epoch places then, as the gate the replay moves says (decision 0171 item
+//!   8), and the epoch's own otherwise. For an on-demand one the handler is told
+//!   [`OnDemandResync::Asked`](crate::OnDemandResync::Asked) with the context's `mono` and `wall`
+//!   where the record after its context is a frame written or an HTTP request asked on that
+//!   epoch with no request id, as live the session journals its reads straight after the
+//!   context, and [`OnDemandResync::Unwritten`](crate::OnDemandResync::Unwritten) otherwise, a
+//!   `Degraded` marker there included, before that record is taken; neither once the replay's
+//!   control has dropped ([`ExecHandler::on_resync`]). One with a
 //!   request id an encode's (0057): the session's own cancel-on-disconnect arm where the session
 //!   sends it, its epoch authenticated with the arm due, as the gate the live session runs says,
 //!   built from the same caps; otherwise a command the consumer submitted, which the journal does
@@ -107,7 +115,7 @@ use std::rc::Rc;
 use fbc_core::{
     ConnKey, Effects, EncodeCtx, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpTag, MonoNs,
     Namespace, PathStamps, RawFrame, RpcId, Secrets, SpecTable, Stamp, StreamId, TimerTag,
-    VenueCaps, VenueCommand, VenueConfig, VenueFactory, VenueMeta,
+    VenueCaps, VenueCommand, VenueConfig, VenueFactory, VenueMeta, WallNs,
 };
 use fbc_journal::{ControlEvent, HttpResponseRec, JournalError, Marker, Opcode, Record};
 use tokio::sync::watch;
@@ -115,7 +123,8 @@ use tokio::sync::watch;
 use crate::exact::{Exact, ExactReport};
 use crate::exec_orders::Shared;
 use crate::exec_session::{
-    Decoding, ExecControl, ExecHandler, ExecSessionError, Late, OrderConn, gate_flags, hand_on,
+    Decoding, ExecControl, ExecHandler, ExecSessionError, Late, OnDemandResync, OrderConn,
+    gate_flags, hand_on,
 };
 use crate::replay::{ReplayError, with_response};
 use crate::session::SessionError;
@@ -156,8 +165,11 @@ pub struct ExecReplayCounters {
     pub timers: u64,
     /// Request deadlines fired into `on_rpc_timeout`.
     pub deadlines: u64,
-    /// Resyncs asked of the codec.
+    /// Resyncs asked of the codec, on-demand ones included.
     pub resyncs: u64,
+    /// On-demand resyncs asked of the codec (decision 0171 item 8), those whose reads the live
+    /// session left unwritten included.
+    pub on_demand_resyncs: u64,
     /// Calls of the codec's `encode`, the session's own arms included, whether the codec
     /// encoded the command or refused it.
     pub encodes: u64,
@@ -213,6 +225,10 @@ pub struct ExecReplay<H> {
     /// The session's own arm the codec just encoded, with the epoch it was encoded on, until the
     /// next record says whether the session wrote it.
     arm: Option<(ConnKey, RpcId)>,
+    /// The on-demand resync the codec was just asked, with the epoch it was asked on and its
+    /// context's `mono` and `wall`, until the next record says whether the session wrote its
+    /// reads (decision 0171 item 8).
+    on_demand: Option<(ConnKey, MonoNs, WallNs)>,
     /// The readiness and gate the events move, as the live session's do.
     orders: Rc<Shared>,
     /// The drop of the control [`ExecReplay::new`] gave.
@@ -290,6 +306,7 @@ impl<H: ExecHandler> ExecReplay<H> {
             streams,
             next: None,
             arm: None,
+            on_demand: None,
             orders,
             stop,
             commands: None,
@@ -343,6 +360,9 @@ impl<H: ExecHandler> ExecReplay<H> {
         }
         if let Some(arm) = self.arm.take() {
             self.written(arm, record);
+        }
+        if let Some(asked) = self.on_demand.take() {
+            self.read_written(asked, record);
         }
         match record {
             Record::Marker(Marker::Degraded { .. }) => self.counters.gaps += 1,
@@ -485,6 +505,28 @@ impl<H: ExecHandler> ExecReplay<H> {
         }
     }
 
+    /// The on-demand resync asked on epoch `key` with a context of `at` and `wall` had its reads
+    /// written where `record`, the one after its context, is a frame written or an HTTP request
+    /// asked on that epoch with no request id; otherwise the buckets refused them and it ended.
+    /// The handler is told which, as live, unless the replay's control has dropped (decision
+    /// 0171 item 8).
+    fn read_written(&mut self, (key, at, wall): (ConnKey, MonoNs, WallNs), record: &Record) {
+        let written = matches!(
+            record,
+            Record::Outbound { conn, rpc: None, .. } | Record::HttpRequest { conn, rpc: None, .. }
+                if *conn == key
+        );
+        let report = if written {
+            OnDemandResync::Asked { at, wall }
+        } else {
+            self.orders.gate.borrow_mut().on_demand_unwritten(key.epoch);
+            OnDemandResync::Unwritten
+        };
+        if self.stop.has_changed().is_ok() {
+            self.handler.on_resync(report);
+        }
+    }
+
     fn control(&mut self, ev: &ControlEvent) {
         match ev {
             ControlEvent::Opened(key) => {
@@ -531,7 +573,8 @@ impl<H: ExecHandler> ExecReplay<H> {
     }
 
     /// The context `ctx` the session gave a call: an encode's with its request id `rpc`, the
-    /// call that waited for it, or the resync's.
+    /// call that waited for it, or a resync's: an on-demand one's when the order connection's
+    /// open epoch places, and the epoch's own otherwise (decision 0171 item 8).
     fn context(&mut self, rpc: Option<RpcId>, ctx: &EncodeCtx) {
         let mut fx = Effects::new();
         match (rpc, self.next.take()) {
@@ -544,7 +587,10 @@ impl<H: ExecHandler> ExecReplay<H> {
                 self.asked(&mut fx, key);
                 self.counters.timers += 1;
             }
-            (None, None) => self.resync(ctx),
+            (None, None) => match self.open[0] {
+                Some(key) if self.places(key) => self.on_demand(ctx, key),
+                _ => self.resync(ctx),
+            },
             (Some(rpc), waited) => {
                 self.counters.lost_contexts += u64::from(waited.is_some());
                 self.encode(rpc, ctx);
@@ -563,6 +609,24 @@ impl<H: ExecHandler> ExecReplay<H> {
         self.asked(&mut fx, key);
         self.orders.gate.borrow_mut().resync_asked(key.epoch);
         self.counters.resyncs += 1;
+    }
+
+    /// Whether the order connection's epoch `key` places: authenticated, its arm accepted and
+    /// its own resync ended, as the gate the replay moves says.
+    fn places(&self, key: ConnKey) -> bool {
+        self.orders.ready() == Some(key.epoch) && self.orders.gate.borrow().placing(key.epoch)
+    }
+
+    /// The codec's resync, asked with `ctx` on the order connection's epoch `key`, which
+    /// places: an on-demand one, whose write the next record says (decision 0171 item 8).
+    fn on_demand(&mut self, ctx: &EncodeCtx, key: ConnKey) {
+        let mut fx = Effects::new();
+        self.codec.resync(ctx, &mut fx);
+        self.asked(&mut fx, key);
+        self.orders.gate.borrow_mut().on_demand_asked(key.epoch);
+        self.counters.resyncs += 1;
+        self.counters.on_demand_resyncs += 1;
+        self.on_demand = Some((key, ctx.mono, ctx.wall));
     }
 
     /// Encodes request `rpc` with `ctx` on the order connection's open epoch: the session's own

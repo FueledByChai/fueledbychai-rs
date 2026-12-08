@@ -224,6 +224,27 @@
 //! journaled as any encode is. Decoder replay so needs no deadline of its own to hand the
 //! handler what the live session handed it (0006).
 //!
+//! **An on-demand resync (FBC-rqz0, decision 0171).** On a venue whose caps declare it
+//! (`OrderCaps::resync_on_demand`), [`ExecOrders::resync`] asks the session for a further
+//! resync of an epoch that places, one at a time. At the end of the next turn at which that
+//! epoch is still current and places, after its arm and resync are prepared and the commands
+//! waiting are taken (so a cancel submitted with the request goes first), the session reserves
+//! the nonces the codec's resync asks for, journals them and the context as for the epoch's own
+//! resync, and calls the codec's `resync` on the order connection, on the epoch's own login.
+//! What it asks for is charged together as Normal traffic, whatever its label, so it stops at
+//! each bucket's safety reserve. Admitted, it is written, its deadline runs from the context's
+//! `mono`, and the handler is told [`OnDemandResync::Asked`] with the context's `mono` and
+//! `wall`, unless the session stopped meanwhile. Refused, none of it runs, the handler is told
+//! [`OnDemandResync::Unwritten`], counted ([`ExecCounters::on_demand_unwritten`]), the epoch
+//! goes on, and [`ExecOrders::resync`] is refused for the buckets until they would admit those
+//! reads, or for the rest of the session where they never could. Each one asked is counted
+//! ([`ExecCounters::on_demand_resyncs`]). It holds no place or amend and adds no order to those
+//! held unprotected. It ends as its `ResyncEnd` or `ResyncFailed` is handed to the handler,
+//! before the handler hears it, as its reads go unwritten, or with its epoch, never asked or
+//! applied after; its deadline passing first ends the epoch as a drop at the end of that turn,
+//! counted ([`ExecCounters::on_demand_timeouts`]), as the epoch's own resync's does. From a
+//! drain's beginning none is asked.
+//!
 //! **Silence and rotation (FBC-ai32, decision 0160).** Each connection the session drives has
 //! the consumer's silence window ([`ExecSessionConfig::liveness`]). It runs from its epoch's
 //! open and from each WebSocket message read on it, pings, pongs and close frames included;
@@ -344,8 +365,9 @@ use fbc_core::{
     EncodeCtx, EncodeReceipt, Envelope, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpResponse,
     HttpTag, Inbound, InboundSpans, KernelRxNs, MonoNs, Namespace, NonceBlock, NonceRefused,
     NonceSource, NotSentReason, OrderCaps, PathStamps, RawFrame, RpcCall, RpcId, Secrets,
-    SpecTable, Stamp, StreamId, SubmitHandle, TimerTag, TrafficClass, VenueCaps, VenueCommand,
-    VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderSnapshot, WallNs, dispatch,
+    SpecTable, Stamp, StreamId, SubmitHandle, Support, TimerTag, TrafficClass, VenueCaps,
+    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderSnapshot, WallNs,
+    dispatch,
 };
 use fbc_journal::{ControlEvent, NonceSourceId, Record};
 use futures_util::stream::FuturesUnordered;
@@ -363,7 +385,7 @@ use crate::connector::Connector;
 use crate::drain_bound::DrainBound;
 use crate::epoch::{Admit, EpochError, Epochs, Input};
 use crate::exec_gate::Hold;
-use crate::exec_orders::{ExecOrders, Queued, RpcIds, Rpcs, Shared, Taken};
+use crate::exec_orders::{ExecOrders, OnDemandHold, Queued, RpcIds, Rpcs, Shared, Taken};
 use crate::in_process::{InProcessStream, Link};
 use crate::journal::Journal;
 use crate::liveness::{Alive, Liveness};
@@ -477,6 +499,31 @@ pub trait ExecHandler {
     fn on_tick_to_wire(&mut self, sample: TickToWire) {
         let _ = sample;
     }
+
+    /// What became of an on-demand resync the consumer asked through [`ExecOrders::resync`]
+    /// (decision 0171 item 3): called once per resync the session asks of the codec, after its
+    /// reads are written ([`OnDemandResync::Asked`], unless the session stopped while they were
+    /// written) or as the buckets refuse them ([`OnDemandResync::Unwritten`]). Its answer then
+    /// comes as `ResyncBegin`, its rows and `ResyncEnd` under the asked `wall` as watermark, or
+    /// as `ResyncFailed`, through [`ExecHandler::on_exec`]. A request whose epoch ends before
+    /// it is asked is never reported here: [`ExecHandler::on_epoch_end`] tells the end. A
+    /// consumer applying its snapshot through fbc-oms takes `at` as its `requested_at`
+    /// (decision 0171 item 10). A handler that wraps another hands this on. Nothing by default.
+    fn on_resync(&mut self, report: OnDemandResync) {
+        let _ = report;
+    }
+}
+
+/// What became of an on-demand resync the session asked of the codec (decision 0171 item 3),
+/// as [`ExecHandler::on_resync`] is told it.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum OnDemandResync {
+    /// Its reads were written. `at` and `wall` are its context's `mono` and `wall`: the
+    /// snapshot's request time and its watermark.
+    Asked { at: MonoNs, wall: WallNs },
+    /// The buckets refused its reads as Normal traffic: nothing of it was written, and it
+    /// ended.
+    Unwritten,
 }
 
 impl<F: FnMut(Envelope<ExecEvent>)> ExecHandler for F {
@@ -783,9 +830,17 @@ pub struct ExecCounters {
     /// Epochs ended because their cancel-on-disconnect arm failed: the codec refused it, the
     /// buckets did not admit it, the venue rejected it, or it was unanswered at its deadline.
     pub arm_failures: u64,
-    /// Epochs ended because their resync's `ResyncEnd` had not reached the handler by the
+    /// Epochs ended because their own resync's `ResyncEnd` had not reached the handler by the
     /// consumer's resync deadline ([`ExecSessionConfig::resync_deadline`], FBC-nwpr).
     pub resync_timeouts: u64,
+    /// On-demand resyncs the session asked of the codec (decision 0171 item 3), those whose
+    /// reads went unwritten included.
+    pub on_demand_resyncs: u64,
+    /// On-demand resyncs whose reads the buckets refused, nothing of them written.
+    pub on_demand_unwritten: u64,
+    /// Epochs ended because an on-demand resync's `ResyncEnd` or `ResyncFailed` had not reached
+    /// the handler by the consumer's resync deadline (decision 0171 item 6).
+    pub on_demand_timeouts: u64,
     /// Epochs ended because their connection heard nothing within the consumer's silence window
     /// ([`ExecSessionConfig::liveness`], decision 0160), on every planned endpoint together.
     pub silences: u64,
@@ -848,6 +903,8 @@ pub struct ExecSession<H: ExecHandler> {
     resync_by: Option<(u32, Instant)>,
     /// Epochs ended because their resync had not ended by its deadline.
     resync_timeouts: u64,
+    /// On-demand resyncs asked, unwritten and timed out (decision 0171).
+    on_demand: OnDemandCounts,
     /// Places and amends refused on an epoch not yet armed and resynced.
     unready_refusals: u64,
     /// Places and amends refused on a market an order rests unprotected on.
@@ -1069,6 +1126,7 @@ impl<H: ExecHandler> ExecSession<H> {
             rotate_after,
             resync_by: None,
             resync_timeouts: 0,
+            on_demand: OnDemandCounts::default(),
             unready_refusals: 0,
             unprotected_refusals: 0,
             in_flight_refusals: 0,
@@ -1162,6 +1220,9 @@ impl<H: ExecHandler> ExecSession<H> {
             write_stalls: core.write_stalls,
             arm_failures: self.arm_failures,
             resync_timeouts: self.resync_timeouts,
+            on_demand_resyncs: self.on_demand.asked,
+            on_demand_unwritten: self.on_demand.unwritten,
+            on_demand_timeouts: self.on_demand.timeouts,
             silences: core.silences,
             rotations: core.rotations,
             unready_refusals: self.unready_refusals,
@@ -1646,6 +1707,12 @@ impl<H: ExecHandler> ExecSession<H> {
             if open {
                 open = self.send_queued(&mut ws, key).await?;
             }
+            // An on-demand resync requested goes at the turn's end, once what waited is taken,
+            // while the epoch places; never once rotating, stopped or draining (decision 0171
+            // items 3 and 7).
+            if open && !rotating && !self.stopped() && !self.draining() {
+                open = self.on_demand(&mut ws, key).await?;
+            }
             // An epoch whose arm failed ends as a drop, once what waited has gone out.
             let draining = self.draining();
             if open && !draining && self.orders.gate.borrow().failed(key.epoch) {
@@ -1655,8 +1722,13 @@ impl<H: ExecHandler> ExecSession<H> {
             // So does one whose resync's deadline has passed with its `ResyncEnd` not handed to
             // the handler, once the input being handled and what waited are taken, a cancel
             // among them going out (FBC-nwpr).
+            // An on-demand resync's deadline ends it alike, counted apart (decision 0171 item 6).
             if open && !draining && self.resync_due(key).is_some_and(|at| at <= Instant::now()) {
-                self.resync_timeouts += 1;
+                if self.orders.gate.borrow().on_demand_pending(key.epoch) {
+                    self.on_demand.timeouts += 1;
+                } else {
+                    self.resync_timeouts += 1;
+                }
                 open = false;
             }
             // A rotation ends the epoch once what waited is taken (item 6), unless the arm failed
@@ -1803,8 +1875,9 @@ impl<H: ExecHandler> ExecSession<H> {
     /// connection each request opens, charged already ([`Self::encode`]), attributed to the
     /// input stamped `origin`: the one being handled on the shard when the command was
     /// submitted, if one was (decision 0100). `reported` when the handler was told the command
-    /// was sent, whose effects a drain asked since still executes (decision 0169 item 2). False
-    /// when the epoch ended.
+    /// was sent, whose effects a drain asked since still executes (decision 0169 item 2), and for
+    /// an on-demand resync asked before the session read a drain (0171 item 3). False when the
+    /// epoch ended.
     async fn execute_charged(
         &mut self,
         ws: &mut Option<Link>,
@@ -2195,11 +2268,71 @@ impl<H: ExecHandler> ExecSession<H> {
     }
 
     /// When epoch `key`'s resync deadline falls due, while its resync is pending: asked for, its
-    /// `ResyncEnd` not yet handed to the handler (FBC-nwpr).
+    /// `ResyncEnd` not yet handed to the handler (FBC-nwpr), or, for an on-demand resync, neither
+    /// its `ResyncEnd` nor its `ResyncFailed` (decision 0171 item 6).
     fn resync_due(&self, key: ConnKey) -> Option<Instant> {
         let (epoch, at) = self.resync_by?;
-        let pending = epoch == key.epoch && self.orders.gate.borrow().resync_pending(epoch);
-        pending.then_some(at)
+        let gate = self.orders.gate.borrow();
+        let pending = gate.resync_pending(epoch) || gate.on_demand_pending(epoch);
+        (epoch == key.epoch && pending).then_some(at)
+    }
+
+    /// Asks the codec's resync on epoch `key` for the on-demand resync requested, if one is and
+    /// the epoch places (decision 0171 item 3): exactly the nonces it asks for, reserved and
+    /// journaled with its context; what it asks for charged together as Normal traffic; written
+    /// and told `Asked` once admitted, or told `Unwritten` with none of it run once refused,
+    /// [`ExecOrders::resync`] then held for the buckets. False when the epoch ended.
+    async fn on_demand(
+        &mut self,
+        ws: &mut Option<Link>,
+        key: ConnKey,
+    ) -> Result<bool, ExecSessionError> {
+        let epoch = key.epoch;
+        let due = self.orders.ready() == Some(epoch);
+        if !due || !self.orders.gate.borrow().take_requested(epoch) {
+            return Ok(true);
+        }
+        let (call, rec, clock) = (CtxCall::Resync, &self.rec, &self.clock);
+        let ctx = context(&*self.codec, &mut *self.nonces, rec, clock, call, None)?;
+        let mut fx = Effects::new();
+        self.codec.resync(&ctx, &mut fx);
+        self.on_demand.asked += 1;
+        self.orders.gate.borrow_mut().on_demand_asked(epoch);
+        let mut effects = fx.take();
+        // Charged as a control command is, whatever their label, which the journal keeps
+        // (decision 0171 item 3, 0073 item 1).
+        let all: Vec<Request> = together_requests(self.stream, &mut effects)
+            .into_iter()
+            .map(|r| Request {
+                class: TrafficClass::Normal,
+                ..r
+            })
+            .collect();
+        // Nothing but the nonce source and the codec ran since the turn read the stop and the
+        // drain. A stop another thread brings meanwhile leaves the core executing none of it,
+        // and the handler is told nothing of it (decision 0171 items 3 and 7). A drain it brings
+        // meanwhile was not read before the resync was asked, so its reads go out whole, as a
+        // command reported sent does (0169 item 2), and the handler is told `Asked`, as a replay
+        // of the journal tells it (0171 item 8).
+        if let Err(Refused { ready_at }) = self.core.rates.charge(Instant::now(), key, &all) {
+            let hold = ready_at.map_or(OnDemandHold::Never, OnDemandHold::Until);
+            self.orders.hold_on_demand(hold);
+            self.orders.gate.borrow_mut().on_demand_unwritten(epoch);
+            self.on_demand.unwritten += 1;
+            self.handler.on_resync(OnDemandResync::Unwritten);
+            return Ok(true);
+        }
+        // Its deadline runs from the time its context holds, which the journal keeps.
+        let started = self.clock.instant(ctx.mono);
+        let due = started.and_then(|at| at.checked_add(self.resync_deadline));
+        self.resync_by = due.map(|at| (epoch, at));
+        effects.into_iter().for_each(|e| fx.push(e));
+        let open = self.execute_charged(ws, fx, None, true).await?;
+        if !self.stopped() {
+            let (at, wall) = (ctx.mono, ctx.wall);
+            self.handler.on_resync(OnDemandResync::Asked { at, wall });
+        }
+        Ok(open)
     }
 
     /// Hands each request whose deadline fell due unanswered to the codec's `on_rpc_timeout`,
@@ -2515,6 +2648,19 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         journal: None,
         source: config.nonce_source,
     };
+    let orders = Shared::new(
+        config.acct,
+        config.rpc_ids,
+        rearm,
+        covers_open,
+        one_id,
+        clock.clone(),
+        config.outbound,
+    );
+    // Only a venue whose caps declare it takes an on-demand resync (decision 0171 item 2).
+    if serves_on_demand(&caps) {
+        orders.serve_on_demand();
+    }
     Ok(Parts {
         core,
         codec,
@@ -2527,15 +2673,7 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         specs: config.specs,
         nonces: config.nonces,
         rec,
-        orders: Shared::new(
-            config.acct,
-            config.rpc_ids,
-            rearm,
-            covers_open,
-            one_id,
-            clock.clone(),
-            config.outbound,
-        ),
+        orders,
         rpcs: Rpcs::new(config.in_flight),
         clock,
         stop,
@@ -2592,20 +2730,7 @@ async fn together(
     never: ExecSessionError,
 ) -> Result<bool, ExecSessionError> {
     let mut effects = fx.take();
-    // Nothing behind a reconnect of the connection's stream is ever reached, so nothing behind
-    // it is charged (Codex r4188995331).
-    let stream = core.own;
-    let ends = |e: &Effect| matches!(e, Effect::Reconnect { stream: s, .. } if *s == stream);
-    if let Some(at) = effects.iter().position(ends) {
-        effects.truncate(at + 1);
-    }
-    let own = |e: &Effect| frame_of(e, stream, true);
-    let requests = |e: &Effect| {
-        own(e)
-            .map(|f| vec![f])
-            .or_else(|| http_of(e).map(Vec::from))
-    };
-    let all: Vec<Request> = effects.iter().filter_map(requests).flatten().collect();
+    let all = together_requests(core.own, &mut effects);
     // A stop that came while `on_open` ran charges nothing (Codex r4189174483); nor does a
     // drain asked meanwhile, which executes none of it and keeps the epoch open for the session
     // to end, the reconnects among it noted (decision 0169 item 2).
@@ -2630,6 +2755,41 @@ async fn together(
     effects.into_iter().for_each(|e| fx.push(e));
     let open = core.execute_all_charged(ws, feed, fx, None, false).await?;
     feed.fault.take().map_or(Ok(open), Err)
+}
+
+/// What `effects`, which `on_open` or the codec's resync asked for on the connection of
+/// `stream`, charge together: its frames on that stream and its HTTP requests, each request with
+/// the connection it opens. Nothing behind a reconnect of that stream is ever reached, so
+/// `effects` is cut after it and nothing behind it is charged (Codex r4188995331).
+fn together_requests(stream: StreamId, effects: &mut Vec<Effect>) -> Vec<Request> {
+    let ends = |e: &Effect| matches!(e, Effect::Reconnect { stream: s, .. } if *s == stream);
+    if let Some(at) = effects.iter().position(ends) {
+        effects.truncate(at + 1);
+    }
+    let own = |e: &Effect| frame_of(e, stream, true);
+    let requests = |e: &Effect| {
+        own(e)
+            .map(|f| vec![f])
+            .or_else(|| http_of(e).map(Vec::from))
+    };
+    effects.iter().filter_map(requests).flatten().collect()
+}
+
+/// Whether a venue of `caps` serves an on-demand resync (decision 0171 item 2).
+fn serves_on_demand(caps: &VenueCaps) -> bool {
+    let declared = caps.exec.as_ref().map(|exec| exec.order.resync_on_demand);
+    declared == Some(Support::Native)
+}
+
+/// What an order-entry session counted of its on-demand resyncs (decision 0171).
+#[derive(Copy, Clone, Default)]
+struct OnDemandCounts {
+    /// Asked of the codec.
+    asked: u64,
+    /// Their reads refused by the buckets.
+    unwritten: u64,
+    /// Epochs ended at their deadline.
+    timeouts: u64,
 }
 
 /// Where an order-entry session journals the nonces it reserves and the contexts it gives its
@@ -3416,6 +3576,18 @@ mod tests {
             frame,
             nanos: 250,
         });
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn an_exec_handler_by_default_ignores_an_on_demand_resyncs_report() {
+        let mut seen = Vec::new();
+        let mut handler = |env: Envelope<ExecEvent>| seen.push(env.stamp.ingest_seq);
+        handler.on_resync(OnDemandResync::Asked {
+            at: MonoNs(1_000),
+            wall: WallNs(2_000),
+        });
+        handler.on_resync(OnDemandResync::Unwritten);
         assert!(seen.is_empty());
     }
 }

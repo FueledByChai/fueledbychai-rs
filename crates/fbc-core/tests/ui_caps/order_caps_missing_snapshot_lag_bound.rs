@@ -36,6 +36,7 @@ fn main() {
         ordering_key: OrderingKey::VenueSeq,
         snapshot_source: SnapshotSource::Trustworthy,
         snapshot_reads: SnapshotReads::OneInstant,
+        resync_on_demand: Support::Native,
         events_echo_flags: true,
         sign_cost_hint_us: 0,
     };

@@ -195,6 +195,8 @@ fn production_supervised_declares_the_probe_caps_with_a_trustworthy_resync_and_a
         // The two changed fields.
         assert_eq!(e.order.snapshot_source, SnapshotSource::Trustworthy);
         assert_eq!(e.order.snapshot_lag_bound, Duration::from_secs(6));
+        // No resync mid-epoch under the mode, as in every mode (decision 0171 item 2).
+        assert_eq!(e.order.resync_on_demand, Support::Unsupported);
         // Every other field, each with its citation, the probe's.
         let back = ExecCaps {
             order: OrderCaps {
@@ -235,6 +237,7 @@ fn production_supervised_declares_the_probe_caps_with_a_trustworthy_resync_and_a
         assert_eq!(e, probe_exec_caps());
         assert_eq!(e.order.snapshot_source, SnapshotSource::Untrustworthy);
         assert_eq!(e.order.snapshot_lag_bound, Duration::ZERO);
+        assert_eq!(e.order.resync_on_demand, Support::Unsupported);
     }
 }
 

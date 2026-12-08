@@ -583,6 +583,14 @@ pub enum ExecEvent {
     },
     /// The resync snapshot is complete.
     ResyncEnd,
+    /// A resync asked mid-epoch ended with no snapshot: an HTTP read of it failed or came back
+    /// with a status other than success (decision 0171 items 2 (d) and 6). `watermark` is the
+    /// asking call's `ctx.wall`, which its `ResyncBegin` would have carried. Only a codec whose
+    /// caps declare `OrderCaps::resync_on_demand` `Native` pushes it, once, and only for a
+    /// resync asked after the connection's first `ResyncEnd`; it asks no reconnect for it. As it
+    /// is handed to the handler it ends that resync, with nothing applied, and the epoch goes
+    /// on; pushed for any other resync it ends nothing. It answers no request.
+    ResyncFailed { watermark: WallNs },
     /// The answer to an order query, which names its request and never reports another order
     /// than the one queried ([`QueryAnswer`]).
     QueryResult(QueryAnswer),
@@ -709,6 +717,16 @@ mod tests {
         let bare = Envelope::new(stamp, VenueMeta::NONE, ExecEvent::ResyncEnd);
         assert_eq!((bare.exch_ts, bare.venue_seq), (None, None));
         assert_eq!(bare.exch_ts_kind, ExchTsKind::Unknown);
+    }
+
+    #[test]
+    fn a_failed_on_demand_resync_answers_no_request() {
+        // Decision 0171 item 6: a resync carries no request id, so its failure clears no
+        // request's deadline.
+        let failed = ExecEvent::ResyncFailed {
+            watermark: WallNs(7),
+        };
+        assert_eq!(failed.answers(), None);
     }
 
     #[test]

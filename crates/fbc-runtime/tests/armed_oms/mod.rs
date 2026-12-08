@@ -17,8 +17,9 @@ use fbc_core::{
     Channel, CidMatch, CidMint, ClientOrderId, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint,
     FieldSpec, HttpPlan, InstrumentSpecDraft, ItemRef, Lots, MarketLease, MdCodec, MonoNs,
     NamespaceLease, NewOrder, NonceBlock, NonceSource, OrderCaps, OrderKind, RateLimit, Secrets,
-    Side, SignedLots, SpecTable, SubmitOutcome, Subscription, SymbolError, Ticks, Tif, VenueCaps,
-    VenueConfig, VenueError, VenueFactory, VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl,
+    Side, SignedLots, SpecTable, SubmitOutcome, Subscription, Support, SymbolError, Ticks, Tif,
+    VenueCaps, VenueConfig, VenueError, VenueFactory, VenueOrderSnapshot, VenueOrderState, WallNs,
+    WireUrl,
 };
 use fbc_oms::{
     Authorization, CancelChoice, CancelEverything, LadderConfig, LeaseKeys, Leases,
@@ -33,19 +34,24 @@ use crate::common::{Peer, ScriptedWs};
 use crate::exec_toy::{self, INST_A, OWN_NS, ToyExec, ToySigner};
 
 const URL: &str = "held.url";
+/// The base a session of [`Held`] resyncs over REST under, when its configuration names one
+/// (`ToyExec::rest_resync`); otherwise it resyncs in frames.
+pub const REST: &str = "held.rest";
 pub const ACCT: AccountKey = AccountKey::new(4);
 /// The registry's caps on the toy's market, in lots: wide enough for every order here.
 const CAP: i64 = 1_000;
 
 /// The conformance toy's order entry at the configured URL, declaring the toy's own rate limits
 /// or, built [`Held::with_limits`], others, built [`Held::covering`], an arm that covers the
-/// orders already open (FBC-nvxn), and, built [`Held::living`], an order-entry connection
-/// lifetime (decision 0160).
+/// orders already open (FBC-nvxn), built [`Held::living`], an order-entry connection
+/// lifetime (decision 0160), and, built [`Held::without_on_demand`], no on-demand resync
+/// (decision 0171). It resyncs over REST under the configured [`REST`] base when there is one.
 pub struct Held {
     limits: Option<Vec<RateLimit>>,
     exec_limits: Option<Vec<RateLimit>>,
     covers_open_orders: bool,
     lifetime: Option<Duration>,
+    on_demand: Support,
 }
 
 /// The toy as it declares itself.
@@ -54,6 +60,7 @@ pub static HELD: Held = Held {
     exec_limits: None,
     covers_open_orders: false,
     lifetime: None,
+    on_demand: Support::Native,
 };
 
 /// The toy declaring that an accepted cancel-on-disconnect arm covers the orders already open.
@@ -62,6 +69,7 @@ pub static COVERING: Held = Held {
     exec_limits: None,
     covers_open_orders: true,
     lifetime: None,
+    on_demand: Support::Native,
 };
 
 impl Held {
@@ -72,6 +80,7 @@ impl Held {
             exec_limits: None,
             covers_open_orders: false,
             lifetime: None,
+            on_demand: Support::Native,
         }))
     }
 
@@ -82,6 +91,7 @@ impl Held {
             exec_limits: Some(private),
             covers_open_orders: false,
             lifetime: None,
+            on_demand: Support::Native,
         }))
     }
 
@@ -93,6 +103,18 @@ impl Held {
             exec_limits: None,
             covers_open_orders: false,
             lifetime: Some(lifetime),
+            on_demand: Support::Native,
+        }))
+    }
+
+    /// A venue of the test's own: the toy declaring no on-demand resync (decision 0171 item 2).
+    pub fn without_on_demand() -> &'static Held {
+        Box::leak(Box::new(Held {
+            limits: None,
+            exec_limits: None,
+            covers_open_orders: false,
+            lifetime: None,
+            on_demand: Support::Unsupported,
         }))
     }
 }
@@ -113,6 +135,7 @@ impl VenueFactory for Held {
         }
         caps.exec_limits.clone_from(&self.exec_limits);
         caps.exec.as_mut().unwrap().max_conn_lifetime = self.lifetime;
+        caps.exec.as_mut().unwrap().order.resync_on_demand = self.on_demand;
         if self.covers_open_orders {
             let order = &mut caps.exec.as_mut().unwrap().order;
             order.cancel_on_disconnect = CancelOnDisconnect::PerConnection {
@@ -156,10 +179,15 @@ impl VenueFactory for Held {
 
     fn exec_codec(
         &self,
-        _: &VenueConfig,
+        cfg: &VenueConfig,
         _: Secrets,
     ) -> Option<Result<Box<dyn ExecCodec>, VenueError>> {
-        Some(Ok(Box::new(ToyExec::new(Box::new(ToySigner)))))
+        let codec = ToyExec::new(Box::new(ToySigner));
+        let codec = match cfg.get(REST) {
+            Some(base) => codec.rest_resync(WireUrl::plain(base)),
+            None => codec,
+        };
+        Some(Ok(Box::new(codec)))
     }
 
     fn test_connection(

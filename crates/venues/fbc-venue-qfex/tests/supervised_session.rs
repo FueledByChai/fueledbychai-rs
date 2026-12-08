@@ -71,7 +71,7 @@ use fbc_oms::{
 use fbc_runtime::http::Method;
 use fbc_runtime::{
     AccountWideCodAuthority, ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionError,
-    ReconnectPacing,
+    ReconnectPacing, ResyncRefusal,
 };
 use fbc_venue_qfex::Qfex;
 use fbc_venue_qfex::auth::TradeAuth;
@@ -1036,6 +1036,9 @@ async fn fence_a_on_the_wire_the_second_connection_carries_no_frame() {
         let script = async {
             run.until("the session may place", true, || orders.may_place())
                 .await;
+            // QFEX declares no resync mid-epoch in any mode: refused at once, nothing written
+            // (decision 0171 item 2; the first connection's frames are asserted below).
+            assert_eq!(orders.resync(), Err(ResyncRefusal::Unsupported), "{mode}");
             pusher.close(0).await.unwrap();
             match mode {
                 PRODUCTION_SUPERVISED => {

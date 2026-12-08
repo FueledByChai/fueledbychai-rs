@@ -18,6 +18,13 @@
 //! item 6) an epoch places nothing more: every place, batch of places and amend is held as
 //! before its arm and resync, while cancels and control commands go through.
 //!
+//! **An on-demand resync (decision 0171).** Once an epoch places, the consumer may ask a further
+//! resync of it ([`Gate::request_on_demand`]), one at a time: requested, then asked at a turn's
+//! end at which the epoch still places ([`Gate::take_requested`]), and ended as its `ResyncEnd`
+//! or `ResyncFailed` is handed to the handler, as its reads go unwritten, or with its epoch. It
+//! neither closes nor reopens the gate ([`Gate::placing`] reads only the epoch's own arm and
+//! resync), and its rows add no order to the unprotected set and release none (item 4).
+//!
 //! **Orders resting from an earlier epoch (FBC-nvxn, decision 0080).** An arm may protect only
 //! the orders placed on its connection after it. Unless the venue declares that an accepted arm
 //! also covers the orders already open (`covers_open_orders`), every order of ours
@@ -60,6 +67,9 @@ pub(crate) enum Settled {
     Arm { accepted: bool },
     /// The resync ended.
     Resync,
+    /// The on-demand resync asked ended: its `ResyncEnd` or its `ResyncFailed` (decision 0171
+    /// item 5).
+    OnDemand,
 }
 
 /// Where an epoch's arm stands.
@@ -83,12 +93,25 @@ enum Resync {
     Ended,
 }
 
+/// Where an epoch's on-demand resync stands (decision 0171).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum OnDemand {
+    /// None requested, or the last one ended.
+    Idle,
+    /// Requested, to be asked at a turn's end at which the epoch places.
+    Requested,
+    /// Asked, its `ResyncEnd` or `ResyncFailed` not yet handed to the handler.
+    Asked,
+}
+
 /// One authenticated epoch's arm and resync.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 struct Epoch {
     epoch: u32,
     arm: Arm,
     resync: Resync,
+    /// Its on-demand resync (decision 0171).
+    on_demand: OnDemand,
     /// Its arm is sent on it and covers only what is placed after it, so the orders of ours
     /// its resync shows resting are unprotected.
     checks: bool,
@@ -254,6 +277,7 @@ impl Gate {
             epoch,
             arm,
             resync: Resync::Due,
+            on_demand: OnDemand::Idle,
             checks: arm == Arm::Due && !self.covers_open,
             told: false,
             closing: false,
@@ -294,6 +318,50 @@ impl Gate {
         self.of(epoch).is_some_and(|e| e.resync == Resync::Asked)
     }
 
+    /// Whether an on-demand resync requested on `epoch` has not ended (decision 0171 item 5):
+    /// requested and not yet asked, or asked and not yet answered.
+    pub(crate) fn on_demand_held(&self, epoch: u32) -> bool {
+        self.of(epoch)
+            .is_some_and(|e| e.on_demand != OnDemand::Idle)
+    }
+
+    /// An on-demand resync is requested on `epoch`, which places and holds none (decision 0171
+    /// item 1): whether it was taken.
+    pub(crate) fn request_on_demand(&mut self, epoch: u32) -> bool {
+        let idle = self.placing(epoch) && !self.on_demand_held(epoch);
+        if idle {
+            self.update(epoch, |e| e.on_demand = OnDemand::Requested);
+        }
+        idle
+    }
+
+    /// Whether `epoch`'s on-demand resync is to be asked now: requested, and the epoch places.
+    /// One requested on an epoch that does not place now is kept until a turn at which it does,
+    /// or until its epoch ends (decision 0171 item 3).
+    pub(crate) fn take_requested(&self, epoch: u32) -> bool {
+        self.placing(epoch)
+            && self
+                .of(epoch)
+                .is_some_and(|e| e.on_demand == OnDemand::Requested)
+    }
+
+    /// `epoch`'s on-demand resync was asked of the codec and its reads written.
+    pub(crate) fn on_demand_asked(&mut self, epoch: u32) {
+        self.update(epoch, |e| e.on_demand = OnDemand::Asked);
+    }
+
+    /// `epoch`'s on-demand resync's reads went unwritten: it ends (decision 0171 item 5).
+    pub(crate) fn on_demand_unwritten(&mut self, epoch: u32) {
+        self.update(epoch, |e| e.on_demand = OnDemand::Idle);
+    }
+
+    /// Whether `epoch`'s on-demand resync was asked and neither its `ResyncEnd` nor its
+    /// `ResyncFailed` has reached the handler, so its deadline stands (decision 0171 item 6).
+    pub(crate) fn on_demand_pending(&self, epoch: u32) -> bool {
+        self.of(epoch)
+            .is_some_and(|e| e.on_demand == OnDemand::Asked)
+    }
+
     /// `epoch`'s connection rotates (decision 0160 item 6): it places and amends nothing more,
     /// as before its arm and resync, while cancels and control commands go through.
     pub(crate) fn closing(&mut self, epoch: u32) {
@@ -301,8 +369,10 @@ impl Gate {
     }
 
     /// What `ev`, of `epoch`, settles as it is handed to the handler: the answer to the epoch's
-    /// arm, or the end of its resync; `None` for anything else, a provisional acceptance of the
-    /// arm included, read without copying `ev`.
+    /// arm, the end of its resync, or the end of its on-demand resync asked, by its `ResyncEnd`
+    /// or its `ResyncFailed` (decision 0171 item 5); `None` for anything else, a provisional
+    /// acceptance of the arm and a `ResyncFailed` with no on-demand resync asked included, read
+    /// without copying `ev`.
     pub(crate) fn settles(&self, epoch: u32, ev: &ExecEvent) -> Option<Settled> {
         let e = self.of(epoch)?;
         match ev {
@@ -319,6 +389,11 @@ impl Gate {
                 Some(Settled::Arm { accepted })
             }
             ExecEvent::ResyncEnd if e.resync == Resync::Asked => Some(Settled::Resync),
+            ExecEvent::ResyncEnd | ExecEvent::ResyncFailed { .. }
+                if e.on_demand == OnDemand::Asked =>
+            {
+                Some(Settled::OnDemand)
+            }
             _ => None,
         }
     }
@@ -349,6 +424,7 @@ impl Gate {
                 self.update(epoch, |e| e.resync = Resync::Ended);
                 self.prune();
             }
+            Settled::OnDemand => self.update(epoch, |e| e.on_demand = OnDemand::Idle),
         }
     }
 
@@ -929,6 +1005,73 @@ mod tests {
             inst,
             ..order(cid())
         })
+    }
+
+    /// An on-demand resync (decision 0171): taken only while the epoch places and none is held,
+    /// kept while the epoch does not place, ended by its `ResyncEnd` or its `ResyncFailed` or
+    /// as its reads go unwritten, and dropped with its epoch. It neither closes the gate nor
+    /// adds to or releases the orders held unprotected (item 4).
+    #[test]
+    fn an_on_demand_resync_is_one_at_a_time_holds_no_place_and_ends_with_its_answer_or_epoch() {
+        let mut gate = Gate::new(true, false, false);
+        let failed = ExecEvent::ResyncFailed {
+            watermark: WallNs(5),
+        };
+        // No epoch places: nothing is taken, nothing is held.
+        assert!(!gate.request_on_demand(0));
+        assert!(!gate.on_demand_held(0) && !gate.take_requested(0));
+        gate.authenticated(0);
+        gate.arm_sent(0, RpcId(1));
+        gate.resync_asked(0);
+        assert!(!gate.request_on_demand(0));
+        // A ResyncFailed with no on-demand resync asked ends nothing, the epoch's own resync
+        // included.
+        assert_eq!(gate.settles(0, &failed), None);
+        gate.heard(0, &accepted(1));
+        gate.heard(0, &ExecEvent::ResyncEnd);
+        assert!(gate.placing(0));
+        // Taken once; a second is not while it is held, nor on another epoch.
+        assert!(gate.request_on_demand(0));
+        assert!(gate.on_demand_held(0) && !gate.on_demand_pending(0));
+        assert!(!gate.request_on_demand(0) && !gate.request_on_demand(1));
+        assert!(gate.take_requested(0) && !gate.take_requested(1));
+        // Kept while the epoch does not place, and taken once it does again.
+        gate.current.as_mut().unwrap().resync = Resync::Asked;
+        assert!(!gate.take_requested(0) && gate.on_demand_held(0));
+        gate.current.as_mut().unwrap().resync = Resync::Ended;
+        assert!(gate.take_requested(0));
+        // Before it is asked, neither answer settles it.
+        assert_eq!(gate.settles(0, &ExecEvent::ResyncEnd), None);
+        gate.on_demand_asked(0);
+        assert!(gate.on_demand_pending(0) && !gate.take_requested(0));
+        // Asked, it holds no place and its rows hold no order unprotected.
+        assert_eq!(admits_all(&gate, 0), Some(true));
+        gate.observe(0, &ExecEvent::ResyncOrder(ours("V-1")));
+        assert!(gate.unprotected().is_empty());
+        // Its ResyncEnd ends it, and another may be taken; an event of another epoch does not.
+        assert_eq!(gate.settles(1, &ExecEvent::ResyncEnd), None);
+        assert_eq!(
+            gate.settles(0, &ExecEvent::ResyncEnd),
+            Some(Settled::OnDemand)
+        );
+        gate.heard(0, &ExecEvent::ResyncEnd);
+        assert!(!gate.on_demand_held(0) && gate.placing(0));
+        // Its ResyncFailed ends it too.
+        assert!(gate.request_on_demand(0));
+        gate.on_demand_asked(0);
+        assert_eq!(gate.settles(0, &failed), Some(Settled::OnDemand));
+        gate.heard(0, &failed);
+        assert!(!gate.on_demand_held(0));
+        // Unwritten reads end it.
+        assert!(gate.request_on_demand(0));
+        gate.on_demand_unwritten(0);
+        assert!(!gate.on_demand_held(0));
+        // Held as its epoch ends: the next epoch holds none.
+        assert!(gate.request_on_demand(0));
+        gate.on_demand_asked(0);
+        gate.authenticated(1);
+        assert!(!gate.on_demand_held(1) && !gate.on_demand_pending(1));
+        assert!(!gate.on_demand_held(0));
     }
 
     #[test]

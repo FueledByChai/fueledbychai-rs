@@ -191,6 +191,12 @@ pub fn probe_exec_caps() -> ExecCaps {
             // item 7 sets 6 s under `production_supervised` alone, from the place stages'
             // comparisons (`supervised_exec_caps`); under either probe mode it stays zero.
             snapshot_lag_bound: Duration::ZERO,
+            // Decision 0171 item 2, the owner's choice (a): no resync mid-epoch in any mode
+            // (`supervised_exec_caps` takes this). Under `production_supervised` decision 0166
+            // item 4's fence (b) ends the epoch on any row or a position not flat, and with no
+            // mode decision 0164 item 8 forgets at `ResyncEnd` every order its pages do not list
+            // open, a resting order of ours a lagging page leaves out included.
+            resync_on_demand: Support::Unsupported,
             // The AsyncAPI's `OrderResponse` echoes the order `type` (so ALO), and every
             // `order_response` and page row the place stages captured carries `type` (`ALO` or
             // `LIMIT`), `time_in_force` and `reduce_only` (`fixtures/qfex/exec-recorded/

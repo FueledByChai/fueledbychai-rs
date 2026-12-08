@@ -1,0 +1,5 @@
+error[E0063]: missing field `resync_on_demand` in initializer of `OrderCaps`
+  --> tests/ui_caps/order_caps_missing_resync_on_demand.rs:13:13
+   |
+13 |     let _ = OrderCaps {
+   |             ^^^^^^^^^ missing `resync_on_demand`

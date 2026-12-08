@@ -187,11 +187,11 @@ pub use drain_bound::{DrainBound, DrainBoundError};
 pub use epoch::{Admit, EpochError, Epochs, Input};
 pub use error::{Cause, NetError, Step};
 pub use exact::{ExactReport, OutboundDiff};
-pub use exec_orders::{ExecOrders, RpcIds, SubmitRefusal};
+pub use exec_orders::{ExecOrders, ResyncRefusal, RpcIds, SubmitRefusal};
 pub use exec_replay::{ExecReplay, ExecReplayConfig, ExecReplayCounters};
 pub use exec_session::{
     AccountWideCodAuthority, ExecControl, ExecCounters, ExecHandler, ExecSession,
-    ExecSessionConfig, ExecSessionError,
+    ExecSessionConfig, ExecSessionError, OnDemandResync,
 };
 pub use in_process::{InProcessStream, OrderEntryPeer, PeerFeed};
 pub use inputs::{

@@ -148,6 +148,7 @@ fn caps(fee_sign: VenueFeeSign) -> VenueCaps {
                 snapshot_reads: SnapshotReads::OneInstant,
                 // A synthetic snapshot, answered from the stub's own state: it never lags.
                 snapshot_lag_bound: Duration::ZERO,
+                resync_on_demand: Support::Unsupported,
                 events_echo_flags: true,
                 sign_cost_hint_us: 0,
             },
@@ -4512,19 +4513,23 @@ fn a_resync_is_answered_after_the_latency_with_the_resting_orders_and_the_positi
 }
 
 #[test]
-fn a_resync_with_nothing_resting_or_filled_is_its_begin_and_end_and_one_at_a_time() {
+fn a_resync_with_nothing_resting_or_filled_is_its_begin_and_end_and_a_second_replaces_the_first() {
     let mut v = Venue::new(Bracket::Middle);
     let asked = T0;
     assert_eq!(v.resync(asked).as_slice().len(), 1);
-    // A second asked before the first is answered writes nothing: one resync at a time.
-    assert!(v.resync(asked + MS).is_empty());
+    // A second asked before the first is answered replaces it (decision 0171 item 2): it
+    // writes the next request, the engine answers both, and only the second's answer is
+    // pushed, the first's dropped with no error.
+    let replacing = asked + MS;
+    assert_eq!(v.resync(replacing).as_slice().len(), 1);
     v.tick(asked + 10 * MS);
     let begin = |at: u64| ExecEvent::ResyncBegin {
         watermark: WallNs(WALL0 + at as i64),
     };
     let got = v.frames();
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].1, [begin(asked), ExecEvent::ResyncEnd]);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].1.is_empty(), "{got:?}");
+    assert_eq!(got[1].1, [begin(replacing), ExecEvent::ResyncEnd]);
     // Once it is answered the next is asked, its watermark its own.
     let again = T0 + 20 * MS;
     assert_eq!(v.resync(again).as_slice().len(), 1);
@@ -4594,16 +4599,29 @@ fn a_resync_answer_from_an_earlier_connection_is_dropped_and_the_next_one_still_
     let again = old + 10 * MS;
     assert_eq!(v.resync(again).as_slice().len(), 1);
     assert_eq!(v.decode(&stale[0].frame), Ok(Vec::new()));
-    // While it is unanswered another call asks nothing.
-    assert!(v.resync(again + MS).is_empty());
+    // While it is unanswered another call replaces it (decision 0171 item 2): it writes the
+    // next request, the engine answers both, and only the second's answer is pushed.
+    let replacing = again + MS;
+    assert_eq!(v.resync(replacing).as_slice().len(), 1);
     v.tick(again + 10 * MS);
     let got = v.frames();
     let begin = ExecEvent::ResyncBegin {
-        watermark: WallNs(WALL0 + again as i64),
+        watermark: WallNs(WALL0 + replacing as i64),
     };
-    // The order the venue cancelled is not resting.
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].1, [begin, ExecEvent::ResyncEnd]);
+    // The replaced call's answer is dropped, reporting nothing and no error; the order the
+    // venue cancelled is not resting.
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].1.is_empty(), "{got:?}");
+    assert_eq!(got[1].1, [begin, ExecEvent::ResyncEnd]);
+    let n = v.frames.len();
+    let (replaced, answered) = (v.frames[n - 2].frame.clone(), v.frames[n - 1].frame.clone());
+    // The replaced call's answer arriving after the replacement was answered is dropped too,
+    // and the replacement's answered again is one nobody asked for.
+    assert_eq!(v.decode(&replaced), Ok(Vec::new()));
+    assert_eq!(
+        v.decode(&answered),
+        Err(DecodeError::Malformed("no resync asked for"))
+    );
     // An answer naming a request after the open that nobody asked for is still refused.
     let unasked = format!("resync|seq=9|wm={}|req=9", WALL0 + (again + MS) as i64);
     assert_eq!(

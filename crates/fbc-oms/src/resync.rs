@@ -79,7 +79,11 @@
 //! difference is reported ([`PositionCheck::Desync`]). Every resync reconciles the orders the
 //! registry holds as order updates (the snapshot's cumulative fill raises `cum_venue` only),
 //! the Unknown ladder's included ([`Registry::on_resync`]), and acts on the orphans it finds on a
-//! seeded market (0005's I7, decision 0108; `src/orphans.rs`).
+//! seeded market (0005's I7, decision 0108; `src/orphans.rs`). A later resync may come
+//! mid-epoch, asked by the consumer ([`Registry::resync_on_demand`], decision 0171 item 9): it
+//! views nothing, and its rows of the orders the registry holds off the Unknown ladder set no
+//! price, total or ordering key (`OrderRecord::apply_shown`), since a row read before an amend
+//! the stream has since confirmed would set the order back.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -114,7 +118,8 @@ pub struct ResyncSnapshot {
     /// (decision 0158), a value earlier than the request's `EncodeCtx.mono` only fails closed;
     /// its other uses keep decisions 0055 and 0157 item 8 (decision 0165 item 6). fbc-live's
     /// link takes the receive time of the order connection's authentication that preceded the
-    /// request (decision 0165 item 5).
+    /// request (decision 0165 item 5), and for a resync the consumer asked mid-epoch the ask's
+    /// own `EncodeCtx.mono` (decision 0171 item 10).
     pub requested_at: MonoNs,
     /// The open orders (`ResyncOrder`).
     pub orders: Vec<VenueOrderSnapshot>,
@@ -227,6 +232,10 @@ pub struct ResyncReport {
     /// The markets in Killed, in id order: the kill switch's cancel everything goes out again
     /// for each ([`Registry::cancel_everything`]), repeated on each resync (decision 0012).
     pub cancel_everything: Vec<InstrumentId>,
+    /// It was a resync the consumer asked mid-epoch, applied by [`Registry::resync_on_demand`]
+    /// (decision 0171 item 9): it viewed nothing, and set no price, total or ordering key of an
+    /// order it showed.
+    pub on_demand: bool,
 }
 
 /// A market's position, as the registry knows it.
@@ -707,6 +716,44 @@ impl Registry {
         snap: &ResyncSnapshot,
         key: OrderKey,
     ) -> Result<ResyncReport, ResyncError> {
+        self.apply_resync(cfg, caps, snap, key, false)
+    }
+
+    /// Applies the snapshot of a resync the consumer asked mid-epoch, delivered under `key`
+    /// (decision 0171 item 9), as [`Registry::resync`] applies one: 0055's compare at its
+    /// watermark, the Unknown ladder, the orphans, the sightings of orders not ours, the seed of
+    /// a market not seeded yet, and the report, which says it was one
+    /// ([`ResyncReport::on_demand`]). It differs in two ways:
+    /// - it never views the account's open orders (decision 0165): its `requested_at` may lie
+    ///   the lag bound after a live report the venue does not yet back (0165 item 4), so a view
+    ///   comes only from an epoch's own resync;
+    /// - a row of an order the registry holds that is not on the Unknown ladder sets the
+    ///   order's venue id where it has none, raises its venue cumulative fill, opens a PendingNew
+    ///   order the row shows resting and ends one the row shows ended, but moves nothing else: no
+    ///   price, total, ordering key or command in flight. A row read before an amend the stream
+    ///   has since confirmed would set the order back, and a venue-less key would untie its
+    ///   later updates.
+    ///
+    /// fbc-live applies it with `requested_at` the ask's own time (decision 0171 item 10).
+    pub fn resync_on_demand(
+        &mut self,
+        cfg: &LadderConfig,
+        caps: &OrderCaps,
+        snap: &ResyncSnapshot,
+        key: OrderKey,
+    ) -> Result<ResyncReport, ResyncError> {
+        self.apply_resync(cfg, caps, snap, key, true)
+    }
+
+    /// [`Registry::resync`], or [`Registry::resync_on_demand`] when `on_demand`.
+    fn apply_resync(
+        &mut self,
+        cfg: &LadderConfig,
+        caps: &OrderCaps,
+        snap: &ResyncSnapshot,
+        key: OrderKey,
+        on_demand: bool,
+    ) -> Result<ResyncReport, ResyncError> {
         self.reap_dropped();
         let mut positions = HashMap::new();
         for &(inst, pos) in &snap.positions {
@@ -726,6 +773,7 @@ impl Registry {
             without_cid: self.without_cid(snap),
             untrustworthy: caps.snapshot_source != SnapshotSource::Trustworthy,
             cancel_everything: self.entries.killed(),
+            on_demand,
             ..ResyncReport::default()
         };
         let seeds = if report.untrustworthy {
@@ -753,8 +801,12 @@ impl Registry {
                     self.with_record(cid, |rec| rec.count_venue_fill(o.cum_filled));
                     continue;
                 }
-                let u = update_of(o);
-                self.with_record(cid, |rec| rec.apply_update(&u, key));
+                if on_demand {
+                    self.with_record(cid, |rec| rec.apply_shown(o, key));
+                } else {
+                    let u = update_of(o);
+                    self.with_record(cid, |rec| rec.apply_update(&u, key));
+                }
             }
         }
 
@@ -788,14 +840,15 @@ impl Registry {
         // The orders not ours it shows open come into view, from any source; only a
         // trustworthy one shows the account's open orders (FBC-gzm), and only when requested at
         // least the venue's lag bound after the latest live report since the latest order-entry
-        // epoch end (decision 0165).
+        // epoch end (decision 0165), and never one the consumer asked mid-epoch (decision 0171
+        // item 9).
         for o in &snap.orders {
             if o.state == VenueOrderState::Open && self.not_ours(o) {
                 self.foreign.open(o.inst, Some(&o.vid));
             }
         }
         self.shown_by_snapshot(caps, snap, &mut report);
-        if !report.untrustworthy {
+        if !report.untrustworthy && !on_demand {
             self.foreign
                 .viewed(snap.requested_at, caps.snapshot_lag_bound);
         }

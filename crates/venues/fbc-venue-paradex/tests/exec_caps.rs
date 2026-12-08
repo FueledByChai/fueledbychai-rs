@@ -185,6 +185,7 @@ fn every_order_and_fill_capability_is_the_value_the_record_states() {
     assert_eq!(o.ordering_key, OrderingKey::VenueSeq);
     assert_eq!(o.snapshot_source, SnapshotSource::Trustworthy);
     assert_eq!(o.snapshot_reads, SnapshotReads::Separate);
+    assert_eq!(o.resync_on_demand, Support::Native);
     assert_eq!(o.sign_cost_hint_us, 200);
     let f = &exec.fills;
     assert_eq!(f.source, FillSource::Native);
@@ -194,6 +195,22 @@ fn every_order_and_fill_capability_is_the_value_the_record_states() {
     assert!(!f.replays_fills_on_reconnect);
     // The WebSocket introduction states no maximum lifetime: no rotation (decision 0160).
     assert_eq!(exec.max_conn_lifetime, None);
+}
+
+/// Decision 0171 item 2: Paradex serves an on-demand resync, its value citing the record and the
+/// codec that meets the contract.
+#[test]
+fn an_on_demand_resync_is_declared_native_citing_the_record_and_the_codec() {
+    assert_eq!(exec::exec_caps().order.resync_on_demand, Support::Native);
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/exec/caps.rs")).unwrap();
+    let declared = source
+        .split("resync_on_demand:")
+        .next()
+        .and_then(|before| before.rsplit("snapshot_lag_bound:").next())
+        .expect("the declaration follows snapshot_lag_bound");
+    assert!(declared.contains("decision 0171 item 2"), "{declared}");
+    assert!(declared.contains("read_only.rs"), "{declared}");
 }
 
 #[test]
