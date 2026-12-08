@@ -315,16 +315,18 @@
 //! takes it, its events handed on, and counted ([`ExecCounters::drained`]). Where such a
 //! reconnect is the order connection's, its epoch ends in the turn that reads the call, its end
 //! told before the drain begins, and the drain reads the other endpoints alone (items 2 and 6).
-//! The drain yields whenever the runtime's cooperative budget is spent. The bound runs from the drain's beginning on the runtime's clock and is checked
-//! before each read and poll; once it has passed nothing more is taken, what is left is never
-//! stamped, and the drain is counted cut ([`ExecCounters::drains_cut`]) unless it had already
-//! read and polled everything (item 4). Each epoch it read then ends as at a stop, the order
-//! connection's first: its `Closed` journaled after every drained input, a close frame where the
-//! buckets admit one, the handler told its end once, the requests in flight and timers dropped,
-//! and `run` returns `Ok(())` (item 6). Dropping the control during the drain ends it at once as
-//! a stop (item 7). The journal gains no record (item 8): decoder replay feeds the drained inputs
-//! as the live session took them, and [`ExecReplay`](crate::ExecReplay)'s control takes the call
-//! and does nothing with it.
+//! The drain yields whenever the runtime's cooperative budget is spent, and once the control has
+//! dropped it reads and takes nothing more after a yield (item 7). The bound runs from the
+//! drain's beginning on the runtime's clock and is checked before each read and poll; once it
+//! has passed nothing more is taken, what is left is never stamped, and the drain is counted cut
+//! ([`ExecCounters::drains_cut`]) unless it had already read and polled everything (item 4).
+//! Each epoch it read then ends as at a stop, the order connection's first: its `Closed`
+//! journaled after every drained input, a close frame where the buckets admit one, the handler
+//! told its end once, the requests in flight and timers dropped, and `run` returns `Ok(())`
+//! (item 6). Dropping the control during the drain ends it at once as a stop (item 7). The
+//! journal gains no record (item 8): decoder replay feeds the drained inputs as the live session
+//! took them, and [`ExecReplay`](crate::ExecReplay)'s control takes the call and does nothing
+//! with it.
 //!
 //! One thread drives a session (design §5.1): [`ExecSession::run`] spawns no task.
 
@@ -1194,12 +1196,9 @@ impl<H: ExecHandler> ExecSession<H> {
             // its requests hold in the consumer's table, which the session, kept, never reports
             // again (decision 0105; Codex P1 r4312949559 on PR #174).
             let _give_back = self.rpcs.give_back_on_drop();
-            // A drain asked before the run connects nothing (decision 0169 item 2).
-            let ran = if self.draining() {
-                Ok(())
-            } else {
-                self.run_epochs().await
-            };
+            // A drain asked before the run connects nothing (decision 0169 item 2): the wait to
+            // connect sees the drain before it makes an attempt, and no leg is polled.
+            let ran = self.run_epochs().await;
             // A drain that found the order connection with no open epoch, or ended it as it
             // opened, takes the other endpoints alone, after that end was told (item 2).
             let ran = match ran {
@@ -1407,7 +1406,7 @@ impl<H: ExecHandler> ExecSession<H> {
         while !self.stopped()
             && let Some(run) = self.drain_run.as_mut()
             && !run.ended.contains(&own)
-            && let Drained::Took(Some(Ok(message))) = read_drained(ws, run).await
+            && let Drained::Took(Some(Ok(message))) = read_drained(ws, run, &self.core.stop).await
         {
             run.taken += 1;
             let rx = ws.as_ref().and_then(Wire::kernel_rx);
@@ -1419,7 +1418,8 @@ impl<H: ExecHandler> ExecSession<H> {
         }
         while !self.stopped()
             && let Some(run) = self.drain_run.as_mut()
-            && let Drained::Took(done) = poll_drained(&mut self.core.http, run).await
+            && let Drained::Took(done) =
+                poll_drained(&mut self.core.http, run, &self.core.stop).await
         {
             run.taken += 1;
             // A result of an epoch that has ended is dropped and counted, as a turn drops it.
@@ -2295,15 +2295,19 @@ enum Drained<T> {
     Waits,
     /// Nothing: the bound had passed.
     Cut,
+    /// Nothing: the control dropped as the drain yielded (decision 0169 item 7).
+    Stopped,
 }
 
 /// What a read of `ws` gives without waiting, within `run`'s bound (decision 0169 items 3 and
 /// 4): a message, or the connection's end. The drain yields first whenever the task's
 /// cooperative budget is spent, so the shard's other members are polled between (0100), and
-/// reads again after a yield when a spent budget cut the read short.
+/// reads again after a yield when a spent budget cut the read short. A yield lets the control
+/// drop, so nothing more is read after one once `stop` shows it dropped (item 7).
 async fn read_drained(
     ws: &mut Option<Link>,
     run: &mut DrainRun,
+    stop: &watch::Receiver<()>,
 ) -> Drained<Option<Result<Message, WsError>>> {
     loop {
         if run.passed() {
@@ -2311,6 +2315,9 @@ async fn read_drained(
         }
         if !tokio::task::coop::has_budget_remaining() {
             tokio::task::yield_now().await;
+            if stop.has_changed().is_err() {
+                return Drained::Stopped;
+            }
             continue;
         }
         match next_frame(ws).now_or_never() {
@@ -2326,10 +2333,12 @@ async fn read_drained(
 /// (decision 0169 items 3 and 4). The set is polled again while a poll leaves one of its
 /// requests ready to be polled again (one woke itself, as a kept-alive exchange does once it
 /// has read its response), yielding first whenever the budget is spent; a request a poll leaves
-/// waiting on its socket or a timer has not come back.
+/// waiting on its socket or a timer has not come back. Nothing more is taken after a yield once
+/// `stop` shows the control dropped (item 7).
 async fn poll_drained(
     set: &mut FuturesUnordered<Pending>,
     run: &mut DrainRun,
+    stop: &watch::Receiver<()>,
 ) -> Drained<Answered> {
     loop {
         if run.passed() {
@@ -2337,6 +2346,9 @@ async fn poll_drained(
         }
         if !tokio::task::coop::has_budget_remaining() {
             tokio::task::yield_now().await;
+            if stop.has_changed().is_err() {
+                return Drained::Stopped;
+            }
             continue;
         }
         let woke = Arc::new(Woke::default());
