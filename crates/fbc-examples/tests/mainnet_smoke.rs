@@ -622,6 +622,26 @@ async fn mainnet_smoke_places_one_post_only_order_cancels_it_and_stops_against_a
             .contains("GET /positions 0 lots, the registry 0 lots (0 fills applied): they agree"),
         "{printed}"
     );
+    // After Stop the session drains then stops, as testnet_trade's does (decision 0169 item
+    // 9): its DRAIN line follows STEP stop and comes before DONE, and the drain's own close is
+    // told as no reconnect.
+    let drain_at = printed
+        .find("\nDRAIN ")
+        .unwrap_or_else(|| panic!("no DRAIN line:\n{printed}"));
+    let done_at = printed.find("DONE ok").unwrap();
+    assert!(stop_line < drain_at && drain_at < done_at, "{printed}");
+    assert!(
+        printed[drain_at + 1..]
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(" frames and HTTP answers handed on after Stop"),
+        "{printed}"
+    );
+    assert!(
+        !printed[stop_line..].contains("reconnects, logs in and arms again"),
+        "{printed}"
+    );
     // The chain and the mark were read before anything else.
     let requests = stub.http_requests();
     assert_eq!(requests[0], "GET /v1/system/config", "{requests:?}");
@@ -1217,6 +1237,8 @@ fn help_names_the_environment_the_prerequisites_and_every_line() {
         "STEP mark",
         "SEED",
         "STEP stop",
+        // The session's drain after Stop (decision 0169).
+        "DRAIN",
         "TIMEOUT",
         "DONE ok|failed",
         // The position check (FBC-hpg6).

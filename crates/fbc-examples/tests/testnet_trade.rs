@@ -47,14 +47,15 @@ use std::time::Duration;
 
 use args::{Options, OrderSide, Parsed, TESTNET_CHAIN, USAGE};
 use fbc_conformance::{
-    Frame, HttpReply, HttpRouter, PathPattern, Responder, Step, StubServer, WsScript,
+    Frame, HttpReply, HttpRouter, PathPattern, Pusher, Responder, Step, StubServer, WsScript,
 };
-use fbc_core::{Secret, Secrets};
-use fbc_runtime::ProxyConfig;
+use fbc_core::{Envelope, ExecEvent, Secret, Secrets};
 use fbc_runtime::http::Method;
+use fbc_runtime::{DrainBound, ExecControl, ExecCounters, ExecHandler, ExecSession, ProxyConfig};
 use fbc_venue_paradex::auth::{ACCOUNT_ADDRESS, SIGNING_KEY};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The session token the stub's login gives: made-up text that never looks like a JWT.
 const TOKEN: &str = "SYNTHETIC.session-token.testnet-trade";
@@ -725,6 +726,14 @@ fn steps(printed: &str) -> Vec<String> {
         .collect()
 }
 
+/// Where the `DRAIN` line (decision 0169 item 9) starts in `printed`.
+fn drain_line(printed: &str) -> usize {
+    printed
+        .find("\nDRAIN ")
+        .map(|at| at + 1)
+        .unwrap_or_else(|| panic!("no DRAIN line:\n{printed}"))
+}
+
 #[tokio::test]
 async fn testnet_trade_places_one_post_only_order_and_cancels_it_against_the_stub() {
     let placed = Arc::new(Mutex::new(Placed::default()));
@@ -832,6 +841,23 @@ async fn testnet_trade_places_one_post_only_order_and_cancels_it_against_the_stu
         "{printed}"
     );
     assert_eq!(printed.matches("POSITION ").count(), 1, "{printed}");
+    // After Stop the session drains then stops (decision 0169 item 9): its DRAIN line follows
+    // STEP stop and comes before DONE, and the drain's own close is told as no reconnect.
+    let drain_at = drain_line(&printed);
+    let done_at = printed.find("DONE ok").unwrap();
+    assert!(stop_line < drain_at && drain_at < done_at, "{printed}");
+    assert!(
+        printed[drain_at..]
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(" frames and HTTP answers handed on after Stop"),
+        "{printed}"
+    );
+    assert!(
+        !printed[stop_line..].contains("reconnects, logs in and arms again"),
+        "{printed}"
+    );
     // The touch was read twice: to price the order, and just before the place.
     assert!(printed.contains("BBO again bid 62000.2"), "{printed}");
     let book = format!("GET /v1/orderbook/{MARKET}?depth=15");
@@ -1264,6 +1290,8 @@ fn help_names_the_environment_the_flags_and_every_line() {
         "STEP cancel-ack",
         "STEP closed",
         "STEP stop",
+        // The session's drain after Stop (decision 0169).
+        "DRAIN",
         "TIMEOUT",
         "DONE",
         // The position check (FBC-hpg6).
@@ -2313,6 +2341,106 @@ fn sbe_fixture(name: &str) -> Vec<u8> {
         .collect()
 }
 
+/// A loopback HTTP/1.1 server standing in for the stub's REST endpoint in one test: it answers
+/// the login, the order book and `GET /orders` as [`routes`] does, and `GET /positions` flat;
+/// as the second read of the positions (Stop's, the resync's being the first) comes in, it first
+/// pushes `position` on the order socket through `pusher` and waits for the session's pong to a
+/// ping sent after it, so the session has read it, then answers. Its base URL, at `/v1`.
+async fn stop_read_server(pusher: Pusher, position: Vec<u8>) -> String {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let book = Arc::new(fs::read(fixture("paradex/rest/orderbook-btc-2002.json")).unwrap());
+    let reads = Arc::new(AtomicU64::new(0));
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (pusher, position) = (pusher.clone(), position.clone());
+            let (book, reads) = (Arc::clone(&book), Arc::clone(&reads));
+            tokio::spawn(async move {
+                let (mut socket, line) = read_request(socket).await;
+                let path = line.split(' ').nth(1).unwrap_or("");
+                let path = path.split('?').next().unwrap_or("");
+                let empty = br#"{"results":[]}"#.to_vec();
+                let body = match path {
+                    "/v1/auth" => format!(r#"{{"jwt_token":"{TOKEN}"}}"#).into_bytes(),
+                    "/v1/orders" => empty,
+                    "/v1/positions" => {
+                        if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                            pusher.push(0, Frame::Binary(position)).await.unwrap();
+                            assert!(pusher.barrier(0).await, "the session read the position");
+                        }
+                        empty
+                    }
+                    _ if path == format!("/v1/orderbook/{MARKET}") => book.to_vec(),
+                    _ => panic!("an unexpected request {line}"),
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+/// Reads one HTTP/1.1 request off `socket` whole, its head and then its body by its
+/// `Content-Length`: the socket, and the request line.
+async fn read_request(mut socket: tokio::net::TcpStream) -> (tokio::net::TcpStream, String) {
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "the request ended before its head");
+        got.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&got[..head_end]).into_owned();
+    let length = head
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
+    while got.len() < head_end + length {
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "the request ended before its body");
+        got.extend_from_slice(&chunk[..n]);
+    }
+    let line = head.lines().next().unwrap_or("").to_owned();
+    (socket, line)
+}
+
+/// A note that comes in during Stop after its last wait, here the venue's position pushed while
+/// Stop's own `GET /positions` waits for its answer, is printed with Stop's lines, before the
+/// session drains: the `DRAIN` line follows it (decision 0169 item 9).
+#[tokio::test]
+async fn a_note_that_comes_in_during_stop_is_printed_before_the_drain_line() {
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let serves = Arc::clone(&placed);
+    let (script, pusher) = WsScript::serving(move |_| responder(Arc::clone(&serves)));
+    let stub = StubServer::start(script, HttpRouter::new()).await.unwrap();
+    let position = sbe_fixture("position-long-v2.sbe.txt");
+    let mut opts = options(&stub, "10");
+    opts.rest_url = stop_read_server(pusher, position).await;
+    let (report, printed) = run_against(&opts).await;
+    assert!(stub.failures().is_empty(), "{:?}", stub.failures());
+    assert!(!report.ok, "{printed}");
+    let stop_at = printed.find("STEP stop").unwrap();
+    let said = "NOTE the account's position in instrument 1 is 15000 lots";
+    let said_at = printed
+        .find(said)
+        .unwrap_or_else(|| panic!("{said:?} not said:\n{printed}"));
+    let drain_at = drain_line(&printed);
+    assert!(stop_at < said_at && said_at < drain_at, "{printed}");
+}
+
 #[tokio::test]
 async fn a_fill_not_of_our_orders_or_a_moved_position_fails_the_run() {
     // Each comes in while the placed order's cancel is answered, the round trip otherwise
@@ -2348,8 +2476,16 @@ async fn a_fill_not_of_our_orders_or_a_moved_position_fails_the_run() {
         stub.finished().await.unwrap();
         assert!(printed.contains("STEP closed"), "{printed}");
         assert!(!report.ok, "{printed}");
-        assert!(printed.contains(said), "{printed}");
-        assert!(printed.contains("DONE failed"), "{printed}");
+        // The run audits once its session has drained after Stop (decision 0169 item 9): what
+        // it says comes after STEP stop and the DRAIN line, before DONE.
+        let stop_at = printed.find("STEP stop").unwrap();
+        let drain_at = drain_line(&printed);
+        let done_at = printed.find("DONE failed").unwrap();
+        let said_at = printed[drain_at..]
+            .find(said)
+            .map(|at| drain_at + at)
+            .unwrap_or_else(|| panic!("{said:?} not said after the drain:\n{printed}"));
+        assert!(stop_at < drain_at && said_at < done_at, "{printed}");
     }
 }
 
@@ -4086,4 +4222,119 @@ fn a_bracketed_ipv6_proxy_is_kept_without_its_brackets() {
             port: 1080
         }
     );
+}
+
+#[test]
+fn drain_notes_name_a_cut_drain_and_a_run_that_did_not_end() {
+    let clean = ExecCounters::default();
+    assert!(trade::drain_notes(&Ok(()), &clean).is_empty());
+    // The bound passed before the drain had read everything: what it left was never read.
+    let cut = ExecCounters {
+        drains_cut: 1,
+        ..ExecCounters::default()
+    };
+    let notes = trade::drain_notes(&Ok(()), &cut);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("cut at its 1 s bound"), "{notes:?}");
+    // The run did not end within the wait, or ended in an error: said with why.
+    let late: Result<(), String> = Err("it did not end within 5 s".to_owned());
+    let notes = trade::drain_notes(&late, &clean);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("it did not end within 5 s"), "{notes:?}");
+    assert_eq!(trade::drain_notes(&late, &cut).len(), 2);
+}
+
+#[test]
+fn a_run_passes_after_its_drain_only_when_the_audit_passed_and_the_drain_left_no_note() {
+    let clean = ExecCounters::default();
+    let cut = ExecCounters {
+        drains_cut: 1,
+        ..ExecCounters::default()
+    };
+    let late: Result<(), String> = Err("it did not end within 5 s".to_owned());
+    assert!(trade::passes_after_drain(
+        true,
+        &trade::drain_notes(&Ok(()), &clean)
+    ));
+    assert!(!trade::passes_after_drain(
+        false,
+        &trade::drain_notes(&Ok(()), &clean)
+    ));
+    // A drain the bound cut, or a run that did not end as a drain ends, fails a run whose
+    // audit passed.
+    for notes in [
+        trade::drain_notes(&Ok(()), &cut),
+        trade::drain_notes(&late, &clean),
+    ] {
+        assert!(!trade::passes_after_drain(true, &notes), "{notes:?}");
+    }
+}
+
+/// A handler that keeps nothing: the sessions below are never run.
+struct Nothing;
+
+impl ExecHandler for Nothing {
+    fn on_exec(&mut self, _env: Envelope<ExecEvent>) {}
+}
+
+/// A Paradex session on loopback URLs nothing listens on, and its control: built, never run
+/// against anything.
+fn never_run_session() -> (ExecSession<Nothing>, ExecControl) {
+    let factory: &'static fbc_venue_paradex::ParadexFactory = &fbc_venue_paradex::ParadexFactory;
+    let cfg = testnet::config("http://127.0.0.1:9/v1", "ws://127.0.0.1:9/v1");
+    let specs = testnet::specs(
+        factory,
+        &cfg,
+        MARKET,
+        Decimal::from_str("0.1").unwrap(),
+        Decimal::from_str("0.00001").unwrap(),
+    )
+    .unwrap();
+    let session_cfg =
+        testnet::session_config(factory, cfg, secrets(), specs, &ProxyConfig::Direct, 1).unwrap();
+    ExecSession::new(session_cfg, Nothing).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn drive_then_drain_reports_a_session_that_ended_first_and_a_run_not_ended_within_the_wait() {
+    let bound = DrainBound::new(trade::DRAIN_BOUND).unwrap();
+    let wait = trade::DRAIN_WAIT;
+    let never = || std::future::pending::<((), ExecControl)>();
+    // The session's end before the driver's is an error naming it.
+    let refused =
+        testnet::drive_then_drain(async { Err::<(), _>("refused") }, never(), bound, wait);
+    assert_eq!(refused.await.unwrap_err(), "refused");
+    let stopped = testnet::drive_then_drain(async { Ok::<(), String>(()) }, never(), bound, wait);
+    assert_eq!(stopped.await.unwrap_err(), "stopped");
+    // The driver done, the drain asked: a run that ends then (here, one asked before it
+    // connects anything, decision 0169 item 2) ended, the driver's output handed back.
+    let (mut session, control) = never_run_session();
+    let drained =
+        testnet::drive_then_drain(session.run(), async { (7, control) }, bound, wait).await;
+    assert_eq!(drained.unwrap(), (7, Ok(())));
+    assert_eq!(session.counters().drained, 0);
+    // One that ends in an error after the drain was asked did not end as a drain ends.
+    let (_session, control) = never_run_session();
+    let broken = testnet::drive_then_drain(
+        async { Err::<(), _>("broken") },
+        async { (8, control) },
+        bound,
+        wait,
+    );
+    let (out, ended) = broken.await.unwrap();
+    assert_eq!(out, 8);
+    assert!(ended.unwrap_err().contains("broken"));
+    // One still running at the end of the wait did not end within it.
+    let (_session, control) = never_run_session();
+    let start = tokio::time::Instant::now();
+    let late = testnet::drive_then_drain(
+        std::future::pending::<Result<(), String>>(),
+        async { (9, control) },
+        bound,
+        wait,
+    );
+    let (out, ended) = late.await.unwrap();
+    assert_eq!(out, 9);
+    assert!(ended.unwrap_err().contains("did not end within 5 s"));
+    assert_eq!(start.elapsed(), wait);
 }

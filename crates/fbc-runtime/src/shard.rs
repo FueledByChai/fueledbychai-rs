@@ -53,12 +53,13 @@
 //! members' runs dropped (their connections close, which per-connection cancel-on-disconnect
 //! protects, 0058) and their orders ended, so nothing submitted to them afterwards is taken;
 //! the run's return or drop ends them too. A ladder command never submitted, because its
-//! session had ended or the run ended before its turn, is handed back to the consumer with no
-//! request id ([`Decide::unsubmitted`]); one submitted and withdrawn because the run or its
-//! session ended before the session encoded it (a session failing after taking it, as on a
-//! short nonce reservation, included) is handed back with the account and request id
-//! [`Decide::submitted`] named ([`Decide::withdrawn`], a [`LadderWithdrawal`], by default handed
-//! on to [`Decide::unsubmitted`]; decision 0167 item 5). Both are counted
+//! session had ended or begun its drain (decision 0169 item 5) or the run ended before its
+//! turn, is handed back to the consumer with no request id ([`Decide::unsubmitted`]); one
+//! submitted and withdrawn because the run or its session ended, or its session's drain began,
+//! before the session encoded it (a session failing after taking it, as on a short nonce
+//! reservation, included) is handed back with the account and request id [`Decide::submitted`]
+//! named ([`Decide::withdrawn`], a [`LadderWithdrawal`], by default handed on to
+//! [`Decide::unsubmitted`]; decisions 0167 item 5 and 0169 item 5). Both are counted
 //! ([`ShardHost::unsubmitted`]); nothing of either reached a codec. A consumer that drops the
 //! run while a ladder goes out is handed back the same.
 //!
@@ -267,10 +268,10 @@ impl<'a> LadderSubmission<'a> {
     }
 }
 
-/// A ladder command the host submitted and took back, its session or the run having ended
-/// before the session encoded it ([`Decide::withdrawn`], decision 0167 item 5): nothing of it
-/// reached a codec, so no context names its request id, nothing answers it and no
-/// `on_submitted` reports it. Only the host builds one.
+/// A ladder command the host submitted and took back, its session or the run having ended, or
+/// its session's drain begun, before the session encoded it ([`Decide::withdrawn`], decisions
+/// 0167 item 5 and 0169 item 5): nothing of it reached a codec, so no context names its request
+/// id, nothing answers it and no `on_submitted` reports it. Only the host builds one.
 #[derive(Debug)]
 pub struct LadderWithdrawal {
     account: AccountKey,

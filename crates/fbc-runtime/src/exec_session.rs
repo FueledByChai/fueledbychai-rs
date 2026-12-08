@@ -20,19 +20,21 @@
 //! stamp and handed to the consumer's [`ExecHandler`] at once, on the thread that drives the
 //! session and before the next frame is read, as 0023 does for market data. An event of an
 //! ended epoch is dropped and counted ([`ExecSession::stale`] of [`Input::Event`]): the epoch
-//! ends at once when the consumer stops the session, even inside its handler, so the rest of
-//! the frame being handled reaches it no more.
+//! ends at once when the consumer stops the session by dropping its [`ExecControl`], even inside
+//! its handler, so the rest of the frame being handled reaches it no more. A consumer that would
+//! rather have what each connection has already received handed on first asks the session to
+//! drain then stop (the section below, decision 0169).
 //!
-//! The codec's effects are executed in order, each only while the session has not stopped: a
-//! frame for the session's own stream is charged to the buckets and written, a reconnect of it
-//! ends the epoch and opens the next through the consumer's [`ReconnectPacing`]. What `on_open`
-//! asks for is charged together first: buckets that refuse it for now end the epoch as a drop,
-//! so `on_open` runs again on the next, opened no sooner than they would admit it, and frames
-//! that never fit together end the session. A
-//! session runs once ([`ExecSession::run`]): after an error, or once stopped, the consumer
-//! builds a new one to connect again. A frame or reconnect for another stream is a codec defect,
-//! refused and counted. A write waits on its peer at most the consumer's [`WriteStall`] window
-//! (0036).
+//! The codec's effects are executed in order, each only while the session has not stopped or
+//! read a drain call (but a command's reported sent, decision 0169 item 2): a frame for the
+//! session's own stream is charged to the buckets and written, a reconnect of it ends the epoch
+//! and opens the next through the consumer's [`ReconnectPacing`]. What `on_open` asks for is
+//! charged together first: buckets that refuse it for now end the epoch as a drop, so `on_open`
+//! runs again on the next, opened no sooner than they would admit it, and frames that never fit
+//! together end the session. A session runs once ([`ExecSession::run`]): after an error, or once
+//! stopped or drained, the consumer builds a new one to connect again. A frame or reconnect for
+//! another stream is a codec defect, refused and counted. A write waits on its peer at most the
+//! consumer's [`WriteStall`] window (0036).
 //!
 //! **The journal (FBC-2pr, decisions 0006, 0078).** With a [`Journal`] set
 //! ([`ExecSession::set_journal`]), the session records what crosses its boundary as a market-data
@@ -78,8 +80,10 @@
 //! stream alive with its own timer: it arms one and sends its keepalive frame, charged as it
 //! declares, as each fires (design §4.8, `on_timer`). Timers keep firing, and results keep
 //! coming back, while a write waits on a peer that stopped reading (FBC-ha3), and what they ask
-//! for joins the rest of the write's batch. Once the session stops, no timer firing or result
-//! reaches the codec, no effect is executed, and requests still in flight are dropped.
+//! for joins the rest of the write's batch, except once the session has read a drain call, when
+//! neither fires nor is taken as the write waits. Once the session stops, no timer firing or
+//! result reaches the codec, no effect is executed, and requests still in flight are dropped; a
+//! drain first takes the results that have come back (decision 0169 item 3).
 //!
 //! **Submitting commands (FBC-0ga, decision 0057).** Commands reach the codec only through the
 //! session's [`ExecOrders`] ([`ExecSession::orders`]): an order-affecting one only as the
@@ -281,8 +285,46 @@
 //! on a peer, within the write-stall window. A stop closes every endpoint's epoch, a frame
 //! already waiting on one stamped behind its close (once stopped, no other endpoint is read; one
 //! that woke as the control dropped from another thread is not stamped); an error, a dropped run
-//! or the session's drop ends each as it does the order connection's. An in-process stream
-//! stands in for exactly one connection.
+//! or the session's drop ends each as it does the order connection's. A drain reads every
+//! endpoint, the order connection first, then ends each as a stop does (below). An in-process
+//! stream stands in for exactly one connection.
+//!
+//! **Drain then stop (FBC-s3p2, decision 0169).** [`ExecControl::drain_then_stop`] asks the
+//! session to hand on what each connection has received without waiting, then stop, within the
+//! consumer's [`DrainBound`]; the first call's bound counts, and the call returns at once, from
+//! the handler, another task or another thread. The session reads the call where it reads the
+//! stop, and after each input it hands on and each command it sends (item 2). From that reading
+//! on it executes no effect a codec call asks for but a command's the handler was told was sent
+//! (no frame, HTTP request, timer, reconnect or routing to another endpoint), hands no request
+//! deadline to the codec, sends no arm or resync, judges no silence and takes no rotation, and
+//! ends no epoch for an arm failure or a resync deadline; a write waiting meanwhile fires no
+//! timer and takes no HTTP result. The drain begins once the input being handed on and the
+//! command being sent are done; at once while the order connection waits to reconnect, its
+//! attempt abandoned; as it opens, before `on_open`, ending that epoch at once; or before the
+//! run connects anything. At its beginning, [`ExecOrders`] refuses every command
+//! ([`SubmitRefusal::Ended`](crate::SubmitRefusal::Ended)), reads no place and no order held
+//! unprotected, and each command waiting is reported `NotSent(Disconnected)` with nothing
+//! reserved or written, but the shard host's kept command, which the host withdraws (item 5).
+//! The drain then yields once to the runtime, and reads each connection with an open epoch, the
+//! order connection first, then each other endpoint in plan order: every WebSocket message a
+//! read gives without waiting, up to a read that would wait, the connection's end or a drained
+//! input asking to reconnect its stream (nothing reconnects; nor is another endpoint's stream
+//! read at all whose reconnect an input taken before the call asked for and the session did not
+//! execute, item 2), then every result that has come back of that connection's HTTP requests
+//! (item 3), each stamped, journaled under its class in its open epoch and decoded as any turn
+//! takes it, its events handed on, and counted ([`ExecCounters::drained`]). Where such a
+//! reconnect is the order connection's, its epoch ends in the turn that reads the call, its end
+//! told before the drain begins, and the drain reads the other endpoints alone (items 2 and 6).
+//! The drain yields whenever the runtime's cooperative budget is spent. The bound runs from the drain's beginning on the runtime's clock and is checked
+//! before each read and poll; once it has passed nothing more is taken, what is left is never
+//! stamped, and the drain is counted cut ([`ExecCounters::drains_cut`]) unless it had already
+//! read and polled everything (item 4). Each epoch it read then ends as at a stop, the order
+//! connection's first: its `Closed` journaled after every drained input, a close frame where the
+//! buckets admit one, the handler told its end once, the requests in flight and timers dropped,
+//! and `run` returns `Ok(())` (item 6). Dropping the control during the drain ends it at once as
+//! a stop (item 7). The journal gains no record (item 8): decoder replay feeds the drained inputs
+//! as the live session took them, and [`ExecReplay`](crate::ExecReplay)'s control takes the call
+//! and does nothing with it.
 //!
 //! One thread drives a session (design §5.1): [`ExecSession::run`] spawns no task.
 
@@ -290,7 +332,9 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::rc::Rc;
-use std::task::Poll;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use fbc_core::{
@@ -302,6 +346,7 @@ use fbc_core::{
     VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderSnapshot, WallNs, dispatch,
 };
 use fbc_journal::{ControlEvent, NonceSourceId, Record};
+use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -313,6 +358,7 @@ use legs::{Leg, LegWake, Legs, Primary};
 use crate::auth::HandshakeHeaders;
 use crate::bounds::{InFlight, ReservedBound};
 use crate::connector::Connector;
+use crate::drain_bound::DrainBound;
 use crate::epoch::{Admit, EpochError, Epochs, Input};
 use crate::exec_gate::Hold;
 use crate::exec_orders::{ExecOrders, Queued, RpcIds, Rpcs, Shared, Taken};
@@ -324,8 +370,8 @@ use crate::ratelimit::{RateError, RateLimiter, Refused, Request};
 use crate::resync_deadline::ResyncDeadline;
 use crate::session::SessionError;
 use crate::session_core::{
-    Answered, Control, Core, CoreConfig, EpochInputs, IngestClock, TickToWire, close, frame_of,
-    http_of, next_frame, sleep_or_never, with_response,
+    Answered, Control, Core, CoreConfig, EpochInputs, IngestClock, Pending, TickToWire, WsError,
+    asked, close, frame_of, http_of, next_frame, sleep_or_never, with_response,
 };
 use crate::session_core::{Dial, Wire};
 use crate::stall::WriteStall;
@@ -338,7 +384,8 @@ pub trait ExecHandler {
     fn on_exec(&mut self, env: Envelope<ExecEvent>);
 
     /// Connection epoch `key` ended (a drop, a reconnect the codec asked for, a stalled write,
-    /// a silence or a rotation (decision 0160), an error or a stop): called once per epoch,
+    /// a silence or a rotation (decision 0160), an error, a stop or a drain (decision 0169
+    /// item 6)): called once per epoch,
     /// after every event of it the handler is given and before any of the next (as 0039 for
     /// market data). Nothing by default.
     ///
@@ -368,7 +415,10 @@ pub trait ExecHandler {
     ///
     /// Once the session ends (a stop or an error) nothing more is reported: not the commands
     /// still waiting, nor the one whose nonces the source mis-reserved, and a command reported
-    /// sent as the control dropped may never have been written. The consumer treats every
+    /// sent as the control dropped may never have been written. A drain (decision 0169 item 5)
+    /// reports each command waiting as it begins not sent, `NotSent(Disconnected)`, but the
+    /// shard host's kept one, which the host hands back; a command already reported sent is
+    /// written. The consumer treats every
     /// submission not reported, and every one reported sent and not answered, as unresolved
     /// until the venue is read again (0013 rule 1). A command submitted from this call waits for
     /// the session's next turn; one not sent is never resubmitted as it was (0013 rule 1).
@@ -394,7 +444,10 @@ pub trait ExecHandler {
     /// holds the order ended (a snapshot lagging an end heard on an earlier epoch) queries it
     /// instead (`ControlCommand::Query`), and the venue's answer showing it ended releases the
     /// market. One it neither cancels nor queries keeps its market held, and is told again on
-    /// each later epoch. Nothing by default.
+    /// each later epoch. It may be told as the session drains, an input the drain hands on
+    /// letting the epoch place: the cancels submitted then are refused,
+    /// [`SubmitRefusal::Ended`](crate::SubmitRefusal::Ended) (decision 0169 item 5). Nothing by
+    /// default.
     fn on_unprotected(&mut self, orders: &[VenueOrderSnapshot]) {
         let _ = orders;
     }
@@ -657,20 +710,57 @@ impl From<RateError> for ExecSessionError {
 }
 
 /// Stops a running session when dropped, even while a write waits on a peer that stopped
-/// reading, or inside the session's own handler. A decoder replay gives one too
+/// reading, or inside the session's own handler; asks it to drain then stop through
+/// [`ExecControl::drain_then_stop`] (decision 0169). A decoder replay gives one too
 /// ([`ExecReplay::new`](crate::ExecReplay::new)): a replayed handler drops it where it dropped
-/// its session's, and is then handed nothing more, as live (FBC-tgt).
+/// its session's, and is then handed nothing more, as live (FBC-tgt); its drain does nothing.
 #[derive(Debug)]
 pub struct ExecControl {
     /// Never sent on: its drop is the stop signal.
     _stop: watch::Sender<()>,
+    /// The drain asked, with the first call's bound: a channel of its own, since a write under
+    /// way and the session's waits read any change on the stop's as the stop (decision 0169).
+    drain: watch::Sender<Option<DrainBound>>,
 }
 
 impl ExecControl {
-    /// A control, and what its drop is read through.
-    pub(crate) fn pair() -> (ExecControl, watch::Receiver<()>) {
+    /// A control, what its drop is read through, and what its drain is read through.
+    pub(crate) fn pair() -> (
+        ExecControl,
+        watch::Receiver<()>,
+        watch::Receiver<Option<DrainBound>>,
+    ) {
         let (stop, dropped) = watch::channel(());
-        (ExecControl { _stop: stop }, dropped)
+        let (drain, asked) = watch::channel(None);
+        let control = ExecControl { _stop: stop, drain };
+        (control, dropped, asked)
+    }
+
+    /// Asks the session to hand on what each connection has received, then stop (FBC-s3p2,
+    /// decision 0169): from where the session reads the call it executes nothing a codec asks
+    /// for but the effects of a command it has reported sent; once the input it is handing on
+    /// has been handed on and the command it is writing written, it reports each command
+    /// waiting not sent, `NotSent(Disconnected)`, and takes no more
+    /// ([`SubmitRefusal::Ended`](crate::SubmitRefusal::Ended)); it reads each connection with an
+    /// open epoch, the order connection first, then each other endpoint in plan order, to a read
+    /// that would wait, its end or a drained input asking to reconnect its stream (a stream an
+    /// input taken before the call asked to reconnect is not read, the order connection's epoch
+    /// then ending before the drain begins), and takes
+    /// each HTTP result that has come back, handing each on as any turn does, within `bound`
+    /// from the drain's beginning; then it ends every epoch as at a stop, and
+    /// [`ExecSession::run`] returns `Ok(())`. The module docs say more.
+    ///
+    /// It returns at once, and may be called from the handler, from another task or from
+    /// another thread. The first call's bound counts; a later call changes nothing. Dropping the
+    /// control stops the session at once, a drain under way included.
+    pub fn drain_then_stop(&self, bound: DrainBound) {
+        self.drain.send_if_modified(|asked| {
+            let first = asked.is_none();
+            if first {
+                *asked = Some(bound);
+            }
+            first
+        });
     }
 }
 
@@ -715,6 +805,12 @@ pub struct ExecCounters {
     /// Submissions refused `NotSent(RateBudget)` because the requests in flight filled the
     /// bound their class may use ([`ExecSessionConfig::in_flight`]).
     pub in_flight_refusals: u64,
+    /// Messages a drain read and HTTP results it took, on every planned endpoint together
+    /// (decision 0169 item 3).
+    pub drained: u64,
+    /// Drains whose bound passed before they had read and polled each connection they read to
+    /// what would wait (decision 0169 item 4).
+    pub drains_cut: u64,
 }
 
 /// One account's order-entry connection, driven by [`ExecSession::run`].
@@ -765,6 +861,10 @@ pub struct ExecSession<H: ExecHandler> {
     clock: IngestClock,
     /// The control's drop, as the codec's inputs see it while the core runs.
     stop: watch::Receiver<()>,
+    /// The consumer's call to drain then stop, as the session reads it (decision 0169).
+    drain: watch::Receiver<Option<DrainBound>>,
+    /// The drain, once it has begun: its bound and what it took (decision 0169 items 3 and 4).
+    drain_run: Option<DrainRun>,
     /// Why a timer firing the core took during a write ended the session: its nonce
     /// reservation, which the core cannot return.
     fault: Option<ExecSessionError>,
@@ -879,6 +979,7 @@ macro_rules! feed {
             ns: $s.ns,
             specs: &$s.specs,
             stop: &$s.stop,
+            drain: &$s.drain,
             decode_errors: &mut $s.decode_errors,
             fault: &mut $s.fault,
             rpcs: &mut $s.rpcs,
@@ -939,6 +1040,7 @@ impl<H: ExecHandler> ExecSession<H> {
             rpcs,
             clock,
             stop,
+            drain,
             conn,
             legs,
             resync_deadline,
@@ -972,6 +1074,8 @@ impl<H: ExecHandler> ExecSession<H> {
             rpcs,
             clock,
             stop,
+            drain,
+            drain_run: None,
             fault: None,
             in_epoch: None,
             closed_early: None,
@@ -1063,11 +1167,14 @@ impl<H: ExecHandler> ExecSession<H> {
             refused_redactions,
             backpressure_refusals: self.orders.backpressured(),
             in_flight_refusals: self.in_flight_refusals,
+            drained: self.drain_run.as_ref().map_or(0, |run| run.taken),
+            drains_cut: u64::from(self.drain_run.as_ref().is_some_and(|run| run.cut)),
         }
     }
 
     /// Connects, reconnects as paced, and delivers events until the [`ExecControl`] is
-    /// dropped.
+    /// dropped, or until a drain the consumer asked through it has ended every epoch
+    /// ([`ExecControl::drain_then_stop`], decision 0169), returning `Ok(())` either way.
     ///
     /// A session runs once (decision 0053): a run that ended, in an error or not, or whose
     /// future was dropped, leaves nothing to run again, and a later call returns
@@ -1087,10 +1194,22 @@ impl<H: ExecHandler> ExecSession<H> {
             // its requests hold in the consumer's table, which the session, kept, never reports
             // again (decision 0105; Codex P1 r4312949559 on PR #174).
             let _give_back = self.rpcs.give_back_on_drop();
-            let ran = self.run_epochs().await;
-            // The other endpoints' epochs end with the run: closed on a stop, retired on an
-            // error, the handler told (decision 0115).
-            ran.and(self.legs.finish(&mut feed!(self)))
+            // A drain asked before the run connects nothing (decision 0169 item 2).
+            let ran = if self.draining() {
+                Ok(())
+            } else {
+                self.run_epochs().await
+            };
+            // A drain that found the order connection with no open epoch, or ended it as it
+            // opened, takes the other endpoints alone, after that end was told (item 2).
+            let ran = match ran {
+                Ok(()) if self.draining() && !self.stopped() => self.drain_legs().await,
+                ran => ran,
+            };
+            // The other endpoints' epochs end with the run: closed on a stop or once drained,
+            // retired on an error, the handler told (decisions 0115, 0169 item 6).
+            let drained = ran.is_ok() && self.draining();
+            ran.and(self.legs.finish(&mut feed!(self), drained))
         };
         self.core.http.clear();
         self.orders.end();
@@ -1112,6 +1231,7 @@ impl<H: ExecHandler> ExecSession<H> {
             // due, and each command submitted, under the epoch it waits to open.
             let mut ctl = Between {
                 stop: self.core.stop.clone(),
+                drain: self.drain.clone(),
                 orders: &self.orders,
                 rpcs: &mut self.rpcs,
                 codec: &mut *self.codec,
@@ -1200,6 +1320,124 @@ impl<H: ExecHandler> ExecSession<H> {
         self.core.stop.has_changed().is_err()
     }
 
+    /// Whether the consumer has asked the session to drain then stop (decision 0169).
+    fn draining(&self) -> bool {
+        self.drain.borrow().is_some()
+    }
+
+    /// Whether a reconnect of the order connection's stream, asked for before the session read
+    /// the drain call, was not made since (decision 0169 item 2): by the order connection's own
+    /// calls, or by another endpoint's, routed to it (0115 item 4).
+    fn reconnect_dropped(&self) -> bool {
+        let own = self.stream;
+        self.core.reconnects_dropped.contains(&own) || self.legs.reconnect_dropped(own)
+    }
+
+    /// The drain begins, once (decision 0169 items 3 to 5): its bound runs from now; the
+    /// commands waiting are taken over and each reported not sent, `NotSent(Disconnected)`, with
+    /// nothing reserved or written, but the shard host's kept one, left for the host to withdraw;
+    /// from then on the session takes no command and places nothing ([`Shared::stop_taking`]).
+    /// Another endpoint's stream whose reconnect an input taken before the session read the call
+    /// asked for, not executed since, is read no more, as one a drained input asks to reconnect
+    /// (decision 0169 item 2). Then it yields once to the runtime, so the I/O driver may report
+    /// what the kernel has delivered. A stop while it reports leaves the rest unreported,
+    /// released (0053, 0152).
+    async fn begin_drain(&mut self) {
+        if self.drain_run.is_some() {
+            return;
+        }
+        let bound = *self.drain.borrow();
+        let after = bound.map_or(Duration::MAX, |bound| bound.after());
+        let mut run = DrainRun {
+            until: Instant::now().checked_add(after),
+            taken: 0,
+            cut: false,
+            legs_done: false,
+            ended: Vec::new(),
+        };
+        let dropped = std::mem::take(&mut self.core.reconnects_dropped);
+        let dropped = dropped
+            .into_iter()
+            .chain(self.legs.take_reconnects_dropped());
+        dropped.for_each(|stream| run.end(stream));
+        self.drain_run = Some(run);
+        for queued in self.orders.stop_taking() {
+            if self.stopped() {
+                break;
+            }
+            let Queued { rpc, item, .. } = queued;
+            // Taken over before it is reported, and dropped once the handler has recorded the
+            // report (decisions 0152, 0157 item 3d).
+            let item = item.take();
+            let receipt = Err(NotSentReason::Disconnected);
+            self.handler.on_submitted(SubmitHandle { rpc, receipt });
+            drop(item);
+        }
+        tokio::task::yield_now().await;
+    }
+
+    /// The drain of the other endpoints alone, the order connection having no open epoch as it
+    /// began, or its epoch having ended as it opened or in the turn that read the call
+    /// (decision 0169 item 2).
+    async fn drain_legs(&mut self) -> Result<(), ExecSessionError> {
+        self.begin_drain().await;
+        let stopped = self.stopped();
+        let run = self.drain_run.as_mut().filter(|run| !run.legs_done);
+        let Some(run) = run.filter(|_| !stopped) else {
+            return Ok(());
+        };
+        let taken = legs::drain(&mut feed!(self), &mut self.legs, run).await;
+        run.legs_done = true;
+        taken
+    }
+
+    /// The drain of the order connection's open epoch `key` on `ws`, then of every other
+    /// endpoint (decision 0169 item 3): every message a read gives without waiting, until one
+    /// would wait, the connection ends or a drained input asks to reconnect its stream; then
+    /// every result that has come back of the HTTP requests its calls asked for. Each is taken
+    /// as any turn takes it, stamped, journaled in its open epoch and handed to the codec, its
+    /// events to the handler, and counted; nothing the codec asks for is executed. It reads
+    /// nothing more once the bound has passed (item 4) or the control has dropped (item 7).
+    async fn drain_open(
+        &mut self,
+        ws: &mut Option<Link>,
+        key: ConnKey,
+    ) -> Result<(), ExecSessionError> {
+        let own = self.stream;
+        while !self.stopped()
+            && let Some(run) = self.drain_run.as_mut()
+            && !run.ended.contains(&own)
+            && let Drained::Took(Some(Ok(message))) = read_drained(ws, run).await
+        {
+            run.taken += 1;
+            let rx = ws.as_ref().and_then(Wire::kernel_rx);
+            let mut fx = Effects::new();
+            self.decode(key, rx, &message, &mut fx);
+            self.drain_run
+                .iter_mut()
+                .for_each(|run| run.asked(&fx, own));
+        }
+        while !self.stopped()
+            && let Some(run) = self.drain_run.as_mut()
+            && let Drained::Took(done) = poll_drained(&mut self.core.http, run).await
+        {
+            run.taken += 1;
+            // A result of an epoch that has ended is dropped and counted, as a turn drops it.
+            let fx = self
+                .take_http(done)?
+                .map_or_else(Effects::new, |(_, fx)| fx);
+            self.drain_run
+                .iter_mut()
+                .for_each(|run| run.asked(&fx, own));
+        }
+        let stopped = self.stopped();
+        if let Some(run) = self.drain_run.as_mut().filter(|_| !stopped) {
+            legs::drain(&mut feed!(self), &mut self.legs, run).await?;
+            run.legs_done = true;
+        }
+        Ok(())
+    }
+
     /// One epoch on the open socket `ws`, until it drops or the session stops; the handler is
     /// told it ended either way.
     async fn connected(&mut self, ws: Link) -> Result<End, ExecSessionError> {
@@ -1239,13 +1477,41 @@ impl<H: ExecHandler> ExecSession<H> {
         let (mut alive, _) = Alive::open(socket, None, self.silence, self.rotate_after);
         let mut rotated = false;
         // A control that dropped as the connection opened stops the session before the codec
-        // is told of it, so nothing is reserved or sent.
-        let mut open = !self.stopped() && {
+        // is told of it, so nothing is reserved or sent; a drain asked by then begins there,
+        // and the epoch ends at once as a drained one ends, nothing read on it, before the
+        // drain takes the other endpoints (decision 0169 item 2).
+        let at_open = !self.stopped() && self.draining();
+        let mut open = !self.stopped() && !at_open && {
             let fx = self.open()?;
             let never = ExecSessionError::OpenNeverFits;
             self.execute_together(&mut ws, key, fx, never).await?
         };
+        let mut drained = at_open;
+        if at_open {
+            self.begin_drain().await;
+        }
+        // Whether a reconnect of the order connection, asked for before the session read the
+        // drain call, ended the epoch in the turn that read it (decision 0169 item 2).
+        let mut ended_at_call = false;
         while open {
+            // The drain begins once the input being handed on has been handed on and the
+            // command being written has been written: the order connection first, then every
+            // other endpoint, after which the epoch ends as at a stop (decision 0169 items 2, 3
+            // and 6).
+            if self.draining() {
+                // A reconnect of the order connection asked for before the call, and not made
+                // since, ended its epoch in the turn that read the call: nothing more is read
+                // or taken on it, its end is told before the drain begins, and the drain then
+                // takes the other endpoints alone, nothing reconnecting (items 2 and 6).
+                if self.reconnect_dropped() {
+                    ended_at_call = true;
+                    break;
+                }
+                self.begin_drain().await;
+                self.drain_open(&mut ws, key).await?;
+                drained = true;
+                break;
+            }
             // Fair and deterministic: each turn polls the ways it can wake from the one after
             // the last turn's first, so frames that keep arriving starve no timer, result or
             // stop (DeepSeek DS-1), and the stop is checked after every wake below whichever
@@ -1273,6 +1539,8 @@ impl<H: ExecHandler> ExecSession<H> {
                 let mut orders = pin!(self.orders.wake.notified());
                 let mut rpc = pin!(sleep_or_never(rpc_due));
                 let mut stop = pin!(self.core.stop.changed());
+                // The drain asked wakes the turn through the stop's wake (decision 0169 item 2).
+                let mut drain = pin!(asked(&mut self.core.drain));
                 let mut legs = pin!(self.legs.next());
                 let http = &mut self.core.http;
                 // No result waits: none can be added while the turn waits.
@@ -1296,7 +1564,10 @@ impl<H: ExecHandler> ExecSession<H> {
                             },
                             3 => orders.as_mut().poll(cx).map(|()| Wake::Orders),
                             4 => rpc.as_mut().poll(cx).map(|()| Wake::Rpc),
-                            5 => stop.as_mut().poll(cx).map(|_| Wake::Stop),
+                            5 => match stop.as_mut().poll(cx) {
+                                Poll::Ready(_) => Poll::Ready(Wake::Stop),
+                                Poll::Pending => drain.as_mut().poll(cx).map(|()| Wake::Stop),
+                            },
                             6 if stopped.has_changed().is_err() => Poll::Pending,
                             6 => legs.as_mut().poll(cx).map(|(i, w)| Wake::Leg(i, w)),
                             _ => Poll::Pending,
@@ -1326,7 +1597,12 @@ impl<H: ExecHandler> ExecSession<H> {
                     false
                 }
                 Wake::Frame(frame) => self.take_read(&mut ws, &mut alive, key, rx, frame).await?,
-                Wake::Stop => false,
+                // With the control standing, the drain asked: it begins at the top of the next
+                // turn (decision 0169 item 2).
+                Wake::Stop => true,
+                // Once the drain is asked, no codec timer fires and no deadline is handed on:
+                // each is dropped with the epoch (decision 0169 item 2; [`Self::time_out`]).
+                Wake::Timer if self.draining() => true,
                 Wake::Timer => self.fire(&mut ws).await?,
                 Wake::Http(done) => self.answer(&mut ws, done).await?,
                 Wake::Orders => true,
@@ -1336,10 +1612,14 @@ impl<H: ExecHandler> ExecSession<H> {
                 }
                 Wake::Leg(i, wake) => self.take_leg(&mut ws, i, wake).await?,
             };
+            // From the drain asked on, no silence is judged, no rotation taken, nothing armed,
+            // resynced or sent but a command reported sent, and an arm failure or a resync
+            // deadline ends no epoch (decision 0169 item 2).
+            let draining = self.draining();
             // The window (decision 0160 item 3): once it has run out, a frame already waiting (a
             // write held the session) is heard; with none, the epoch ends as a drop before
             // anything more is written on it.
-            if open && !self.stopped() && alive.silent_by(Instant::now()) {
+            if open && !self.stopped() && !draining && alive.silent_by(Instant::now()) {
                 open = match next_frame(&mut ws).now_or_never() {
                     Some(read) => {
                         let rx = ws.as_ref().and_then(Wire::kernel_rx);
@@ -1353,7 +1633,7 @@ impl<H: ExecHandler> ExecSession<H> {
             }
             // The rotation (item 6): from the turn that finds it due, the epoch arms, resyncs
             // and places nothing more, and ends once the commands waiting are taken.
-            let rotating = open && !self.stopped() && alive.rotates_by(Instant::now());
+            let rotating = open && !self.stopped() && !draining && alive.rotates_by(Instant::now());
             if rotating {
                 self.orders.gate.borrow_mut().closing(key.epoch);
             }
@@ -1367,27 +1647,40 @@ impl<H: ExecHandler> ExecSession<H> {
                 open = self.send_queued(&mut ws, key).await?;
             }
             // An epoch whose arm failed ends as a drop, once what waited has gone out.
-            if open && self.orders.gate.borrow().failed(key.epoch) {
+            let draining = self.draining();
+            if open && !draining && self.orders.gate.borrow().failed(key.epoch) {
                 self.arm_failures += 1;
                 open = false;
             }
             // So does one whose resync's deadline has passed with its `ResyncEnd` not handed to
             // the handler, once the input being handled and what waited are taken, a cancel
             // among them going out (FBC-nwpr).
-            if open && self.resync_due(key).is_some_and(|at| at <= Instant::now()) {
+            if open && !draining && self.resync_due(key).is_some_and(|at| at <= Instant::now()) {
                 self.resync_timeouts += 1;
                 open = false;
             }
             // A rotation ends the epoch once what waited is taken (item 6), unless the arm failed
-            // or the resync's deadline passed in the same turn, which end it as a drop.
-            if open && rotating {
+            // or the resync's deadline passed in the same turn, which end it as a drop, or the
+            // drain was asked as what waited went out, after which no rotation is taken
+            // (decision 0169 item 2).
+            if open && rotating && !draining {
                 rotated = true;
                 open = false;
             }
         }
-        // A stop closes the connection; a drop, a rotation (decision 0160), a reconnect the
-        // codec asked for (which the core closed) or a failed write leaves it to be dropped.
-        if !self.stopped() {
+        // A stop during the drain ends it there: the epoch is journaled closed, then a frame
+        // already waiting is stamped behind its close, reaching no codec (decision 0169 item 7).
+        if drained && self.stopped() {
+            self.core.control(|| ControlEvent::Closed(key));
+            self.closed_early = Some(key);
+            let rx = ws.as_ref().and_then(Wire::kernel_rx);
+            self.take_stopped(&mut ws, key, rx, Wake::Stop)?;
+        }
+        // A stop or a drain closes the connection (decision 0169 item 6), as does a reconnect
+        // asked for before the drain call and not made (item 2); a drop, a rotation (decision
+        // 0160), a reconnect the codec asked for (which the core closed) or a failed write leaves
+        // it to be dropped.
+        if !self.stopped() && !drained && !ended_at_call {
             if rotated {
                 self.core.counters.rotations += 1;
                 return Ok(End::Rotated);
@@ -1509,16 +1802,19 @@ impl<H: ExecHandler> ExecSession<H> {
     /// Executes an encode's effects `fx`, every frame and HTTP request in them, with the
     /// connection each request opens, charged already ([`Self::encode`]), attributed to the
     /// input stamped `origin`: the one being handled on the shard when the command was
-    /// submitted, if one was (decision 0100). False when the epoch ended.
+    /// submitted, if one was (decision 0100). `reported` when the handler was told the command
+    /// was sent, whose effects a drain asked since still executes (decision 0169 item 2). False
+    /// when the epoch ended.
     async fn execute_charged(
         &mut self,
         ws: &mut Option<Link>,
         fx: Effects,
         origin: Option<Stamp>,
+        reported: bool,
     ) -> Result<bool, ExecSessionError> {
         let open = self
             .core
-            .execute_all_charged(ws, &mut feed!(self), fx, origin)
+            .execute_all_charged(ws, &mut feed!(self), fx, origin, reported)
             .await?;
         self.faulted()?;
         self.route(ws, open).await
@@ -1565,23 +1861,33 @@ impl<H: ExecHandler> ExecSession<H> {
         self.execute(ws, fx, false, Some(stamp)).await
     }
 
-    /// Takes an HTTP result as it comes back: stamped, handed to the codec's `on_http` when the
-    /// epoch that asked is current, dropped and counted when it ended, and its effects executed.
+    /// Takes an HTTP result as it comes back ([`Self::take_http`]) and executes its effects.
     /// False when the epoch ended.
     async fn answer(
         &mut self,
         ws: &mut Option<Link>,
         done: Answered,
     ) -> Result<bool, ExecSessionError> {
+        let Some((stamp, fx)) = self.take_http(done)? else {
+            return Ok(true);
+        };
+        self.execute(ws, fx, false, Some(stamp)).await
+    }
+
+    /// Takes an HTTP result as it comes back: stamped, handed to the codec's `on_http` when the
+    /// epoch that asked is current, its stamp and the effects it asks for returned, and dropped
+    /// and counted when that epoch ended. A turn executes the effects; a drain does not
+    /// (decision 0169 item 3).
+    fn take_http(&mut self, done: Answered) -> Result<Option<(Stamp, Effects)>, ExecSessionError> {
         let codec = &self.codec;
         let redact = |input: Inbound<'_>| codec.redact_inbound(input);
         let stamped = self.core.stamp_http(Some(&redact), done);
         let Some((stamp, done)) = self.core.admit_http(stamped)? else {
-            return Ok(true);
+            return Ok(None);
         };
         let mut fx = Effects::new();
         feed!(self).answer(&mut self.core.epochs, stamp, done, &mut fx);
-        self.execute(ws, fx, false, Some(stamp)).await
+        Ok(Some((stamp, fx)))
     }
 
     /// Stamps what woke the epoch `key` as the control dropped, and a frame waiting then, so
@@ -1637,8 +1943,11 @@ impl<H: ExecHandler> ExecSession<H> {
         // ladder command only once this one is out (decision 0100).
         self.orders.set_sending(true);
         let mut sent = Ok(true);
+        // From the drain asked on, nothing more is sent: the drain's beginning reports what
+        // waits (decision 0169 items 2 and 5).
         while open
             && !self.stopped()
+            && !self.draining()
             && let Some(queued) = turn.next().and_then(|()| self.orders.pop())
         {
             sent = self.send(ws, key, queued).await;
@@ -1740,7 +2049,7 @@ impl<H: ExecHandler> ExecSession<H> {
             Ok((receipt, fx)) => {
                 let receipt = Ok(receipt);
                 self.handler.on_submitted(SubmitHandle { rpc, receipt });
-                let open = self.execute_charged(ws, fx, origin).await;
+                let open = self.execute_charged(ws, fx, origin, true).await;
                 // A request the epoch ended before writing gives its place back.
                 self.rpcs.unsent(rpc);
                 open
@@ -1822,7 +2131,8 @@ impl<H: ExecHandler> ExecSession<H> {
         key: ConnKey,
     ) -> Result<bool, ExecSessionError> {
         let epoch = key.epoch;
-        if self.stopped() || self.orders.ready() != Some(epoch) {
+        // From the drain asked on, no arm and no resync is sent (decision 0169 item 2).
+        if self.stopped() || self.draining() || self.orders.ready() != Some(epoch) {
             return Ok(true);
         }
         let mut open = true;
@@ -1831,7 +2141,7 @@ impl<H: ExecHandler> ExecSession<H> {
         }
         let resync = {
             let gate = self.orders.gate.borrow();
-            gate.resync_due(epoch) && !gate.failed(epoch)
+            gate.resync_due(epoch) && !gate.failed(epoch) && !self.draining()
         };
         if open && resync {
             open = self.resync(ws, key).await?;
@@ -1851,7 +2161,7 @@ impl<H: ExecHandler> ExecSession<H> {
         match self.encode(&cmd, cmd.traffic_class(), false, rpc, key)? {
             Ok((_, fx)) => {
                 self.orders.gate.borrow_mut().arm_sent(key.epoch, rpc);
-                self.execute_charged(ws, fx, None).await
+                self.execute_charged(ws, fx, None, false).await
             }
             Err(Unsent::Budget(Refused { ready_at: None })) => Err(ExecSessionError::ArmNeverFits),
             Err(unsent) => {
@@ -1894,9 +2204,14 @@ impl<H: ExecHandler> ExecSession<H> {
 
     /// Hands each request whose deadline fell due unanswered to the codec's `on_rpc_timeout`,
     /// its events stamped under epoch `key` and the firing journaled at that stamp first
-    /// (decision 0090); once the session has stopped, the sink drops them.
+    /// (decision 0090); once the session has stopped, the sink drops them. Once the drain has
+    /// been asked, as the handler took one of them, the rest are handed on to no codec and
+    /// journaled nowhere (decision 0169 item 2).
     fn time_out(&mut self, key: ConnKey) {
         for rpc in self.rpcs.take_due(Instant::now()) {
+            if self.draining() {
+                break;
+            }
             // An arm unanswered at its deadline fails its epoch, whatever the codec reports.
             self.orders.gate.borrow_mut().timed_out(rpc);
             let stamp = self.core.clock.stamp(key, None);
@@ -1924,6 +2239,127 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     }
 }
 
+/// A drain under way (decision 0169 items 3 and 4): when its bound passes, and what it took.
+struct DrainRun {
+    /// When the bound passes: `None` past the end of the clock, where it never does.
+    until: Option<Instant>,
+    /// The messages it read and the HTTP results it took, on every connection.
+    taken: u64,
+    /// Whether the bound passed before it had read and polled each connection to what would
+    /// wait.
+    cut: bool,
+    /// Whether it has taken the other endpoints.
+    legs_done: bool,
+    /// The streams a drained input asked to reconnect, or, of another endpoint, an input taken
+    /// before the session read the call did, its reconnect not executed since: nothing more is
+    /// read on them, though nothing reconnects.
+    ended: Vec<StreamId>,
+}
+
+impl DrainRun {
+    /// Whether the bound has passed, checked before each read and each poll: then nothing more
+    /// is read or taken, and the drain is cut.
+    fn passed(&mut self) -> bool {
+        let passed = self.until.is_some_and(|until| Instant::now() >= until);
+        self.cut |= passed;
+        passed
+    }
+
+    /// Notes each stream whose reconnect the effects `fx` of a drained input on stream `own` ask
+    /// for, up to the first of `own`: that one would end the input's epoch before anything
+    /// behind it is reached (decision 0169 item 3). The effects are executed no further.
+    fn asked(&mut self, fx: &Effects, own: StreamId) {
+        for effect in fx.as_slice() {
+            if let Effect::Reconnect { stream, .. } = effect {
+                self.end(*stream);
+                if *stream == own {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Reads nothing more on `stream`.
+    fn end(&mut self, stream: StreamId) {
+        if !self.ended.contains(&stream) {
+            self.ended.push(stream);
+        }
+    }
+}
+
+/// What a drain's read or poll gave.
+enum Drained<T> {
+    /// What it read or took.
+    Took(T),
+    /// Nothing more without waiting.
+    Waits,
+    /// Nothing: the bound had passed.
+    Cut,
+}
+
+/// What a read of `ws` gives without waiting, within `run`'s bound (decision 0169 items 3 and
+/// 4): a message, or the connection's end. The drain yields first whenever the task's
+/// cooperative budget is spent, so the shard's other members are polled between (0100), and
+/// reads again after a yield when a spent budget cut the read short.
+async fn read_drained(
+    ws: &mut Option<Link>,
+    run: &mut DrainRun,
+) -> Drained<Option<Result<Message, WsError>>> {
+    loop {
+        if run.passed() {
+            return Drained::Cut;
+        }
+        if !tokio::task::coop::has_budget_remaining() {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        match next_frame(ws).now_or_never() {
+            Some(read) => return Drained::Took(read),
+            // A spent budget cut the read short: it reads again once the task has yielded.
+            None if !tokio::task::coop::has_budget_remaining() => {}
+            None => return Drained::Waits,
+        }
+    }
+}
+
+/// The next HTTP result of `set` that a poll ends without waiting, within `run`'s bound
+/// (decision 0169 items 3 and 4). The set is polled again while a poll leaves one of its
+/// requests ready to be polled again (one woke itself, as a kept-alive exchange does once it
+/// has read its response), yielding first whenever the budget is spent; a request a poll leaves
+/// waiting on its socket or a timer has not come back.
+async fn poll_drained(
+    set: &mut FuturesUnordered<Pending>,
+    run: &mut DrainRun,
+) -> Drained<Answered> {
+    loop {
+        if run.passed() {
+            return Drained::Cut;
+        }
+        if !tokio::task::coop::has_budget_remaining() {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        let woke = Arc::new(Woke::default());
+        let waker = Waker::from(Arc::clone(&woke));
+        match set.poll_next_unpin(&mut Context::from_waker(&waker)) {
+            Poll::Ready(Some(done)) => return Drained::Took(done),
+            Poll::Ready(None) => return Drained::Waits,
+            Poll::Pending if woke.0.load(Ordering::Relaxed) => {}
+            Poll::Pending => return Drained::Waits,
+        }
+    }
+}
+
+/// Whether a poll of a drain's requests left one ready to be polled again ([`poll_drained`]).
+#[derive(Default)]
+struct Woke(AtomicBool);
+
+impl std::task::Wake for Woke {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// What a session is built from, whatever its handler: its order connection's core, its codec
 /// and the venue's caps, the other endpoints' legs and its control. Built in one function for
 /// every handler type, so its checks are one code path (decision 0115).
@@ -1943,6 +2379,7 @@ struct Parts {
     rpcs: Rpcs,
     clock: IngestClock,
     stop: watch::Receiver<()>,
+    drain: watch::Receiver<Option<DrainBound>>,
     conn: u16,
     legs: Legs,
     resync_deadline: Duration,
@@ -2022,7 +2459,7 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         let slot = headers.get_mut(i);
         slot.map_or_else(HandshakeHeaders::none, std::mem::take)
     };
-    let (control, stop) = ExecControl::pair();
+    let (control, stop, drain) = ExecControl::pair();
     let clock = config.clock.clone();
     // Endpoint `i` is stamped connection `conn + i`, each with epochs, pacing, timers and
     // requests of its own (decision 0115).
@@ -2043,6 +2480,8 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         });
         // What an order-entry stream brings carries acks and fills (decision 0078).
         core.inbound = TrafficClass::Safety;
+        // A write waiting on any of the session's connections reads its drain (decision 0169).
+        core.drain = Some(drain.clone());
         core.siblings = siblings(own);
         Ok::<_, ExecSessionError>(core)
     };
@@ -2088,6 +2527,7 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         rpcs: Rpcs::new(config.in_flight),
         clock,
         stop,
+        drain,
         conn: config.conn,
         legs: Legs::new(legs),
         resync_deadline: config.resync_deadline.after(),
@@ -2154,7 +2594,13 @@ async fn together(
             .or_else(|| http_of(e).map(Vec::from))
     };
     let all: Vec<Request> = effects.iter().filter_map(requests).flatten().collect();
-    // A stop that came while `on_open` ran charges nothing (Codex r4189174483).
+    // A stop that came while `on_open` ran charges nothing (Codex r4189174483); nor does a
+    // drain asked meanwhile, which executes none of it and keeps the epoch open for the session
+    // to end, the reconnects among it noted (decision 0169 item 2).
+    if core.draining() && core.stop.has_changed().is_ok() {
+        core.not_executed(&effects);
+        return Ok(true);
+    }
     let now = Instant::now();
     let stopped = core.stop.has_changed().is_err();
     let charged = (!stopped).then(|| core.rates.charge(now, key, &all));
@@ -2170,7 +2616,7 @@ async fn together(
         Some(Err(Refused { ready_at: None })) => return Err(never),
     }
     effects.into_iter().for_each(|e| fx.push(e));
-    let open = core.execute_all_charged(ws, feed, fx, None).await?;
+    let open = core.execute_all_charged(ws, feed, fx, None, false).await?;
     feed.fault.take().map_or(Ok(open), Err)
 }
 
@@ -2336,9 +2782,13 @@ fn carries(
 /// stamp first (decision 0090); once the control has dropped, the handler is told neither.
 /// The other endpoints keep going meanwhile (decision 0115): what wakes one is taken as on an
 /// open order connection, what it asks for on the order connection's stream refused and
-/// counted, and an error that ends the session left in `fault`, which stops the wait.
+/// counted, and an error that ends the session left in `fault`, which stops the wait. The
+/// consumer's call to drain stops the wait too, at once, abandoning an attempt under way; from
+/// then on no command is reported and no deadline handed on here, since the drain's beginning
+/// reports what waits (decision 0169 items 2 and 5).
 struct Between<'a, H> {
     stop: watch::Receiver<()>,
+    drain: watch::Receiver<Option<DrainBound>>,
     orders: &'a Shared,
     rpcs: &'a mut Rpcs,
     codec: &'a mut dyn ExecCodec,
@@ -2367,6 +2817,10 @@ impl<H: ExecHandler> Between<'_, H> {
         self.stop.has_changed().is_err()
     }
 
+    fn draining(&self) -> bool {
+        self.drain.borrow().is_some()
+    }
+
     /// Leg `woke.0` woke: kept for `apply`, the next wait yielding first.
     fn woke(&mut self, woke: (usize, LegWake)) -> bool {
         (self.pending, self.after_leg) = (Some(woke), true);
@@ -2386,6 +2840,7 @@ impl<H: ExecHandler> Between<'_, H> {
             ns: self.ns,
             specs: self.specs,
             stop: &self.stop,
+            drain: &self.drain,
             decode_errors: &mut *self.decode_errors,
             fault: &mut *self.fault,
             rpcs: &mut *self.rpcs,
@@ -2401,9 +2856,9 @@ impl<H: ExecHandler> Between<'_, H> {
 
 impl<H: ExecHandler> Control for Between<'_, H> {
     /// True when there is something to report (at once when it already waits), or a leg woke;
-    /// false once the control dropped or a leg's input ended the session.
+    /// false once the control dropped, the drain was asked or a leg's input ended the session.
     async fn changed(&mut self) -> bool {
-        if self.fault.is_some() {
+        if self.fault.is_some() || self.draining() {
             return false;
         }
         let (due, waiting) = (self.rpcs.next_deadline(), self.orders.waiting());
@@ -2413,6 +2868,7 @@ impl<H: ExecHandler> Control for Between<'_, H> {
         tokio::select! {
             biased;
             r = self.stop.changed() => r.is_ok(),
+            _ = drain_asked(&mut self.drain) => false,
             () = tokio::task::yield_now(), if waiting => true,
             _ = self.orders.wake.notified(), if !waiting => true,
             _ = sleep_or_never(due) => true,
@@ -2429,6 +2885,11 @@ impl<H: ExecHandler> Control for Between<'_, H> {
         {
             return;
         }
+        // Once the drain is asked, its beginning reports what waits, and no deadline is handed
+        // on (decision 0169 items 2 and 5).
+        if self.draining() {
+            return;
+        }
         // Only what waited as the turn began: what the handler submits meanwhile is the next
         // turn's.
         let mut turn = self.orders.waiting_now();
@@ -2441,8 +2902,13 @@ impl<H: ExecHandler> Control for Between<'_, H> {
             // until the handler has recorded it (decision 0157 item 3d).
             self.handler.on_submitted(SubmitHandle { rpc, receipt });
         }
-        // Once the control has dropped, the sink hands the handler nothing.
+        // Once the control has dropped, the sink hands the handler nothing; once the drain has
+        // been asked, as the handler took one of them, the rest are handed on to no codec
+        // (decision 0169 item 2).
         for rpc in self.rpcs.take_due(Instant::now()) {
+            if self.draining() {
+                break;
+            }
             let stamp = self.clock.stamp(self.key, None);
             self.rec.timed_out(stamp, rpc);
             let mut sink = Late {
@@ -2454,6 +2920,11 @@ impl<H: ExecHandler> Control for Between<'_, H> {
             self.codec.on_rpc_timeout(rpc, &mut sink);
         }
     }
+}
+
+/// Resolves once the drain `asked` has been asked, or the control holding it has dropped.
+async fn drain_asked(asked: &mut watch::Receiver<Option<DrainBound>>) {
+    let _ = asked.wait_for(Option::is_some).await;
 }
 
 /// What wakes a leg next ([`Legs::next`]), after a yield when `yield_first`.
@@ -2549,6 +3020,8 @@ struct Feed<'a> {
     ns: Namespace,
     specs: &'a SpecTable,
     stop: &'a watch::Receiver<()>,
+    /// The consumer's call to drain then stop (decision 0169).
+    drain: &'a watch::Receiver<Option<DrainBound>>,
     decode_errors: &'a mut u64,
     fault: &'a mut Option<ExecSessionError>,
     rpcs: &'a mut Rpcs,
@@ -2563,6 +3036,11 @@ impl Feed<'_> {
     /// Whether an input may still reach the codec: no timer's nonces were mis-reserved.
     fn live(&self) -> bool {
         self.fault.is_none()
+    }
+
+    /// Whether the session's drain has been asked (decision 0169).
+    fn draining(&self) -> bool {
+        self.drain.borrow().is_some()
     }
 }
 

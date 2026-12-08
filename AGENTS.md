@@ -459,7 +459,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     (sent where its frame is journaled next) and a consumer's command as the caller supplies it
     by request id, frames, HTTP results and request deadlines at their recorded stamps, each
     event handed on through the live session's own call, effects not executed, and a control the
-    replayed handler drops where it dropped its session's, after which it is handed nothing; a
+    replayed handler drops where it dropped its session's, after which it is handed nothing, its
+    `drain_then_stop` doing nothing (0169 item 8); a
     journal it replays holds one order-entry session's records, since a context names no
     connection (another's requests counted) (`tests/exec_replay.rs`); and its exact replay
     (FBC-qwq, 0006, 0142), when its configuration asks for it (`ExecReplayConfig::compare_outbound`;
@@ -486,12 +487,22 @@ holds two of them for one pull request. The rules after the three roles bind all
     the codec's frames and reconnects routed to the stream they name, 0115):
     one `ExecCodec` across its epochs, `on_open` given exactly the nonces it asks for from the
     consumer's `NonceSource`, frames decoded inside `dispatch`, events stamped and handed to the
-    consumer's `ExecHandler` inline, a stop ending the epoch at once, reconnects paced; the
+    consumer's `ExecHandler` inline, reconnects paced, a stop (the `ExecControl`'s drop) ending
+    the epoch at once, or `ExecControl::drain_then_stop(DrainBound)` ending the session once it
+    has handed on what each connection gives without waiting and each HTTP result come back, the
+    order connection first, each journaled in its open epoch before its `Closed`, nothing a codec
+    call asks for executed from the session's reading of the call but a command reported sent,
+    and no codec timer fired, request deadline handed on, silence judged or rotation taken from
+    then on, the commands waiting reported `NotSent(Disconnected)`, within the consumer's bound
+    (zero refused, no default), counted (`ExecCounters::drained`, `drains_cut`; FBC-s3p2, 0169;
+    `tests/exec_endpoints.rs`, `tests/shard_host.rs`); the
     codec's HTTP requests and timers answered only to the epoch that asked, `on_timer` given
     exactly the nonces it asks for, and its keepalive its own timer (0056); its `ExecOrders`
     reads now on the session's shard clock as the session does (`ExecOrders::now`) and says
     whether another session stamps on the same clock (`ExecOrders::shares_clock`), 0155 item 3,
-    unit-tested in `src/exec_orders.rs`; commands reach its
+    unit-tested in `src/exec_orders.rs`, and from the session's end or its drain's beginning
+    refuses every command `Ended` and reads no place (`may_place`, `may_place_on`) and no order
+    held unprotected (0169 item 5); commands reach its
     codec only through its `ExecOrders`, as an fbc-oms `Authorization` for its account or a
     `ControlCommand` (an authorization taken over at its turn or as it is refused for want of
     room, and dropped unspent, so released, when refused for another account or an ended session
@@ -574,9 +585,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     submitted is handed back (`Decide::unsubmitted`); each one it submits is handed to the
     consumer with its account, request id and command before any member runs again
     (`Decide::submitted`, `LadderSubmission`), and one withdrawn unencoded when the run or its
-    session ends is handed back with its account and request id (`Decide::withdrawn`,
-    `LadderWithdrawal`, by default to `Decide::unsubmitted`; 0167, `tests/ladder_ids.rs`); a
-    member's error ends the run and every dropped member's orders (`tests/shard_host.rs`);
+    session ends or its drain begins is handed back with its account and request id
+    (`Decide::withdrawn`, `LadderWithdrawal`, by default to `Decide::unsubmitted`; 0167,
+    `tests/ladder_ids.rs`); a member's error ends the run and every dropped member's orders
+    (`tests/shard_host.rs`);
     `ConsumerInputs` carries the consumer's own inputs into the shard (0103): a bounded ring
     (`InputSender`, `Send` and `Sync`, from the consumer's capacity with no default) its other
     threads push opaque operator commands and reloads into, which refuses a push when full
@@ -1087,8 +1099,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     `ExecSession`, its events routed into the registry by `fbc_live::link` (the
     ExecHandler-to-Registry glue, 0155), one post-only order placed well away from the touch read
     from `GET /orderbook` (read again just before the place), its size, caps, side, distance and
-    client-id namespace all required flags, cancelled, then Stop (`tests/testnet_trade.rs`,
-    against a Paradex-shaped conformance stub). Its credentials come from environment variables
+    client-id namespace all required flags, cancelled, then Stop, the session drained and the
+    run audited after it (FBC-s3p2, 0169 item 9; `tests/testnet_trade.rs`, against a
+    Paradex-shaped conformance stub). Its credentials come from environment variables
     through `src/auth.rs`, a review path included by path, not a module of the empty library
     target. And `examples/paradex_testnet_acceptance/` (FBC-xji8): FBC-8xr's owner-run
     acceptance run on Paradex TESTNET, reusing testnet_trade's flags and helpers and, by path, the

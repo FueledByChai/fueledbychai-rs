@@ -57,6 +57,9 @@
 //!   codec pushes after (each counted, [`ExecReplayCounters::stopped`]) and not told the
 //!   unprotected orders with the event it dropped it on, as live (0053). The replay still feeds
 //!   the codec what the journal holds after, as live the inputs taken before the stop reached it.
+//!   Its [`drain_then_stop`](crate::ExecControl::drain_then_stop) does nothing: a live drain's
+//!   inputs are journaled before each epoch's `Closed`, and the replay feeds them as any
+//!   (decision 0169 item 8).
 //!
 //! Effects the codec asks for are not executed, and the outbound frames, write results, HTTP
 //! requests, nonce records and what became of each submission are outputs, not fed to anything
@@ -245,8 +248,8 @@ macro_rules! deliver {
 impl<H: ExecHandler> ExecReplay<H> {
     /// A replay of `config`'s session, handing events to `handler`, and its control: the
     /// handler is handed nothing more once it drops, as the session's handler once the session's
-    /// dropped. Refused, with the session's own error, for a venue whose order entry the session
-    /// would refuse.
+    /// dropped; its drain does nothing (decision 0169 item 8). Refused, with the session's own
+    /// error, for a venue whose order entry the session would refuse.
     pub fn new(
         config: ExecReplayConfig,
         handler: H,
@@ -272,7 +275,10 @@ impl<H: ExecHandler> ExecReplay<H> {
         let codec = codec.ok_or(ExecSessionError::NoOrderEntry)?;
         let codec = codec.map_err(ExecSessionError::Venue)?;
         let streams: Vec<StreamId> = plan.iter().map(|ep| ep.stream).collect();
-        let (control, stop) = ExecControl::pair();
+        // Its drain does nothing: the journal holds what the live session drained, before
+        // each epoch's `Closed`, and decoder replay needs no call of its own (decision 0169
+        // item 8).
+        let (control, stop, _drain) = ExecControl::pair();
         let orders = Shared::replaying(rearm, covers_open, one_id, IngestClock::new());
         let replay = ExecReplay {
             codec,
