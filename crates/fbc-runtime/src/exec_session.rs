@@ -226,24 +226,44 @@
 //!
 //! **An on-demand resync (FBC-rqz0, decision 0171).** On a venue whose caps declare it
 //! (`OrderCaps::resync_on_demand`), [`ExecOrders::resync`] asks the session for a further
-//! resync of an epoch that places, one at a time. At the end of the next turn at which that
-//! epoch is still current and places, after its arm and resync are prepared and the commands
-//! waiting are taken (so a cancel submitted with the request goes first), the session reserves
-//! the nonces the codec's resync asks for, journals them and the context as for the epoch's own
-//! resync, and calls the codec's `resync` on the order connection, on the epoch's own login.
-//! What it asks for is charged together as Normal traffic, whatever its label, so it stops at
-//! each bucket's safety reserve. Admitted, it is written, its deadline runs from the context's
-//! `mono`, and the handler is told [`OnDemandResync::Asked`] with the context's `mono` and
-//! `wall`, unless the session stopped meanwhile. Refused, none of it runs, the handler is told
-//! [`OnDemandResync::Unwritten`], counted ([`ExecCounters::on_demand_unwritten`]), the epoch
-//! goes on, and [`ExecOrders::resync`] is refused for the buckets until they would admit those
-//! reads, or for the rest of the session where they never could. Each one asked is counted
-//! ([`ExecCounters::on_demand_resyncs`]). It holds no place or amend and adds no order to those
-//! held unprotected. It ends as its `ResyncEnd` or `ResyncFailed` is handed to the handler,
-//! before the handler hears it, as its reads go unwritten, or with its epoch, never asked or
-//! applied after; its deadline passing first ends the epoch as a drop at the end of that turn,
-//! counted ([`ExecCounters::on_demand_timeouts`]), as the epoch's own resync's does. From a
-//! drain's beginning none is asked.
+//! resync of an epoch that places, one at a time. A turn reads whether one is requested once it
+//! has taken its input and prepared its arm and resync, before it takes the commands waiting,
+//! and asks one requested then at its end, once those commands are taken, if the epoch is still
+//! current and places and the turn is not rotating, stopped or draining. One requested while
+//! those commands are taken (by a handler told of a command's send, say) is the next turn's,
+//! which its request wakes, so a cancel submitted with the request goes first. To ask, the
+//! session reserves exactly the nonces the codec's resync asks for, journals them and the
+//! context as for the epoch's own resync, and calls the codec's `resync` on the order
+//! connection, on the epoch's own login. A stop read then, brought while the nonce source and
+//! the codec ran, ends it there: nothing of it is charged, written or counted unwritten, the
+//! handler is told nothing, and the epoch ends with the session. Otherwise what it asks for,
+//! its frames on the order connection's stream and its HTTP reads with the connection each
+//! opens, is charged together as Normal traffic, whatever its label, so it stops at each
+//! bucket's safety reserve. Refused, none of it runs, it is counted
+//! ([`ExecCounters::on_demand_unwritten`]), the handler is told [`OnDemandResync::Unwritten`]
+//! unless the session stopped meanwhile, the epoch goes on, and [`ExecOrders::resync`] is
+//! refused for the buckets until they would admit those reads, or for the rest of the session
+//! where they never could. Admitted, its deadline runs from the context's `mono`, and its
+//! effects run as a command's reported sent do, so a drain asked meanwhile still writes them
+//! whole (decision 0169 item 2); a reconnect of the order connection's stream cuts what follows
+//! it, and what was charged and did not run stays charged. The handler is told
+//! [`OnDemandResync::Asked`] with the context's `mono` and `wall` as its first read (a frame on
+//! the order connection's stream or an HTTP request, carrying no request id) is journaled,
+//! before that read is written or started, and so before any input its write lets in, unless
+//! the session stopped first. Admitted with no read of it journaled once its effects have run
+//! (the codec asked none, or a reconnect of the stream came first), it ends as refused reads
+//! do, counted and told `Unwritten`, its deadline gone, but holds no later request; once the
+//! session has stopped, it is neither counted nor told. Each one asked of the codec is counted
+//! ([`ExecCounters::on_demand_resyncs`]), those a stop overtook included. A drain asked from
+//! another thread while one is asked, after the turn read none, leaves it to go on as at any
+//! turn, written whole or refused. It holds no place or amend and adds no order to those held
+//! unprotected. It ends as its `ResyncEnd` or `ResyncFailed` is handed to the handler, before
+//! the handler hears it, as its reads go unwritten, or with its epoch, never asked or applied
+//! after; its deadline, standing while it is asked and unanswered, passing first ends the epoch
+//! as a drop at the end of that turn, counted ([`ExecCounters::on_demand_timeouts`]), as the
+//! epoch's own resync's does. From the session's reading of a drain's call none is asked
+//! (decision 0169 item 2): a request not yet asked then, or taken after it and before the drain
+//! begins, is never asked.
 //!
 //! **Silence and rotation (FBC-ai32, decision 0160).** Each connection the session drives has
 //! the consumer's silence window ([`ExecSessionConfig::liveness`]). It runs from its epoch's
@@ -501,14 +521,17 @@ pub trait ExecHandler {
     }
 
     /// What became of an on-demand resync the consumer asked through [`ExecOrders::resync`]
-    /// (decision 0171 item 3): called once per resync the session asks of the codec, after its
-    /// reads are written ([`OnDemandResync::Asked`], unless the session stopped while they were
-    /// written) or as the buckets refuse them ([`OnDemandResync::Unwritten`]). Its answer then
-    /// comes as `ResyncBegin`, its rows and `ResyncEnd` under the asked `wall` as watermark, or
-    /// as `ResyncFailed`, through [`ExecHandler::on_exec`]. A request whose epoch ends before
-    /// it is asked is never reported here: [`ExecHandler::on_epoch_end`] tells the end. A
-    /// consumer applying its snapshot through fbc-oms takes `at` as its `requested_at`
-    /// (decision 0171 item 10). A handler that wraps another hands this on. Nothing by default.
+    /// (decision 0171 item 3): called once per resync the session asks of the codec, unless the
+    /// session stopped or failed first (item 7): as its first read is journaled, before that
+    /// read is written or started and so before any input its write lets in
+    /// ([`OnDemandResync::Asked`]), or, with none of it written, as the buckets refuse its reads
+    /// or once its effects have run with no read of it journaled
+    /// ([`OnDemandResync::Unwritten`]). Its answer then comes as
+    /// `ResyncBegin`, its rows and `ResyncEnd` under the asked `wall` as watermark, or as
+    /// `ResyncFailed`, through [`ExecHandler::on_exec`]. A request whose epoch ends before it
+    /// is asked is never reported here: [`ExecHandler::on_epoch_end`] tells the end. A consumer
+    /// applying its snapshot through fbc-oms takes `at` as its `requested_at` (decision 0171
+    /// item 10). A handler that wraps another hands this on. Nothing by default.
     fn on_resync(&mut self, report: OnDemandResync) {
         let _ = report;
     }
@@ -518,11 +541,13 @@ pub trait ExecHandler {
 /// as [`ExecHandler::on_resync`] is told it.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum OnDemandResync {
-    /// Its reads were written. `at` and `wall` are its context's `mono` and `wall`: the
-    /// snapshot's request time and its watermark.
+    /// Its reads were admitted and the first of them journaled, told before it is written or
+    /// started. `at` and `wall` are its context's `mono` and `wall`: the snapshot's request time
+    /// and its watermark.
     Asked { at: MonoNs, wall: WallNs },
-    /// The buckets refused its reads as Normal traffic: nothing of it was written, and it
-    /// ended.
+    /// Nothing of it was written, and it ended: the buckets refused its reads as Normal
+    /// traffic, or no read of it was journaled once its effects had run (the codec asked none,
+    /// or a reconnect of the order connection's stream came first).
     Unwritten,
 }
 
@@ -834,9 +859,15 @@ pub struct ExecCounters {
     /// consumer's resync deadline ([`ExecSessionConfig::resync_deadline`], FBC-nwpr).
     pub resync_timeouts: u64,
     /// On-demand resyncs the session asked of the codec (decision 0171 item 3), those whose
-    /// reads went unwritten included.
+    /// reads went unwritten and those a stop overtook included.
     pub on_demand_resyncs: u64,
-    /// On-demand resyncs whose reads the buckets refused, nothing of them written.
+    /// On-demand resyncs with nothing of them written (decision 0171 item 3): those whose reads the
+    /// buckets refused, whether or not the session read a stop after it charged them, and, unless
+    /// the session read a stop or failed once their effects had run, those admitted whose effects
+    /// offered no read of them to the journal (the codec asked none, or a reconnect of the order
+    /// connection's stream came first; a read is offered with no journal set, or when a full sink
+    /// drops it, too). One whose ask found the session stopped at the check straight after the
+    /// codec's call, so that nothing of it was charged, is not counted.
     pub on_demand_unwritten: u64,
     /// Epochs ended because an on-demand resync's `ResyncEnd` or `ResyncFailed` had not reached
     /// the handler by the consumer's resync deadline (decision 0171 item 6).
@@ -905,6 +936,10 @@ pub struct ExecSession<H: ExecHandler> {
     resync_timeouts: u64,
     /// On-demand resyncs asked, unwritten and timed out (decision 0171).
     on_demand: OnDemandCounts,
+    /// The context's `mono` and `wall` of the on-demand resync whose effects are being executed,
+    /// until its first read is journaled and the handler told it asked ([`Feed`]'s
+    /// `journaled_read`): set only while that resync's own effects run (decision 0171 item 3).
+    asking: Option<(MonoNs, WallNs)>,
     /// Places and amends refused on an epoch not yet armed and resynced.
     unready_refusals: u64,
     /// Places and amends refused on a market an order rests unprotected on.
@@ -1043,6 +1078,7 @@ macro_rules! feed {
             fault: &mut $s.fault,
             rpcs: &mut $s.rpcs,
             orders: &$s.orders,
+            asking: &mut $s.asking,
             own: $s.stream,
             conn: $s.conn,
         }
@@ -1127,6 +1163,7 @@ impl<H: ExecHandler> ExecSession<H> {
             resync_by: None,
             resync_timeouts: 0,
             on_demand: OnDemandCounts::default(),
+            asking: None,
             unready_refusals: 0,
             unprotected_refusals: 0,
             in_flight_refusals: 0,
@@ -1702,15 +1739,21 @@ impl<H: ExecHandler> ExecSession<H> {
             if open && !rotating {
                 open = self.prepare(&mut ws, key).await?;
             }
+            // An on-demand resync requested by now is asked at this turn's end, behind the
+            // commands waiting now. One requested while they are taken (by a handler told of a
+            // command's send, beside a cancel it submits then) is the next turn's, which its
+            // request's wake brings, so that cancel goes out before its reads (decision 0171
+            // item 3).
+            let ask_due = open && self.on_demand_due(key.epoch);
             // What was submitted, by the handler as it took the input or meanwhile, goes out
             // before the next input.
             if open {
                 open = self.send_queued(&mut ws, key).await?;
             }
-            // An on-demand resync requested goes at the turn's end, once what waited is taken,
-            // while the epoch places; never once rotating, stopped or draining (decision 0171
-            // items 3 and 7).
-            if open && !rotating && !self.stopped() && !self.draining() {
+            // The on-demand resync goes at the turn's end, once what waited is taken, while the
+            // epoch places; never once rotating, stopped or draining (decision 0171 items 3 and
+            // 7).
+            if ask_due && open && !rotating && !self.stopped() && !self.draining() {
                 open = self.on_demand(&mut ws, key).await?;
             }
             // An epoch whose arm failed ends as a drop, once what waited has gone out.
@@ -1875,9 +1918,8 @@ impl<H: ExecHandler> ExecSession<H> {
     /// connection each request opens, charged already ([`Self::encode`]), attributed to the
     /// input stamped `origin`: the one being handled on the shard when the command was
     /// submitted, if one was (decision 0100). `reported` when the handler was told the command
-    /// was sent, whose effects a drain asked since still executes (decision 0169 item 2), and for
-    /// an on-demand resync asked before the session read a drain (0171 item 3). False when the
-    /// epoch ended.
+    /// was sent, whose effects a drain asked since still executes (decision 0169 item 2). False
+    /// when the epoch ended.
     async fn execute_charged(
         &mut self,
         ws: &mut Option<Link>,
@@ -2277,19 +2319,31 @@ impl<H: ExecHandler> ExecSession<H> {
         (epoch == key.epoch && pending).then_some(at)
     }
 
-    /// Asks the codec's resync on epoch `key` for the on-demand resync requested, if one is and
-    /// the epoch places (decision 0171 item 3): exactly the nonces it asks for, reserved and
-    /// journaled with its context; what it asks for charged together as Normal traffic; written
-    /// and told `Asked` once admitted, or told `Unwritten` with none of it run once refused,
-    /// [`ExecOrders::resync`] then held for the buckets. False when the epoch ended.
+    /// Whether an on-demand resync requested on epoch `epoch` is to be asked: the epoch is the
+    /// session's current one, it places, and one is requested on it (decision 0171 item 3).
+    /// It reads the request and takes nothing.
+    fn on_demand_due(&self, epoch: u32) -> bool {
+        self.orders.ready() == Some(epoch) && self.orders.gate.borrow().take_requested(epoch)
+    }
+
+    /// Asks the codec's resync on epoch `key` for the on-demand resync the turn found requested
+    /// before it took its commands, if it is still due (decision 0171 item 3): exactly the
+    /// nonces it asks for, reserved and journaled with its context, and the codec called,
+    /// counted asked; then, a stop read, nothing charged, written, counted unwritten or told;
+    /// otherwise what it asks for charged together as Normal traffic. Refused, none of it runs,
+    /// it is counted unwritten, the handler is told `Unwritten` unless the session has stopped,
+    /// and [`ExecOrders::resync`] is held for the buckets. Admitted, its effects run whole whatever
+    /// a drain asks meanwhile, and the handler is told `Asked` as its first read is journaled,
+    /// before that read is written or started; with none journaled once they have run, it ends
+    /// as refused reads do, holding no later request, counted and told `Unwritten` unless the
+    /// session has stopped (decision 0171 item 7). False when the epoch ended.
     async fn on_demand(
         &mut self,
         ws: &mut Option<Link>,
         key: ConnKey,
     ) -> Result<bool, ExecSessionError> {
         let epoch = key.epoch;
-        let due = self.orders.ready() == Some(epoch);
-        if !due || !self.orders.gate.borrow().take_requested(epoch) {
+        if !self.on_demand_due(epoch) {
             return Ok(true);
         }
         let (call, rec, clock) = (CtxCall::Resync, &self.rec, &self.clock);
@@ -2298,6 +2352,14 @@ impl<H: ExecHandler> ExecSession<H> {
         self.codec.resync(&ctx, &mut fx);
         self.on_demand.asked += 1;
         self.orders.gate.borrow_mut().on_demand_asked(epoch);
+        // A stop another thread brought while the nonce source and the codec ran is read here,
+        // before anything is charged, as the epoch-open path's `together` charges nothing after
+        // a stop: none of the ask is charged, written or counted unwritten, and the handler is
+        // told nothing of it (decision 0171 items 3 and 7). The epoch ends with the session, so
+        // the turn reads no deadline for it.
+        if self.stopped() {
+            return Ok(false);
+        }
         let mut effects = fx.take();
         // Charged as a control command is, whatever their label, which the journal keeps
         // (decision 0171 item 3, 0073 item 1).
@@ -2308,18 +2370,22 @@ impl<H: ExecHandler> ExecSession<H> {
                 ..r
             })
             .collect();
-        // Nothing but the nonce source and the codec ran since the turn read the stop and the
-        // drain. A stop another thread brings meanwhile leaves the core executing none of it,
-        // and the handler is told nothing of it (decision 0171 items 3 and 7). A drain it brings
-        // meanwhile was not read before the resync was asked, so its reads go out whole, as a
-        // command reported sent does (0169 item 2), and the handler is told `Asked`, as a replay
-        // of the journal tells it (0171 item 8).
+        // Nothing but the nonce source and the codec ran since the turn read the drain. A drain
+        // another thread brought meanwhile was not read before the resync was asked, so the ask
+        // goes on as at any turn: admitted, its reads go out whole, as a command reported sent
+        // does (0169 item 2), and the handler is told `Asked`; refused, none goes out and it is
+        // told `Unwritten`; each as a replay of the journal tells it (0171 item 8). A stop
+        // another thread brings from here on leaves the core executing nothing more of it, and
+        // the handler is told nothing more of the ask, though one refused is still counted
+        // unwritten (items 3 and 7).
         if let Err(Refused { ready_at }) = self.core.rates.charge(Instant::now(), key, &all) {
             let hold = ready_at.map_or(OnDemandHold::Never, OnDemandHold::Until);
             self.orders.hold_on_demand(hold);
             self.orders.gate.borrow_mut().on_demand_unwritten(epoch);
             self.on_demand.unwritten += 1;
-            self.handler.on_resync(OnDemandResync::Unwritten);
+            if !self.stopped() {
+                self.handler.on_resync(OnDemandResync::Unwritten);
+            }
             return Ok(true);
         }
         // Its deadline runs from the time its context holds, which the journal keeps.
@@ -2327,12 +2393,30 @@ impl<H: ExecHandler> ExecSession<H> {
         let due = started.and_then(|at| at.checked_add(self.resync_deadline));
         self.resync_by = due.map(|at| (epoch, at));
         effects.into_iter().for_each(|e| fx.push(e));
-        let open = self.execute_charged(ws, fx, None, true).await?;
-        if !self.stopped() {
-            let (at, wall) = (ctx.mono, ctx.wall);
-            self.handler.on_resync(OnDemandResync::Asked { at, wall });
+        // The handler is told `Asked` as its first read is journaled, before that read is
+        // written or started (`Feed::journaled_read`). Set for these effects alone and cleared
+        // before any other endpoint's work is routed, so no other read tells it (decision 0171
+        // items 3 and 8).
+        self.asking = Some((ctx.mono, ctx.wall));
+        let run = self
+            .core
+            .execute_all_charged(ws, &mut feed!(self), fx, None, true)
+            .await;
+        let unread = self.asking.take().is_some();
+        let open = run?;
+        self.faulted()?;
+        // No read of it was journaled (the codec asked none, or something ended its effects
+        // first, a reconnect of the order connection's stream, say): it ends, unwritten,
+        // counted, its deadline gone, holding no later request, and the handler is told so, as
+        // decoder replay hands it, the record after its context no read (item 8); once the
+        // session has stopped, it is neither counted nor told (item 7).
+        if unread && !self.stopped() {
+            self.orders.gate.borrow_mut().on_demand_unwritten(epoch);
+            self.on_demand.unwritten += 1;
+            self.resync_by = None;
+            self.handler.on_resync(OnDemandResync::Unwritten);
         }
-        Ok(open)
+        self.route(ws, open).await
     }
 
     /// Hands each request whose deadline fell due unanswered to the codec's `on_rpc_timeout`,
@@ -2786,7 +2870,8 @@ fn serves_on_demand(caps: &VenueCaps) -> bool {
 struct OnDemandCounts {
     /// Asked of the codec.
     asked: u64,
-    /// Their reads refused by the buckets.
+    /// Their reads refused by the buckets, or admitted with none of them journaled and the
+    /// session not stopped by then.
     unwritten: u64,
     /// Epochs ended at their deadline.
     timeouts: u64,
@@ -3017,6 +3102,8 @@ impl<H: ExecHandler> Between<'_, H> {
             fault: &mut *self.fault,
             rpcs: &mut *self.rpcs,
             orders: self.orders,
+            // No on-demand resync is asked while the order connection waits to connect.
+            asking: &mut None,
             own: self.own,
             conn: self.key.conn,
         };
@@ -3198,6 +3285,9 @@ struct Feed<'a> {
     fault: &'a mut Option<ExecSessionError>,
     rpcs: &'a mut Rpcs,
     orders: &'a Shared,
+    /// The on-demand resync being asked, its context's `mono` and `wall`, until its first read
+    /// is journaled (decision 0171 item 3): `None` outside its own effects.
+    asking: &'a mut Option<(MonoNs, WallNs)>,
     /// The order connection's stream and connection number: only its events move the session's
     /// readiness (decision 0115).
     own: StreamId,
@@ -3289,6 +3379,19 @@ impl EpochInputs for Feed<'_> {
     /// A timer's mis-reserved nonces end the session before another effect is executed.
     fn halted(&self) -> bool {
         self.fault.is_some()
+    }
+
+    /// The on-demand resync being asked, if one is, is told asked as its first read is
+    /// journaled, before that read is written or started, unless the session has stopped
+    /// (decision 0171 items 3 and 7). The handler so hears it before any input the read's
+    /// write lets in, as decoder replay hands it at the record after its context (item 8).
+    /// Only that resync's own effects find it set.
+    fn journaled_read(&mut self) {
+        if let Some((at, wall)) = self.asking.take()
+            && self.stop.has_changed().is_ok()
+        {
+            self.handler.on_resync(OnDemandResync::Asked { at, wall });
+        }
     }
 }
 
