@@ -35,9 +35,9 @@ use fbc_core::{
 };
 use fbc_oms::{
     Admission, AmendRefusal, CapRefusal, DesiredBook, DesiredQuote, Downgrade, ExecutionPlanner,
-    FillLedger, FillRouted, FillTime, LadderConfig, Leases, LedgerConfig, MarketCapsConfig,
-    OmsError, OrderKey, OrderOp, Plan, PlanError, PlanRefusal, Planned, PlannerConfig,
-    PreTradeCaps, ReduceFallback, Registry, ResyncSnapshot, Stage,
+    ExitRefusal, FillLedger, FillRouted, FillTime, LadderConfig, Leases, LedgerConfig,
+    MarketCapsConfig, OmsError, OrderKey, OrderOp, Plan, PlanError, PlanRefusal, Planned,
+    PlannerConfig, PreTradeCaps, ReduceFallback, Registry, ResyncSnapshot, Stage, StateRefusal,
 };
 
 const INST: InstrumentId = InstrumentId::new(1);
@@ -1434,47 +1434,138 @@ fn a_resting_order_whose_quote_becomes_reducing_counts_against_an_emulated_order
     assert_emulated(placed(&pass.commands[0]), 2);
 }
 
+/// Decision 0170 item 5 (choice (b1)), amending 0106 rules 2 and 6 in Exit on a venue
+/// declaring the reduce-only flag: long 10, an emulated exit of 5 placed while Quoting, without
+/// the flag. After the owner's Flatten it is one Exit's admission refuses as it rests, so the
+/// first pass cancels it, whatever its quote now asks: the emulated quote as before, or an
+/// ordinary post-only ask at a new price (no amend of it is built, where 0106 rule 2 amended
+/// it as a reducer). Once it has ended, the emulated quote is refused as an order classified
+/// without the flag; the same level asked as `KeepReduceOnly` is built carrying the flag,
+/// dropping post-only (0106 rule 5).
 #[test]
-fn in_exit_an_emulated_order_whose_quote_becomes_ordinary_is_still_amended_as_a_reducer() {
-    // Codex r4315460452: long 10 in Flatten, an emulated exit of 5 rests. Its quote becomes an
-    // ordinary post-only ask of 5 at a new price: the order keeps its emulated mode, so it
-    // still cannot take the position past zero, and its amend is a reducer's, which Exit
-    // admits, never an ordinary amend Exit refuses.
-    let mut reg = quoting(10);
-    let mut mint = mint();
-    let mut p = planner();
+fn in_exit_on_a_venue_with_the_flag_an_emulated_order_is_cancelled_at_the_first_pass_and_its_quote_refused_unflagged()
+ {
     let caps = amending(conflicting(&[(Feature::PostOnly, Feature::ReduceOnly)]));
+    assert!(caps.reduce_only);
     let first = book().with(
         Side::Sell,
         0,
         maker_exit(10_010, 5, ReduceFallback::EmulateReduceOnly),
     );
-    let plan = plan_and_send(&mut p, &first, &mut reg, &caps, &mut mint, MonoNs(0));
-    let emulated = plan.commands[0].cid;
-    assert_emulated(placed(&plan.commands[0]), 5);
-    ack(&mut reg, emulated, "v0");
-    Registry::flatten(&mut reg, INST, Leases::none()).unwrap();
-    let next = book().with(Side::Sell, 0, post_only_ask(10_020, 5, false));
-    let pass = plan_and_send(&mut p, &next, &mut reg, &caps, &mut mint, LATER);
-    assert!(pass.refused.is_empty(), "{:?}", pass.refused);
-    assert_eq!(
-        shape(&pass),
-        vec![(Stage::Reducing, "amend", Side::Sell, 0)]
-    );
-    assert_eq!(pass.commands[0].cid, emulated);
-    match pass.commands[0].auth.command() {
-        VenueCommand::Amend(a) => {
-            assert_eq!((a.px, a.qty, a.reducing), (Ticks(10_020), lots(5), true));
-        }
-        other => panic!("expected an amend, got {other:?}"),
+    let ordinary = book().with(Side::Sell, 0, post_only_ask(10_020, 5, false));
+    for next in [&first, &ordinary] {
+        let mut reg = quoting(10);
+        let mut mint = mint();
+        let mut p = planner();
+        let plan = plan_and_send(&mut p, &first, &mut reg, &caps, &mut mint, MonoNs(0));
+        let emulated = plan.commands[0].cid;
+        assert_emulated(placed(&plan.commands[0]), 5);
+        ack(&mut reg, emulated, "v0");
+        Registry::flatten(&mut reg, INST, Leases::none()).unwrap();
+        let pass = plan_and_send(&mut p, next, &mut reg, &caps, &mut mint, LATER);
+        assert!(pass.refused.is_empty(), "{:?}", pass.refused);
+        assert_eq!(shape(&pass), vec![(Stage::Cancel, "cancel", Side::Sell, 0)]);
+        assert_eq!(pass.commands[0].cid, emulated);
+        cancelled(&mut reg, emulated, Side::Sell, "v0", 10);
+        let pass = plan_and_send(&mut p, &first, &mut reg, &caps, &mut mint, LATER2);
+        assert!(pass.commands.is_empty(), "{:?}", shape(&pass));
+        let refusals: Vec<(Side, u16, PlanRefusal)> = pass
+            .refused
+            .iter()
+            .map(|r| (r.side, r.level, r.why.clone()))
+            .collect();
+        assert_eq!(
+            refusals,
+            vec![(
+                Side::Sell,
+                0,
+                PlanRefusal::Place(OmsError::State(StateRefusal::Exit(
+                    ExitRefusal::Unflagged {
+                        inst: INST,
+                        side: Side::Sell,
+                    }
+                )))
+            )]
+        );
+        let kept = book().with(
+            Side::Sell,
+            0,
+            maker_exit(10_010, 5, ReduceFallback::KeepReduceOnly),
+        );
+        let pass = plan_and_send(&mut p, &kept, &mut reg, &caps, &mut mint, LATER3);
+        assert!(pass.refused.is_empty(), "{:?}", pass.refused);
+        assert_eq!(
+            shape(&pass),
+            vec![(Stage::Reducing, "place", Side::Sell, 0)]
+        );
+        let o = placed(&pass.commands[0]);
+        assert!(o.reduce_only && !o.post_only, "{o:?}");
+        assert_eq!(o.qty, lots(5));
+        assert_eq!(
+            pass.commands[0].downgrades,
+            vec![Downgrade::DroppedPostOnly]
+        );
     }
 }
 
-/// Decision 0168 item 2, amending 0106 rule 6: long 10 in Exit, an emulated exit of 10 rests.
-/// A liquidation of 4 leaves it past the long 6, so Exit's admission refuses it as it rests and
-/// it rests more than is left to reduce: `on_fill` cancels it once, the overshoot check skipping
-/// the order Exit's rule cancelled. That cancel dropped unsent, the next pass builds it again,
-/// once.
+/// Decision 0170 item 2 where the planner judges a place with some orders ended (0106 rule 7),
+/// in Exit on a venue declaring the reduce-only flag: long 10, an emulated exit of 8 resting at
+/// level 1, placed while Quoting, then the owner's Flatten. A pass asking also for an ask of 5
+/// at level 0, classified reducing without the flag, which placed now would leave the emulated
+/// order overshooting, cancels the emulated order, which Exit refuses as it rests (0170 item
+/// 5), and refuses the reducer `Unflagged`, as Exit would with that order ended: it never waits
+/// for the cancel.
+#[test]
+fn in_exit_on_a_venue_with_the_flag_a_reducer_without_it_beside_an_emulated_order_is_refused_unflagged()
+ {
+    let mut reg = quoting(10);
+    let mut mint = mint();
+    let mut p = planner();
+    let caps = conflicting(&[(Feature::PostOnly, Feature::ReduceOnly)]);
+    assert!(caps.reduce_only);
+    let first = book().with(
+        Side::Sell,
+        1,
+        maker_exit(10_020, 8, ReduceFallback::EmulateReduceOnly),
+    );
+    let plan = plan_and_send(&mut p, &first, &mut reg, &caps, &mut mint, MonoNs(0));
+    let emulated = plan.commands[0].cid;
+    assert_emulated(placed(&plan.commands[0]), 8);
+    ack(&mut reg, emulated, "v1");
+    Registry::flatten(&mut reg, INST, Leases::none()).unwrap();
+    let next = first.with(Side::Sell, 0, post_only_ask(10_010, 5, true));
+    let pass = plan_and_send(&mut p, &next, &mut reg, &caps, &mut mint, LATER);
+    assert_eq!(shape(&pass), vec![(Stage::Cancel, "cancel", Side::Sell, 1)]);
+    assert_eq!(pass.commands[0].cid, emulated);
+    assert!(waiting(&pass).is_empty(), "{:?}", waiting(&pass));
+    let refusals: Vec<(Side, u16, PlanRefusal)> = pass
+        .refused
+        .iter()
+        .map(|r| (r.side, r.level, r.why.clone()))
+        .collect();
+    assert_eq!(
+        refusals,
+        vec![(
+            Side::Sell,
+            0,
+            PlanRefusal::Place(OmsError::State(StateRefusal::Exit(
+                ExitRefusal::Unflagged {
+                    inst: INST,
+                    side: Side::Sell,
+                }
+            )))
+        )]
+    );
+}
+
+/// Decision 0168 item 2, amending 0106 rule 6, with 0170 item 5: long 10, an emulated exit of
+/// 10 placed while Quoting, then the owner's Flatten (on the synthetic venue, which declares the
+/// reduce-only flag, Exit builds no emulated order). Exit's admission refuses the order as it
+/// rests from the Flatten on (`Unflagged`), so the first `on_fill` in Exit cancels it, though it
+/// rests no more than is left to reduce. That cancel dropped unsent, a liquidation of 4 also
+/// leaves it past the long 6, so it rests more than is left to reduce too: `on_fill` cancels it
+/// once, the overshoot check skipping the order Exit's rule cancelled. That cancel dropped
+/// unsent, the next pass builds it again, once.
 #[test]
 fn in_exit_on_fill_cancels_an_emulated_order_exit_refuses_and_that_overshoots_once() {
     let mut reg = quoting(10);
@@ -1482,7 +1573,6 @@ fn in_exit_on_fill_cancels_an_emulated_order_exit_refuses_and_that_overshoots_on
     let mut mint = mint();
     let mut p = planner();
     let caps = conflicting(&[(Feature::PostOnly, Feature::ReduceOnly)]);
-    Registry::flatten(&mut reg, INST, Leases::none()).unwrap();
     let desired = book().with(
         Side::Sell,
         0,
@@ -1492,12 +1582,14 @@ fn in_exit_on_fill_cancels_an_emulated_order_exit_refuses_and_that_overshoots_on
     let emulated = plan.commands[0].cid;
     assert_emulated(placed(&plan.commands[0]), 10);
     ack(&mut reg, emulated, "v0");
-    assert!(
-        p.on_fill(&mut reg, &caps, ACCT, INST)
-            .unwrap()
-            .commands
-            .is_empty()
+    Registry::flatten(&mut reg, INST, Leases::none()).unwrap();
+    let first = p.on_fill(&mut reg, &caps, ACCT, INST).unwrap().commands;
+    assert_eq!(
+        first.iter().map(|c| (c.cid, c.stage)).collect::<Vec<_>>(),
+        vec![(emulated, Stage::Cancel)]
     );
+    assert!(matches!(first[0].auth.command(), VenueCommand::Cancel(_)));
+    drop(first);
     let liq = venue_fill(
         VenueFillKind::Liquidation,
         "LIQUIDATION:1",

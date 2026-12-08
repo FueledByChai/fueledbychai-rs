@@ -29,7 +29,9 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use arm::{leases, start};
-use common::{fill, fill_id, lease_dir, lots, no_fee, order_caps, rejected, venue_fill, vid};
+use common::{
+    fill, fill_id, lease_dir, lots, no_fee, no_flag, order_caps, rejected, venue_fill, vid,
+};
 use fbc_core::{
     AccountKey, AckLevel, Bps, CancelReason, Channel, CidMatch, CidMint, ClientOrderId, ExchNs,
     ExchTsKind, Feature, FillIdent, InstrumentId, ItemRef, MonoNs, Namespace, NamespaceLease,
@@ -106,6 +108,13 @@ fn quoting(pos: i64) -> Registry {
 
 /// [`quoting`] under the resting cap `resting` per side.
 fn quoting_resting(pos: i64, resting: i64) -> Registry {
+    quoting_resting_on(true, pos, resting)
+}
+
+/// [`quoting_resting`] on the synthetic venue, which declares the reduce-only flag, when
+/// `flagged`, and otherwise on a venue declaring none, whose caps a test passes without the
+/// flag (decision 0170 item 1).
+fn quoting_resting_on(flagged: bool, pos: i64, resting: i64) -> Registry {
     let caps = PreTradeCaps::new()
         .with_market(
             INST,
@@ -115,15 +124,19 @@ fn quoting_resting(pos: i64, resting: i64) -> Registry {
             },
         )
         .unwrap();
-    let mut reg = arm::named(Registry::with_caps(caps));
+    let reg = Registry::with_caps(caps);
+    let (mut reg, order) = if flagged {
+        (arm::named(reg), order_caps())
+    } else {
+        (arm::named_without_flag(reg), no_flag(order_caps()))
+    };
     let snap = ResyncSnapshot {
         watermark: WallNs(1_000),
         requested_at: MonoNs(1_000),
         orders: vec![],
         positions: vec![(INST, SignedLots(pos))],
     };
-    reg.resync(&ladder_cfg(), &order_caps(), &snap, key(1))
-        .unwrap();
+    reg.resync(&ladder_cfg(), &order, &snap, key(1)).unwrap();
     start(&mut reg, INST);
     reg
 }
@@ -1075,7 +1088,10 @@ fn past_the_inventory_cap_an_emulated_reducer_and_an_order_that_grows_the_worst_
 {
     // The exemption is the venue's reduce-only flag's alone (FBC-ugto): an emulated reduce-only
     // order, which goes out without the flag (FBC-01w), passes the inventory cap only by the
-    // formula, and so does any order that would grow the side's worst case.
+    // formula in Quoting, and in Exit is refused before the caps as an order classified without
+    // the flag on a venue declaring it (decision 0170 item 2); on a venue declaring none, an
+    // order classified reducing passes the inventory cap only by the formula in every state
+    // (decision 0112 point 2); and so does any order that would grow the side's worst case.
     let venue = ioc_venue(&[(Feature::PostOnly, Feature::ReduceOnly)]);
     let maker = DesiredQuote {
         post_only: true,
@@ -1103,10 +1119,48 @@ fn past_the_inventory_cap_an_emulated_reducer_and_an_order_that_grows_the_worst_
             .iter()
             .map(|r| (r.side, r.why.clone()))
             .collect();
+        let why = match mode {
+            Mode::Quoting => worst(Side::Sell, 51),
+            Mode::Flatten | Mode::WindDown => PlanRefusal::Place(OmsError::State(
+                StateRefusal::Exit(ExitRefusal::Unflagged {
+                    inst: INST,
+                    side: Side::Sell,
+                }),
+            )),
+        };
+        assert_eq!(refused, vec![(Side::Sell, why)], "{mode:?}");
+        assert!(reg.is_empty());
+    }
+    let unflagged_venue = no_flag(ioc_venue(&[]));
+    let classified = DesiredQuote {
+        post_only: true,
+        reducing: true,
+        ..limit(10_020, 11)
+    };
+    for mode in MODES {
+        let mut reg = quoting_resting_on(false, 62, 11);
+        enter(&mut reg, mode);
+        let mut mint = mint();
+        let mut p = planner();
+        let desired = book().with(Side::Sell, 0, classified.clone());
+        let plan = plan_and_send(
+            &mut p,
+            &desired,
+            &mut reg,
+            &unflagged_venue,
+            &mut mint,
+            MonoNs(0),
+        );
+        assert!(plan.commands.is_empty(), "{mode:?}: {:?}", shape(&plan));
+        let refused: Vec<_> = plan
+            .refused
+            .iter()
+            .map(|r| (r.side, r.why.clone()))
+            .collect();
         assert_eq!(
             refused,
             vec![(Side::Sell, worst(Side::Sell, 51))],
-            "{mode:?}"
+            "{mode:?}, no flag"
         );
         assert!(reg.is_empty());
     }
@@ -1144,11 +1198,8 @@ fn past_the_inventory_cap_an_emulated_reducer_and_an_order_that_grows_the_worst_
 
 #[test]
 fn a_crossing_intent_on_a_venue_without_reduce_only_is_never_sent() {
-    let caps = OrderCaps {
-        reduce_only: false,
-        ..ioc_venue(&[])
-    };
-    let mut reg = quoting(10);
+    let caps = no_flag(ioc_venue(&[]));
+    let mut reg = quoting_resting_on(false, 10, WIDE);
     let mut mint = mint();
     let mut p = planner();
     let desired = book().with_crossing(Side::Sell, cross(9_900, 10, 1));

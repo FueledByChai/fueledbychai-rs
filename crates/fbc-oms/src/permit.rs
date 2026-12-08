@@ -44,7 +44,7 @@ use fbc_core::{
     OrderCaps, OrderKind, OrderRef, Side, TagSet, Ticks, VenueCommand,
 };
 
-use crate::caps::{Adds, CapRefusal, Exposure};
+use crate::caps::{Adds, CapRefusal, ExitMark, Exposure};
 use crate::entry::{Admits, StateRefusal};
 use crate::grant::Guard;
 use crate::record::{Intent, OrdState, OrderRecord};
@@ -521,8 +521,11 @@ impl<'r> Live<'r> {
     /// Refused, never built, before anything else is judged, when the market's state builds no
     /// amend (Killed or Cancel-only; decision 0012, [`AmendRefusal::State`]), whatever
     /// `reducing` says. In Exit, refused before either cap unless the amended order is an exit
-    /// order: reduce-only as placed or `reducing` here, on the side that reduces the position,
-    /// the side's orders, this one at what it may fill once amended, within the position's size
+    /// order: reduce-only as placed or `reducing` here, and on a market armed under lease names
+    /// declaring the venue's reduce-only flag placed with it, which no amend changes
+    /// ([`ExitRefusal::Unflagged`](crate::ExitRefusal::Unflagged) for one `reducing` here
+    /// without it, decision 0170), on the side that reduces the position, the side's orders,
+    /// this one at what it may fill once amended, within the position's size
     /// ([`ExitRefusal`](crate::ExitRefusal)).
     ///
     /// While an orphan cooldown suppresses the market's adding side (decision 0108), refused
@@ -629,7 +632,7 @@ pub(crate) fn judge_amend(
     let adds = rec.exposure_if_amended(qty, wire);
     // While an orphan cooldown suppresses the adding side, only an amend on the side that
     // reduces the position, within its size, is built (decision 0108).
-    if suppressed && exposure.admit_exit(true, adds).is_err() {
+    if suppressed && exposure.admit_exit(ExitMark::Exit, adds).is_err() {
         let placed = rec.placed();
         return Err(AmendRefusal::OrphanCooldown {
             inst: placed.inst,
@@ -646,8 +649,11 @@ pub(crate) fn judge_amend(
             side: placed.side,
         });
     }
+    // Marked by the amend's classification or the placement's flag, which no amend changes:
+    // on a venue declaring the flag, only the flag (decision 0170 item 2).
+    let flagged = rec.placed().reduce_only;
     admits
-        .judge(exposure, reducing || rec.placed().reduce_only, adds)
+        .judge(exposure, (reducing || flagged, flagged), adds)
         .map_err(AmendRefusal::State)?;
     // The amend keeps the placement's venue reduce-only flag (decision 0112).
     exposure

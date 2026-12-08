@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use arm::{leases, place_issued, start};
 use common::{
-    cid, fill, fill_id, ident, lease_dir, lots, no_fee, order_caps, placement, venue_fill, vid,
+    cid, fill, fill_id, ident, lease_dir, lots, no_fee, no_flag, order_caps, placement, venue_fill,
+    vid,
 };
 use fbc_core::{
     AccountKey, AckLevel, AmendAck, AmendCaps, AmendQty, Bps, CancelReason, Channel, CidMatch,
@@ -105,15 +106,26 @@ fn ladder_cfg() -> LadderConfig {
 /// A named registry under the inventory cap and the resting cap `resting` on `INST`, whose
 /// first trustworthy resync showed no order and seeded `INST` at `pos`, armed and Quoting.
 fn quoting(resting: i64, pos: i64) -> Registry {
-    let mut reg = arm::named(Registry::with_caps(market_caps(resting)));
+    quoting_on(true, resting, pos)
+}
+
+/// [`quoting`] on the synthetic venue, which declares the reduce-only flag, when `flagged`,
+/// and otherwise on a venue declaring none, whose caps a test passes as
+/// `no_flag(amending())` (decision 0170 item 1).
+fn quoting_on(flagged: bool, resting: i64, pos: i64) -> Registry {
+    let reg = Registry::with_caps(market_caps(resting));
+    let (mut reg, caps) = if flagged {
+        (arm::named(reg), amending())
+    } else {
+        (arm::named_without_flag(reg), no_flag(amending()))
+    };
     let snap = ResyncSnapshot {
         watermark: WallNs(1_000),
         requested_at: MonoNs(1_000),
         orders: vec![],
         positions: vec![(INST, SignedLots(pos))],
     };
-    reg.resync(&ladder_cfg(), &amending(), &snap, key(1))
-        .unwrap();
+    reg.resync(&ladder_cfg(), &caps, &snap, key(1)).unwrap();
     start(&mut reg, INST);
     reg
 }
@@ -1705,18 +1717,17 @@ fn in_exit_marked_orders_from_before_exit_within_the_position_are_left_as_they_a
     }
 }
 
-/// Decision 0168 item 1, the pass's mark: long 10, an ordinary ask of 4 and an ask of 5
-/// classified reducing placed while Quoting. The Exit book classifies the first's level
-/// reducing: the pass marks the order and judges it as any marked order, within the position,
-/// so keeps it. A liquidation of 2 then leaves the side's 9 past the long 8, and the next pass
-/// cancels both.
+/// Decision 0168 item 1, the pass's mark, on a venue declaring no reduce-only flag: long 10, an
+/// ordinary ask of 4 and an ask of 5 classified reducing placed while Quoting. The Exit book
+/// classifies the first's level reducing: the pass marks the order and judges it as any marked
+/// order, within the position, so keeps it. A liquidation of 2 then leaves the side's 9 past
+/// the long 8, and the next pass cancels both. On a venue declaring the flag, the pass's mark
+/// marks nothing (decision 0170 item 6): both orders, placed without the flag, are cancelled at
+/// the first pass, and once they have ended their levels are refused as orders classified
+/// without it.
 #[test]
 fn in_exit_an_unmarked_order_whose_level_the_exit_book_classifies_is_kept_within_the_position_and_cancelled_past_it()
  {
-    let mut reg = quoting(WIDE, 10);
-    let mut l = ledger();
-    let mut mint = mint();
-    let mut p = planner();
     let classified = |q: DesiredQuote| DesiredQuote {
         reducing: true,
         ..q
@@ -1726,19 +1737,46 @@ fn in_exit_an_unmarked_order_whose_level_the_exit_book_classifies_is_kept_within
         1,
         classified(quote(10_020, 5)),
     );
-    open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+    let exit = quoted
+        .clone()
+        .with(Side::Sell, 0, classified(quote(10_010, 4)));
+
+    // A venue declaring no flag.
+    let caps = no_flag(amending());
+    let mut reg = quoting_on(false, WIDE, 10);
+    let mut l = ledger();
+    let mut mint = mint();
+    let mut p = planner();
+    open_book(&mut p, &quoted, &mut reg, &caps, &mut mint);
     let l0 = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
     let l1 = p.order_at(ACCT, INST, Side::Sell, 1).unwrap();
     assert!(!reg.get(l0).unwrap().reduces());
     flatten(&mut reg);
-    let exit = quoted.with(Side::Sell, 0, classified(quote(10_010, 4)));
-    let plan = plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER);
+    let plan = plan_and_send(&mut p, &exit, &mut reg, &caps, &mut mint, LATER);
     assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
     assert!(refused(&plan).is_empty(), "{:?}", refused(&plan));
     assert!(reg.get(l0).unwrap().reduces());
     let routed = apply_after_seed(&mut reg, &mut l, &liquidation("LIQ:4", 2));
     assert!(matches!(routed, FillRouted::Venue { .. }), "{routed:?}");
     assert_eq!(reg.position(INST), Some(SignedLots(8)));
+    let plan = plan_and_send(&mut p, &exit, &mut reg, &caps, &mut mint, LATER);
+    assert_eq!(
+        shape(&plan),
+        vec![
+            (Stage::Cancel, "cancel", Side::Sell, 0),
+            (Stage::Cancel, "cancel", Side::Sell, 1),
+        ]
+    );
+    let cids: Vec<ClientOrderId> = plan.commands.iter().map(|c| c.cid).collect();
+    assert_eq!(cids, vec![l0, l1]);
+
+    // A venue declaring the flag.
+    let mut reg = quoting(WIDE, 10);
+    let mut p = planner();
+    open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+    let l0 = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+    let l1 = p.order_at(ACCT, INST, Side::Sell, 1).unwrap();
+    flatten(&mut reg);
     let plan = plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER);
     assert_eq!(
         shape(&plan),
@@ -1749,6 +1787,159 @@ fn in_exit_an_unmarked_order_whose_level_the_exit_book_classifies_is_kept_within
     );
     let cids: Vec<ClientOrderId> = plan.commands.iter().map(|c| c.cid).collect();
     assert_eq!(cids, vec![l0, l1]);
+    assert!(refused(&plan).is_empty(), "{:?}", refused(&plan));
+    cancelled(&mut reg, l0, Side::Sell, &venue_id(Side::Sell, 0), 10);
+    cancelled(&mut reg, l1, Side::Sell, &venue_id(Side::Sell, 1), 11);
+    let plan = plan_and_send(&mut p, &exit, &mut reg, &amending(), &mut mint, LATER);
+    assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+    let unflagged = PlanRefusal::Place(OmsError::State(StateRefusal::Exit(
+        ExitRefusal::Unflagged {
+            inst: INST,
+            side: Side::Sell,
+        },
+    )));
+    assert_eq!(
+        refused(&plan),
+        vec![
+            (Side::Sell, 0, unflagged.clone()),
+            (Side::Sell, 1, unflagged)
+        ]
+    );
+}
+
+/// Decision 0170 item 6 with 0168 item 1: long 10, an ask of 4 classified reducing without the
+/// venue's reduce-only flag, placed while Quoting. On a venue declaring the flag, the order is
+/// one Exit's admission refuses as it rests, whatever its classification, so the first pass in
+/// Exit, or the first `on_fill`, cancels it though the book still wants its level; once it has
+/// ended, its level is refused as an order classified without the flag. On a venue declaring
+/// none, its classification marks it and the same order is kept.
+#[test]
+fn in_exit_on_a_venue_with_the_flag_an_order_classified_without_it_from_before_exit_is_cancelled_at_the_first_pass()
+ {
+    let quoted = book().with(
+        Side::Sell,
+        0,
+        DesiredQuote {
+            reducing: true,
+            ..quote(10_010, 4)
+        },
+    );
+    for on_fill in [false, true] {
+        let mut reg = quoting(WIDE, 10);
+        let mut mint = mint();
+        let mut p = planner();
+        open_book(&mut p, &quoted, &mut reg, &amending(), &mut mint);
+        let c = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+        assert!(reg.get(c).unwrap().reduces());
+        flatten(&mut reg);
+        let plan = if on_fill {
+            p.on_fill(&mut reg, &amending(), ACCT, INST).unwrap()
+        } else {
+            plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER)
+        };
+        assert_eq!(
+            shape(&plan),
+            vec![(Stage::Cancel, "cancel", Side::Sell, 0)],
+            "on_fill {on_fill}"
+        );
+        assert_eq!(plan.commands[0].cid, c);
+        assert_eq!(plan.commands[0].removal, None, "the level is still wanted");
+        assert!(refused(&plan).is_empty(), "{:?}", refused(&plan));
+        cancelled(&mut reg, c, Side::Sell, &venue_id(Side::Sell, 0), 10);
+        let plan = plan_and_send(&mut p, &quoted, &mut reg, &amending(), &mut mint, LATER);
+        assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+        assert_eq!(
+            refused(&plan),
+            vec![(
+                Side::Sell,
+                0,
+                PlanRefusal::Place(OmsError::State(StateRefusal::Exit(
+                    ExitRefusal::Unflagged {
+                        inst: INST,
+                        side: Side::Sell
+                    }
+                )))
+            )],
+            "on_fill {on_fill}"
+        );
+    }
+
+    // A venue declaring none: the same order is kept, by the pass and by `on_fill`.
+    let caps = no_flag(amending());
+    let mut reg = quoting_on(false, WIDE, 10);
+    let mut mint = mint();
+    let mut p = planner();
+    open_book(&mut p, &quoted, &mut reg, &caps, &mut mint);
+    let c = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+    flatten(&mut reg);
+    let plan = p.on_fill(&mut reg, &caps, ACCT, INST).unwrap();
+    assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+    let plan = plan_and_send(&mut p, &quoted, &mut reg, &caps, &mut mint, LATER);
+    assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+    assert!(refused(&plan).is_empty() && held(&plan).is_empty());
+    assert_eq!(reg.get(c).unwrap().state(), OrdState::Open);
+}
+
+/// Decision 0170 item 3: a market's orders as they rest are judged under the reduce-only fact
+/// it was armed under, not the one of names given since. Long 10, an ask of 4 classified
+/// reducing without the venue's flag, placed while Quoting, then the owner's Flatten; then
+/// names given again stating the other fact (the planner passed caps built from them). Armed
+/// under names declaring the flag, the order is still one Exit's admission refuses as it rests,
+/// so the first `on_fill`, or the first pass, cancels it; armed under names declaring none, its
+/// classification still marks it, and both keep it.
+#[test]
+fn in_exit_a_held_order_is_judged_under_the_fact_its_market_was_armed_under() {
+    let quoted = book().with(
+        Side::Sell,
+        0,
+        DesiredQuote {
+            reducing: true,
+            ..quote(10_010, 4)
+        },
+    );
+    let caps_of = |flag: bool| {
+        if flag {
+            amending()
+        } else {
+            no_flag(amending())
+        }
+    };
+    for armed in [true, false] {
+        for on_fill in [false, true] {
+            let case = format!("armed under {armed}, on_fill {on_fill}");
+            let mut reg = quoting_on(armed, WIDE, 10);
+            let mut mint = mint();
+            let mut p = planner();
+            open_book(&mut p, &quoted, &mut reg, &caps_of(armed), &mut mint);
+            let c = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+            flatten(&mut reg);
+            let names = arm::names_again(&reg, !armed);
+            let mut reg = reg.with_lease_keys(names);
+            assert_eq!(
+                reg.lease_keys().unwrap().venue_reduce_only(),
+                !armed,
+                "{case}"
+            );
+            let caps = caps_of(!armed);
+            let plan = if on_fill {
+                p.on_fill(&mut reg, &caps, ACCT, INST).unwrap()
+            } else {
+                plan_and_send(&mut p, &quoted, &mut reg, &caps, &mut mint, LATER)
+            };
+            if armed {
+                assert_eq!(
+                    shape(&plan),
+                    vec![(Stage::Cancel, "cancel", Side::Sell, 0)],
+                    "{case}"
+                );
+                assert_eq!(plan.commands[0].cid, c, "{case}");
+            } else {
+                assert!(plan.commands.is_empty(), "{case}: {:?}", shape(&plan));
+                assert_eq!(reg.get(c).unwrap().state(), OrdState::Open, "{case}");
+            }
+            assert!(refused(&plan).is_empty(), "{case}: {:?}", refused(&plan));
+        }
+    }
 }
 
 fn ledger() -> FillLedger {

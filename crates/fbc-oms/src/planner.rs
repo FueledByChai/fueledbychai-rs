@@ -28,8 +28,9 @@
 //!   it is terminal and the new one from when it is built (0005's I6; 0158 item 2);
 //! - a level no longer wanted (or wanted at quantity zero) has its order cancelled;
 //! - in a market in Exit, every order the planner holds that Exit's admission would refuse as
-//!   it rests (on the side that adds, the position flat or unknown, unmarked, or its side past
-//!   the position) is cancelled, wanted or not, at each pass and by
+//!   it rests (on the side that adds, the position flat or unknown, unmarked (on a market
+//!   armed under lease names declaring the venue's reduce-only flag, placed without it; 0170
+//!   item 6), or its side past the position) is cancelled, wanted or not, at each pass and by
 //!   [`ExecutionPlanner::on_fill`], and never amended (0063, 0168).
 //!
 //! Each side may also carry a [`CrossingIntent`], a reduce-only exit that crosses at a price
@@ -91,7 +92,12 @@
 //! order never rests more than is left to reduce (the position less the other orders reducing
 //! it on its side): it is sized to that when built, and cancelled at once when it would rest
 //! more, at a pass's start, after its builds, and by [`ExecutionPlanner::on_fill`], which the
-//! consumer runs after every fill and every order update that reports one.
+//! consumer runs after every fill and every order update that reports one. In Exit on a market
+//! armed under lease names declaring the venue's reduce-only flag, an emulated order, which
+//! carries no flag, is refused ([`ExitRefusal::Unflagged`](crate::ExitRefusal::Unflagged)), and
+//! one resting is cancelled at the first pass or the first `on_fill` there (0170 item 5): a
+//! maker exit there is a quote the venue takes post-only with the flag, or
+//! [`ReduceFallback::KeepReduceOnly`], which the planner never chooses for the consumer.
 //!
 //! The planner reads the registry for every order's state, so the consumer reports what it
 //! sends before the next pass, as for any command: a place's outcome, an amend's
@@ -187,7 +193,10 @@ pub enum ReduceFallback {
     /// Post-only without the venue's reduce-only flag, classified reducing and sized by the
     /// OMS at most the position less the other orders resting that reduce it on the same
     /// side; re-checked after every fill (or order update reporting one) and every pass, and
-    /// cancelled at once when it would overshoot ([`Downgrade::EmulatedReduceOnly`]).
+    /// cancelled at once when it would overshoot ([`Downgrade::EmulatedReduceOnly`]). In Exit
+    /// on a market armed under lease names declaring the flag it is refused
+    /// ([`ExitRefusal::Unflagged`](crate::ExitRefusal::Unflagged)) and one resting is
+    /// cancelled, since Exit there builds only orders carrying the flag (decision 0170 item 5).
     EmulateReduceOnly,
     /// Reduce-only without post-only, at the quote's price: a taker fill is acceptable (a
     /// force-close or a disaster stop; [`Downgrade::DroppedPostOnly`]).
@@ -1094,9 +1103,11 @@ impl ExecutionPlanner {
                 why,
             };
             // In Exit, an order Exit's admission would refuse as it rests (on the side that
-            // adds, the position flat or unknown, unmarked, or its side past the position) is
-            // cancelled whatever the book wants at its level, and never amended. Its mark is
-            // read after the pass recorded its level's quote above (0063, 0168).
+            // adds, the position flat or unknown, unmarked (on a market armed under lease names
+            // declaring the venue's reduce-only flag, placed without it, whatever its
+            // classification), or its side past the position) is cancelled whatever the book
+            // wants at its level, and never amended. Its mark is read after the pass recorded
+            // its level's quote above (0063, 0168, 0170 item 6).
             let exit_refused = reg.exit_refuses(slot.cid).is_some();
             // An emulated reduce-only order rests at most what is left to reduce; one resting
             // more would take the position past zero, and is cancelled at once, whatever its
@@ -1133,8 +1144,11 @@ impl ExecutionPlanner {
             };
             // An emulated order, whatever its quote now asks (the mode is never dropped while
             // it rests), is compared with the quote clipped to what is left to reduce, and is
-            // amended as the reducer it still is: among the reducers, classified reducing, so
-            // Exit admits it (Codex r4315460452).
+            // amended as the reducer it still is: among the reducers, classified reducing
+            // (Codex r4315460452). In Exit on a market armed under names declaring the venue's
+            // flag, Exit's cancels above took it first, so there this amend is built only
+            // outside Exit, and in Exit only where the names declare no flag (decision 0170
+            // item 5).
             let clipped;
             let q = match room {
                 Some(room) => {
@@ -1566,7 +1580,9 @@ impl ExecutionPlanner {
     ///
     /// - in a market in Exit, first the cancel of each order the planner holds there that
     ///   Exit's admission would refuse as it rests, each order's mark judged as it stands, since
-    ///   it reads no desired book (decision 0168 items 1 and 2);
+    ///   it reads no desired book (decision 0168 items 1 and 2), on a market armed under names
+    ///   declaring the venue's reduce-only flag the flag it was placed with alone (decision 0170
+    ///   item 6);
     /// - then the cancel of each emulated reduce-only order the planner holds there, but those
     ///   Exit's rule has just cancelled, that now rests more than is left to reduce, so it never
     ///   takes the position past zero. What is left is the position's size on the side the

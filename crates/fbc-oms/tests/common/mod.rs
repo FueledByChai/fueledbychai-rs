@@ -228,6 +228,14 @@ pub fn order_caps() -> OrderCaps {
     }
 }
 
+/// `caps` on a venue that declares no reduce-only flag (decision 0170 item 1).
+pub fn no_flag(caps: OrderCaps) -> OrderCaps {
+    OrderCaps {
+        reduce_only: false,
+        ..caps
+    }
+}
+
 pub fn lots(n: i64) -> Lots {
     Lots::new(n).unwrap()
 }
