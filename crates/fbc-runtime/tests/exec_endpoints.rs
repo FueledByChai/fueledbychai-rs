@@ -17,11 +17,13 @@ mod exec_toy;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
@@ -41,10 +43,10 @@ use fbc_core::{
 use fbc_journal::{ControlEvent, JournalSink, Record, RecordRef, Recorded};
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
-    Connector, DrainBound, ExecControl, ExecHandler, ExecOrders, ExecReplay, ExecReplayConfig,
-    ExecReplayCounters, ExecSession, ExecSessionConfig, ExecSessionError, InProcessStream,
-    IngestClock, Input, Journal, OrderEntryPeer, ProxyConfig, RateLimiter, ReconnectPacing,
-    SafetyReserve, SessionError, SubmitRefusal, WriteStall,
+    BucketKey, Connector, DrainBound, ExecControl, ExecHandler, ExecOrders, ExecReplay,
+    ExecReplayConfig, ExecReplayCounters, ExecSession, ExecSessionConfig, ExecSessionError,
+    InProcessStream, IngestClock, Input, Journal, OrderEntryPeer, ProxyConfig, RateLimiter,
+    ReconnectPacing, SafetyReserve, SessionError, SubmitRefusal, WriteStall,
 };
 use futures_util::{FutureExt, StreamExt};
 use tokio::net::TcpListener;
@@ -2220,6 +2222,25 @@ enum Hook {
     Spend,
     /// Notes what the session's orders read.
     Look,
+    /// Hands the control the handler holds to a task of its own, which drops it once the
+    /// session's task next yields (the test's runtime has one thread, so the task runs no
+    /// sooner), then spends the budget, so the session's next read or poll yields first.
+    SpendThenStop,
+    /// Drops the control the handler holds at once, as the handler is handed the event.
+    StopNow,
+    /// Spends the task's cooperative budget down to one unit, so the session's next read finds
+    /// one left and its second read of the socket finds none.
+    LeaveOne,
+    /// Writes this text on the handler's [`Plain`] connection, from the session's own thread,
+    /// and returns once it has been delivered to the session's socket.
+    Write(&'static str),
+    /// Writes the first half of a frame of this text on the handler's [`Plain`] connection, as
+    /// [`Hook::Write`] does, keeping the second half for a [`Hook::Rest`].
+    Half(&'static str),
+    /// Hands the second half of the frame a [`Hook::Half`] began to a task of its own, which
+    /// writes it once the session's task next yields (the test's runtime has one thread, so the
+    /// task runs no sooner) and ends once it has been delivered.
+    Rest,
 }
 
 /// What a drain test's handler read of the session's orders at a [`Hook::Look`].
@@ -2252,6 +2273,8 @@ struct Drains {
     orders: Rc<RefCell<Option<ExecOrders>>>,
     reports: Reports,
     looked: Rc<RefCell<Vec<Looked>>>,
+    /// The connection a [`Hook::Write`] writes on, once the test has accepted it.
+    plain: Rc<RefCell<Option<Plain>>>,
 }
 
 impl Drains {
@@ -2265,6 +2288,7 @@ impl Drains {
             orders: Rc::default(),
             reports: Rc::default(),
             looked: Rc::default(),
+            plain: Rc::default(),
         }
     }
 
@@ -2301,6 +2325,39 @@ impl Drains {
                 while tokio::task::coop::has_budget_remaining() {
                     let _ = tokio::task::coop::consume_budget().now_or_never();
                 }
+            }
+            Hook::SpendThenStop => {
+                if let Some(control) = self.keep.control.borrow_mut().take() {
+                    tokio::spawn(async move { drop(control) });
+                }
+                self.run(Hook::Spend);
+            }
+            Hook::StopNow => drop(self.keep.control.borrow_mut().take()),
+            Hook::LeaveOne => {
+                // A unit taken that leaves none is given back, which leaves exactly one.
+                let leave_one = std::future::poll_fn(|cx| {
+                    while let Poll::Ready(unit) = tokio::task::coop::poll_proceed(cx) {
+                        if !tokio::task::coop::has_budget_remaining() {
+                            drop(unit);
+                            break;
+                        }
+                        unit.made_progress();
+                    }
+                    Poll::Ready(())
+                });
+                let _ = leave_one.now_or_never();
+            }
+            Hook::Write(text) => {
+                let mut plain = self.plain.borrow_mut();
+                plain.as_mut().expect("the plain connection").write(text);
+            }
+            Hook::Half(text) => {
+                let mut plain = self.plain.borrow_mut();
+                plain.as_mut().expect("the plain connection").half(text);
+            }
+            Hook::Rest => {
+                let mut plain = self.plain.borrow_mut();
+                plain.as_mut().expect("the plain connection").rest();
             }
             Hook::Look => {
                 let orders = self.orders.borrow();
@@ -3773,6 +3830,13 @@ async fn a_drain_asked_as_the_arm_is_refused_ends_the_epoch_as_a_drain() {
 /// replay of them, as the session with venue configuration `cfg` journaled them, handing on what
 /// `log` heard, with no lost context, nothing stale and no difference (decision 0169 item 8).
 fn closed_once_and_replayed(records: &[Record], cfg: &VenueConfig, log: &Log) {
+    closed_once_and_replayed_behind(records, cfg, log, 0);
+}
+
+/// As [`closed_once_and_replayed`], but with `behind` inputs journaled after their epoch's
+/// `Closed`, which the replay counts stale, reaching no codec, as the live session's did (0078
+/// item 4).
+fn closed_once_and_replayed_behind(records: &[Record], cfg: &VenueConfig, log: &Log, behind: u64) {
     for k in [key(0), acct(0)] {
         assert_eq!(controls(records, ControlEvent::Opened(k)), 1, "{k:?}");
         assert_eq!(controls(records, ControlEvent::Closed(k)), 1, "{k:?}");
@@ -3780,7 +3844,7 @@ fn closed_once_and_replayed(records: &[Record], cfg: &VenueConfig, log: &Log) {
     let (replay_log, replay_counters, exact) = replayed(records, cfg);
     assert_eq!(told(&replay_log), told(log));
     let replayed = (replay_counters.lost_contexts, replay_counters.stale);
-    assert_eq!(replayed, (0, 0));
+    assert_eq!(replayed, (0, behind));
     assert!(exact.differences.is_empty(), "{:?}", exact.differences);
 }
 
@@ -4374,5 +4438,504 @@ async fn an_account_stream_input_asking_before_the_drain_call_to_reconnect_the_o
     let closed = first(records, |r| is_control(r, &ControlEvent::Closed(key(0))));
     let drained = first(records, |r| inbound(r, acct(0), "mode|m=postonly"));
     assert!(closed < drained, "{closed} {drained}");
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A stop as the drain yields (Codex P2 r4835814292 on PR #332), and what the drain's yields and
+// guards hold (the independent review's mutants on PR #332).
+// ---------------------------------------------------------------------------------------------
+
+/// Two ends of a loopback connection: a byte written on one and read back on the other tells
+/// the writer that what it wrote before on another loopback socket has been delivered too,
+/// since loopback delivers in order (as `shard_host.rs` has it).
+struct Delivered {
+    tx: TcpStream,
+    rx: TcpStream,
+}
+
+impl Delivered {
+    fn new() -> Delivered {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tx = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        tx.set_nodelay(true).unwrap();
+        let (rx, _) = listener.accept().unwrap();
+        Delivered { tx, rx }
+    }
+
+    /// Returns once what was written on loopback before it has been delivered.
+    fn pass(&mut self) {
+        self.tx.write_all(&[1]).unwrap();
+        let mut byte = [0u8; 1];
+        self.rx.read_exact(&mut byte).unwrap();
+    }
+}
+
+/// An HTTP server on a 127.0.0.1 ephemeral port, on a thread of its own, that hands the test
+/// each connection once it has read a request's head on it, for [`answer_now`]: its base URL,
+/// and the connections.
+fn held_http() -> (String, tokio::sync::mpsc::UnboundedReceiver<TcpStream>) {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut seen = Vec::new();
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut chunk = [0u8; 1024];
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                    _ => return,
+                }
+            }
+            if tx.send(stream).is_err() {
+                return;
+            }
+        }
+    });
+    (url, rx)
+}
+
+/// Answers every connection of `held` with a `200 OK`, ending each, from the caller's thread,
+/// and returns once every answer has been delivered to the session's sockets.
+fn answer_now(held: Vec<TcpStream>) {
+    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    for mut stream in held {
+        stream.write_all(answer).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+    }
+    Delivered::new().pass();
+}
+
+/// The number of `records` holding an HTTP result.
+fn http_results(records: &[Record]) -> usize {
+    let result = |r: &&Record| matches!(r, Record::HttpResult { .. });
+    records.iter().filter(result).count()
+}
+
+/// Three frames each pushing a `mode` arrive together on `on`'s connection: the first asks the
+/// drain, and the second, taken in the drain, drops the control at `hook`. The third is then not
+/// read in the drain but stamped behind the epoch's `Closed`, reaching no codec, no event is
+/// dropped stale, and decoder replay hands on the same (decision 0169 items 3, 7 and 8, 0115
+/// item 8; Codex P2 r4835814292 on PR #332).
+async fn a_stop_in_the_drain_between_reads_of(on: StreamId, hook: Hook) {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let hooks = vec![
+        (
+            VenueMode::PostOnly,
+            Hook::Drain(Duration::from_secs(3_600), None),
+        ),
+        (VenueMode::Halted, hook),
+    ];
+    let handler = Drains::new(&log, hooks);
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        let modes = ["mode|m=postonly", "mode|m=halted", "mode|m=cancelonly"].map(str::to_owned);
+        if on == EXEC_STREAM {
+            t.send_all(modes);
+        } else {
+            a.send_all(modes);
+        }
+        (t.next().await, a.next().await)
+    };
+    let (run, after) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(after, (None, None));
+    let conn = if on == EXEC_STREAM { key(0) } else { acct(0) };
+    let want = [
+        (conn, mode(VenueMode::PostOnly)),
+        (conn, mode(VenueMode::Halted)),
+    ];
+    assert_eq!(modes_on(&log), want);
+    assert_eq!(session.stale(Input::Event), 0);
+    assert_eq!(session.counters().drained, 1);
+    let records = &kept.borrow().0;
+    let closed = first(records, |r| is_control(r, &ControlEvent::Closed(conn)));
+    let behind = first(records, |r| inbound(r, conn, "mode|m=cancelonly"));
+    assert!(closed < behind, "{closed} {behind}");
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    // The frame stamped behind the `Closed` reaches no codec in the replay either.
+    closed_once_and_replayed_behind(records, &cfg, &log, 1);
+}
+
+/// The stop comes as the drain yields, its budget spent, between two reads of the order
+/// connection.
+#[tokio::test]
+async fn a_stop_as_the_drain_yields_between_reads_of_the_order_connection_reads_no_more() {
+    a_stop_in_the_drain_between_reads_of(EXEC_STREAM, Hook::SpendThenStop).await;
+}
+
+/// The stop comes as the drain yields, its budget spent, between two reads of the account
+/// stream, which `legs::drain` reads.
+#[tokio::test]
+async fn a_stop_as_the_drain_yields_between_reads_of_the_account_stream_reads_no_more() {
+    a_stop_in_the_drain_between_reads_of(ACCOUNT, Hook::SpendThenStop).await;
+}
+
+/// The stop comes as the handler is handed the account stream's drained event, with budget
+/// left, so no yield comes before the next read (the independent review's mutant
+/// legs-read-stopped on PR #332).
+#[tokio::test]
+async fn a_stop_as_a_drained_account_event_is_handed_on_reads_no_more() {
+    a_stop_in_the_drain_between_reads_of(ACCOUNT, Hook::StopNow).await;
+}
+
+/// The HTTP results each pushing an account `Halted` mode, as the codec's are, two of which
+/// have come back on `on`'s requests when the drain is asked: the first taken in the drain drops
+/// the control at `hook`, and the second is then not taken, journaled or handed on, and decoder
+/// replay hands on the same (decision 0169 items 3, 7 and 8; Codex P2 r4835814292 on PR #332).
+/// The requests are asked and answered, and the drain asked, before the session's turn is
+/// polled again, so no turn takes a result before the drain.
+async fn a_stop_in_the_drain_between_polls_of(on: StreamId, hook: Hook) {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (mut config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let (url, mut heads) = held_http();
+    config.cfg.insert(HTTP, &url);
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let handler = Drains::new(&log, vec![(VenueMode::Halted, hook)]);
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let asking = Rc::clone(&slot);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        let asks = ["ask|path=/a", "ask|path=/b"].map(str::to_owned);
+        if on == EXEC_STREAM {
+            t.send_all(asks);
+        } else {
+            a.send_all(asks);
+        }
+        let held = vec![heads.recv().await.unwrap(), heads.recv().await.unwrap()];
+        answer_now(held);
+        let ask = bound(Duration::from_secs(3_600));
+        asking
+            .borrow()
+            .as_ref()
+            .expect("the control")
+            .drain_then_stop(ask);
+        (t.next().await, a.next().await)
+    };
+    let (after, run) = tokio::join!(biased; script, session.run());
+    run.unwrap();
+    assert_eq!(after, (None, None));
+    let conn = if on == EXEC_STREAM { key(0) } else { acct(0) };
+    assert_eq!(modes_on(&log), [(conn, mode(VenueMode::Halted))]);
+    assert_eq!(session.stale(Input::Event), 0);
+    assert_eq!(session.counters().drained, 1);
+    assert!(slot.borrow().is_none());
+    let records = &kept.borrow().0;
+    assert_eq!(http_results(records), 1);
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// The stop comes as the drain yields, its budget spent, between two polls of the order
+/// connection's requests.
+#[tokio::test]
+async fn a_stop_as_the_drain_yields_between_polls_of_the_order_connections_requests_takes_no_more()
+{
+    a_stop_in_the_drain_between_polls_of(EXEC_STREAM, Hook::SpendThenStop).await;
+}
+
+/// The stop comes as the drain yields, its budget spent, between two polls of the account
+/// stream's requests, which `legs::drain` polls.
+#[tokio::test]
+async fn a_stop_as_the_drain_yields_between_polls_of_the_account_streams_requests_takes_no_more() {
+    a_stop_in_the_drain_between_polls_of(ACCOUNT, Hook::SpendThenStop).await;
+}
+
+/// The stop comes as the handler is handed the event of an order connection's result taken in
+/// the drain, with budget left, so no yield comes before the next poll (the independent
+/// review's mutant open-poll-stopped on PR #332).
+#[tokio::test]
+async fn a_stop_as_a_drained_order_connection_result_is_handed_on_takes_no_more() {
+    a_stop_in_the_drain_between_polls_of(EXEC_STREAM, Hook::StopNow).await;
+}
+
+/// The stop comes as the handler is handed the event of an account stream's result taken in
+/// the drain, with budget left, so no yield comes before the next poll (the independent
+/// review's mutant legs-poll-stopped on PR #332).
+#[tokio::test]
+async fn a_stop_as_a_drained_account_stream_result_is_handed_on_takes_no_more() {
+    a_stop_in_the_drain_between_polls_of(ACCOUNT, Hook::StopNow).await;
+}
+
+/// One WebSocket connection the test accepts and writes on without the runtime, from the thread
+/// that calls [`Plain::write`]: a frame it writes is on the session's socket before the
+/// runtime's I/O driver can have reported it.
+struct Plain {
+    ws: tokio_tungstenite::tungstenite::WebSocket<TcpStream>,
+    delivered: Delivered,
+    /// The second half of the frame [`Plain::half`] began.
+    second: Vec<u8>,
+}
+
+impl Plain {
+    /// A server on a 127.0.0.1 ephemeral port: its URL, and its one connection, once it has
+    /// been accepted on a blocking thread and its first frame read.
+    fn listen() -> (String, tokio::task::JoinHandle<Plain>) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let accepted = tokio::task::spawn_blocking(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut ws = tokio_tungstenite::tungstenite::accept(stream).unwrap();
+            let _first = ws.read().unwrap();
+            let delivered = Delivered::new();
+            let second = Vec::new();
+            Plain {
+                ws,
+                delivered,
+                second,
+            }
+        });
+        (url, accepted)
+    }
+
+    /// Writes `text` and returns once it has been delivered to the session's socket.
+    fn write(&mut self, text: &str) {
+        let message = tokio_tungstenite::tungstenite::Message::text(text);
+        self.ws.send(message).unwrap();
+        self.delivered.pass();
+    }
+
+    /// Writes every text of `texts` as a frame, all in one write, and returns once they have
+    /// been delivered to the session's socket.
+    fn write_all(&mut self, texts: &[&str]) {
+        for text in texts {
+            let message = tokio_tungstenite::tungstenite::Message::text(*text);
+            self.ws.write(message).unwrap();
+        }
+        self.ws.flush().unwrap();
+        self.delivered.pass();
+    }
+
+    /// Writes the first half of an unmasked text frame of `text`, of fewer than 126 bytes, and
+    /// returns once it has been delivered, keeping the second half for [`Plain::rest`].
+    fn half(&mut self, text: &str) {
+        let len = u8::try_from(text.len()).ok().filter(|&n| n < 126);
+        let mut frame = vec![0x81, len.expect("a short text")];
+        frame.extend_from_slice(text.as_bytes());
+        self.second = frame.split_off(frame.len() / 2);
+        self.ws.get_mut().write_all(&frame).unwrap();
+        self.delivered.pass();
+    }
+
+    /// Hands the second half [`Plain::half`] kept to a task of its own, which writes it once the
+    /// caller's task next yields (the test's runtime has one thread, so the task runs no sooner)
+    /// and ends once it has been delivered.
+    fn rest(&mut self) {
+        let second = std::mem::take(&mut self.second);
+        let mut stream = self.ws.get_ref().try_clone().unwrap();
+        tokio::spawn(async move {
+            stream.write_all(&second).unwrap();
+            Delivered::new().pass();
+        });
+    }
+}
+
+/// What the drain's first yield buys (decision 0169 item 3): a frame delivered to the order
+/// connection's socket after the session last polled the runtime's I/O driver, here as the
+/// handler is handed an account event, just before it asks the drain, is read by the drain,
+/// since the drain yields once before its first read and the driver then reports the socket
+/// readable (the independent review's mutant no-yield on PR #332).
+#[tokio::test]
+async fn the_drains_first_yield_lets_it_read_a_frame_delivered_before_the_driver_reported_it() {
+    let (url, plain) = Plain::listen();
+    let mut account = ScriptedWs::start().await;
+    let (config, _) = setup(Two::leak(), &url, &account.url(), floor(10));
+    let log = Log::default();
+    let hooks = vec![
+        (VenueMode::PostOnly, Hook::Write("mode|m=halted")),
+        (
+            VenueMode::PostOnly,
+            Hook::Drain(Duration::from_secs(3_600), None),
+        ),
+    ];
+    let handler = Drains::new(&log, hooks);
+    let (slot, held) = (Rc::clone(&handler.keep.control), Rc::clone(&handler.plain));
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut a = account.accept().await;
+        let _ = a.recv().await;
+        *held.borrow_mut() = Some(plain.await.unwrap());
+        a.send("mode|m=postonly");
+        a.next().await
+    };
+    let (run, after) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(after, None);
+    let want = [
+        (acct(0), mode(VenueMode::PostOnly)),
+        (key(0), mode(VenueMode::Halted)),
+    ];
+    assert_eq!(modes_on(&log), want);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (1, 0));
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+}
+
+/// A frame that takes more than one read of the socket is taken whole by the drain when its
+/// budget runs out partway through the frame: here the frame's first half has reached the socket
+/// as the drain begins, the drain reads it with the budget's last unit and finds the budget
+/// spent as it reads again, and the second half reaches the socket as the drain then yields. The
+/// read the spent budget cut short is tried again once the drain has yielded (decision 0169
+/// item 3; the independent review's mutant budget-waits on PR #332).
+#[tokio::test]
+async fn a_drain_whose_budget_runs_out_partway_through_a_frame_takes_it_whole_after_its_yield() {
+    let (url, plain) = Plain::listen();
+    let mut account = ScriptedWs::start().await;
+    let (config, _) = setup(Two::leak(), &url, &account.url(), floor(10));
+    let log = Log::default();
+    let hooks = vec![
+        (VenueMode::PostOnly, Hook::Half("mode|m=cancelonly")),
+        (
+            VenueMode::PostOnly,
+            Hook::Drain(Duration::from_secs(3_600), None),
+        ),
+        (VenueMode::Halted, Hook::LeaveOne),
+        (VenueMode::Halted, Hook::Rest),
+    ];
+    let handler = Drains::new(&log, hooks);
+    let (slot, held) = (Rc::clone(&handler.keep.control), Rc::clone(&handler.plain));
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut a = account.accept().await;
+        let _ = a.recv().await;
+        let mut plain = plain.await.unwrap();
+        // Read together, so the second waits in the WebSocket layer's buffer for the drain.
+        plain.write_all(&["mode|m=postonly", "mode|m=halted"]);
+        *held.borrow_mut() = Some(plain);
+        a.next().await
+    };
+    let (run, after) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(after, None);
+    let want = [
+        VenueMode::PostOnly,
+        VenueMode::Halted,
+        VenueMode::CancelOnly,
+    ];
+    assert_eq!(modes_on(&log), want.map(|m| (key(0), mode(m))));
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (2, 0));
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+}
+
+/// A handler that keeps what it hears, as [`Keep`] does, and asks the drain as it is handed the
+/// order connection's authentication, noting then, and as that epoch's end is told, the units
+/// the venue's account bucket holds; it keeps every report of a command.
+struct DrainOnAuth {
+    keep: Keep,
+    limiter: RateLimiter,
+    used: Rc<RefCell<Vec<u64>>>,
+    reports: Reports,
+}
+
+impl DrainOnAuth {
+    fn note(&self) {
+        let used = self.limiter.used(Instant::now(), 0, BucketKey::Shared);
+        self.used.borrow_mut().push(used);
+    }
+}
+
+impl ExecHandler for DrainOnAuth {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        let authenticated = ExecEvent::Conn {
+            stream: EXEC_STREAM,
+            state: ConnState::Authenticated,
+        };
+        if env.body == authenticated {
+            self.note();
+            if let Some(control) = &*self.keep.control.borrow() {
+                control.drain_then_stop(bound(Duration::from_secs(3_600)));
+            }
+        }
+        self.keep.on_exec(env);
+    }
+
+    fn on_epoch_end(&mut self, k: ConnKey) {
+        if k == key(0) {
+            self.note();
+        }
+        self.keep.on_epoch_end(k);
+    }
+
+    fn on_decode_error(&mut self, k: ConnKey) {
+        self.keep.on_decode_error(k);
+    }
+
+    fn on_submitted(&mut self, handle: SubmitHandle) {
+        let receipt = handle.receipt.map(|_| ());
+        self.reports.borrow_mut().push((handle.rpc, receipt));
+    }
+}
+
+/// A drain the handler asks as it is handed the order connection's authentication arms
+/// nothing: the arm is never encoded, so no context is journaled for it, no nonce reserved, no
+/// unit charged and nothing sent or reported (decision 0169 item 2; the independent review's
+/// mutant arm-after-call on PR #332). Decoder replay hands on the same.
+#[tokio::test(start_paused = true)]
+async fn a_drain_asked_as_the_handler_is_handed_the_authentication_encodes_no_arm() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, nonces) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let handler = DrainOnAuth {
+        keep: Keep::new(&log),
+        limiter: config.limiter.clone(),
+        used: Rc::default(),
+        reports: Rc::default(),
+    };
+    let (slot, used) = (Rc::clone(&handler.keep.control), Rc::clone(&handler.used));
+    let reports = Rc::clone(&handler.reports);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send(AUTH_ACK);
+        (t.next().await, a.next().await)
+    };
+    let (run, after) = tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    assert_eq!(after, (None, None));
+    assert!(reports.borrow().is_empty(), "{:?}", reports.borrow());
+    // Only the two `on_open` calls reserved nonces: one on the order connection, two on the
+    // account stream.
+    let reserved: usize = nonces.lock().unwrap().iter().map(Vec::len).sum();
+    assert_eq!(reserved, 3);
+    let records = &kept.borrow().0;
+    let arm_ctx = |r: &Record| matches!(r, Record::EncodeCtx { rpc: Some(_), .. });
+    assert!(!records.iter().any(arm_ctx), "{records:?}");
+    // Between the authentication and the order connection's end, only its close frame was
+    // charged.
+    let used = used.borrow();
+    assert_eq!(used.len(), 2, "{used:?}");
+    assert_eq!(used[1] - used[0], 1, "{used:?}");
+    assert_eq!(ended(&log), [key(0), acct(0)]);
     closed_once_and_replayed(records, &cfg, &log);
 }

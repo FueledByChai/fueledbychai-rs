@@ -670,7 +670,8 @@ pub(super) async fn drain(
             continue;
         };
         while !stopped(feed) && !run.ended.contains(&leg.stream) {
-            let Drained::Took(Some(Ok(message))) = read_drained(&mut leg.ws, run).await else {
+            let Drained::Took(Some(Ok(message))) = read_drained(&mut leg.ws, run, feed.stop).await
+            else {
                 break;
             };
             run.taken += 1;
@@ -680,7 +681,7 @@ pub(super) async fn drain(
             run.asked(&fx, leg.stream);
         }
         while !stopped(feed) {
-            let Drained::Took(done) = poll_drained(&mut leg.core.http, run).await else {
+            let Drained::Took(done) = poll_drained(&mut leg.core.http, run, feed.stop).await else {
                 break;
             };
             run.taken += 1;
