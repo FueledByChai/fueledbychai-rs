@@ -273,15 +273,45 @@ impl Adds {
     }
 }
 
+/// How Exit's admission reads an order's mark (decisions 0063 rule 3, 0170 item 2): from the
+/// venue's reduce-only fact the market was armed under and the order's own marks.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum ExitMark {
+    /// An exit order: carrying the venue's reduce-only flag, or, on a venue declaring none,
+    /// classified reducing.
+    Exit,
+    /// Classified reducing without the flag, on a venue declaring it
+    /// ([`ExitRefusal::Unflagged`]).
+    Unflagged,
+    /// Neither reduce-only nor classified reducing ([`ExitRefusal::Ordinary`]).
+    Ordinary,
+}
+
+impl ExitMark {
+    /// The mark of an order reduce-only or classified reducing when `marked`, carrying the
+    /// venue's reduce-only flag when `flagged`, on a market armed under lease names declaring
+    /// the flag when `venue_flag`: there only the flag marks an exit (decision 0170 item 2).
+    pub(crate) fn of(venue_flag: bool, (marked, flagged): (bool, bool)) -> ExitMark {
+        if flagged || (marked && !venue_flag) {
+            ExitMark::Exit
+        } else if marked {
+            ExitMark::Unflagged
+        } else {
+            ExitMark::Ordinary
+        }
+    }
+}
+
 impl Exposure {
-    /// Exit's admission (decision 0012): the order is reduce-only or classified reducing
-    /// (`marked`), on the side that reduces the known, non-zero position, and what our orders
-    /// on that side may still move the position by ([`OrderRecord::exposure`](crate::OrderRecord::exposure):
-    /// PendingNew and Unknown orders in full, remainders, and fills the venue reported that
-    /// the inventory does not hold yet), with the `adds` the order brings, stays within the
-    /// position's size, so the position never crosses zero if they all fill. The caps are
-    /// judged after it, as for any order.
-    pub(crate) fn admit_exit(&self, marked: bool, adds: Lots) -> Result<(), ExitRefusal> {
+    /// Exit's admission (decision 0012): the order is an exit order by its `mark`
+    /// ([`ExitMark`]: reduce-only or classified reducing, and on a venue declaring the
+    /// reduce-only flag the flag alone, decision 0170), on the side that reduces the known,
+    /// non-zero position, and what our orders on that side may still move the position by
+    /// ([`OrderRecord::exposure`](crate::OrderRecord::exposure): PendingNew and Unknown orders
+    /// in full, remainders, and fills the venue reported that the inventory does not hold yet),
+    /// with the `adds` the order brings, stays within the position's size, so the position
+    /// never crosses zero if they all fill. The caps are judged after it, as for any order.
+    pub(crate) fn admit_exit(&self, mark: ExitMark, adds: Lots) -> Result<(), ExitRefusal> {
         let (inst, side) = (self.inst, self.side);
         let pos = self.pos.ok_or(ExitRefusal::PositionUnknown(inst))?;
         let reduces = match pos.0.signum() {
@@ -292,8 +322,10 @@ impl Exposure {
         if side != reduces {
             return Err(ExitRefusal::Increasing { inst, side });
         }
-        if !marked {
-            return Err(ExitRefusal::Ordinary { inst, side });
+        match mark {
+            ExitMark::Exit => {}
+            ExitMark::Unflagged => return Err(ExitRefusal::Unflagged { inst, side }),
+            ExitMark::Ordinary => return Err(ExitRefusal::Ordinary { inst, side }),
         }
         // A position of i64::MIN lots has no size as a lot count; every order on it is
         // judged against the largest one, which is still short of crossing zero.
@@ -320,7 +352,7 @@ impl Exposure {
     /// the flag, not 0112's: the caps still judge the order after it. It never admits larger
     /// `adds` where it refuses smaller ones.
     pub(crate) fn admit_beside_not_ours(&self, adds: Lots, flagged: bool) -> bool {
-        match self.admit_exit(true, adds) {
+        match self.admit_exit(ExitMark::Exit, adds) {
             Ok(()) => true,
             Err(ExitRefusal::CrossesZero { .. }) => flagged,
             Err(_) => false,

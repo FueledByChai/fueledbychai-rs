@@ -15,7 +15,7 @@ use fbc_core::{
 };
 
 use crate::audit::{Audit, AuditSink};
-use crate::caps::{Adds, CapRefusal, Exposure, PreTradeCaps};
+use crate::caps::{Adds, CapRefusal, ExitMark, Exposure, PreTradeCaps};
 use crate::entry::{
     Admits, CodProbeRun, Entries, EntryState, ExitRefusal, StateRefusal, TestnetRun,
 };
@@ -664,7 +664,7 @@ impl Registry {
     /// since. `None` otherwise, when the position does not size the build: the command's
     /// authorization watches it then (decision 0153).
     fn sized_position_watch(&mut self, market: InstrumentId) -> Option<Watch> {
-        (self.entries.admits(market) == Ok(Admits::ExitOnly)
+        (matches!(self.entries.admits(market), Ok(Admits::ExitOnly { .. }))
             || self.orphans.cooldown(market).is_some()
             || self.foreign.resting_on(market))
         .then(|| self.positions.watch(market))
@@ -782,15 +782,19 @@ impl Registry {
     }
 
     /// Why Exit's admission would refuse our order `cid` as it rests (decision 0168): its market
-    /// is in Exit, and 0063's rules, judged on the order's mark ([`OrderRecord::reduces`]), its
-    /// own [`OrderRecord::exposure`] and every other order of ours on its side at its exposure,
-    /// refuse it. `None` otherwise, or when the registry does not hold it.
+    /// is in Exit, and 0063's rules, judged on the order's mark ([`OrderRecord::reduces`]; on a
+    /// market armed under lease names declaring the venue's reduce-only flag, the flag it was
+    /// placed with alone, decision 0170 item 6), its own [`OrderRecord::exposure`] and every
+    /// other order of ours on its side at its exposure, refuse it. `None` otherwise, or when the
+    /// registry does not hold it.
     pub(crate) fn exit_refuses(&self, cid: ClientOrderId) -> Option<ExitRefusal> {
         let rec = self.orders.get(&cid)?;
         let placed = rec.placed();
+        let venue_flag = self.entries.venue_reduce_only(placed.inst);
+        let mark = ExitMark::of(venue_flag, (rec.reduces(), placed.reduce_only));
         matches!(self.entries.entry(placed.inst).state(), EntryState::Exit(_))
             .then(|| self.exposure(placed.inst, placed.side, &[cid]))
-            .and_then(|side| side.admit_exit(rec.reduces(), rec.exposure()).err())
+            .and_then(|side| side.admit_exit(mark, rec.exposure()).err())
     }
 
     /// Whether a place or batch item on `exposure`'s side bringing `qty` (carrying the venue's
@@ -1724,7 +1728,7 @@ fn judge_place(
 ) -> Result<(), OmsError> {
     let adds = Adds::placing(qty);
     admits
-        .judge(exposure, marked, adds.exposure)
+        .judge(exposure, (marked, reduce_only), adds.exposure)
         .map_err(OmsError::State)?;
     exposure.admit(adds, reduce_only).map_err(OmsError::Capped)
 }

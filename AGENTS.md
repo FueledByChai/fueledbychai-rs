@@ -672,7 +672,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     `src/entry.rs`, `tests/states.rs`): each market armed or not and Killed, Cancel-only, Exit
     or Quoting, a fresh registry disarmed and Cancel-only, the state checked before the caps,
     Start, Flatten and Wind-down arming with the market lease (and the account lease where
-    nonces are per account) and refused while Killed or the position is unknown, and for a
+    nonces are per account), each market keeping the venue's reduce-only fact its lease names
+    stated when it was armed (`LeaseKeys::venue_reduce_only`, from the venue's `OrderCaps`)
+    until disarmed, names given again with another fact leaving it unleased and refusing Start,
+    Flatten and Wind-down `ArmRefusal::ReduceOnlyChanged` until it is disarmed and armed again
+    (0170, augmenting 0060), and refused while Killed or the position is unknown, and for a
     market seeded by hand (`SeededByHand`, 0067; `tests/hand_seed.rs`) unless the registry is
     a declared `TestnetRun` and no probe's, or the seed, as seeded, is flat on the one market a
     declared `CodProbeRun` names (`CodProbeRun::owner_supervised(market)`, given to
@@ -712,8 +716,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     `Venue`-origin fill counted once on the inventory through the `FillLedger` in every state
     (`FillRouted::Venue`), on no order, putting nothing in view and arming nothing, placed
     against the seed only by its arrival or time and counted after a snapshot seed unless
-    they place it there; Exit's admission (0012, 0063; `tests/exit.rs`): only reduce-only or
-    reducing-classified orders on the side that reduces the position, the position plus that
+    they place it there; Exit's admission (0012, 0063, 0170; `tests/exit.rs`): only reduce-only
+    or reducing-classified orders, on a market armed under lease names declaring the reduce-only
+    flag only those carrying it (one classified reducing without it refused
+    `ExitRefusal::Unflagged`), on the side that reduces the position, the position plus that
     side's orders never crossing zero, every cap still applied, nothing once flat; the
     `ExecutionPlanner` (0005, 0065, 0068; `src/planner.rs`, `tests/planner.rs`): the
     consumer's `DesiredBook` diffed per side and level against the orders it placed for that
@@ -725,21 +731,22 @@ holds two of them for one pull request. The rules after the three roles bind all
     occupying its level, each slot pinning its order through a handle until the planner frees
     the slot or is dropped (0157), every command built through the one pre-trade path and the
     permits and emitted as an
-    `Authorization`, cancels then reducing orders then amends then adds, in Exit every order
-    it holds that Exit's admission would refuse as it rests (on the side that adds, the
-    position flat or unknown, unmarked, or its side past the position) cancelled, wanted or
-    not, never amended, at each pass and by `ExecutionPlanner::on_fill` (0168;
-    `tests/planner.rs`, `tests/crossing.rs`), each level's opaque consumer tag copied onto its
-    places and amends and each side's optional removal reason onto the cancels of its levels no
-    longer wanted, both kept on the order and carried by the audit sink's
-    verdicts (0098; `tests/tags.rs`), each quote first fitted to the venue's `OrderCaps` by
-    generic fallbacks reported as `Planned::downgrades` (RPI to public, a synthetic IOC
-    cancelled at once, emulated or kept reduce-only per the quote's `ReduceFallback`), an
-    emulated reduce-only order kept within what is left to reduce and cancelled on overshoot
-    at each pass and by `ExecutionPlanner::on_fill` (0106; `tests/fallbacks.rs`), each side's
-    price-capped `CrossingIntent` planned as one reduce-only order at its cap (IOC where the
-    caps take it, else a synthetic IOC), sized so the position never crosses zero, through
-    every state and cap, once per consumer attempt (0110; `tests/crossing.rs`), and each pass
+    `Authorization`, cancels then reducing orders then amends then adds, in Exit every order it
+    holds that Exit's admission would refuse as it rests (on the side that adds, the position flat
+    or unknown, unmarked (on a market armed under lease names declaring the flag, placed without
+    it), or its side past the position) cancelled, wanted or not, never amended, at each pass and by
+    `ExecutionPlanner::on_fill` (0168, 0170; `tests/planner.rs`, `tests/crossing.rs`), each level's
+    opaque consumer tag copied onto its places and amends and each side's optional removal reason
+    onto the cancels of its levels no longer wanted, both kept on the order and carried by the audit
+    sink's verdicts (0098; `tests/tags.rs`), each quote first fitted to the venue's `OrderCaps` by
+    generic fallbacks reported as `Planned::downgrades` (RPI to public, a synthetic IOC cancelled at
+    once, emulated or kept reduce-only per the quote's `ReduceFallback`), an emulated reduce-only
+    order kept within what is left to reduce and cancelled on overshoot at each pass and by
+    `ExecutionPlanner::on_fill`, and, in Exit on a market armed under lease names declaring the
+    flag, refused `Unflagged` and cancelled as it rests (0106, 0170; `tests/fallbacks.rs`), each
+    side's price-capped `CrossingIntent` planned as one reduce-only order at its cap (IOC where the
+    caps take it, else a synthetic IOC), sized so the position never crosses zero, through every
+    state and cap, once per consumer attempt (0110; `tests/crossing.rs`), and each pass
     taking the consumer's `PlanVenue` (the caps, account and market venue modes, trading
     status, a `RateView` of each rate scope's room and floor, and a `Batching` choice): no
     place or amend a status or mode refuses, cancels in every mode, normal commands withheld at

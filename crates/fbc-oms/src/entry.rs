@@ -11,11 +11,14 @@
 //!   [`CancelOnlyTrip`] at the journal's soft limit from Quoting (decision 0139).
 //! - **Exit**: entered only by the owner's Flatten or Wind-down. Only exit orders are built: a
 //!   place, amend, replace or batch item carrying the venue's reduce-only flag or the OMS's
-//!   reducing classification ([`NewOrder::reduces`](fbc_core::NewOrder::reduces)), on the side
-//!   that reduces the position, sized so that the position plus every order on that side that
-//!   may still move it, the new one included, never crosses zero; each still passes both
-//!   pre-trade caps, judged after it. Once the position is flat, or while it is unknown, Exit
-//!   builds nothing ([`ExitRefusal`], decision 0063). This is an added restriction, never a bypass: the
+//!   reducing classification ([`NewOrder::reduces`](fbc_core::NewOrder::reduces)), and on a
+//!   market armed under lease names declaring the venue's flag
+//!   ([`LeaseKeys::venue_reduce_only`]) only one carrying the flag (one classified reducing
+//!   without it refused [`ExitRefusal::Unflagged`], decision 0170), on the side that reduces the
+//!   position, sized so that the position plus every order on that side that may still move it,
+//!   the new one included, never crosses zero; each still passes both pre-trade caps, judged
+//!   after it. Once the position is flat, or while it is unknown, Exit builds nothing
+//!   ([`ExitRefusal`], decision 0063). This is an added restriction, never a bypass: the
 //!   classification it asks for exempts an order from no check.
 //! - **Quoting**: entered only by the owner's Start.
 //!
@@ -42,12 +45,17 @@
 //! flat, while Flatten and Wind-down still reach Exit (decision 0148 item 3). A refused call
 //! changes nothing.
 //! The registry holds the leases while the market is armed and drops them when it is disarmed;
-//! the account lease while any market is armed.
+//! the account lease while any market is armed. It keeps with them the venue's reduce-only fact
+//! the names stated when the market was armed ([`LeaseKeys::venue_reduce_only`]), which Exit
+//! judges the market's orders under until it is disarmed (decision 0170 item 3).
 //!
 //! Every change of a market's armed flag or state advances its [`StateGeneration`], which an
 //! [`Authorization`](crate::Authorization) carries; a call that changes nothing does not. Lease
 //! names given again advance it too for every armed market whose held leases they cover
-//! differently, since what the market admits changed (decision 0060). Nothing else in the
+//! differently, since what the market admits changed (decision 0060), names stating another
+//! reduce-only fact than the one it was armed under included (decision 0170 item 3: it builds
+//! no place or amend, and Start, Flatten and Wind-down on it are refused
+//! [`ArmRefusal::ReduceOnlyChanged`], until it is disarmed and armed again). Nothing else in the
 //! library, and no resync, fill, outcome or ladder timer, changes either, but one move toward
 //! Cancel-only that no consumer call makes: the registry's [`CancelOnlyTrip`], which the shard's
 //! journal trips when it reaches its soft limit (decision 0139), moves every market in Quoting
@@ -78,7 +86,7 @@ use fbc_core::{
     VenueSymbol,
 };
 
-use crate::caps::Exposure;
+use crate::caps::{ExitMark, Exposure};
 use crate::grant::{Counters, Generations, StateGeneration, Watch};
 use crate::registry::Registry;
 
@@ -124,8 +132,10 @@ impl MarketEntry {
         self.state
     }
 
-    /// How many times the market's armed flag or state changed, or an orphan cooldown began
-    /// suppressing its adding side or an orphan was registered on it (decision 0108).
+    /// How many times the market's armed flag or state changed, an orphan cooldown began
+    /// suppressing its adding side or an orphan was registered on it (decision 0108), or, while
+    /// it was armed, lease names given again covered its held leases differently (decision
+    /// 0060), a reduce-only fact other than the one it was armed under included (decision 0170).
     pub fn generation(&self) -> StateGeneration {
         self.generation
     }
@@ -134,25 +144,31 @@ impl MarketEntry {
 /// The stable names the consumer's leases are taken under (decision 0013 rule 3, FBC-hwe), for
 /// the registry to check a lease given to an arming call against: the venue
 /// ([`VenueFactory::id`](fbc_core::VenueFactory::id)), the consumer's name for the account,
-/// the venue's nonce scope, taken from the venue's own [`OrderCaps`] (`caps.exec.order`, the
-/// caps every cancel, amend and resync is judged against) and never given on its own, and
-/// each market's [`VenueSymbol`]. A market it does not name is never armed.
+/// the venue's nonce scope and whether the venue declares a reduce-only flag, both taken from
+/// the venue's own [`OrderCaps`] (`caps.exec.order`, the caps every cancel, amend and resync
+/// is judged against) and never given on their own, and each market's [`VenueSymbol`]. A
+/// market it does not name is never armed. Two names are equal only with the same
+/// reduce-only fact too (decision 0170 item 3).
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct LeaseKeys {
     venue: String,
     account: String,
     nonce_scope: NonceScope,
+    /// Whether the venue declares a reduce-only flag ([`OrderCaps::reduce_only`]).
+    reduce_only: bool,
     symbols: BTreeMap<InstrumentId, VenueSymbol>,
 }
 
 impl LeaseKeys {
     /// The names of `account` on `venue`, whose order caps are `order` (the nonce scope is
-    /// theirs: DeepSeek's DS-4 on PR #86), for no market yet.
+    /// theirs: DeepSeek's DS-4 on PR #86; so is the reduce-only fact, decision 0170 item 3),
+    /// for no market yet.
     pub fn new(venue: &str, account: &str, order: &OrderCaps) -> LeaseKeys {
         LeaseKeys {
             venue: venue.to_owned(),
             account: account.to_owned(),
             nonce_scope: order.nonce_scope,
+            reduce_only: order.reduce_only,
             symbols: BTreeMap::new(),
         }
     }
@@ -176,6 +192,13 @@ impl LeaseKeys {
     /// The venue's nonce scope, from its order caps.
     pub fn nonce_scope(&self) -> NonceScope {
         self.nonce_scope
+    }
+
+    /// Whether the venue declares a reduce-only flag, from its order caps
+    /// ([`OrderCaps::reduce_only`]): a market armed under these names builds in Exit only
+    /// orders carrying it ([`ExitRefusal::Unflagged`], decision 0170).
+    pub fn venue_reduce_only(&self) -> bool {
+        self.reduce_only
     }
 
     /// The symbol of `market`, if named.
@@ -349,6 +372,10 @@ pub enum ArmRefusal {
     /// The account lease given, or the one the registry holds for a market armed earlier, is
     /// for another venue or account than the names the registry has now.
     WrongAccountLease(InstrumentId),
+    /// The market is armed under lease names whose venue reduce-only fact
+    /// ([`LeaseKeys::venue_reduce_only`]) differs from the names the registry has now: it is
+    /// disarmed and armed again to take the new fact (decision 0170 item 3).
+    ReduceOnlyChanged(InstrumentId),
 }
 
 impl fmt::Display for ArmRefusal {
@@ -388,6 +415,11 @@ impl fmt::Display for ArmRefusal {
                     "the account lease given to arm {inst:?} is not this account's"
                 )
             }
+            ArmRefusal::ReduceOnlyChanged(inst) => write!(
+                f,
+                "{inst:?} is armed under lease names whose venue reduce-only flag differs from \
+                 the names the registry has now: disarm it and arm it again"
+            ),
         }
     }
 }
@@ -407,9 +439,10 @@ pub enum StateRefusal {
     Exit(ExitRefusal),
     /// The market is armed under leases the registry's lease names no longer cover: names
     /// given since ([`Registry::with_lease_keys`]) are for another venue or account, leave the
-    /// market out, or make the nonces per account while the registry holds no account lease.
-    /// It is disarmed and armed again under the names it has now (Reviewer B's RB86-1 on
-    /// PR #86).
+    /// market out, make the nonces per account while the registry holds no account lease, or
+    /// state the venue's reduce-only flag otherwise than the names it was armed under (decision
+    /// 0170 item 3). It is disarmed and armed again under the names it has now (Reviewer B's
+    /// RB86-1 on PR #86).
     Unleased(InstrumentId),
 }
 
@@ -429,9 +462,11 @@ impl fmt::Display for StateRefusal {
 
 impl std::error::Error for StateRefusal {}
 
-/// Why a market in Exit built no place, amend, replace or batch item (decisions 0012, 0063): Exit
-/// builds only exit orders, on the side that reduces the position, never past zero. Judged
-/// after the market's state admitted Exit and before either pre-trade cap.
+/// Why a market in Exit built no place, amend, replace or batch item (decisions 0012, 0063,
+/// 0170): Exit builds only exit orders (on a market armed under lease names declaring the
+/// venue's reduce-only flag, only orders carrying it), on the side that reduces the position,
+/// never past zero. Judged after the market's state admitted Exit and before either pre-trade
+/// cap.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum ExitRefusal {
     /// The market's position is not known (a fill since its seed could not be placed against
@@ -445,6 +480,10 @@ pub enum ExitRefusal {
     /// classification: an ordinary order, which Exit never builds, even on the side that
     /// reduces the position.
     Ordinary { inst: InstrumentId, side: Side },
+    /// The market was armed under lease names declaring the venue's reduce-only flag
+    /// ([`LeaseKeys::venue_reduce_only`]), and the order on `side` is classified reducing
+    /// without the flag: there Exit builds only orders carrying it (decision 0170 item 2).
+    Unflagged { inst: InstrumentId, side: Side },
     /// Our orders on `side` that may still move the position would total `total` lots with
     /// the order (`None` when that does not fit a lot count), more than the position's
     /// `position`: the position would cross zero if they all filled.
@@ -474,6 +513,12 @@ impl fmt::Display for ExitRefusal {
                 f,
                 "{inst:?} is in Exit and the {side:?} order is neither reduce-only nor \
                  classified reducing: Exit builds no ordinary order"
+            ),
+            ExitRefusal::Unflagged { inst, side } => write!(
+                f,
+                "{inst:?} is in Exit, armed under lease names declaring the venue's reduce-only \
+                 flag, and the {side:?} order is classified reducing without it: Exit builds \
+                 only orders carrying it"
             ),
             ExitRefusal::CrossesZero {
                 inst,
@@ -571,25 +616,28 @@ impl Trips {
 pub(crate) enum Admits {
     /// Quoting: any order the caps admit.
     Any,
-    /// Exit: only exit orders ([`ExitRefusal`]).
-    ExitOnly,
+    /// Exit: only exit orders ([`ExitRefusal`]), on a market armed under lease names declaring
+    /// the venue's reduce-only flag (`venue_flag`) only those carrying it (decision 0170).
+    ExitOnly { venue_flag: bool },
 }
 
 impl Admits {
     /// Whether an order on `exposure`'s side, which `marked` says is reduce-only or classified
-    /// reducing, adding `adds` to what the side may still move the position by, is admitted by
-    /// the market's state: anything in Quoting; in Exit, only an exit order on the side that
-    /// reduces the position, the side's total within the position's size (decision 0012).
+    /// reducing and `flagged` says carries the venue's reduce-only flag, adding `adds` to what
+    /// the side may still move the position by, is admitted by the market's state: anything in
+    /// Quoting; in Exit, only an exit order ([`ExitMark`]: on a market armed under names
+    /// declaring the flag, one carrying it, decision 0170) on the side that reduces the
+    /// position, the side's total within the position's size (decision 0012).
     pub(crate) fn judge(
         self,
         exposure: &Exposure,
-        marked: bool,
+        (marked, flagged): (bool, bool),
         adds: Lots,
     ) -> Result<(), StateRefusal> {
         match self {
             Admits::Any => Ok(()),
-            Admits::ExitOnly => exposure
-                .admit_exit(marked, adds)
+            Admits::ExitOnly { venue_flag } => exposure
+                .admit_exit(ExitMark::of(venue_flag, (marked, flagged)), adds)
                 .map_err(StateRefusal::Exit),
         }
     }
@@ -603,6 +651,9 @@ pub(crate) struct Entries {
     states: HashMap<InstrumentId, EntryState>,
     /// The armed markets' leases: a market is armed exactly when it holds one.
     market_leases: HashMap<InstrumentId, MarketLease>,
+    /// Per armed market, the venue's reduce-only fact the names stated when it was armed
+    /// ([`LeaseKeys::venue_reduce_only`]), kept until it is disarmed (decision 0170 item 3).
+    armed_reduce_only: HashMap<InstrumentId, bool>,
     /// The account lease, while any market is armed.
     account_lease: Option<AccountLease>,
     generations: Generations,
@@ -756,9 +807,18 @@ impl Entries {
             (_, EntryState::Killed) => Err(StateRefusal::Killed(market)),
             (true, _) if self.held_covered(market).is_err() => Err(StateRefusal::Unleased(market)),
             (true, EntryState::Quoting) => Ok(Admits::Any),
-            (true, EntryState::Exit(_)) => Ok(Admits::ExitOnly),
+            (true, EntryState::Exit(_)) => Ok(Admits::ExitOnly {
+                venue_flag: self.venue_reduce_only(market),
+            }),
             _ => Err(StateRefusal::CancelOnly(market)),
         }
+    }
+
+    /// Whether `market` is judged in Exit as on a venue declaring the reduce-only flag: the
+    /// fact the names stated when it was armed (decision 0170 item 3), and, for a market not
+    /// armed, which builds no place or amend, the flag's reading, which fails closed.
+    pub(crate) fn venue_reduce_only(&self, market: InstrumentId) -> bool {
+        self.armed_reduce_only.get(&market) != Some(&false)
     }
 
     /// The names the registry has for `market`, if it has any.
@@ -788,7 +848,8 @@ impl Entries {
     }
 
     /// Whether the leases armed `market` holds are still covered by the names the registry has
-    /// now: its market lease, and the account lease where the nonce scope is per account
+    /// now: its market lease, the venue's reduce-only fact it was armed under (decision 0170
+    /// item 3, augmenting 0060), and the account lease where the nonce scope is per account
     /// (Reviewer B's RB86-1 on PR #86). The account lease must be the current names' account,
     /// not merely some account's: a market armed while no account lease was needed never
     /// checked the one the registry holds now (Reviewer B's RB86-5 on PR #86).
@@ -800,6 +861,9 @@ impl Entries {
             .is_some_and(|held| keys.covers_market(market, held))
         {
             return Err(ArmRefusal::WrongMarketLease(market));
+        }
+        if self.armed_reduce_only.get(&market) != Some(&keys.venue_reduce_only()) {
+            return Err(ArmRefusal::ReduceOnlyChanged(market));
         }
         if keys.needs_account_lease() {
             match &self.account_lease {
@@ -859,6 +923,7 @@ impl Entries {
             self.held_covered(market)?;
         } else {
             let keys = self.named(market)?;
+            let reduce_only = keys.venue_reduce_only();
             let lease = leases.market.ok_or(ArmRefusal::NoMarketLease(market))?;
             if !keys.covers_market(market, &lease) {
                 return Err(ArmRefusal::WrongMarketLease(market));
@@ -886,15 +951,18 @@ impl Entries {
                 self.account_lease = Some(account);
             }
             self.market_leases.insert(market, lease);
+            self.armed_reduce_only.insert(market, reduce_only);
         }
         Ok(self.set(market, to, was_armed))
     }
 
     /// Disarms `market`: Exit and Quoting become Cancel-only, Killed stays; its market lease is
-    /// dropped, and the account lease with the last armed market's.
+    /// dropped with the reduce-only fact it was armed under, and the account lease with the
+    /// last armed market's.
     fn disarm(&mut self, market: InstrumentId) -> MarketEntry {
         let before = self.exclusive_held();
         let was_armed = self.market_leases.remove(&market).is_some();
+        self.armed_reduce_only.remove(&market);
         if self.market_leases.is_empty() {
             self.account_lease = None;
         }
@@ -917,6 +985,11 @@ impl Registry {
     /// ([`ArmRefusal::WrongAccountLease`]): such a market is disarmed and armed again. Names
     /// that cover an armed market's held leases differently from the names before advance its
     /// [`StateGeneration`], so a command built before is refused at submit (decision 0060).
+    /// An armed market keeps the venue's reduce-only fact ([`LeaseKeys::venue_reduce_only`])
+    /// the names stated when it was armed: names stating another no longer cover its held
+    /// leases, and Start, Flatten and Wind-down on it are refused
+    /// [`ArmRefusal::ReduceOnlyChanged`] until it is disarmed and armed again; names stating
+    /// the same change nothing there (decision 0170 item 3).
     pub fn with_lease_keys(mut self, keys: LeaseKeys) -> Registry {
         self.reap_dropped();
         self.entries.set_keys(keys);
@@ -1025,7 +1098,10 @@ impl Registry {
     /// place stages' declaration, while its position is not flat ([`ArmRefusal::SeededByHand`],
     /// decision 0148 item 3, on an armed market too), and, on a disarmed market, without the
     /// market's lease, or without the account's lease where the venue's nonce scope is per
-    /// account and the registry does not hold it.
+    /// account and the registry does not hold it; on an armed market, while the names no longer
+    /// cover its held leases ([`ArmRefusal::ReduceOnlyChanged`] where they state another
+    /// reduce-only fact, decision 0170 item 3). Arming a disarmed market keeps the names'
+    /// reduce-only fact as the one it is armed under.
     pub fn start(
         &mut self,
         market: InstrumentId,

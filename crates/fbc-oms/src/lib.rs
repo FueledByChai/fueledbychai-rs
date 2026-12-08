@@ -124,11 +124,17 @@
 //! Cancel-only. A place, amend, replace or batch item is built only on an armed market in
 //! Quoting or Exit, the market's state checked before either cap ([`StateRefusal`]): Killed
 //! and Cancel-only build none, reduce-only and reducing ones included, and Exit only exit
-//! orders (decision 0063, `tests/exit.rs`): reduce-only or classified reducing, on the side that reduces
-//! the position, sized so that the position plus every order on that side that may still
-//! move it, the new one included, never crosses zero, then judged by both caps; none once the
-//! position is flat or while it is unknown, and no ordinary order ([`ExitRefusal`]). Cancels
-//! are built in every state. The consumer's calls on the
+//! orders (decisions 0063 and 0170, `tests/exit.rs`): reduce-only or classified reducing (on a
+//! market armed under lease names declaring the venue's reduce-only flag,
+//! [`LeaseKeys::venue_reduce_only`], only those carrying it, [`ExitRefusal::Unflagged`]), on
+//! the side that reduces the position, sized so that the position plus every order on that
+//! side that may still move it, the new one included, never crosses zero, then judged by both
+//! caps; none once the position is flat or while it is unknown, and no ordinary order
+//! ([`ExitRefusal`]). Each armed market keeps the reduce-only fact its names stated when it was
+//! armed until it is disarmed: names given again with another fact leave it unleased, and
+//! refuse Start, Flatten and Wind-down on it ([`ArmRefusal::ReduceOnlyChanged`]), until it is
+//! disarmed and armed again (decision 0170 item 3). Cancels are built in every state. The
+//! consumer's calls on the
 //! owner's action move it: [`Registry::start`] (the only way to Quoting),
 //! [`Registry::flatten`] and [`Registry::wind_down`] (straight into Exit), each arming a
 //! disarmed market with its market lease, and the account lease where the venue's nonces are
@@ -275,12 +281,13 @@
 //! PendingNew or Unknown, or has a command in flight, is occupied until it settles
 //! ([`HeldReason`]); a place or amend the market's state or a cap refuses is never built
 //! ([`PlanRefusal`]). In Exit it cancels each order it holds that Exit's admission would refuse
-//! as it rests, at each pass and in [`ExecutionPlanner::on_fill`] (decision 0168). Each level
-//! carries the consumer's opaque tag ([`DesiredQuote::tag`]) and each side an optional removal
-//! reason ([`DesiredBook::removal`]): every place and amend built for a level carries its tag,
-//! every cancel of a level the book no longer wants its side's reason ([`Planned`]), and the
-//! order keeps both for the audit sink's verdicts;
-//! fbc-oms gives them no meaning (decisions 0001, 0098; `tests/tags.rs`). Each pass takes the
+//! as it rests, at each pass and in [`ExecutionPlanner::on_fill`] (decision 0168; on a market
+//! armed under names declaring the venue's flag, every one placed without it, decision 0170).
+//! Each level carries the consumer's opaque tag ([`DesiredQuote::tag`]) and each side an
+//! optional removal reason ([`DesiredBook::removal`]): every place and amend built for a level
+//! carries its tag, every cancel of a level the book no longer wants its side's reason
+//! ([`Planned`]), and the order keeps both for the audit sink's verdicts; fbc-oms gives them no
+//! meaning (decisions 0001, 0098; `tests/tags.rs`). Each pass takes the
 //! venue's facts as the consumer states them, with no default ([`PlanVenue`]; decision 0111;
 //! `tests/gates.rs`): nothing the market's trading status or a venue mode refuses is built,
 //! cancels excepted; normal commands stop at each rate scope's safety floor ([`RateView`]),

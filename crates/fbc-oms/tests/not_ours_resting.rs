@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
 
 use arm::{TEST_ACCT, place_issued};
-use common::{canceled, cid, fill, fill_id, lots, order_caps, placement, rejected, vid};
+use common::{canceled, cid, fill, fill_id, lots, no_flag, order_caps, placement, rejected, vid};
 use fbc_core::{
     AccountKey, AckLevel, AmendAck, AmendCaps, AmendQty, Batch, Bps, CancelBatch, Channel,
     CidMatch, CidMint, ClientOrderId, Feature, FillIdent, InstrumentId, ItemRef, MonoNs, Namespace,
@@ -155,7 +155,18 @@ fn resync(
 /// A named registry under both caps, seeded at `pos` by a trustworthy resync of `caps`
 /// requested at 1 ms, armed and Quoting.
 fn seeded_on(caps: &OrderCaps, pos: i64) -> Registry {
-    let mut reg = arm::named(Registry::with_caps(
+    seeded_named(arm::named, caps, pos)
+}
+
+/// [`seeded`] on a venue declaring no reduce-only flag: named without it, seeded by a resync
+/// of [`venue`] without it (decision 0170 item 1).
+fn seeded_unflagged(pos: i64) -> Registry {
+    seeded_named(arm::named_without_flag, &no_flag(venue()), pos)
+}
+
+/// [`seeded_on`], the registry named by `name`.
+fn seeded_named(name: fn(Registry) -> Registry, caps: &OrderCaps, pos: i64) -> Registry {
+    let mut reg = name(Registry::with_caps(
         PreTradeCaps::new()
             .with_market(
                 INST,
@@ -659,24 +670,32 @@ fn a_tombstone_cancel_is_built_and_passes_at_submit_while_an_order_not_ours_rest
 
 #[test]
 fn flatten_reaches_exit_and_exit_places_and_amends_are_built_and_pass() {
-    let caps = venue();
-    let mut reg = seeded(10);
-    let resting = open(&mut reg, reducing_ask(5), "ask-1");
-    show(&mut reg, None, Some("v"), VenueOrderState::Open);
-    reg.flatten(INST, fbc_oms::Leases::none()).unwrap();
-    assert!(matches!(reg.entry(INST).state(), EntryState::Exit(_)));
-    let exit = NewOrder {
+    // On the synthetic venue, which declares the reduce-only flag, Exit's orders carry it; on
+    // a venue declaring none they are classified reducing alone (decision 0170).
+    let flagged = |o: NewOrder| NewOrder {
         reduce_only: true,
-        ..reducing_ask(3)
+        ..o
     };
-    let cmd = reg.place(exit).unwrap();
-    passes(&mut reg, cmd);
-    let cmd = reg
-        .live(resting)
-        .unwrap()
-        .amend(&caps, Ticks(102), lots(4), true)
-        .unwrap();
-    passes(&mut reg, cmd);
+    for on_flag_venue in [true, false] {
+        let (caps, mut reg) = if on_flag_venue {
+            (venue(), seeded(10))
+        } else {
+            (no_flag(venue()), seeded_unflagged(10))
+        };
+        let exit = |o: NewOrder| if on_flag_venue { flagged(o) } else { o };
+        let resting = open(&mut reg, exit(reducing_ask(5)), "ask-1");
+        show(&mut reg, None, Some("v"), VenueOrderState::Open);
+        reg.flatten(INST, fbc_oms::Leases::none()).unwrap();
+        assert!(matches!(reg.entry(INST).state(), EntryState::Exit(_)));
+        let cmd = reg.place(exit(reducing_ask(3))).unwrap();
+        passes(&mut reg, cmd);
+        let cmd = reg
+            .live(resting)
+            .unwrap()
+            .amend(&caps, Ticks(102), lots(4), true)
+            .unwrap();
+        passes(&mut reg, cmd);
+    }
 }
 
 #[test]
@@ -1261,7 +1280,13 @@ fn an_adding_place_authorized_before_a_sighting_is_refused_at_submit() {
 fn an_exit_place_and_a_crossing_intent_authorized_before_a_sighting_pass_at_submit() {
     let mut reg = seeded(10);
     reg.flatten(INST, fbc_oms::Leases::none()).unwrap();
-    let cmd = reg.place(reducing_ask(5)).unwrap();
+    // On the synthetic venue, which declares the flag, an Exit place carries it (0170).
+    let cmd = reg
+        .place(NewOrder {
+            reduce_only: true,
+            ..reducing_ask(5)
+        })
+        .unwrap();
     let handed = authorize(&mut reg, cmd);
     show(&mut reg, None, Some("v"), VenueOrderState::Open);
     assert_eq!(handed.check_at_submit(), Ok(()));
@@ -1352,7 +1377,13 @@ fn sightings_coming_and_going_never_move_the_state_generation_or_void_an_exit_pl
     let mut reg = seeded(10);
     reg.flatten(INST, fbc_oms::Leases::none()).unwrap();
     let generation = reg.entry(INST).generation();
-    let cmd = reg.place(reducing_ask(5)).unwrap();
+    // On the synthetic venue, which declares the flag, an Exit place carries it (0170).
+    let cmd = reg
+        .place(NewOrder {
+            reduce_only: true,
+            ..reducing_ask(5)
+        })
+        .unwrap();
     let handed = authorize(&mut reg, cmd);
     for n in 0..3 {
         let v = format!("v-{n}");
@@ -1859,9 +1890,14 @@ fn an_order_the_refusal_admits_as_it_rests_keeps_its_amend_which_is_reported_ref
     // Long 10, an ask of 5 resting past the minimum age, in Quoting (ordinary) and in Exit
     // (classified reducing): within the position's size it is admitted as it rests, so its
     // growth to 12 is an amend, refused by the refusal and reported, the ask resting as it was.
+    // In Exit on a venue declaring no reduce-only flag: on one declaring it, an order placed
+    // without the flag is cancelled in Exit instead (decisions 0168, 0170 item 6).
     for exit in [false, true] {
-        let caps = venue();
-        let mut reg = seeded(10);
+        let (caps, mut reg) = if exit {
+            (no_flag(venue()), seeded_unflagged(10))
+        } else {
+            (venue(), seeded(10))
+        };
         let mut mint = mint();
         let mut p = planner();
         let quote = if exit {

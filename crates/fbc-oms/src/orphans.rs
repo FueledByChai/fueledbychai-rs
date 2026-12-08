@@ -60,7 +60,7 @@ use std::time::Duration;
 
 use fbc_core::{ClientOrderId, InstrumentId, MonoNs, OrderCaps, VenueOrderState};
 
-use crate::caps::Exposure;
+use crate::caps::{ExitMark, Exposure};
 use crate::permit::{CancelPlan, PermittedCommand};
 use crate::registry::Registry;
 use crate::sweep::CancelAllRefusal;
@@ -303,7 +303,8 @@ impl Registry {
     /// the side that reduces the known, non-zero position and the side's total stays within
     /// the position's size.
     pub(crate) fn orphan_suppressed(&self, exposure: &Exposure, adds: fbc_core::Lots) -> bool {
-        self.orphans.cooldown(exposure.inst).is_some() && exposure.admit_exit(true, adds).is_err()
+        self.orphans.cooldown(exposure.inst).is_some()
+            && exposure.admit_exit(ExitMark::Exit, adds).is_err()
     }
 
     /// The cancels of `market`'s orphans on a venue whose order caps are `caps` (0005's I7),
