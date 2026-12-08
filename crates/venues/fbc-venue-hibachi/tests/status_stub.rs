@@ -655,6 +655,7 @@ fn order_caps() -> OrderCaps {
         snapshot_source: SnapshotSource::Trustworthy,
         snapshot_reads: SnapshotReads::OneInstant,
         snapshot_lag_bound: Duration::ZERO,
+        resync_on_demand: Support::Unsupported,
         events_echo_flags: false,
         sign_cost_hint_us: 0,
     }

@@ -1,6 +1,7 @@
-//! `fbc_live::link::LinkHandler` hands each of a session handler's five calls to its `Link` and
+//! `fbc_live::link::LinkHandler` hands each of a session handler's six calls to its `Link` and
 //! then calls the consumer's wake, once per call, with the link no longer borrowed (decision 0155
-//! item 2). The same calls on `Link` itself, for a consumer's own handler, note the same.
+//! item 2; the sixth, an on-demand resync's report, decision 0171 item 10). The same calls on
+//! `Link` itself, for a consumer's own handler, note the same.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -10,9 +11,9 @@ use fbc_core::{
     ConnKey, ConnState, Envelope, ExchTsKind, ExecEvent, MonoNs, NotSentReason, RpcId, Stamp,
     StreamId, SubmitHandle, WallNs,
 };
-use fbc_live::link::{ENDED_UNSAID, Link, LinkHandler, Note};
+use fbc_live::link::{ENDED_UNSAID, Link, LinkHandler, Note, OnDemand};
 use fbc_oms::{FillLedger, LadderConfig, LedgerConfig, Registry};
-use fbc_runtime::ExecHandler;
+use fbc_runtime::{ExecHandler, OnDemandResync};
 
 /// A link over a fresh registry under the conformance toy's order caps.
 fn link() -> Link {
@@ -127,4 +128,31 @@ fn the_links_own_entry_points_note_what_the_handlers_calls_note() {
         assert!(expected(n, note), "note {n}: {note:?}");
     }
     assert_eq!(link.registry().order_entry_epoch_end(), Some(MonoNs(100)));
+}
+
+#[test]
+fn the_handler_hands_an_on_demand_resyncs_report_to_the_link_then_wakes_the_consumer() {
+    // Decision 0171 item 10: the sixth entry point, which notes nothing; each wake sees the
+    // link's state after the call, the link no longer borrowed.
+    let mut own = link();
+    let link = Rc::new(RefCell::new(link()));
+    let woken = Rc::new(RefCell::new(Vec::new()));
+    let mut h = LinkHandler {
+        link: Rc::clone(&link),
+        wake: Box::new({
+            let (link, woken) = (Rc::clone(&link), Rc::clone(&woken));
+            move || woken.borrow_mut().push(link.borrow_mut().on_demand())
+        }),
+    };
+    let (at, wall) = (MonoNs(200), WallNs(300));
+    h.on_resync(OnDemandResync::Asked { at, wall });
+    h.on_resync(OnDemandResync::Unwritten);
+    assert_eq!(
+        *woken.borrow(),
+        [Some(OnDemand::Asked { at }), Some(OnDemand::Unwritten)]
+    );
+    assert!(link.borrow().notes().is_empty());
+    // The link's own entry point records the same.
+    own.on_resync(OnDemandResync::Asked { at, wall });
+    assert_eq!(own.on_demand(), Some(OnDemand::Asked { at }));
 }

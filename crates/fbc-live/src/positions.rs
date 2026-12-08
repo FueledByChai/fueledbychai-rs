@@ -6,6 +6,9 @@
 //! when it must know it (after the first fill a session sees, and at Stop once Stop's cancels are
 //! answered), and this module compares what it read with the registry's position, exactly in
 //! lots. The read is the consumer's, not this module's: it reads no venue (decision 0155 item 7).
+//! Where the venue declares one, the consumer may ask the session's on-demand resync instead of a
+//! read of its own ([`Link::resync`], decision 0171), and [`resync_reading`] takes the applied
+//! snapshot's check of the market as its reading.
 //!
 //! - **A reading** ([`Reading`]): when the answer landed, the venue's size of the market (or why
 //!   it could not be read), and what the registry held as it landed: its position and the fills
@@ -25,12 +28,13 @@
 //! re-read's wait is the consumer's, refused zero, with no default (decision 0155 item 8).
 //!
 //! [`Link::now`]: crate::link::Link::now
+//! [`Link::resync`]: crate::link::Link::resync
 
 use std::fmt;
 use std::time::Duration;
 
-use fbc_core::{MonoNs, SignedLots};
-use fbc_oms::PositionCheck;
+use fbc_core::{InstrumentId, MonoNs, SignedLots};
+use fbc_oms::{PositionCheck, ResyncReport};
 
 use crate::link::Note;
 
@@ -39,11 +43,13 @@ use crate::link::Note;
 /// landed: its position and how many fills of ours it had applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reading {
-    /// When the answer landed, on the consumer's monotonic clock.
+    /// When the answer landed, on the consumer's monotonic clock; for a reading of a resync, the
+    /// receive time of its `ResyncEnd`.
     pub at: MonoNs,
     /// The venue's size of the market, or why it could not be read.
     pub venue: Result<SignedLots, String>,
-    /// The registry's position on the market as the answer landed.
+    /// The registry's position on the market as the answer landed; for a reading of a resync
+    /// that compared it, the inventory fbc-oms compared, as of the snapshot's watermark.
     pub registry: SignedLots,
     /// The fills of ours the registry had applied as the answer landed ([`fills_in`]).
     pub fills: usize,
@@ -173,7 +179,12 @@ pub fn fill_seen(notes: &[Note]) -> bool {
 /// whose venue position differs from its inventory (`Desync`), or could not be compared
 /// (`Stale`, `Unsettled`), or a fill the resync could not place against its seed. A resync after
 /// the first (a reconnect's) never overwrites the inventory, so a consumer cannot go on from one
-/// of these; what it does is its own.
+/// of these; what it does is its own. An on-demand resync's `Desync` is left out (decision 0171
+/// item 10, amending 0094's condition for it): a fill landing between its ask and the venue's
+/// read shows there too, so the consumer judges it through a [`PositionWatch`] fed
+/// [`resync_reading`], reading again with the next on-demand resync at the watch's time, and a
+/// verdict that persists is 0094's stop. Every epoch's own resync's `Desync` is listed, as are an
+/// on-demand one's other checks and unplaced fills.
 pub fn resync_disagreements(notes: &[Note]) -> Vec<String> {
     notes
         .iter()
@@ -182,10 +193,15 @@ pub fn resync_disagreements(notes: &[Note]) -> Vec<String> {
             _ => None,
         })
         .flat_map(|report| {
+            let listed = |c: &&PositionCheck| match c {
+                PositionCheck::Agrees { .. } => false,
+                PositionCheck::Desync { .. } => !report.on_demand,
+                PositionCheck::Stale(_) | PositionCheck::Unsettled(_) => true,
+            };
             let checks = report
                 .checks
                 .iter()
-                .filter(|c| !matches!(c, PositionCheck::Agrees { .. }))
+                .filter(listed)
                 .map(|c| format!("{c:?}"));
             let unsettled = report
                 .unsettled
@@ -194,4 +210,58 @@ pub fn resync_disagreements(notes: &[Note]) -> Vec<String> {
             checks.chain(unsettled).collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// An applied resync's check of market `inst` as a [`Reading`] at `landed`, the receive time of
+/// its `ResyncEnd` (decision 0171 item 10, decision 0155 item 7's follow-up), `fills` the fills of
+/// ours applied as it landed: `Agrees` gives the venue's position on both sides; `Desync` with a
+/// lot count gives the venue's position against the inventory fbc-oms compared as of the
+/// snapshot's watermark; a `Desync` whose inventory fits no lot count, `Stale`, `Unsettled` or no
+/// check of the market gives an unread reading saying why, against `registry` as given.
+pub fn resync_reading(
+    report: &ResyncReport,
+    inst: InstrumentId,
+    landed: MonoNs,
+    registry: SignedLots,
+    fills: usize,
+) -> Reading {
+    let check = report.checks.iter().find(|c| checked(c) == inst);
+    let (venue, registry) = match check {
+        Some(PositionCheck::Agrees { position, .. }) => (Ok(*position), *position),
+        Some(PositionCheck::Desync {
+            venue,
+            ledger: Some(ledger),
+            ..
+        }) => (Ok(*venue), *ledger),
+        Some(PositionCheck::Desync { ledger: None, .. }) => (
+            Err("the inventory as of the snapshot's watermark fits no lot count".to_owned()),
+            registry,
+        ),
+        Some(PositionCheck::Stale(_)) => (
+            Err("not compared: requested before a resync the registry already compared".to_owned()),
+            registry,
+        ),
+        Some(PositionCheck::Unsettled(_)) => (
+            Err("not compared: a fill after the seed could not be placed against it".to_owned()),
+            registry,
+        ),
+        None => (
+            Err("the resync did not compare the market".to_owned()),
+            registry,
+        ),
+    };
+    Reading {
+        at: landed,
+        venue,
+        registry,
+        fills,
+    }
+}
+
+/// The market `check` compares.
+fn checked(check: &PositionCheck) -> InstrumentId {
+    match check {
+        PositionCheck::Agrees { inst, .. } | PositionCheck::Desync { inst, .. } => *inst,
+        PositionCheck::Stale(inst) | PositionCheck::Unsettled(inst) => *inst,
+    }
 }

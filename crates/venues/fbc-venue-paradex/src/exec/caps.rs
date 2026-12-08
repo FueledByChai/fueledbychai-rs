@@ -196,6 +196,14 @@ pub fn exec_caps() -> ExecCaps {
             // absence of an order from a snapshot requested within 6 s of its send counts
             // toward Lost, whatever the consumer's settle.
             snapshot_lag_bound: Duration::from_secs(6),
+            // A resync asked mid-epoch is `start_resync`'s two REST reads (`read_only.rs`),
+            // under fresh tags with the session's token, replacing any resync held: one read of
+            // each, answered whole at the second answer. One that fails or is refused pushes
+            // `ResyncFailed`, asks no reconnect and leaves the connection as it is; the answer
+            // under the other tag, or to a replaced read, is ignored (decision 0171 item 2).
+            // FBC-8xr's runs read both endpoints mid-session with orders resting, over the
+            // sample's own login, so they show only that both answer then (decision 0094 (a)).
+            resync_on_demand: Support::Native,
             // The schema's OrderEvent carries `timeInForce` (POST_ONLY, RPI) and `flags`
             // (REDUCE_ONLY).
             events_echo_flags: true,

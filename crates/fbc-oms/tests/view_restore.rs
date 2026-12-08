@@ -12,7 +12,8 @@
 //! end changes nothing, and a later report clears the view and voids every instrument cancel-all
 //! built before it, as an end does (decision 0161). [`Registry::account_view`] says which. The
 //! oracle at the end drives random ends, drops no end reports, live reports, resyncs (some at
-//! the live report plus the bound, 1 ns either side or on it) and orders not ours, each placed
+//! the live report plus the bound, 1 ns either side or on it, some asked by the consumer
+//! mid-epoch, which never view the account, decision 0171 item 9) and orders not ours, each placed
 //! while the stream was up or down, some at the very instant of a report, and finds no
 //! cancel-all built while any order not ours is open, nor the account viewed while an open one
 //! was shown by no source, once each drop was followed by an end or a later report.
@@ -117,6 +118,30 @@ fn resync(
         ingest: at,
     };
     reg.resync(&ladder_cfg(), caps, &snap, key).unwrap()
+}
+
+/// `resync`'s snapshot, asked by the consumer mid-epoch (decision 0171 item 9).
+fn resync_on_demand(
+    reg: &mut Registry,
+    caps: &OrderCaps,
+    at: u64,
+    orders: Vec<VenueOrderSnapshot>,
+) -> ResyncReport {
+    let snap = ResyncSnapshot {
+        watermark: WallNs(i64::try_from(at).unwrap_or(i64::MAX)),
+        requested_at: MonoNs(at),
+        orders,
+        positions: vec![(INST, SignedLots(0))],
+    };
+    let key = OrderKey {
+        venue: None,
+        ingest: at,
+    };
+    let report = reg
+        .resync_on_demand(&ladder_cfg(), caps, &snap, key)
+        .unwrap();
+    assert!(report.on_demand);
+    report
 }
 
 /// A named registry whose first trustworthy resync, requested at 0 on a venue whose order caps
@@ -462,6 +487,9 @@ enum Op {
     /// inclusive boundary of decision 0165 item 1, from a trustworthy source or not, is applied,
     /// once the clock has reached its request (at now with no live report).
     AtBound { delta: i64, trustworthy: bool },
+    /// As `AtBound`, a resync the consumer asked mid-epoch (decision 0171 item 9): it never
+    /// views the account, whenever it was requested.
+    OnDemand { delta: i64, trustworthy: bool },
     /// Another engine places an order not ours.
     Place,
     /// The `n`th order placed (modulo their count) ends at the venue.
@@ -479,6 +507,8 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(back, trustworthy)| Op::Resync { back, trustworthy }),
         2 => (-1i64..=1, any::<bool>())
             .prop_map(|(delta, trustworthy)| Op::AtBound { delta, trustworthy }),
+        2 => (-1i64..=1, any::<bool>())
+            .prop_map(|(delta, trustworthy)| Op::OnDemand { delta, trustworthy }),
         2 => Just(Op::Place),
         1 => any::<usize>().prop_map(Op::Gone),
         3 => Just(Op::Check),
@@ -622,10 +652,11 @@ proptest! {
                         viewed = false;
                     }
                 }
-                Op::Resync { .. } | Op::AtBound { .. } => {
+                Op::Resync { .. } | Op::AtBound { .. } | Op::OnDemand { .. } => {
+                    let on_demand = matches!(op, Op::OnDemand { .. });
                     let (at, trustworthy) = match op {
                         Op::Resync { back, trustworthy } => (now.saturating_sub(back), trustworthy),
-                        Op::AtBound { delta, trustworthy } => {
+                        Op::AtBound { delta, trustworthy } | Op::OnDemand { delta, trustworthy } => {
                             let at = live.map_or(now, |l| {
                                 (l + bound_ns(bound)).saturating_add_signed(delta)
                             });
@@ -652,9 +683,13 @@ proptest! {
                             b.seen = true;
                         }
                     }
-                    resync(&mut reg, source, at, rows);
-                    if trustworthy && live.is_some_and(|l| at >= l + bound_ns(bound)) {
-                        viewed = true;
+                    if on_demand {
+                        resync_on_demand(&mut reg, source, at, rows);
+                    } else {
+                        resync(&mut reg, source, at, rows);
+                        if trustworthy && live.is_some_and(|l| at >= l + bound_ns(bound)) {
+                            viewed = true;
+                        }
                     }
                 }
                 Op::Place => {

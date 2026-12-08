@@ -5,7 +5,9 @@
 //! the refresh timer logs in again at the configured interval, and the next connection's auth
 //! frame carries the new token; every command is refused with no effect; and the login
 //! response's token span is named by `redact_inbound`, so the response replayed with the span
-//! blanked yields the same events and effects (0028).
+//! blanked yields the same events and effects (0028); and a resync asked once the connection's
+//! own was pushed reads with the connection's token, a failed read of it keeping the connection
+//! (decision 0171 item 2).
 //!
 //! The key and account are the synthetic ones in `fixtures/paradex/signing` (read from the
 //! vectors file's header), the tokens made-up text that never looks like one Paradex issues,
@@ -1350,4 +1352,110 @@ fn a_repeated_modify_rejection_is_reported_once_across_frames_and_a_reconnect() 
         kinds(frame(&mut codec, RawFrame::Binary(&fresh))),
         ["reject", "order"]
     );
+}
+
+/// What `codec` asks for to resync as of `secs`, its watermark.
+fn resync_at(codec: &mut ReadOnlyExec, secs: i64) -> Vec<Effect> {
+    let mut fx = Effects::new();
+    codec.resync(&ctx_at(secs), &mut fx);
+    fx.take()
+}
+
+/// The resync's reads `fx` asks for: each one's tag and URL, after checking it is a GET carrying
+/// `token` in one redacted header and nowhere else.
+fn resync_reads(fx: &[Effect], token: &str) -> Vec<(HttpTag, String)> {
+    fx.iter()
+        .map(|effect| {
+            let Effect::Http { tag, req, .. } = effect else {
+                panic!("not a read: {effect:?}");
+            };
+            assert_eq!(req.method, HttpMethod::Get);
+            let [header] = req.headers.as_slice() else {
+                panic!("{:?}", req.headers)
+            };
+            let bearer = format!("Bearer {token}");
+            assert_eq!(
+                (header.name, header.value.as_str()),
+                ("Authorization", bearer.as_str())
+            );
+            assert!(header.redact, "the token in a redacted header");
+            assert!(!req.url.as_str().contains(token), "no token in the URL");
+            (*tag, req.url.as_str().to_owned())
+        })
+        .collect()
+}
+
+/// `codec` handed `resp` as the answer to its read `tag`.
+fn answer_read(
+    codec: &mut ReadOnlyExec,
+    tag: HttpTag,
+    resp: Result<HttpResponse<'_>, HttpFailure>,
+) -> Call {
+    let specs = md::specs();
+    let (mut sink, mut fx) = (Sink::default(), Effects::new());
+    let result = dispatch(&caps(), OWN, |scope| {
+        codec.on_http(tag, resp, scope, &specs, &mut sink, &mut fx)
+    });
+    Call {
+        result,
+        events: sink.0.into_iter().map(|(_, ev)| ev).collect(),
+        fx: fx.take(),
+    }
+}
+
+/// The bytes of REST fixture `name` in `fixtures/paradex/exec/`, as written.
+fn rest_fixture(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/paradex/exec")
+        .join(name);
+    fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn an_on_demand_resync_reads_with_the_connections_token_and_a_failed_read_keeps_the_connection() {
+    // Decision 0171 item 2 on the read-only codec: once the connection's own resync was pushed,
+    // the next resync asked is the session's mid-epoch one. It reads what the connection's own
+    // read, with the same token, and asks for no login and writes nothing on the socket. A read
+    // of it that fails pushes `ResyncFailed` with its own watermark, asks no reconnect and has
+    // the other read's answer ignored, once; the next is answered and pushed whole at its own
+    // watermark.
+    let (orders, positions) = (
+        rest_fixture("rest-orders-open.json"),
+        rest_fixture("rest-positions.json"),
+    );
+    let mut codec = authenticated();
+    let own = resync_reads(&resync_at(&mut codec, 1_780_000_000), TOKEN);
+    assert_eq!(own.len(), 2);
+    let held = answer_read(&mut codec, own[0].0, ok(&orders));
+    assert!(held.result.is_ok() && held.events.is_empty() && held.fx.is_empty());
+    let pushed = answer_read(&mut codec, own[1].0, ok(&positions));
+    pushed.result.unwrap();
+    assert_eq!(pushed.events.last(), Some(&ExecEvent::ResyncEnd));
+
+    let first = resync_reads(&resync_at(&mut codec, 1_780_000_100), TOKEN);
+    let urls = |reads: &[(HttpTag, String)]| reads.iter().map(|r| r.1.clone()).collect::<Vec<_>>();
+    assert_eq!(urls(&first), urls(&own));
+    let failed = answer_read(&mut codec, first[0].0, Err(HttpFailure::TimedOut));
+    failed.result.unwrap();
+    let watermark = ctx_at(1_780_000_100).wall;
+    assert_eq!(failed.events, [ExecEvent::ResyncFailed { watermark }]);
+    assert!(failed.fx.is_empty(), "no reconnect: {:?}", failed.fx);
+    let ignored = answer_read(&mut codec, first[1].0, ok(&positions));
+    assert!(ignored.result.is_ok() && ignored.events.is_empty() && ignored.fx.is_empty());
+    let again = answer_read(&mut codec, first[1].0, ok(&positions));
+    assert!(again.result.is_err() && again.events.is_empty() && again.fx.is_empty());
+
+    let second = resync_reads(&resync_at(&mut codec, 1_780_000_200), TOKEN);
+    assert_eq!(urls(&second), urls(&own));
+    let held = answer_read(&mut codec, second[0].0, ok(&orders));
+    assert!(held.result.is_ok() && held.events.is_empty() && held.fx.is_empty());
+    let pushed = answer_read(&mut codec, second[1].0, ok(&positions));
+    pushed.result.unwrap();
+    assert!(pushed.fx.is_empty());
+    let watermark = ctx_at(1_780_000_200).wall;
+    assert_eq!(
+        pushed.events.first(),
+        Some(&ExecEvent::ResyncBegin { watermark })
+    );
+    assert_eq!(pushed.events.last(), Some(&ExecEvent::ResyncEnd));
 }

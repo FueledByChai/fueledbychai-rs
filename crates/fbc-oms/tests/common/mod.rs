@@ -223,6 +223,7 @@ pub fn order_caps() -> OrderCaps {
         snapshot_reads: SnapshotReads::OneInstant,
         // A synthetic snapshot, answered from the stub's own state: it never lags.
         snapshot_lag_bound: Duration::ZERO,
+        resync_on_demand: Support::Unsupported,
         events_echo_flags: false,
         sign_cost_hint_us: 0,
     }

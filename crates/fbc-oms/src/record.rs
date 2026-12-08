@@ -1212,6 +1212,43 @@ impl OrderRecord {
         Applied::Advanced
     }
 
+    /// Applies a row of a resync the consumer asked mid-epoch that shows this order, the
+    /// snapshot delivered under `key` (decision 0171 item 9).
+    ///
+    /// A terminal order ignores it, noting the venue's own ending under its id as an update
+    /// would. A row naming a venue id an amend replaced is ignored, as an update naming one is.
+    /// A terminal row ends the order, as an order update does whatever its key. Any other row
+    /// sets the order's venue id where it has none, following the ids its amends superseded,
+    /// and raises `cum_venue`; an Open row also moves a PendingNew or Unknown order to Open,
+    /// or PartiallyFilled once something is filled, as an update showing it resting would, and
+    /// an amended row moves no state, as an amended update moves none. It moves nothing else:
+    /// not the order's price or total, not its last applied key, not a command in flight. A
+    /// row may have been read before an amend the stream has since confirmed, and a venue-less
+    /// key would untie the order's later updates ([`Self::apply_update`]).
+    pub(crate) fn apply_shown(&mut self, snap: &VenueOrderSnapshot, key: OrderKey) -> Applied {
+        if self.state.is_terminal() {
+            if terminal_kind(&snap.state).is_some() {
+                self.note_venue_ended(Some(&snap.vid));
+            }
+            return Applied::IgnoredLate;
+        }
+        if self.is_superseded(&snap.vid) {
+            return Applied::IgnoredSupersededVid;
+        }
+        if terminal_kind(&snap.state).is_some() {
+            return self.apply_update(&ladder::update_of(snap), key);
+        }
+        if self.vid.is_none() {
+            self.vid = Some(self.follow(&snap.vid));
+        }
+        self.cum_venue = self.cum_venue.max(snap.cum_filled);
+        if snap.state == VenueOrderState::Open {
+            self.placement_settled();
+            self.state = self.live_state();
+        }
+        Applied::Advanced
+    }
+
     /// Applies the outcome of one command item for this order: `op` is the command's kind,
     /// `vid` the venue id the item names (for an accepted placement, the id the venue
     /// assigned), `now` when the outcome arrived.

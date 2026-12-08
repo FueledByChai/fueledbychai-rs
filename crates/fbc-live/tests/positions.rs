@@ -2,8 +2,10 @@
 //! items 2, 7 and 8), moved from the samples with its behaviour: each verdict, an unread answer
 //! first and on the re-read, the re-read asked at the first reading's time plus the consumer's
 //! wait, a zero wait refused, what a reading shows, the notes' counts, and what the resyncs found
-//! wrong. Every reading and every instant is one the test builds: the comparison reads no venue
-//! and no clock.
+//! wrong; and a reading taken from an on-demand resync's check of a market, which a watch judges as
+//! it judges a read of the consumer's, and the resyncs' disagreements leaving out an on-demand
+//! one's `Desync` (decision 0171 item 10). Every reading and every instant is one the test builds:
+//! the comparison reads no venue and no clock.
 
 use std::time::Duration;
 
@@ -11,6 +13,7 @@ use fbc_core::{FillKey, InstrumentId, MonoNs, SignedLots, WallNs, dispatch_marke
 use fbc_live::link::Note;
 use fbc_live::positions::{
     Next, PositionWatch, Reading, Verdict, ZeroReread, fill_seen, fills_in, resync_disagreements,
+    resync_reading,
 };
 use fbc_oms::{PositionCheck, ResyncReport, ResyncSnapshot};
 
@@ -264,4 +267,170 @@ fn the_resyncs_report_every_position_they_could_not_agree_with() {
     assert!(found[1].starts_with("Stale"), "{found:?}");
     assert!(found[2].starts_with("Unsettled("), "{found:?}");
     assert_eq!(found[3], "Unsettled fill on instrument 1", "{found:?}");
+}
+
+/// A resync's note with `checks` compared, asked mid-epoch or not.
+fn resynced_on_demand(checks: Vec<PositionCheck>, on_demand: bool) -> Note {
+    let Note::Resynced { report, snapshot } = resynced(checks, vec![]) else {
+        unreachable!()
+    };
+    Note::Resynced {
+        report: ResyncReport {
+            on_demand,
+            ..report
+        },
+        snapshot,
+    }
+}
+
+/// An on-demand resync's report holding `checks`.
+fn report_of(checks: Vec<PositionCheck>) -> ResyncReport {
+    ResyncReport {
+        checks,
+        on_demand: true,
+        ..ResyncReport::default()
+    }
+}
+
+#[test]
+fn a_resyncs_check_of_a_market_is_a_reading_at_its_landing() {
+    // Decision 0171 item 10: an applied resync's check of a market is a reading at the receive
+    // time of its `ResyncEnd`, the registry's side the inventory fbc-oms compared as of the
+    // snapshot's watermark where it compared one, and the registry as given otherwise.
+    let (inst, other) = (InstrumentId::new(1), InstrumentId::new(2));
+    let landed = MonoNs(7_000_000_000);
+    let given = SignedLots(9);
+    let read =
+        |check: PositionCheck| resync_reading(&report_of(vec![check]), inst, landed, given, 3);
+    let agrees = read(PositionCheck::Agrees {
+        inst,
+        position: SignedLots(4),
+    });
+    let expected = Reading {
+        at: landed,
+        venue: Ok(SignedLots(4)),
+        registry: SignedLots(4),
+        fills: 3,
+    };
+    assert_eq!(agrees, expected);
+    assert!(agrees.agrees());
+    let desync = read(PositionCheck::Desync {
+        inst,
+        venue: SignedLots(5),
+        ledger: Some(SignedLots(0)),
+    });
+    let expected = Reading {
+        at: landed,
+        venue: Ok(SignedLots(5)),
+        registry: SignedLots(0),
+        fills: 3,
+    };
+    assert_eq!(desync, expected);
+    assert!(!desync.agrees());
+    // Every check that compares no lot count, and no check of the market, is unread with why,
+    // the registry as given.
+    let unread = [
+        read(PositionCheck::Desync {
+            inst,
+            venue: SignedLots(5),
+            ledger: None,
+        }),
+        read(PositionCheck::Stale(inst)),
+        read(PositionCheck::Unsettled(inst)),
+        read(PositionCheck::Agrees {
+            inst: other,
+            position: SignedLots(4),
+        }),
+        resync_reading(&report_of(vec![]), inst, landed, given, 3),
+    ];
+    let mut whys = Vec::new();
+    for reading in unread {
+        assert_eq!(
+            (reading.at, reading.registry, reading.fills),
+            (landed, given, 3)
+        );
+        let why = reading.venue.clone().expect_err("unread");
+        assert!(!why.is_empty() && !reading.agrees(), "{reading:?}");
+        whys.push(why);
+    }
+    // Each says its own reason; the last two, the market not compared, alike.
+    assert_eq!(whys[3], whys[4]);
+    let distinct: std::collections::BTreeSet<_> = whys.iter().collect();
+    assert_eq!(distinct.len(), 4, "{whys:?}");
+}
+
+#[test]
+fn a_watch_judges_an_on_demand_resyncs_reading_and_its_next_one_clears_it() {
+    // Decision 0171 item 10's way to 0094's condition: a `Desync` an on-demand resync shows is
+    // read again at the watch's time, by the next on-demand resync, which clears it once it
+    // agrees.
+    let inst = InstrumentId::new(1);
+    let mut watch = watch();
+    let first = resync_reading(
+        &report_of(vec![PositionCheck::Desync {
+            inst,
+            venue: SignedLots(5),
+            ledger: Some(SignedLots(0)),
+        }]),
+        inst,
+        MonoNs(1_000_000_000),
+        SignedLots(0),
+        1,
+    );
+    assert_eq!(
+        watch.judge(first.clone()),
+        Next::ReadAgainAt(MonoNs(3_000_000_000))
+    );
+    let second = resync_reading(
+        &report_of(vec![PositionCheck::Agrees {
+            inst,
+            position: SignedLots(5),
+        }]),
+        inst,
+        MonoNs(3_000_000_000),
+        SignedLots(5),
+        2,
+    );
+    assert_eq!(
+        watch.judge(second.clone()),
+        Next::Done(Verdict::Cleared(first, second))
+    );
+}
+
+#[test]
+fn the_resyncs_disagreements_leave_out_an_on_demand_resyncs_desync_alone() {
+    // Decision 0171 item 10: an on-demand resync's `Desync` is judged through a watch, not listed;
+    // its other checks are, and every epoch's own `Desync` still is.
+    let inst = InstrumentId::new(1);
+    let desync = PositionCheck::Desync {
+        inst,
+        venue: SignedLots(5),
+        ledger: Some(SignedLots(0)),
+    };
+    let notes = [
+        resynced_on_demand(vec![desync, PositionCheck::Unsettled(inst)], true),
+        resynced_on_demand(vec![desync], false),
+    ];
+    let found = resync_disagreements(&notes);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].starts_with("Unsettled("), "{found:?}");
+    assert!(found[1].starts_with("Desync"), "{found:?}");
+    // An on-demand resync's fill it could not place is listed as before.
+    let key = dispatch_market_data(&fbc_conformance::toy::caps(), |s| s.fill_id("f-2")).unwrap();
+    let Note::Resynced { report, snapshot } =
+        resynced(vec![desync], vec![(inst, FillKey::Venue(key))])
+    else {
+        unreachable!()
+    };
+    let unsettled = Note::Resynced {
+        report: ResyncReport {
+            on_demand: true,
+            ..report
+        },
+        snapshot,
+    };
+    assert_eq!(
+        resync_disagreements(&[unsettled]),
+        ["Unsettled fill on instrument 1"]
+    );
 }

@@ -63,7 +63,13 @@
 //!   are in; a read that fails, is answered with an error status or does not decode pushes
 //!   nothing and asks for the connection again, so the epoch ends rather than waiting on a
 //!   resync that will never end (FBC-xvf, decision 0071). The read-only codec can thus seed
-//!   positions as the order-entry codec does, once a session asks it to resync.
+//!   positions as the order-entry codec does, once a session asks it to resync. A resync asked
+//!   once one was pushed on the connection is one the session asks mid-epoch (decision 0171
+//!   item 2): it replaces one such resync still unanswered, whose answers are then ignored; a
+//!   read of it that fails or comes back with an error status pushes
+//!   [`ExecEvent::ResyncFailed`] once, asks no reconnect and leaves the token and the connection
+//!   as they are, the answer to its other read then ignored; and one that does not decode still
+//!   pushes nothing and asks for the connection again.
 //! - **Not built here.** No client ping is sent: Paradex pings every 55 seconds and the
 //!   WebSocket layer answers, and an order-entry codec cannot ask the runtime for a WebSocket
 //!   ping (0056); a configured client ping is FBC-jkly's.
@@ -125,16 +131,29 @@ struct Conn {
     subscribing: BTreeMap<u64, &'static str>,
     /// Whether the venue acknowledged its auth frame.
     authenticated: bool,
+    /// Whether a resync was pushed on it: the next one asked is one the session asks mid-epoch
+    /// (decision 0171 item 2).
+    resynced: bool,
 }
 
-/// A resync asked for and not yet decoded: its two reads' tags, its watermark, and the answers
-/// in so far.
+/// A resync asked for and not yet decoded: its two reads' tags, its watermark, the answers
+/// in so far, and whether the session asked it mid-epoch (decision 0171 item 2).
 #[derive(Debug)]
 struct Resync {
     tags: ResyncTags,
     watermark: WallNs,
     orders: Option<Vec<u8>>,
     positions: Option<Vec<u8>>,
+    on_demand: bool,
+}
+
+impl Resync {
+    /// The tags of its reads not yet answered.
+    fn unanswered(&self) -> impl Iterator<Item = HttpTag> + use<> {
+        let orders = self.orders.is_none().then_some(self.tags.orders);
+        let positions = self.positions.is_none().then_some(self.tags.positions);
+        orders.into_iter().chain(positions)
+    }
 }
 
 /// The first tag a resync's or a query's read is given: [`LOGIN_REQUEST`] is the only one
@@ -157,6 +176,9 @@ pub struct ReadOnlyExec {
     timeout: Duration,
     /// The resync in flight, if any.
     resync: Option<Resync>,
+    /// The reads of on-demand resyncs ended or replaced on the open connection whose answers
+    /// are ignored when they come (decision 0171 item 2 (d)).
+    ignored: Vec<HttpTag>,
     next_tag: u64,
     /// Every MODIFY_ORDER request_info each order's events carried, kept across connections so
     /// a later update repeating one is not reported again (decision 0086).
@@ -201,6 +223,7 @@ impl ReadOnlyExec {
             rest,
             timeout,
             resync: None,
+            ignored: Vec::new(),
             next_tag: FIRST_READ_TAG,
             modifies: ModifyRequests::new(),
         })
@@ -599,9 +622,12 @@ fn rest_reads(cfg: &VenueConfig) -> (String, Duration) {
 impl ReadOnlyExec {
     /// Asks for the resync's two reads, each with the current token in a redacted header,
     /// under tags of their own; `ctx.wall` is its watermark. With no token, or a connection
-    /// gone, nothing is read and the connection is asked for again.
+    /// gone, nothing is read and the connection is asked for again. An on-demand resync it
+    /// replaces has the answers to its unanswered reads ignored (decision 0171 item 2 (a)).
     fn start_resync(&mut self, ctx: &EncodeCtx, fx: &mut Effects) {
-        self.resync = None;
+        if let Some(replaced) = self.resync.take().filter(|r| r.on_demand) {
+            self.ignored.extend(replaced.unanswered());
+        }
         let Some(header) = self.token().map(SessionToken::header) else {
             self.drop_resync("no Paradex token for the resync", fx);
             return;
@@ -613,11 +639,13 @@ impl ReadOnlyExec {
         for effect in resync_requests(&self.rest, &[header], self.timeout, tags).take() {
             fx.push(effect);
         }
+        let on_demand = self.conn.as_ref().is_some_and(|c| c.resynced);
         self.resync = Some(Resync {
             tags,
             watermark: ctx.wall,
             orders: None,
             positions: None,
+            on_demand,
         });
     }
 
@@ -639,7 +667,9 @@ impl ReadOnlyExec {
     }
 
     /// One of the resync's two answers: held until the other is in, then both decoded whole
-    /// and pushed. A failed, refused or undecodable read drops the resync ([`drop_resync`]).
+    /// and pushed. A failed, refused or undecodable read drops the resync ([`drop_resync`]),
+    /// but a failed or refused read of an on-demand resync pushes `ResyncFailed` once, asks no
+    /// reconnect and has its other read's answer ignored (decision 0171 item 2 (d)).
     ///
     /// [`drop_resync`]: ReadOnlyExec::drop_resync
     fn on_resync_answer(
@@ -654,7 +684,15 @@ impl ReadOnlyExec {
         let body = match resp {
             Ok(resp) if (200..300).contains(&resp.status) => resp.body.to_vec(),
             _ => {
-                self.drop_resync("a Paradex resync read failed", fx);
+                match self.resync.take().filter(|r| r.on_demand) {
+                    Some(ended) => {
+                        let watermark = ended.watermark;
+                        self.ignored
+                            .extend(ended.unanswered().filter(|t| *t != tag));
+                        sink.push(VenueMeta::NONE, ExecEvent::ResyncFailed { watermark });
+                    }
+                    None => self.drop_resync("a Paradex resync read failed", fx),
+                }
                 return Ok(());
             }
         };
@@ -670,6 +708,9 @@ impl ReadOnlyExec {
         match decode_resync(resync.watermark, orders, positions, scope, specs) {
             Ok(answer) => {
                 self.resync = None;
+                if let Some(conn) = self.conn.as_mut() {
+                    conn.resynced = true;
+                }
                 answer.push_into(sink);
                 Ok(())
             }
@@ -694,12 +735,14 @@ impl ExecCodec for ReadOnlyExec {
     /// asked (0027).
     fn on_open(&mut self, stream: StreamId, ctx: &EncodeCtx, fx: &mut Effects) {
         self.resync = None;
+        self.ignored.clear();
         self.conn = Some(Conn {
             stream,
             auth: None,
             auth_sent: false,
             subscribing: BTreeMap::new(),
             authenticated: false,
+            resynced: false,
         });
         if self.reuse && self.cycle.token().is_some() {
             self.send(ReadMethod::Auth, fx);
@@ -752,7 +795,8 @@ impl ExecCodec for ReadOnlyExec {
     /// A resync read's answer (the module documentation's resync), or a login's. The connection
     /// waiting on a login gets the auth frame, or is closed and asked for again when no token
     /// came; for a connection already authenticating, it is a refresh: a token is kept for the
-    /// next connection, and none means the next one logs in.
+    /// next connection, and none means the next one logs in. The answer to a read of an
+    /// on-demand resync ended or replaced is ignored (decision 0171 item 2 (d)).
     fn on_http(
         &mut self,
         tag: HttpTag,
@@ -762,6 +806,10 @@ impl ExecCodec for ReadOnlyExec {
         sink: &mut dyn ExecSink,
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
+        if let Some(at) = self.ignored.iter().position(|t| *t == tag) {
+            self.ignored.swap_remove(at);
+            return Ok(());
+        }
         if self.resync_read(tag) {
             return self.on_resync_answer(tag, resp, scope, specs, sink, fx);
         }

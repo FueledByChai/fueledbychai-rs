@@ -1462,8 +1462,8 @@ fn under_the_mode_the_factory_declares_item_6s_exec_caps_and_one_order_entry_end
             );
         }
     }
-    // OrderCaps' 26 fields and FillCaps' 8.
-    assert_eq!(fields, 34);
+    // OrderCaps' 27 fields and FillCaps' 8.
+    assert_eq!(fields, 35);
 }
 
 /// Decision 0003's `caps_truthful` rule on the probe: every command the caps leave out is

@@ -5,7 +5,9 @@
 //!
 //! - **HTTP** (`/v1`): the login (`POST /v1/auth`, a made-up token), and the resync's two reads,
 //!   `GET /v1/orders` (the open orders the test sets) and `GET /v1/positions` (the position the
-//!   test sets), each answered from the [`Book`] at the moment it is read.
+//!   test sets), each answered from the [`Book`] at the moment it is read, each read's path and
+//!   authorization header kept in [`Book::reads`], and a `GET /v1/orders` answered 500 while
+//!   [`Book::failing_order_reads`] counts one down.
 //! - **The order socket**: each JSON-RPC frame is answered by its method. `auth` and `subscribe`
 //!   with an empty result; `order.cancel_on_disconnect` with `enabled: true`; `order.create`
 //!   with the order under a venue id of the stub's, then the `OrderEvent` frames (SBE schema
@@ -85,6 +87,10 @@ pub struct Book {
     /// built its answer and before it sends it: how a test makes something happen elsewhere when
     /// the venue reads a place (the clustered-move benchmark sends its reference frames then).
     pub on_create: Option<Box<dyn FnMut(u64) + Send>>,
+    /// Each resync read the stub was asked, in order: its path and its authorization header.
+    pub reads: Vec<(String, String)>,
+    /// How many `GET /v1/orders` reads still to answer with HTTP 500.
+    pub failing_order_reads: u32,
 }
 
 impl Book {
@@ -96,6 +102,12 @@ impl Book {
     fn seq(&mut self) -> i64 {
         self.seq += 1;
         5_000 + self.seq
+    }
+
+    /// Keeps a resync read of `path` and its authorization header.
+    fn read(&mut self, path: &str, authorization: Option<&str>) {
+        let header = authorization.unwrap_or("").to_owned();
+        self.reads.push((path.to_owned(), header));
     }
 
     /// The `GET /orders` answer: every open order.
@@ -195,13 +207,23 @@ fn routes(book: &Shared) -> HttpRouter {
                 None => reply(200, format!(r#"{{"jwt_token":"{TOKEN}"}}"#)),
             }
         })
-        .route_fn(Method::GET, PathPattern::exact("/v1/orders"), move |_| {
-            reply(200, lock(&orders).orders_json())
+        .route_fn(Method::GET, PathPattern::exact("/v1/orders"), move |req| {
+            let mut book = lock(&orders);
+            book.read("/v1/orders", req.header("Authorization"));
+            if book.failing_order_reads > 0 {
+                book.failing_order_reads -= 1;
+                return reply(500, r#"{"error":"INTERNAL_ERROR","message":"stub"}"#);
+            }
+            reply(200, book.orders_json())
         })
         .route_fn(
             Method::GET,
             PathPattern::exact("/v1/positions"),
-            move |_| reply(200, lock(&positions).positions_json()),
+            move |req| {
+                let mut book = lock(&positions);
+                book.read("/v1/positions", req.header("Authorization"));
+                reply(200, book.positions_json())
+            },
         )
 }
 

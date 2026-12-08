@@ -3,10 +3,11 @@
 //! [`Registry`], and the one path the commands the link sends take to the session, with the
 //! same record made of a shard host's ladder commands, so the registry knows which request each
 //! answer names. It depends on fbc-core, fbc-oms and fbc-runtime only, and FBC-umqi moved it
-//! here whole, with its behaviour. The handler's five entry points are public methods of
+//! here whole, with its behaviour. The handler's six entry points are public methods of
 //! [`Link`] ([`Link::on_exec`], [`Link::on_epoch_end`], [`Link::on_submitted`],
-//! [`Link::on_unprotected`], [`Link::on_decode_error`]), for a consumer's own handler;
-//! [`LinkHandler`] hands each call on, then calls the consumer's wake.
+//! [`Link::on_unprotected`], [`Link::on_decode_error`], [`Link::on_resync`]), for a consumer's
+//! own handler, which hands each on; [`LinkHandler`] hands each call on, then calls the
+//! consumer's wake.
 //!
 //! - **Submitting.** [`Link::submit`] hands an fbc-oms [`Authorization`] to the session's
 //!   [`ExecOrders`] and remembers, under the request id it was given, the order each item of the
@@ -43,11 +44,28 @@
 //!   (FBC-2dr2): a consumer that runs for long takes them as it reads them, so the list holds only
 //!   the refusals since its last take and does not grow with the run's length, and one that never
 //!   takes keeps every refusal, as before. The `Resync*` events are collected into one
-//!   [`ResyncSnapshot`] and applied at `ResyncEnd` ([`Registry::resync`]); its `requested_at` is
-//!   the receive time of the event reporting the order connection's socket authenticated, which
-//!   comes before the session asks for the resync on it (decision 0165 item 5, below). A snapshot
-//!   the registry refuses is noted as refused ([`Note::ResyncRefused`]): the session opened its
-//!   gate at `ResyncEnd` all the same, so the consumer must not place on it.
+//!   [`ResyncSnapshot`] and applied at `ResyncEnd` ([`Registry::resync`]); the epoch's own
+//!   snapshot's `requested_at` is the receive time of the event reporting the order connection's
+//!   socket authenticated, which comes before the session asks for the resync on it (decision
+//!   0165 item 5, below), and an on-demand one's is its ask's time (below). A snapshot the
+//!   registry refuses is noted as refused ([`Note::ResyncRefused`]): the session opened its gate
+//!   at `ResyncEnd` all the same, so the consumer must not place on it.
+//! - **On-demand resyncs** (decision 0171 item 10). [`Link::resync`] asks the session for a resync
+//!   mid-epoch ([`ExecOrders::resync`]) and records the request; the session reports its ask, or
+//!   its reads refused by the buckets, to [`Link::on_resync`], whoever requested it (a decoder
+//!   replay, or the consumer's own call on the session's [`ExecOrders`]), and [`Link::on_demand`]
+//!   gives the latest request's state ([`OnDemand`]). The first snapshot after the order
+//!   connection's latest authentication is the epoch's own; a later one on that epoch is an
+//!   on-demand one, applied through [`Registry::resync_on_demand`] with its `requested_at` the
+//!   held ask's time when the held ask's watermark is its, so it views nothing (decision 0165) and
+//!   moves no order's price, total or ordering key, and otherwise noted as a problem and not
+//!   applied (a late answer, or a handler that wraps [`LinkHandler`] without handing
+//!   [`ExecHandler::on_resync`] on). Its [`Note::Resynced`] report says it was one. A failed read
+//!   (`ExecEvent::ResyncFailed`) whose watermark is the held ask's ends the request; any other is
+//!   a problem. The order connection's epoch end lapses a request not yet answered. The link
+//!   starts none of its own: [`LadderPass::resync_wanted`] is something the consumer may answer
+//!   with one, and [`crate::positions::resync_reading`] takes an applied one's check of a market
+//!   as a positions reading.
 //!   An order event of an order in our namespace that the registry does not hold is noted as
 //!   such ([`Note::Orphan`]): Stop would not cancel it nor the run count its fills. That
 //!   includes an order the registry forgot ([`Link::retain_ended`]).
@@ -76,9 +94,10 @@
 //!   item 5 asks.
 //! - **The stream live** (decision 0165). At each `Conn { Authenticated }` the link reports the
 //!   account's private stream live to the registry ([`Registry::order_entry_stream_live`]) at its
-//!   `recv_mono`, the latest counting, before the resync the session asks next is applied. A
-//!   resync's `requested_at` is the authentication of the order connection's open epoch, the one
-//!   the session asks the resync on: of the connection epochs the link holds open (an epoch's
+//!   `recv_mono`, the latest counting, before the resync the session asks next is applied. An
+//!   epoch's own resync's `requested_at` is the authentication of the order connection's open
+//!   epoch, the one the session asks the resync on (an on-demand one's, its ask's time, views
+//!   nothing): of the connection epochs the link holds open (an epoch's
 //!   authentication no longer counts once its end is reported), the one with the lowest
 //!   connection number, since the session stamps endpoint `i` of its plan `conn + i` (decision
 //!   0115), whichever connection's input carries the resync's events. On a session of one
@@ -235,7 +254,11 @@
 //!   way when that deadline passes may still run before its check, with the HTTP results and
 //!   timer firings it takes while one of its writes waits, since a `ResyncEnd` it hands on
 //!   first, from its input or from one of those results, ends the resync and keeps the epoch
-//!   open (and, on a shard host, the host's other work it waits on). A bound set short may
+//!   open (and, on a shard host, the host's other work it waits on). An on-demand snapshot takes
+//!   its ask's time, its context's `mono`, so for it the bound covers the time from then to the
+//!   `ResyncEnd` the link applies: the session's `ResyncDeadline` and the turn under way when it
+//!   passes, which the bound above covers already, and a drain's bound for an answer a drain hands
+//!   on (decision 0171 item 11, amending decision 0157 item 8 for it). A bound set short may
 //!   register a forgotten order as an orphan, which fails closed.
 //!   A late event naming a forgotten order is noted as one of an order never held: an update
 //!   under our client id as [`Note::Orphan`], unless its venue id routes it to an order the
@@ -279,7 +302,10 @@ use fbc_oms::{
     LadderConfig, LadderResolution, LadderStep, OrdState, OrderKey, OrderOp, OutcomeApplied,
     Registry, ResyncReport, ResyncSnapshot, Retained, RetentionConfig, Routed, TerminalKind,
 };
-use fbc_runtime::{ExecHandler, ExecOrders, LadderSubmission, LadderWithdrawal, Unsubmitted};
+use fbc_runtime::{
+    ExecHandler, ExecOrders, LadderSubmission, LadderWithdrawal, OnDemandResync, ResyncRefusal,
+    Unsubmitted,
+};
 
 /// Something the session reported, as the glue saw it. A resync's report is the largest note;
 /// the notes are the consumer's records, kept whole rather than boxed (FBC-5orj grew the report by
@@ -829,6 +855,25 @@ pub struct FillRefusal {
     pub at: MonoNs,
 }
 
+/// The state of the latest on-demand resync the link knows of ([`Link::on_demand`], decision 0171
+/// item 10): requested through [`Link::resync`], or asked by the session whoever requested it.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum OnDemand {
+    /// [`Link::resync`] requested it and the session has not yet asked it.
+    Requested,
+    /// The session wrote its reads at `at`, its context's time, on the shard's monotonic clock.
+    Asked { at: MonoNs },
+    /// Its snapshot reached the link at `landed`, the receive time of its `ResyncEnd`, and was
+    /// applied ([`Note::Resynced`]) or refused ([`Note::ResyncRefused`]).
+    Answered { at: MonoNs, landed: MonoNs },
+    /// A read of it failed or was refused (`ExecEvent::ResyncFailed`): nothing of it applied.
+    Failed { at: MonoNs },
+    /// The buckets refused its reads: nothing of it was written.
+    Unwritten,
+    /// The order connection's epoch ended before it was answered.
+    Lapsed,
+}
+
 /// The registry, the fill ledger and what was submitted (module documentation).
 pub struct Link {
     reg: Registry,
@@ -848,6 +893,17 @@ pub struct Link {
     answered: HashMap<RpcId, Vec<Answered>>,
     /// The resync being collected, from `ResyncBegin` to `ResyncEnd`.
     collecting: Option<ResyncSnapshot>,
+    /// The asked time of the resync being collected when it is an on-demand one.
+    collecting_asked: Option<MonoNs>,
+    /// A snapshot no ask explains is being dropped, from its `ResyncBegin` to its `ResyncEnd`.
+    dropping: bool,
+    /// The latest on-demand resync's state ([`Link::on_demand`]).
+    on_demand: Option<OnDemand>,
+    /// The ask held: its time and watermark, until its answer, its failure or its epoch's end.
+    asked: Option<(MonoNs, WallNs)>,
+    /// The order connection's epoch whose own resync has reached the link: a later snapshot on
+    /// it is an on-demand one (decision 0171 item 10).
+    own_resynced: Option<ConnKey>,
     /// When the socket was last reported authenticated.
     authenticated_at: Option<MonoNs>,
     /// When each connection epoch not yet ended was reported authenticated: a resync's
@@ -906,6 +962,11 @@ impl Link {
             cancels: HashMap::new(),
             answered: HashMap::new(),
             collecting: None,
+            collecting_asked: None,
+            dropping: false,
+            on_demand: None,
+            asked: None,
+            own_resynced: None,
             authenticated_at: None,
             authenticated: HashMap::new(),
             last_recv: None,
@@ -1906,7 +1967,68 @@ impl Link {
             }));
     }
 
-    fn on_resync_end(&mut self, ingest: u64, venue: Option<u64>) {
+    /// The order connection's open epoch and its authentication: of the connection epochs the
+    /// link holds authenticated and not ended, the one with the lowest connection number, since
+    /// the session stamps endpoint `i` of its plan `conn + i` (decision 0115). Ties, which the
+    /// session's ends never leave, go to the earlier authentication, which only fails closed for
+    /// the view (decision 0165 items 5 and 6).
+    fn order_conn(&self) -> Option<(ConnKey, MonoNs)> {
+        let order = self
+            .authenticated
+            .iter()
+            .min_by_key(|(key, at)| (key.conn, **at, key.epoch));
+        order.map(|(key, at)| (*key, *at))
+    }
+
+    /// A resync's `ResyncBegin` with watermark `watermark`, received at `now`: the epoch's own
+    /// snapshot, requested at the order connection's authentication (decision 0165 item 5), or,
+    /// once the epoch's own has reached the link, an on-demand one, collected at its ask when the
+    /// held ask's watermark is its and otherwise noted and dropped (decision 0171 item 10).
+    fn on_resync_begin(&mut self, watermark: WallNs, now: MonoNs) {
+        let order = self.order_conn();
+        self.collecting_asked = None;
+        self.dropping = false;
+        let later = order.is_some_and(|(key, _)| self.own_resynced == Some(key));
+        let requested_at = match (later, self.asked) {
+            (false, _) => order
+                .map(|(_, at)| at)
+                .or(self.authenticated_at)
+                .unwrap_or(now),
+            (true, Some((at, wall))) if wall == watermark => {
+                self.collecting_asked = Some(at);
+                at
+            }
+            (true, asked) => {
+                self.collecting = None;
+                self.dropping = true;
+                let why = match asked {
+                    Some(_) => "its watermark is not the held ask's",
+                    None => "no ask is held",
+                };
+                self.problem(format!(
+                    "a resync on the order connection's epoch after its own, which no on-demand \
+                     ask explains ({why}): a late answer, or a handler wrapping the link's that \
+                     does not hand its on-demand reports on; nothing of it is applied (decision \
+                     0171 item 10)"
+                ));
+                return;
+            }
+        };
+        self.collecting = Some(ResyncSnapshot {
+            watermark,
+            requested_at,
+            orders: Vec::new(),
+            positions: Vec::new(),
+        });
+    }
+
+    /// A resync's `ResyncEnd`, the `ingest`th input of the shard under the venue's sequence
+    /// `venue`, received at `landed`: the snapshot collected applied, an on-demand one through
+    /// [`Registry::resync_on_demand`] (decision 0171 item 10), a dropped one ended.
+    fn on_resync_end(&mut self, ingest: u64, venue: Option<u64>, landed: MonoNs) {
+        if std::mem::take(&mut self.dropping) {
+            return;
+        }
         let Some(snapshot) = self.collecting.take() else {
             self.problem("ResyncEnd with no ResyncBegin".to_owned());
             return;
@@ -1917,10 +2039,58 @@ impl Link {
                 self.learn(cid, o.inst);
             }
         }
-        match self.reg.resync(&self.ladder, &self.caps, &snapshot, key) {
+        let asked = self.collecting_asked.take();
+        let applied = match asked {
+            Some(_) => self
+                .reg
+                .resync_on_demand(&self.ladder, &self.caps, &snapshot, key),
+            None => self.reg.resync(&self.ladder, &self.caps, &snapshot, key),
+        };
+        match applied {
             Ok(report) => self.notes.push(Note::Resynced { report, snapshot }),
             Err(e) => self.notes.push(Note::ResyncRefused(e.to_string())),
         }
+        match asked {
+            Some(at) => {
+                self.asked = None;
+                self.on_demand = Some(OnDemand::Answered { at, landed });
+            }
+            None => self.own_resynced = self.order_conn().map(|(key, _)| key),
+        }
+    }
+
+    /// Asks the session `orders` drives for an on-demand resync on its current epoch
+    /// ([`ExecOrders::resync`], decision 0171 items 1 and 10), and records the request
+    /// ([`OnDemand::Requested`]); refused, the link's state is as it was. The session reports
+    /// the ask to [`Link::on_resync`], and its snapshot is applied at that ask's time. The link
+    /// times its sends on `orders`' shard clock from then on ([`Link::now`]).
+    pub fn resync(&mut self, orders: &ExecOrders) -> Result<(), ResyncRefusal> {
+        self.take_clock(orders);
+        orders.resync()?;
+        self.on_demand = Some(OnDemand::Requested);
+        Ok(())
+    }
+
+    /// What became of an on-demand resync the session asked of its codec
+    /// ([`ExecHandler::on_resync`], decision 0171 item 10), whoever requested it: an ask is held
+    /// until its snapshot, its failed read or the order connection's epoch's end, and a request
+    /// whose reads went unwritten ends at once.
+    pub fn on_resync(&mut self, report: OnDemandResync) {
+        match report {
+            OnDemandResync::Asked { at, wall } => {
+                self.asked = Some((at, wall));
+                self.on_demand = Some(OnDemand::Asked { at });
+            }
+            OnDemandResync::Unwritten => {
+                self.asked = None;
+                self.on_demand = Some(OnDemand::Unwritten);
+            }
+        }
+    }
+
+    /// The latest on-demand resync's state, `None` before any (decision 0171 item 10).
+    pub fn on_demand(&self) -> Option<OnDemand> {
+        self.on_demand
     }
 
     /// An event the session handed its handler ([`ExecHandler::on_exec`]), routed into the
@@ -2022,41 +2192,43 @@ impl Link {
                     ours,
                 });
             }
-            ExecEvent::ResyncBegin { watermark } => {
-                // The order connection's authentication: the session asks the resync on that
-                // connection's epoch, and stamps it its lowest connection number (endpoint `i`
-                // of the plan is `conn + i`, decision 0115), whichever input carries the resync's
-                // events (decision 0165 item 5). Ties, which the session's ends never leave, go
-                // to the earlier authentication, which only fails closed for the view (item 6).
-                let requested_at = self
-                    .authenticated
-                    .iter()
-                    .min_by_key(|(key, at)| (key.conn, **at, key.epoch))
-                    .map(|(_, at)| *at)
-                    .or(self.authenticated_at)
-                    .unwrap_or(now);
-                self.collecting = Some(ResyncSnapshot {
-                    watermark,
-                    requested_at,
-                    orders: Vec::new(),
-                    positions: Vec::new(),
-                });
-            }
+            // The order connection's authentication: the session asks the epoch's own resync on
+            // that connection's epoch, whichever input carries its events (decision 0165 item
+            // 5); a later one on the epoch is an on-demand one (decision 0171 item 10).
+            ExecEvent::ResyncBegin { watermark } => self.on_resync_begin(watermark, now),
             ExecEvent::ResyncOrder(o) => match self.collecting.as_mut() {
                 Some(snap) => snap.orders.push(o),
+                None if self.dropping => {}
                 None => self.problem("ResyncOrder outside a resync".to_owned()),
             },
             ExecEvent::ResyncPosition { inst, qty, .. } => match self.collecting.as_mut() {
                 Some(snap) => snap.positions.push((inst, qty)),
+                None if self.dropping => {}
                 None => self.problem("ResyncPosition outside a resync".to_owned()),
             },
-            ExecEvent::ResyncEnd => self.on_resync_end(env.stamp.ingest_seq, env.venue_seq),
+            ExecEvent::ResyncEnd => self.on_resync_end(env.stamp.ingest_seq, env.venue_seq, now),
+            // A failed read of an on-demand resync ends the ask whose watermark it names
+            // (decision 0171 items 6 and 10).
+            ExecEvent::ResyncFailed { watermark } => match self.asked {
+                Some((at, wall)) if wall == watermark => {
+                    self.asked = None;
+                    self.on_demand = Some(OnDemand::Failed { at });
+                }
+                _ => self.problem(
+                    "a failed resync read that names no on-demand ask held (decision 0171 item 10)"
+                        .to_owned(),
+                ),
+            },
             ExecEvent::QueryResult(answer) => self.on_query_result(&answer, key),
             ExecEvent::Conn { state, .. } => {
                 match state {
                     ConnState::Authenticated => {
                         self.authenticated_at = Some(now);
                         self.authenticated.insert(env.stamp.conn, now);
+                        // Its next resync is its own again (decision 0171 item 10).
+                        if self.own_resynced == Some(env.stamp.conn) {
+                            self.own_resynced = None;
+                        }
                         self.epoch_authenticated = true;
                         // The stream is live from the codec's report (decision 0165 items 3 and
                         // 4), before the resync the session asks next is applied.
@@ -2205,8 +2377,16 @@ impl Link {
     /// Connection epoch `key` ended ([`ExecHandler::on_epoch_end`]): its authentication no
     /// longer counts for a resync's request time, it is reported to the registry at the last
     /// envelope's receive time (module documentation), noted with why ([`Note::EpochEnd`]), and
-    /// the next starts unauthenticated with nothing said.
+    /// the next starts unauthenticated with nothing said. The order connection's end lapses an
+    /// on-demand resync requested or asked and not yet answered (decision 0171 item 10).
     pub fn on_epoch_end(&mut self, key: ConnKey) {
+        if self.order_conn().is_some_and(|(order, _)| order == key) {
+            self.asked = None;
+            self.own_resynced = None;
+            if let Some(OnDemand::Requested | OnDemand::Asked { .. }) = self.on_demand {
+                self.on_demand = Some(OnDemand::Lapsed);
+            }
+        }
         self.authenticated.remove(&key);
         self.reg
             .order_entry_epoch_ended(self.last_recv.unwrap_or(MonoNs(0)));
@@ -2305,6 +2485,12 @@ impl ExecHandler for LinkHandler {
     /// A frame or HTTP answer the codec could not decode: [`Link::on_decode_error`].
     fn on_decode_error(&mut self, key: ConnKey) {
         self.link.borrow_mut().on_decode_error(key);
+        (self.wake)();
+    }
+
+    /// What became of an on-demand resync: [`Link::on_resync`] (decision 0171 item 10).
+    fn on_resync(&mut self, report: OnDemandResync) {
+        self.link.borrow_mut().on_resync(report);
         (self.wake)();
     }
 }
