@@ -113,7 +113,8 @@ Lines (each step with the milliseconds since the start):
   STEP cancel        the cancel was handed to the session
   STEP cancel-ack    Paradex answered the cancel (provisional: queued for cancellation)
   STEP closed        the order event reporting the order cancelled, nothing of it filled
-  STEP stop          kill switch on, cancel all sent for what is still open, session closed
+  STEP stop          kill switch on, cancel all sent for what is still open; the session then
+                     drains and closes
   POSITION after the first fill: ...  GET /positions read after the first fill the session
                      sees, the market's size compared with the registry's position in lots
                      (with the time since the start and the fills applied)
@@ -123,6 +124,10 @@ Lines (each step with the milliseconds since the start):
   POSITION at Stop: ...  the same comparison once Stop's cancels are answered, on every run,
                      before STEP stop (the market still leased); a mismatch the re-read
                      confirms fails the run
+  DRAIN N ...        after STEP stop, the session drained: the N frames and HTTP answers it
+                     had already received handed on, then it closed (decision 0169); the
+                     checks DONE reports run after it, so a fill or an order event that came
+                     in just before Stop counts
   TIMEOUT <step>     the step did not happen in time; the sample Stops
   HALT <step>        the step was not waited for: the position check after the first fill
                      failed (POSITION re-read ... STILL DIFFER); the run Stops
@@ -135,8 +140,9 @@ Lines (each step with the milliseconds since the start):
                      on the market ended cancelled with nothing filled during the run, every
                      Stop cancel was sent and accepted, the inventory did not move, no fill
                      not of our orders or position change came in, no order not ours came
-                     into view, and GET /positions agreed with the registry (POSITION); the
-                     exit status is 0 only for ok
+                     into view, GET /positions agreed with the registry (POSITION), and the
+                     session's drain at Stop ended within its 1 s bound; the exit status is 0
+                     only for ok
 
 Ctrl-C aborts at once: the socket closes and Paradex's cancel-on-disconnect cancels the order.
 ";

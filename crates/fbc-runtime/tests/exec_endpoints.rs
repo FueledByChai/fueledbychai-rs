@@ -33,17 +33,18 @@ use fbc_core::{
     Effect, Effects, EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint,
     ExecEvent, ExecSink, FieldSpec, HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse,
     HttpTag, Inbound, InboundSpans, InstrumentSpecDraft, LimitScope, MdCodec, ModeScope, MonoNs,
-    NonceBlock, NonceRefused, NonceSource, OpKind, PathStamps, RateCharge, RateLimit, RawFrame,
-    RpcId, Secrets, SpecTable, StreamId, Subscription, SymbolError, TagSet, TimerTag, TrafficClass,
-    VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueMode, WallNs,
-    WireSlice, WireUrl,
+    NonceBlock, NonceRefused, NonceSource, NotSentReason, OpKind, PathStamps, RateCharge,
+    RateLimit, RawFrame, RpcId, Secrets, SpecTable, StreamId, SubmitHandle, SubmitOutcome,
+    Subscription, SymbolError, TagSet, TimerTag, TrafficClass, VenueCaps, VenueCommand,
+    VenueConfig, VenueError, VenueFactory, VenueMeta, VenueMode, WallNs, WireSlice, WireUrl,
 };
 use fbc_journal::{ControlEvent, JournalSink, Record, RecordRef, Recorded};
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
-    Connector, ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig,
-    ExecSessionError, InProcessStream, IngestClock, Input, Journal, OrderEntryPeer, ProxyConfig,
-    RateLimiter, ReconnectPacing, SafetyReserve, SessionError, WriteStall,
+    Connector, DrainBound, ExecControl, ExecHandler, ExecOrders, ExecReplay, ExecReplayConfig,
+    ExecReplayCounters, ExecSession, ExecSessionConfig, ExecSessionError, InProcessStream,
+    IngestClock, Input, Journal, OrderEntryPeer, ProxyConfig, RateLimiter, ReconnectPacing,
+    SafetyReserve, SessionError, SubmitRefusal, WriteStall,
 };
 use futures_util::{FutureExt, StreamExt};
 use tokio::net::TcpListener;
@@ -68,6 +69,12 @@ const CONNECTS: &str = "two.connects";
 /// Milliseconds: the venue declares that it closes an order-entry connection this long after it
 /// opened (decision 0160).
 const LIFETIME_MS: &str = "two.lifetime_ms";
+
+/// Any value: the venue plans the order connection alone, as an in-process session needs.
+const SINGLE: &str = "two.single";
+
+/// Any value: the order connection's `on_open` also asks to reconnect it.
+const OPEN_BYE: &str = "two.open_bye";
 
 /// The second endpoint's stream: an account stream, as Hibachi's.
 const ACCOUNT: StreamId = StreamId(2);
@@ -150,7 +157,7 @@ impl VenueFactory for Two {
             Some("same") => EXEC_STREAM,
             _ => ACCOUNT,
         };
-        Ok(vec![
+        let mut plan = vec![
             ExecEndpoint {
                 stream: EXEC_STREAM,
                 url: url(TRADE),
@@ -161,7 +168,11 @@ impl VenueFactory for Two {
                 url: url(ACCOUNT_URL),
                 handshake: Vec::new(),
             },
-        ])
+        ];
+        if cfg.get(SINGLE).is_some() {
+            plan.truncate(1);
+        }
+        Ok(plan)
     }
 
     fn exec_codec(
@@ -174,6 +185,7 @@ impl VenueFactory for Two {
             opens: self.opens.clone(),
             http: cfg.get(HTTP).map(str::to_owned),
             heavy: cfg.get(HEAVY).is_some(),
+            open_bye: cfg.get(OPEN_BYE).is_some(),
         })))
     }
 
@@ -194,17 +206,21 @@ impl VenueFactory for Two {
 /// on, which sends `rang|on=<stream>` there; `bin|to=<n>` asks to send the binary frame
 /// `ff <stream>` on stream `n`; `both|kb=<n>` asks to send an `n` KiB frame on the account
 /// stream, then to reconnect its own; `big|kb=<n>` asks to send an `n` KiB frame on its own
-/// stream; `ask|path=<p>` asks for a GET of `p` under the
-/// configured base URL, tagged with its stream, whose result pushes an account `Halted` mode
-/// and sends `got|on=<stream>` there; `ready` pushes the order stream authenticated, wherever
-/// it is read; `note|to=<n>` pushes an account `PostOnly` mode and asks to send
-/// `said|from=<stream>` on stream `n`; `quit` pushes an account `CancelOnly` mode and asks to
-/// reconnect its own stream.
+/// stream; `away|to=<n>|kb=<k>` asks to reconnect stream `n`, then to send a `k` KiB frame on
+/// its own stream; `last|to=<n>[,<m>...][|kb=<k>]` asks to send a `k` KiB frame on its own stream
+/// when `kb` is given, then to reconnect each stream listed, in order; `ask|path=<p>` asks for a
+/// GET of `p` under the configured base URL, tagged with its stream, whose result pushes an
+/// account `Halted` mode and sends `got|on=<stream>` there; `ready` pushes the order stream
+/// authenticated, wherever it is read; `note|to=<n>` pushes an account `PostOnly` mode and asks
+/// to send `said|from=<stream>` on stream `n`; `quit` pushes an account `CancelOnly` mode and
+/// asks to reconnect its own stream. With `open_bye`, the order connection's `on_open` also asks
+/// to reconnect it.
 struct Split {
     inner: ToyExec,
     opens: Opens,
     http: Option<String>,
     heavy: bool,
+    open_bye: bool,
 }
 
 /// The value of `name` in a test frame `kind|name=value|...`.
@@ -259,6 +275,10 @@ impl ExecCodec for Split {
                 },
             });
         }
+        if self.open_bye && stream == EXEC_STREAM {
+            let reason = "open";
+            fx.push(Effect::Reconnect { stream, reason });
+        }
     }
 
     fn encode(
@@ -298,6 +318,39 @@ impl ExecCodec for Split {
                 });
                 let reason = "both";
                 fx.push(Effect::Reconnect { stream, reason });
+            }
+            RawFrame::Text(text) if text.starts_with("away|") => {
+                let reason = "away";
+                fx.push(Effect::Reconnect {
+                    stream: to(text),
+                    reason,
+                });
+                let kb: usize = field(text, "kb").parse().unwrap();
+                fx.push(Effect::Send {
+                    stream,
+                    frame: WireSlice::plain(vec![b'x'; kb * 1024]),
+                    rpc: None,
+                    class: TrafficClass::Normal,
+                    charge: RateCharge::one(OpKind::Control, None),
+                });
+            }
+            RawFrame::Text(text) if text.starts_with("last|") => {
+                let kb = text.split('|').find_map(|part| part.strip_prefix("kb="));
+                if let Some(kb) = kb {
+                    let kb: usize = kb.parse().unwrap();
+                    fx.push(Effect::Send {
+                        stream,
+                        frame: WireSlice::plain(vec![b'x'; kb * 1024]),
+                        rpc: None,
+                        class: TrafficClass::Normal,
+                        charge: RateCharge::one(OpKind::Control, None),
+                    });
+                }
+                for to in field(text, "to").split(',') {
+                    let reason = "last";
+                    let stream = StreamId(to.parse().unwrap());
+                    fx.push(Effect::Reconnect { stream, reason });
+                }
             }
             RawFrame::Text(text) if text.starts_with("big|") => {
                 let kb: usize = field(text, "kb").parse().unwrap();
@@ -2146,4 +2199,2180 @@ async fn play_a_frame_behind_a_held_account_write() -> ((bool, u64, Vec<ConnKey>
     let counters = session.counters();
     let refused = !said && counters.silences == 0 && counters.write_stalls == 0;
     ((said, counters.silences, early), refused)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drain then stop (FBC-s3p2, decision 0169).
+// ---------------------------------------------------------------------------------------------
+
+/// What a drain test's handler does as it hears an event of a mode.
+#[derive(Clone, Copy, Debug)]
+enum Hook {
+    /// Asks the session to drain within the first bound, then asks again within the second.
+    Drain(Duration, Option<Duration>),
+    /// Submits that many fee queries, then asks the session to drain within a second.
+    SubmitThenDrain(usize),
+    /// Submits that many fee queries.
+    Submit(usize),
+    /// Sleeps that long in real time.
+    Sleep(Duration),
+    /// Spends the task's cooperative budget, so the session's next read or poll finds it spent.
+    Spend,
+    /// Notes what the session's orders read.
+    Look,
+}
+
+/// What a drain test's handler read of the session's orders at a [`Hook::Look`].
+#[derive(Debug, PartialEq)]
+struct Looked {
+    may_place: bool,
+    may_place_on: bool,
+    unprotected: usize,
+    submit: Result<RpcId, SubmitRefusal>,
+}
+
+/// Which outcomes a [`Drains`] handler asks the drain on.
+type OutcomeTest = fn(&SubmitOutcome) -> bool;
+
+/// Each command's report: its request id, and whether it was sent or why not.
+type Reports = Rc<RefCell<Vec<(RpcId, Result<(), NotSentReason>)>>>;
+
+/// A handler that keeps what it hears, as [`Keep`] does (dropping the control it holds on the
+/// first `ReduceOnly` mode), and does what `hooks` say on each event of their mode, in order;
+/// with `drain_on_sent`, it asks the drain once the first command is reported sent, and with
+/// `drain_on_outcome` once it is first handed an outcome its test holds for. It keeps every
+/// report of a command and every look at the session's orders.
+struct Drains {
+    keep: Keep,
+    hooks: Vec<(VenueMode, Hook)>,
+    drain_on_sent: Option<Duration>,
+    drain_on_outcome: Option<(Duration, OutcomeTest)>,
+    /// Drops the control it holds on the first command reported not sent.
+    drop_on_not_sent: bool,
+    orders: Rc<RefCell<Option<ExecOrders>>>,
+    reports: Reports,
+    looked: Rc<RefCell<Vec<Looked>>>,
+}
+
+impl Drains {
+    fn new(log: &Log, hooks: Vec<(VenueMode, Hook)>) -> Drains {
+        Drains {
+            keep: Keep::new(log),
+            hooks,
+            drain_on_sent: None,
+            drain_on_outcome: None,
+            drop_on_not_sent: false,
+            orders: Rc::default(),
+            reports: Rc::default(),
+            looked: Rc::default(),
+        }
+    }
+
+    /// Asks the session to drain within `within`, while the handler holds its control.
+    fn drain(&self, within: Duration) {
+        if let Some(control) = &*self.keep.control.borrow() {
+            control.drain_then_stop(bound(within));
+        }
+    }
+
+    fn submit(&self, n: usize) {
+        let orders = self.orders.borrow();
+        let orders = orders.as_ref().expect("the session's orders");
+        for _ in 0..n {
+            orders.submit_control(ControlCommand::FeeQuery).unwrap();
+        }
+    }
+
+    fn run(&self, hook: Hook) {
+        match hook {
+            Hook::Drain(first, again) => {
+                self.drain(first);
+                if let Some(again) = again {
+                    self.drain(again);
+                }
+            }
+            Hook::SubmitThenDrain(n) => {
+                self.submit(n);
+                self.drain(Duration::from_secs(1));
+            }
+            Hook::Submit(n) => self.submit(n),
+            Hook::Sleep(d) => thread::sleep(d),
+            Hook::Spend => {
+                while tokio::task::coop::has_budget_remaining() {
+                    let _ = tokio::task::coop::consume_budget().now_or_never();
+                }
+            }
+            Hook::Look => {
+                let orders = self.orders.borrow();
+                let orders = orders.as_ref().expect("the session's orders");
+                let inst = exec_toy::specs().iter().next().unwrap().id;
+                self.looked.borrow_mut().push(Looked {
+                    may_place: orders.may_place(),
+                    may_place_on: orders.may_place_on(inst),
+                    unprotected: orders.unprotected().len(),
+                    submit: orders.submit_control(ControlCommand::FeeQuery),
+                });
+            }
+        }
+    }
+}
+
+impl ExecHandler for Drains {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        if let ExecEvent::Mode { mode, .. } = env.body {
+            let hooks = self.hooks.iter().filter(|(m, _)| *m == mode);
+            let hooks: Vec<Hook> = hooks.map(|(_, hook)| *hook).collect();
+            for hook in hooks {
+                self.run(hook);
+            }
+        }
+        if let ExecEvent::Outcome { outcome, .. } = &env.body
+            && let Some((within, holds)) = self.drain_on_outcome
+            && holds(outcome)
+        {
+            self.drain_on_outcome = None;
+            self.drain(within);
+        }
+        self.keep.on_exec(env);
+    }
+
+    fn on_epoch_end(&mut self, key: ConnKey) {
+        self.keep.on_epoch_end(key);
+    }
+
+    fn on_decode_error(&mut self, key: ConnKey) {
+        self.keep.on_decode_error(key);
+    }
+
+    fn on_submitted(&mut self, handle: SubmitHandle) {
+        let receipt = handle.receipt.map(|_| ());
+        let sent = receipt.is_ok();
+        self.reports.borrow_mut().push((handle.rpc, receipt));
+        if sent && let Some(within) = self.drain_on_sent.take() {
+            self.drain(within);
+        }
+        if !sent && self.drop_on_not_sent {
+            drop(self.keep.control.borrow_mut().take());
+        }
+    }
+}
+
+fn bound(within: Duration) -> DrainBound {
+    DrainBound::new(within).unwrap()
+}
+
+/// Waits `d` in real time while the paused clock, held still by [`freeze`], does not move; the
+/// runtime parks on its I/O driver meanwhile.
+async fn real_wait(d: Duration) {
+    tokio::task::spawn_blocking(move || thread::sleep(d))
+        .await
+        .unwrap();
+}
+
+/// A frame of 64 MiB, the order connection's held write.
+const BIG: usize = 64 << 20;
+
+/// Whether the order connection's write of a 64 MiB frame is under way: the session journals a
+/// frame just before it writes it.
+fn in_write(kept: &RefCell<Kept>) -> bool {
+    in_write_on(kept, key(0))
+}
+
+/// Whether a write of a 64 MiB frame on epoch `on` is under way, as [`in_write`] tells.
+fn in_write_on(kept: &RefCell<Kept>, on: ConnKey) -> bool {
+    let kept = kept.borrow();
+    let big = |r: &Record| {
+        matches!(r, Record::Outbound { conn, frame, .. }
+            if *conn == on && frame.bytes().len() >= BIG)
+    };
+    kept.0.iter().any(big)
+}
+
+/// Everything the handler heard, in order, as text.
+fn told(log: &Log) -> Vec<String> {
+    log.borrow().iter().map(|h| format!("{h:?}")).collect()
+}
+
+/// A decoder replay of `records`, as the session with venue configuration `cfg` journaled
+/// them, through a fresh venue (its codec counts the `on_open` calls it saw, so it must not
+/// share the live one's), comparing what the codec asks for with what the journal holds: what
+/// its handler heard, its counters and its exact report.
+fn replayed(
+    records: &[Record],
+    cfg: &VenueConfig,
+) -> (Log, ExecReplayCounters, fbc_runtime::ExactReport) {
+    let log = Log::default();
+    let config = ExecReplayConfig {
+        venue: Two::leak(),
+        cfg: cfg.clone(),
+        creds: Secrets::new(),
+        ns: OWN_NS,
+        specs: exec_toy::specs(),
+        conn: CONN,
+        compare_outbound: true,
+    };
+    let (mut replay, _control) = ExecReplay::new(config, Keep::new(&log)).unwrap();
+    for record in records {
+        replay.feed(record).unwrap();
+    }
+    let exact = replay.exact().expect("compared");
+    (log, replay.counters(), exact)
+}
+
+/// The position of the first of `records` that `is` holds for.
+fn first(records: &[Record], is: impl Fn(&Record) -> bool) -> usize {
+    let found = records.iter().position(is);
+    found.unwrap_or_else(|| panic!("not journaled"))
+}
+
+fn is_control(r: &Record, ev: &ControlEvent) -> bool {
+    matches!(r, Record::Control { ev: e, .. } if e == ev)
+}
+
+/// The number of `records` journaling `ev`.
+fn controls(records: &[Record], ev: ControlEvent) -> usize {
+    records.iter().filter(|r| is_control(r, &ev)).count()
+}
+
+fn inbound(r: &Record, on: ConnKey, text: &str) -> bool {
+    matches!(r, Record::Inbound { stamp, bytes, .. }
+        if stamp.conn == on && bytes.0 == text.as_bytes())
+}
+
+/// The order connection's frames of the done line: one whose write its peer holds back, then
+/// those waiting behind it.
+const BEHIND: [&str; 6] = [
+    "big|kb=65536",
+    "mode|m=halted",
+    "relay|to=2",
+    "arm|ms=0",
+    "ask|path=/never",
+    "mode|m=bogus",
+];
+
+/// The account stream's frames of the done line, which arrive while that write waits.
+const AFTER: [&str; 3] = ["mode|m=postonly", "mode|m=cancelonly", "relay|to=1"];
+
+/// The done line (decision 0169 items 2 to 4, 6 and 8): the drain asked from another thread
+/// while the order connection's write waits on a peer that stopped reading. What was already
+/// waiting on the order connection, what came to the account stream meanwhile with its close
+/// frame, and an HTTP result on each connection (one on each kept alive, whose exchange ends
+/// only on a later poll than the one that read it) are each handed on once the write completes,
+/// journaled before its epoch's `Closed`, with nothing they ask for written, no timer due
+/// meanwhile fired, and the cooperative budget spent twice on the way; a decoder replay of the
+/// journal hands on the same, and exact replay counts what was not written.
+#[tokio::test(start_paused = true)]
+async fn a_drain_hands_on_every_frame_and_http_result_received_on_both_connections_and_replays_them()
+ {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let mut http = ScriptedHttp::start().await;
+    let (mut config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    config.cfg.insert(HTTP, &http.url(""));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let handler = Drains::new(&log, vec![(VenueMode::Halted, Hook::Spend)]);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        // A timer and two requests out on the order connection, one on the account stream.
+        t.send_all(["arm|ms=50", "ask|path=/held", "ask|path=/held3"].map(str::to_owned));
+        let (one, two) = (http.request().await, http.request().await);
+        let (held, held3) = if one.line.ends_with("/held") {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        a.send("ask|path=/held2");
+        let held2 = http.request().await;
+        // Frames waiting behind one whose write the order connection's peer holds back.
+        t.send_all(BEHIND.map(str::to_owned));
+        let release = t.hold();
+        settle(|| in_write(&watch)).await;
+        // The call, from another thread; the timer falls due while the write waits.
+        thread::scope(|s| {
+            s.spawn(|| control.drain_then_stop(bound(Duration::MAX)));
+        });
+        advance(ms(100)).await;
+        // Both connections' answers, the account's frames and its close frame arrive.
+        tokio::spawn(held.answer_keep_alive("HTTP/1.1 200 OK", "late"));
+        tokio::spawn(held3.answer("HTTP/1.1 200 OK", "too"));
+        tokio::spawn(held2.answer_keep_alive("HTTP/1.1 200 OK", "now"));
+        a.send_all(AFTER.map(str::to_owned));
+        a.close_with(1000, "done");
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let mut heard = Vec::new();
+        while let Some(text) = t.next().await {
+            heard.push(text.len());
+        }
+        let account_heard = a.next().await;
+        (heard, account_heard, t, a, http, trade, control)
+    };
+    let (run, (heard, account_heard, t, a, mut http, mut trade, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    // Every frame and result already received, handed on, each epoch's end told after them.
+    let envs = events(&log);
+    let on: Vec<_> = envs
+        .iter()
+        .map(|e| (e.stamp.conn, e.body.clone()))
+        .collect();
+    let halted = mode(VenueMode::Halted);
+    let want = [
+        (key(0), halted.clone()),
+        (key(0), halted.clone()),
+        (key(0), halted.clone()),
+        (acct(0), mode(VenueMode::PostOnly)),
+        (acct(0), mode(VenueMode::CancelOnly)),
+        (acct(0), halted),
+    ];
+    assert_eq!(on, want);
+    assert_eq!(ends(&log), [(6, key(0)), (6, acct(0))]);
+    let undecoded = log
+        .borrow()
+        .iter()
+        .position(|h| matches!(h, Heard::Undecoded(k) if *k == key(0)));
+    assert!(
+        undecoded.is_some_and(|at| at > 0 && at < 3),
+        "{:?}",
+        told(&log)
+    );
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (12, 0));
+    assert_eq!((counters.decode_errors, counters.attempts), (1, 2));
+    assert_eq!(counters.refused_effects, 0);
+    assert_eq!(session.stale(Input::Event), 0);
+    assert_eq!(session.stale(Input::Timer), 0);
+    assert_eq!(session.current_on(ACCOUNT), Some(acct(0)));
+    // The held write completed, and nothing any drained input asked for was written.
+    assert_eq!(heard, [BIG]);
+    assert_eq!(account_heard, None);
+    assert!(http.try_request().is_none());
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none());
+    // The journal: each drained input after the held frame and before both epochs' `Closed`.
+    let records = &kept.borrow().0;
+    assert!(!records.iter().any(|r| matches!(r, Record::Timer { .. })));
+    for k in [key(0), acct(0)] {
+        assert_eq!(controls(records, ControlEvent::Opened(k)), 1, "{k:?}");
+        assert_eq!(controls(records, ControlEvent::Closed(k)), 1, "{k:?}");
+    }
+    let big = first(
+        records,
+        |r| matches!(r, Record::Outbound { frame, .. } if frame.bytes().len() >= BIG),
+    );
+    let closed = first(records, |r| is_control(r, &ControlEvent::Closed(key(0))));
+    let closed_acct = first(records, |r| is_control(r, &ControlEvent::Closed(acct(0))));
+    assert!(closed < closed_acct);
+    let drained = |r: &Record| {
+        let on_trade = BEHIND[1..].iter().any(|text| inbound(r, key(0), text));
+        let on_acct = AFTER.iter().any(|text| inbound(r, acct(0), text));
+        let closing = matches!(r, Record::InboundControl { stamp, .. } if stamp.conn == acct(0));
+        on_trade || on_acct || closing || matches!(r, Record::HttpResult { .. })
+    };
+    let at: Vec<usize> = (0..records.len())
+        .filter(|&i| drained(&records[i]))
+        .collect();
+    assert_eq!(at.len(), 12, "{at:?}");
+    assert!(at.iter().all(|&i| big < i && i < closed), "{at:?}");
+    let written = big + first(&records[big..], |r| matches!(r, Record::WriteResult { .. }));
+    let out = |r: &Record| matches!(r, Record::Outbound { .. } | Record::HttpRequest { .. });
+    assert!(!records[written..].iter().any(out));
+    // Decoder replay hands on the same, and counts what the session did not write.
+    let (replay_log, replay_counters, exact) = replayed(records, &cfg);
+    assert_eq!(told(&replay_log), told(&log));
+    assert_eq!(replay_counters.lost_contexts, 0);
+    assert_eq!(replay_counters.stale, 0);
+    assert!(exact.differences.is_empty(), "{:?}", exact.differences);
+    assert_eq!(exact.unwritten, 6);
+}
+
+/// The drain the handler asks as it is handed an event hands on the rest of that event's batch,
+/// but writes nothing the event asked for; the command it submitted first is reported not
+/// sent, and from the drain's beginning the session takes no command and places nothing,
+/// though its epoch is armed and resynced (decision 0169 items 2 and 5).
+#[tokio::test]
+async fn a_drain_the_handler_asks_on_an_event_hands_on_the_rest_of_its_batch_reports_what_waits_and_places_nothing()
+ {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let hooks = vec![
+        (VenueMode::PostOnly, Hook::SubmitThenDrain(1)),
+        (VenueMode::Halted, Hook::Look),
+    ];
+    let handler = Drains::new(&log, hooks);
+    let (slot, held, reports, looked) = (
+        Rc::clone(&handler.keep.control),
+        Rc::clone(&handler.orders),
+        Rc::clone(&handler.reports),
+        Rc::clone(&handler.looked),
+    );
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let orders = session.orders();
+    *held.borrow_mut() = Some(session.orders());
+    let watch = orders.clone();
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        // Armed and resynced: the epoch places.
+        t.send(AUTH_ACK);
+        let armed = t.recv().await;
+        let rpc = field(&armed, "rpc").to_owned();
+        let resync = t.recv().await;
+        let wm = resync.strip_prefix("resync|ts=").unwrap().to_owned();
+        t.send(&format!("item|rpc={rpc}|i=0|res=ok"));
+        t.send_all([format!("rsbegin|wm={wm}"), "rsend".to_owned()]);
+        until(|| watch.may_place()).await;
+        t.send_all(["note|to=1", "mode|m=halted"].map(str::to_owned));
+        (t.next().await, a.next().await)
+    };
+    let (run, after) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(after, (None, None));
+    let modes: Vec<_> = events(&log).into_iter().map(|e| e.body).collect();
+    let tail = &modes[modes.len() - 2..];
+    assert_eq!(tail, [mode(VenueMode::PostOnly), mode(VenueMode::Halted)]);
+    let reports = reports.borrow();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let (fee, receipt) = reports[0];
+    assert_eq!(receipt, Err(NotSentReason::Disconnected));
+    let none = Looked {
+        may_place: false,
+        may_place_on: false,
+        unprotected: 0,
+        submit: Err(SubmitRefusal::Ended),
+    };
+    assert_eq!(*looked.borrow(), [none]);
+    assert_eq!(
+        orders.submit_control(ControlCommand::FeeQuery),
+        Err(SubmitRefusal::Ended)
+    );
+    let records = &kept.borrow().0;
+    let encoded = |r: &Record| matches!(r, Record::EncodeCtx { rpc: Some(rpc), .. } if *rpc == fee);
+    assert!(!records.iter().any(encoded));
+    assert_eq!(session.counters().drained, 1);
+}
+
+/// A drain asked as the handler is told its command was sent writes that command, and reports
+/// the command submitted after it not sent, nothing of it encoded (decision 0169 items 2 and
+/// 5).
+#[tokio::test]
+async fn a_drain_asked_from_on_submitted_writes_the_command_reported_sent_and_reports_the_next_not_sent()
+ {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let mut handler = Drains::new(&log, vec![(VenueMode::PostOnly, Hook::Submit(2))]);
+    handler.drain_on_sent = Some(Duration::from_secs(1));
+    let (slot, held, reports) = (
+        Rc::clone(&handler.keep.control),
+        Rc::clone(&handler.orders),
+        Rc::clone(&handler.reports),
+    );
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    *held.borrow_mut() = Some(session.orders());
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        // Authenticated, the arm left pending: control commands still go out (0058).
+        t.send(AUTH_ACK);
+        let (_armed, _resync) = (t.recv().await, t.recv().await);
+        t.send_all(["mode|m=postonly", "mode|m=halted"].map(str::to_owned));
+        (t.next().await, t.next().await, a.next().await)
+    };
+    let (run, (sent, then, account_heard)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    let reports = reports.borrow();
+    let [(a, sent_a), (b, sent_b)] = reports[..] else {
+        panic!("{reports:?}");
+    };
+    assert_eq!((sent_a, sent_b), (Ok(()), Err(NotSentReason::Disconnected)));
+    assert_eq!(sent, Some(format!("fees|rpc={}", a.0)));
+    assert_eq!((then, account_heard), (None, None));
+    let records = &kept.borrow().0;
+    let encoded =
+        |r: &Record, id| matches!(r, Record::EncodeCtx { rpc: Some(rpc), .. } if *rpc == id);
+    let written =
+        |r: &Record, id| matches!(r, Record::Outbound { rpc: Some(rpc), .. } if *rpc == id);
+    assert!(records.iter().any(|r| encoded(r, a)) && records.iter().any(|r| written(r, a)));
+    assert!(!records.iter().any(|r| encoded(r, b) || written(r, b)));
+    let modes: Vec<_> = events(&log).into_iter().map(|e| e.body).collect();
+    let tail = &modes[modes.len() - 2..];
+    assert_eq!(tail, [mode(VenueMode::PostOnly), mode(VenueMode::Halted)]);
+    assert_eq!(session.counters().drained, 1);
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+}
+
+/// A drain asked while the order connection waits to reconnect begins at once: the command
+/// waiting is reported not sent by the drain's beginning, the account stream alone is drained
+/// and let go with a close frame, and nothing reconnects (decision 0169 items 2, 5 and 6).
+#[tokio::test]
+async fn a_drain_while_the_order_connection_waits_to_reconnect_drains_the_account_stream_alone() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(60_000));
+    let log = Log::default();
+    let handler = Drains::new(&log, vec![(VenueMode::Halted, Hook::SubmitThenDrain(1))]);
+    let (slot, held, reports) = (
+        Rc::clone(&handler.keep.control),
+        Rc::clone(&handler.orders),
+        Rc::clone(&handler.reports),
+    );
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    *slot.borrow_mut() = Some(control);
+    *held.borrow_mut() = Some(session.orders());
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = a.recv().await;
+        t.drop_conn();
+        until(|| ends(&watch) == [(0, key(0))]).await;
+        a.send_all(["mode|m=halted", "mode|m=postonly"].map(str::to_owned));
+        let heard = a.next().await;
+        (heard, a, trade)
+    };
+    let (run, (heard, a, mut trade)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(heard, None);
+    let on: Vec<_> = events(&log)
+        .into_iter()
+        .map(|e| (e.stamp.conn, e.body))
+        .collect();
+    let want = [
+        (acct(0), mode(VenueMode::Halted)),
+        (acct(0), mode(VenueMode::PostOnly)),
+    ];
+    assert_eq!(on, want);
+    assert_eq!(ends(&log), [(0, key(0)), (2, acct(0))]);
+    let reports = reports.borrow();
+    assert!(
+        matches!(reports[..], [(_, Err(NotSentReason::Disconnected))]),
+        "{reports:?}"
+    );
+    let counters = session.counters();
+    assert_eq!((counters.attempts, counters.drained), (2, 1));
+    assert!(trade.try_accept().is_none());
+    assert!(a.client_closed());
+}
+
+/// A drain whose bound passes while the handler holds the session is cut: nothing more is read
+/// once it has, and it is counted cut; a second call does not move the first call's bound
+/// (decision 0169 items 1 and 4).
+#[tokio::test]
+async fn a_drain_whose_bound_passes_is_cut_and_a_second_call_keeps_the_first_bound() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let hooks = vec![
+        (
+            VenueMode::PostOnly,
+            Hook::Drain(ms(200), Some(Duration::from_secs(3_600))),
+        ),
+        (VenueMode::Halted, Hook::Sleep(ms(300))),
+    ];
+    let handler = Drains::new(&log, hooks);
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        let modes = ["mode|m=postonly", "mode|m=halted", "mode|m=cancelonly"];
+        t.send_all(modes.map(str::to_owned));
+        (t.next().await, a.next().await)
+    };
+    let (run, after) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(after, (None, None));
+    let modes: Vec<_> = events(&log).into_iter().map(|e| e.body).collect();
+    assert_eq!(modes, [mode(VenueMode::PostOnly), mode(VenueMode::Halted)]);
+    let records = &kept.borrow().0;
+    assert!(
+        !records
+            .iter()
+            .any(|r| inbound(r, key(0), "mode|m=cancelonly"))
+    );
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (1, 1));
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+}
+
+/// Dropping the control while the drain runs, here as the handler is handed a drained event,
+/// stops it at once: the order connection's epoch is journaled closed, and the frame waiting
+/// behind is stamped after its close and handed to no codec (decision 0169 item 7).
+#[tokio::test]
+async fn dropping_the_control_during_a_drain_stops_it_and_stamps_the_frame_waiting_behind_the_close()
+ {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let hooks = vec![(
+        VenueMode::PostOnly,
+        Hook::Drain(Duration::from_secs(1), None),
+    )];
+    let handler = Drains::new(&log, hooks);
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        let modes = ["mode|m=postonly", "mode|m=reduceonly", "mode|m=halted"];
+        t.send_all(modes.map(str::to_owned));
+        (t.next().await, a.next().await)
+    };
+    let (run, after) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(after, (None, None));
+    let modes: Vec<_> = events(&log).into_iter().map(|e| e.body).collect();
+    assert_eq!(
+        modes,
+        [mode(VenueMode::PostOnly), mode(VenueMode::ReduceOnly)]
+    );
+    let records = &kept.borrow().0;
+    for k in [key(0), acct(0)] {
+        assert_eq!(controls(records, ControlEvent::Opened(k)), 1, "{k:?}");
+        assert_eq!(controls(records, ControlEvent::Closed(k)), 1, "{k:?}");
+    }
+    let closed = first(records, |r| is_control(r, &ControlEvent::Closed(key(0))));
+    let waited = first(records, |r| inbound(r, key(0), "mode|m=halted"));
+    assert!(closed < waited, "{records:?}");
+    assert_eq!(session.counters().drained, 1);
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+}
+
+/// A drain asked before the run connects nothing: the run takes nothing, reports the command
+/// waiting not sent, and ends (decision 0169 items 1, 2 and 5).
+#[tokio::test]
+async fn a_drain_asked_before_the_run_connects_nothing() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let handler = Drains::new(&log, Vec::new());
+    let reports = Rc::clone(&handler.reports);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let fee = session.orders().submit_control(ControlCommand::FeeQuery);
+    control.drain_then_stop(bound(Duration::from_secs(1)));
+    session.run().await.unwrap();
+    drop(control);
+    assert_eq!(
+        *reports.borrow(),
+        [(fee.unwrap(), Err(NotSentReason::Disconnected))]
+    );
+    assert!(log.borrow().is_empty(), "{:?}", told(&log));
+    let counters = session.counters();
+    assert_eq!(counters.attempts, 0);
+    assert_eq!((counters.drained, counters.drains_cut), (0, 0));
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+}
+
+/// A drain asked while the session waits on both connections, with nothing to take, ends both
+/// epochs with a close frame; a command submitted after the call and before the drain began is
+/// taken and reported not sent (decision 0169 items 2, 5 and 6).
+#[tokio::test]
+async fn a_drain_asked_while_the_session_waits_closes_both_connections() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let handler = Drains::new(&log, Vec::new());
+    let reports = Rc::clone(&handler.reports);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let orders = session.orders();
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        control.drain_then_stop(bound(Duration::from_secs(1)));
+        let fee = orders.submit_control(ControlCommand::FeeQuery);
+        let heard = (t.next().await, a.next().await);
+        (fee, heard, t, a, control)
+    };
+    let (run, (fee, heard, t, a, control)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(control);
+    assert_eq!(heard, (None, None));
+    assert_eq!(
+        *reports.borrow(),
+        [(fee.unwrap(), Err(NotSentReason::Disconnected))]
+    );
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (0, 0));
+    assert!(t.client_closed() && a.client_closed());
+}
+
+/// A drained input asking to reconnect a stream ends that stream's drain, its own or another's,
+/// and nothing reconnects (decision 0169 items 2 and 3).
+#[tokio::test]
+async fn a_drained_input_that_asks_to_reconnect_ends_that_connections_drain_and_nothing_reconnects()
+{
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let hooks = vec![(
+        VenueMode::PostOnly,
+        Hook::Drain(Duration::from_secs(1), None),
+    )];
+    let handler = Drains::new(&log, hooks);
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        let frames = [
+            "mode|m=postonly",
+            "bye|to=2",
+            "mode|m=halted",
+            "bye|to=1",
+            "mode|m=cancelonly",
+        ];
+        t.send_all(frames.map(str::to_owned));
+        let heard = (t.next().await, a.next().await);
+        (heard, t, a, trade, account)
+    };
+    let (run, (heard, t, a, mut trade, mut account)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(heard, (None, None));
+    let modes: Vec<_> = events(&log).into_iter().map(|e| e.body).collect();
+    assert_eq!(modes, [mode(VenueMode::PostOnly), mode(VenueMode::Halted)]);
+    let records = &kept.borrow().0;
+    assert!(
+        !records
+            .iter()
+            .any(|r| inbound(r, key(0), "mode|m=cancelonly"))
+    );
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.attempts), (3, 2));
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+}
+
+/// An in-process venue end that makes `frames` due together `after` its stream opened, and
+/// counts the closes it is told.
+struct Burst {
+    frames: Vec<Vec<u8>>,
+    after: Duration,
+    due: Option<MonoNs>,
+    closes: u32,
+}
+
+impl OrderEntryPeer for Burst {
+    fn open(&mut self, mono: MonoNs, _: WallNs) {
+        let after = u64::try_from(self.after.as_nanos()).unwrap();
+        self.due = Some(MonoNs(mono.0 + after));
+    }
+    fn close(&mut self, _: MonoNs, _: WallNs) {
+        self.closes += 1;
+    }
+    fn on_frame(&mut self, _: &[u8]) {}
+    fn on_market(&mut self, _: &Envelope<fbc_core::MdEvent>) {}
+    fn on_market_epoch_end(&mut self, _: ConnKey) {}
+    fn next_due(&self) -> Option<MonoNs> {
+        self.due.filter(|_| !self.frames.is_empty())
+    }
+    fn take_due(&mut self, now: MonoNs) -> Vec<Vec<u8>> {
+        if self.due.is_some_and(|due| now >= due) {
+            std::mem::take(&mut self.frames)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// An in-process stream's drain hands on every frame its peer has made due (decision 0169 item
+/// 3 (b), 0104), and its end tells the peer the close once.
+#[tokio::test(start_paused = true)]
+async fn an_in_process_drain_hands_on_every_frame_its_peer_has_made_due() {
+    let (mut config, _) = setup(
+        Two::leak(),
+        "ws://127.0.0.1:1/t",
+        "ws://127.0.0.1:1/a",
+        floor(10),
+    );
+    config.cfg.insert(SINGLE, "1");
+    let frames = ["mode|m=postonly", "mode|m=halted", "mode|m=cancelonly"];
+    let peer = Rc::new(RefCell::new(Burst {
+        frames: frames.map(|f| f.as_bytes().to_vec()).to_vec(),
+        after: ms(10),
+        due: None,
+        closes: 0,
+    }));
+    let stream = InProcessStream::new(Rc::clone(&peer));
+    let codec = Box::new(ToyExec::new(Box::new(ToySigner)));
+    let log = Log::default();
+    let hooks = vec![(
+        VenueMode::PostOnly,
+        Hook::Drain(Duration::from_secs(1), None),
+    )];
+    let handler = Drains::new(&log, hooks);
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::in_process(config, codec, stream, handler).unwrap();
+    *slot.borrow_mut() = Some(control);
+    let script = async {
+        advance(ms(10)).await;
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    let modes: Vec<_> = events(&log).into_iter().map(|e| e.body).collect();
+    let want = [
+        VenueMode::PostOnly,
+        VenueMode::Halted,
+        VenueMode::CancelOnly,
+    ]
+    .map(mode);
+    assert_eq!(modes, want);
+    assert_eq!(session.counters().drained, 2);
+    assert_eq!(ended(&log), [key(0)]);
+    assert_eq!(peer.borrow().closes, 1);
+}
+
+/// A journal sink that keeps what it is offered, as [`Kept`] does, and, as it records the order
+/// connection's first epoch opened, asks the drain through the control it holds and submits a
+/// fee query.
+struct OpenDrain {
+    kept: Kept,
+    control: Option<ExecControl>,
+    orders: Option<ExecOrders>,
+    submitted: Option<Result<RpcId, SubmitRefusal>>,
+    /// Asks at the context the order connection's `on_open` is given, not at its opening.
+    at_on_open: bool,
+    /// Whether the order connection's opening has been journaled.
+    opened: bool,
+}
+
+impl JournalSink for OpenDrain {
+    fn record(&mut self, class: TrafficClass, wall: WallNs, record: &Record) -> Recorded {
+        let opening = is_control(record, &ControlEvent::Opened(key(0)));
+        self.opened |= opening;
+        let on_open = matches!(record, Record::EncodeCtx { rpc: None, .. }) && self.opened;
+        let due = if self.at_on_open { on_open } else { opening };
+        if due && let Some(control) = self.control.as_ref() {
+            control.drain_then_stop(bound(Duration::from_secs(1)));
+            let orders = self.orders.as_ref().unwrap();
+            self.submitted = Some(orders.submit_control(ControlCommand::FeeQuery));
+            self.at_on_open = false;
+            self.opened = false;
+        }
+        self.kept.record(class, wall, record)
+    }
+
+    fn record_ref(&mut self, class: TrafficClass, wall: WallNs, record: RecordRef<'_>) -> Recorded {
+        self.kept.record_ref(class, wall, record)
+    }
+
+    fn omit(&mut self, class: TrafficClass, wall: WallNs) -> Recorded {
+        self.kept.omit(class, wall)
+    }
+}
+
+/// A drain asked as the order connection opens ends that epoch before `on_open`, nothing read
+/// or written on it but the close, journaled opened then closed, reports the command waiting
+/// not sent, and then drains the account stream; decoder replay counts no lost context (decision
+/// 0169 items 2, 5, 6 and 8).
+#[tokio::test]
+async fn a_drain_asked_as_the_order_connection_opens_ends_it_before_on_open_and_drains_the_account_stream()
+ {
+    // The order connection's server answers its upgrade only once the test has heard the
+    // account stream authenticate, so the account stream is open as the drain begins.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let trade_url = format!("ws://{}/t", listener.local_addr().unwrap());
+    let mut account = ScriptedWs::start().await;
+    let (config, _) = setup(Two::leak(), &trade_url, &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let handler = Drains::new(&log, Vec::new());
+    let reports = Rc::clone(&handler.reports);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let sink = Rc::new(RefCell::new(OpenDrain {
+        kept: Kept::default(),
+        control: Some(control),
+        orders: Some(session.orders()),
+        submitted: None,
+        at_on_open: false,
+        opened: false,
+    }));
+    session.set_journal(Journal::new(Rc::clone(&sink)));
+    let script = async move {
+        let mut a = account.accept().await;
+        assert!(a.recv().await.starts_with("auth|ts="));
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut t = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut heard = Vec::new();
+        while let Some(Ok(message)) = t.next().await {
+            heard.push(message);
+        }
+        (heard, a.next().await, a)
+    };
+    let (run, (heard, account_heard, a)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    // The trade server heard the close alone.
+    assert!(
+        matches!(
+            heard[..],
+            [tokio_tungstenite::tungstenite::Message::Close(_)]
+        ),
+        "{heard:?}"
+    );
+    assert_eq!(account_heard, None);
+    assert!(a.client_closed());
+    let fee = sink.borrow().submitted.unwrap().unwrap();
+    assert_eq!(*reports.borrow(), [(fee, Err(NotSentReason::Disconnected))]);
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    let sink = sink.borrow();
+    let records = &sink.kept.0;
+    let opened = first(records, |r| is_control(r, &ControlEvent::Opened(key(0))));
+    assert!(
+        is_control(&records[opened + 1], &ControlEvent::Closed(key(0))),
+        "{records:?}"
+    );
+    assert_eq!(session.counters().drained, 0);
+    let (_, replay_counters, _) = replayed(records, &cfg);
+    assert_eq!(replay_counters.lost_contexts, 0);
+}
+
+/// A drain asked while `on_open` runs executes nothing it asked for: the order connection's
+/// epoch, journaled opened with the context `on_open` was given, writes nothing but its close,
+/// reports the command waiting not sent and is drained, then the account stream (decision 0169
+/// items 2, 5 and 6).
+#[tokio::test]
+async fn a_drain_asked_as_on_open_runs_executes_nothing_it_asked_for() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let trade_url = format!("ws://{}/t", listener.local_addr().unwrap());
+    let mut account = ScriptedWs::start().await;
+    let (config, _) = setup(Two::leak(), &trade_url, &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let handler = Drains::new(&log, Vec::new());
+    let reports = Rc::clone(&handler.reports);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let sink = Rc::new(RefCell::new(OpenDrain {
+        kept: Kept::default(),
+        control: Some(control),
+        orders: Some(session.orders()),
+        submitted: None,
+        at_on_open: true,
+        opened: false,
+    }));
+    session.set_journal(Journal::new(Rc::clone(&sink)));
+    let script = async move {
+        let mut a = account.accept().await;
+        assert!(a.recv().await.starts_with("auth|ts="));
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut t = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut heard = Vec::new();
+        while let Some(Ok(message)) = t.next().await {
+            heard.push(message);
+        }
+        (heard, a.next().await, a)
+    };
+    let (run, (heard, account_heard, a)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    // `on_open`'s authentication was never written: the trade server heard the close alone.
+    assert!(
+        matches!(
+            heard[..],
+            [tokio_tungstenite::tungstenite::Message::Close(_)]
+        ),
+        "{heard:?}"
+    );
+    assert_eq!(account_heard, None);
+    assert!(a.client_closed());
+    let fee = sink.borrow().submitted.unwrap().unwrap();
+    assert_eq!(*reports.borrow(), [(fee, Err(NotSentReason::Disconnected))]);
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    let sink = sink.borrow();
+    let records = &sink.kept.0;
+    let opened = first(records, |r| is_control(r, &ControlEvent::Opened(key(0))));
+    let closed = first(records, |r| is_control(r, &ControlEvent::Closed(key(0))));
+    let ctx = records[opened..closed]
+        .iter()
+        .filter(|r| matches!(r, Record::EncodeCtx { rpc: None, .. }))
+        .count();
+    assert_eq!(ctx, 1, "{records:?}");
+    assert_eq!(session.counters().drained, 0);
+    let (_, replay_counters, _) = replayed(records, &cfg);
+    assert_eq!(replay_counters.lost_contexts, 0);
+}
+
+/// A drain asked from another task while the order connection waits to reconnect ends that
+/// wait at once: the account stream is drained and closed, and nothing reconnects (decision
+/// 0169 items 1, 2 and 6).
+#[tokio::test]
+async fn a_drain_asked_from_another_task_while_the_order_connection_waits_ends_the_wait_at_once() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(60_000));
+    let log = Log::default();
+    let handler = Drains::new(&log, Vec::new());
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = a.recv().await;
+        t.drop_conn();
+        until(|| ends(&watch) == [(0, key(0))]).await;
+        control.drain_then_stop(bound(Duration::from_secs(1)));
+        let heard = a.next().await;
+        (heard, a, trade, control)
+    };
+    let (run, (heard, a, mut trade, control)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(control);
+    assert_eq!(heard, None);
+    assert!(events(&log).is_empty());
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    let counters = session.counters();
+    assert_eq!(
+        (counters.attempts, counters.drained, counters.drains_cut),
+        (2, 0, 0)
+    );
+    assert!(trade.try_accept().is_none());
+    assert!(a.client_closed());
+}
+
+/// A drain waits for no HTTP request that has not come back: the order connection's request
+/// still unanswered as the drain polls it is left, nothing of it handed on, and the drain is not
+/// cut (decision 0169 items 3 and 4).
+#[tokio::test]
+async fn a_drain_leaves_an_http_request_that_has_not_come_back_and_waits_for_none() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let mut http = ScriptedHttp::start().await;
+    let (mut config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    config.cfg.insert(HTTP, &http.url(""));
+    let log = Log::default();
+    let hooks = vec![(
+        VenueMode::PostOnly,
+        Hook::Drain(Duration::from_secs(1), None),
+    )];
+    let handler = Drains::new(&log, hooks);
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send("ask|path=/held");
+        let held = http.request().await;
+        t.send("mode|m=postonly");
+        let heard = (t.next().await, a.next().await);
+        (heard, held, http, t, a)
+    };
+    let (run, (heard, held, http, t, a)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(heard, (None, None));
+    assert_eq!(
+        events(&log).into_iter().map(|e| e.body).collect::<Vec<_>>(),
+        [mode(VenueMode::PostOnly)]
+    );
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (0, 0));
+    assert_eq!(session.stale(Input::Http), 0);
+    assert!(t.client_closed() && a.client_closed());
+    drop((held, http));
+}
+
+/// Dropping the control as the drain reports the commands waiting stops it there: the rest are
+/// not reported, nothing more is read, and nothing reconnects (decision 0169 items 5 and 7).
+#[tokio::test]
+async fn dropping_the_control_as_the_drain_reports_what_waits_reports_no_more() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(60_000));
+    let log = Log::default();
+    let mut handler = Drains::new(&log, vec![(VenueMode::Halted, Hook::SubmitThenDrain(2))]);
+    handler.drop_on_not_sent = true;
+    let (slot, held, reports) = (
+        Rc::clone(&handler.keep.control),
+        Rc::clone(&handler.orders),
+        Rc::clone(&handler.reports),
+    );
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    *slot.borrow_mut() = Some(control);
+    *held.borrow_mut() = Some(session.orders());
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = a.recv().await;
+        t.drop_conn();
+        until(|| ends(&watch) == [(0, key(0))]).await;
+        a.send_all(["mode|m=halted", "mode|m=postonly"].map(str::to_owned));
+        let heard = a.next().await;
+        (heard, a, trade)
+    };
+    let (run, (heard, _a, mut trade)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(heard, None);
+    assert_eq!(
+        events(&log).into_iter().map(|e| e.body).collect::<Vec<_>>(),
+        [mode(VenueMode::Halted)]
+    );
+    let reports = reports.borrow();
+    assert!(
+        matches!(reports[..], [(_, Err(NotSentReason::Disconnected))]),
+        "{reports:?}"
+    );
+    assert!(slot.borrow().is_none());
+    assert_eq!(session.counters().drained, 0);
+    assert!(trade.try_accept().is_none());
+}
+
+/// The order connection's frames heard by its peer until it closed, a held 64 MiB frame read
+/// as `big`.
+async fn heard_until_closed(peer: &mut common::Peer) -> Vec<String> {
+    let mut heard = Vec::new();
+    while let Some(text) = peer.next().await {
+        heard.push(if text.len() >= BIG {
+            "big".to_owned()
+        } else {
+            text
+        });
+    }
+    heard
+}
+
+/// Each mode the handler heard, with the connection it came on.
+fn modes_on(log: &Log) -> Vec<(ConnKey, ExecEvent)> {
+    let events = events(log).into_iter();
+    let modes = events.filter(|e| matches!(e.body, ExecEvent::Mode { .. }));
+    modes.map(|e| (e.stamp.conn, e.body)).collect()
+}
+
+/// A drain the handler asks as it is told a command was sent, in the turn that found the order
+/// connection's rotation due, takes no rotation: the epoch is drained, the frame waiting behind
+/// the one whose write was held handed on, and let go with a close frame, nothing reconnecting
+/// (decision 0169 item 2; 0160 item 6).
+#[tokio::test(start_paused = true)]
+async fn a_drain_asked_as_a_rotating_turn_sends_a_command_takes_no_rotation() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (mut config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    config.cfg.insert(LIFETIME_MS, "1000");
+    let log = Log::default();
+    let mut handler = Drains::new(&log, Vec::new());
+    handler.drain_on_sent = Some(Duration::from_secs(1));
+    let (slot, reports) = (
+        Rc::clone(&handler.keep.control),
+        Rc::clone(&handler.reports),
+    );
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let orders = session.orders();
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        // Authenticated, the arm and the resync left pending: a fee query still goes out.
+        t.send(AUTH_ACK);
+        let (_armed, _resync) = (t.recv().await, t.recv().await);
+        // While a write is held, a fee query waits and the rotation falls due.
+        t.send_all(["big|kb=65536", "mode|m=halted"].map(str::to_owned));
+        let release = t.hold();
+        settle(|| in_write(&watch)).await;
+        let fee = orders.submit_control(ControlCommand::FeeQuery).unwrap();
+        advance(ms(2_000)).await;
+        release.send(()).unwrap();
+        let heard = heard_until_closed(&mut t).await;
+        let account_heard = a.next().await;
+        (fee, heard, account_heard, t, a, trade)
+    };
+    let (run, (fee, heard, account_heard, t, a, mut trade)) = tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    assert_eq!(heard, ["big".to_owned(), format!("fees|rpc={}", fee.0)]);
+    assert_eq!(account_heard, None);
+    assert_eq!(*reports.borrow(), [(fee, Ok(()))]);
+    let counters = session.counters();
+    assert_eq!((counters.rotations, counters.drained), (0, 1));
+    assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::Halted))]);
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none());
+}
+
+/// Whether `outcome` is `Unknown`, a request's deadline as the toy hands it on.
+fn is_unknown(outcome: &SubmitOutcome) -> bool {
+    *outcome == SubmitOutcome::Unknown
+}
+
+/// The `Unknown` outcomes the handler heard, and the deadlines journaled.
+fn deadlines(log: &Log, kept: &RefCell<Kept>) -> (usize, usize) {
+    let unknown = |e: &Envelope<ExecEvent>| matches!(&e.body, ExecEvent::Outcome { outcome, .. } if is_unknown(outcome));
+    let told = events(log).iter().filter(|e| unknown(e)).count();
+    let records = &kept.borrow().0;
+    let fired = records
+        .iter()
+        .filter(|r| matches!(r, Record::RpcTimeout { .. }));
+    (told, fired.count())
+}
+
+/// Two fee queries whose deadlines fall due together on an open epoch: the drain the handler
+/// asks as it is handed the first hands the second on to no codec, nor journals it (decision
+/// 0169 item 2).
+#[tokio::test(start_paused = true)]
+async fn a_drain_asked_as_a_deadline_is_handed_on_hands_on_no_other_due_with_it() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let mut handler = Drains::new(&log, Vec::new());
+    handler.drain_on_outcome = Some((Duration::from_secs(1), is_unknown));
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let orders = session.orders();
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send(AUTH_ACK);
+        let armed = t.recv().await;
+        let rpc = field(&armed, "rpc").to_owned();
+        let resync = t.recv().await;
+        let wm = resync.strip_prefix("resync|ts=").unwrap().to_owned();
+        t.send(&format!("item|rpc={rpc}|i=0|res=ok"));
+        t.send_all([format!("rsbegin|wm={wm}"), "rsend".to_owned()]);
+        settle(|| orders.may_place()).await;
+        // Two fee queries out together, neither answered.
+        let fees = [(); 2].map(|()| orders.submit_control(ControlCommand::FeeQuery).unwrap());
+        let sent = [t.recv().await, t.recv().await];
+        advance(exec_toy::RPC_TIMEOUT).await;
+        let heard = (t.next().await, a.next().await);
+        (fees, sent, heard, t, a)
+    };
+    let (run, (fees, sent, heard, t, a)) = tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    assert_eq!(sent, fees.map(|fee| format!("fees|rpc={}", fee.0)));
+    assert_eq!(heard, (None, None));
+    assert_eq!(deadlines(&log, &kept), (1, 1));
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    assert!(t.client_closed() && a.client_closed());
+}
+
+/// The same while the order connection waits to reconnect: the drain asked as the first
+/// deadline is handed on hands the second on to no codec, and drains the account stream alone
+/// (decision 0169 item 2).
+#[tokio::test(start_paused = true)]
+async fn a_drain_asked_as_a_deadline_is_handed_on_between_epochs_hands_on_no_other_due_with_it() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(60_000));
+    let log = Log::default();
+    let mut handler = Drains::new(&log, Vec::new());
+    handler.drain_on_outcome = Some((Duration::from_secs(1), is_unknown));
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let orders = session.orders();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send(AUTH_ACK);
+        let armed = t.recv().await;
+        let rpc = field(&armed, "rpc").to_owned();
+        let resync = t.recv().await;
+        let wm = resync.strip_prefix("resync|ts=").unwrap().to_owned();
+        t.send(&format!("item|rpc={rpc}|i=0|res=ok"));
+        t.send_all([format!("rsbegin|wm={wm}"), "rsend".to_owned()]);
+        settle(|| orders.may_place()).await;
+        let fees = [(); 2].map(|()| orders.submit_control(ControlCommand::FeeQuery).unwrap());
+        let sent = [t.recv().await, t.recv().await];
+        // The order connection drops; its requests' deadlines fall due as it waits.
+        t.drop_conn();
+        settle(|| ended(&watch) == [key(0)]).await;
+        advance(exec_toy::RPC_TIMEOUT).await;
+        let heard = a.next().await;
+        (fees, sent, heard, a, trade)
+    };
+    let (run, (fees, sent, heard, a, mut trade)) = tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    assert_eq!(sent, fees.map(|fee| format!("fees|rpc={}", fee.0)));
+    assert_eq!(heard, None);
+    assert_eq!(deadlines(&log, &kept), (1, 1));
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    assert!(a.client_closed());
+    assert_eq!(session.counters().attempts, 2);
+    assert!(trade.try_accept().is_none());
+}
+
+/// A codec timer on each connection and the arm's and resync's deadlines fall due as the drain
+/// is asked, `extra` turns later than with none: whichever of them the turn wakes on, the
+/// order connection's or the account stream's, none fires or is handed on, and the drain ends
+/// both epochs with a close frame (decision 0169 item 2).
+async fn due_as_the_drain_is_asked(extra: usize) {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let (watch, watch_log) = (Rc::clone(&kept), Rc::clone(&log));
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        // The arm's and the resync's deadlines, a request's timeout from now.
+        t.send(AUTH_ACK);
+        let (_armed, _resync) = (t.recv().await, t.recv().await);
+        t.send_all(vec!["mode|m=postonly".to_owned(); extra]);
+        // A timer due then on each connection.
+        let arm = "arm|ms=5000";
+        t.send(arm);
+        a.send(arm);
+        settle(|| {
+            let records = &watch.borrow().0;
+            let armed = |on| records.iter().any(|r| inbound(r, on, arm));
+            modes_on(&watch_log).len() == extra && armed(key(0)) && armed(acct(0))
+        })
+        .await;
+        advance(exec_toy::RPC_TIMEOUT).await;
+        control.drain_then_stop(bound(Duration::from_secs(1)));
+        let heard = (t.next().await, a.next().await);
+        (heard, t, a, control)
+    };
+    let (script, run) = tokio::join!(biased; script, session.run());
+    let (heard, t, a, control) = script;
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!(heard, (None, None), "{extra}");
+    let records = &kept.borrow().0;
+    let fired = |r: &Record| matches!(r, Record::Timer { .. } | Record::RpcTimeout { .. });
+    assert!(!records.iter().any(fired), "{extra}");
+    assert_eq!(deadlines(&log, &kept), (0, 0), "{extra}");
+    assert_eq!(session.stale(Input::Timer), 0, "{extra}");
+    assert_eq!(ended(&log), [key(0), acct(0)], "{extra}");
+    assert!(t.client_closed() && a.client_closed(), "{extra}");
+    assert_eq!(session.counters().attempts, 2, "{extra}");
+}
+
+/// [`due_as_the_drain_is_asked`] reached by each of the seven ways a turn polls its wakes in,
+/// so the order connection's timer, the deadlines, the stop's wake and the account stream's
+/// timer each come first in one of them (0107 item 6).
+#[tokio::test(start_paused = true)]
+async fn a_timer_or_deadline_due_as_the_drain_is_asked_fires_on_no_connection() {
+    for extra in 0..7 {
+        due_as_the_drain_is_asked(extra).await;
+    }
+}
+
+/// A drain asked while the order connection's write waits on a peer that stopped reading: the
+/// write-stall window ends that epoch, counted, and the drain takes the account stream alone,
+/// handing on what came to it meanwhile and letting it go with a close frame, nothing
+/// reconnecting (decision 0169 item 2; 0036).
+#[tokio::test(start_paused = true)]
+async fn a_write_stalled_after_the_drain_is_asked_ends_its_epoch_and_the_drain_takes_the_account_stream()
+ {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (mut config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    config.write_stall = WriteStall::new(ms(500)).unwrap();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send_all(["big|kb=65536", "mode|m=halted"].map(str::to_owned));
+        let release = t.hold();
+        settle(|| in_write(&watch)).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        a.send_all(["mode|m=postonly", "mode|m=cancelonly"].map(str::to_owned));
+        real_wait(ms(200)).await;
+        advance(ms(600)).await;
+        let heard = a.next().await;
+        drop(release);
+        (heard, a, trade, account, control)
+    };
+    let (run, (heard, a, mut trade, mut account, control)) = tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!(heard, None);
+    let want = [
+        (acct(0), mode(VenueMode::PostOnly)),
+        (acct(0), mode(VenueMode::CancelOnly)),
+    ];
+    assert_eq!(modes_on(&log), want);
+    assert_eq!(ends(&log), [(0, key(0)), (2, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.write_stalls, counters.drained), (1, 2));
+    assert_eq!(counters.attempts, 2);
+    assert!(a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+}
+
+/// A drained input of the order connection asking the account stream to reconnect ends that
+/// stream's drain before it begins: the frames that came to it while the order connection's
+/// write waited are not read, though nothing reconnects and it is let go with a close frame
+/// (decision 0169 items 3 and 6).
+#[tokio::test(start_paused = true)]
+async fn a_drained_input_asking_the_account_stream_to_reconnect_leaves_what_waits_on_it_unread() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send_all(["big|kb=65536", "bye|to=2", "mode|m=halted"].map(str::to_owned));
+        let release = t.hold();
+        settle(|| in_write(&watch)).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        a.send_all(["mode|m=postonly", "mode|m=cancelonly"].map(str::to_owned));
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let heard = heard_until_closed(&mut t).await;
+        let account_heard = a.next().await;
+        (heard, account_heard, t, a, trade, account, control)
+    };
+    let (run, (heard, account_heard, t, a, mut trade, mut account, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!((heard, account_heard), (vec!["big".to_owned()], None));
+    assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::Halted))]);
+    let records = &kept.borrow().0;
+    let on_account =
+        |r: &Record| matches!(r, Record::Inbound { stamp, .. } if stamp.conn == acct(0));
+    let account_frames = records.iter().filter(|r| on_account(r)).count();
+    // The account stream's authentication answer alone was read on it: none came.
+    assert_eq!(account_frames, 0);
+    assert_eq!(session.counters().drained, 2);
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+}
+
+/// A drain asked while the session's turn waits on nothing else wakes the turn through the
+/// stop's wake and ends the order connection's epoch as a drain ends it, with a close frame,
+/// not as a drop (decision 0169 items 2 and 6).
+#[tokio::test]
+async fn a_drain_asked_while_the_turn_waits_on_nothing_else_closes_the_order_connection() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send("mode|m=postonly");
+        until(|| events(&watch).len() == 1).await;
+        control.drain_then_stop(bound(Duration::from_secs(1)));
+        let heard = (t.next().await, a.next().await);
+        (heard, t, a, trade, control)
+    };
+    let both = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(session.run(), script)
+    });
+    let (run, (heard, t, a, mut trade, control)) = both.await.expect("the drain ended");
+    run.unwrap();
+    drop(control);
+    assert_eq!(heard, (None, None));
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    assert_eq!(session.counters().attempts, 2);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none());
+}
+
+/// Whether `outcome` is a refusal.
+fn is_rejected(outcome: &SubmitOutcome) -> bool {
+    matches!(outcome, SubmitOutcome::Rejected(_))
+}
+
+/// A drain the handler asks as it is handed the venue's refusal of the epoch's arm ends no
+/// epoch as an arm failure: the epoch is drained, the frame behind the refusal handed on, and
+/// let go with a close frame (decision 0169 item 2; 0058).
+#[tokio::test]
+async fn a_drain_asked_as_the_arm_is_refused_ends_the_epoch_as_a_drain() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let mut handler = Drains::new(&log, Vec::new());
+    handler.drain_on_outcome = Some((Duration::from_secs(1), is_rejected));
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send(AUTH_ACK);
+        let armed = t.recv().await;
+        let rpc = field(&armed, "rpc").to_owned();
+        let _resync = t.recv().await;
+        let refused = format!("item|rpc={rpc}|i=0|res=rej|code=1005");
+        t.send_all([refused, "mode|m=halted".to_owned()]);
+        let heard = (t.next().await, a.next().await);
+        (heard, t, a, trade)
+    };
+    let (run, (heard, t, a, mut trade)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(heard, (None, None));
+    let counters = session.counters();
+    assert_eq!((counters.arm_failures, counters.drained), (0, 1));
+    assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::Halted))]);
+    assert_eq!(ended(&log), [key(0), acct(0)]);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none());
+}
+
+/// Each endpoint's first epoch journaled opened and closed once in `records`, and a decoder
+/// replay of them, as the session with venue configuration `cfg` journaled them, handing on what
+/// `log` heard, with no lost context, nothing stale and no difference (decision 0169 item 8).
+fn closed_once_and_replayed(records: &[Record], cfg: &VenueConfig, log: &Log) {
+    for k in [key(0), acct(0)] {
+        assert_eq!(controls(records, ControlEvent::Opened(k)), 1, "{k:?}");
+        assert_eq!(controls(records, ControlEvent::Closed(k)), 1, "{k:?}");
+    }
+    let (replay_log, replay_counters, exact) = replayed(records, cfg);
+    assert_eq!(told(&replay_log), told(log));
+    let replayed = (replay_counters.lost_contexts, replay_counters.stale);
+    assert_eq!(replayed, (0, 0));
+    assert!(exact.differences.is_empty(), "{:?}", exact.differences);
+}
+
+/// An input taken before the session read the drain call, here the one the handler asks the
+/// drain on as it is handed its event, asking to reconnect the order connection: its reconnect,
+/// reached only after the call, is not made, but the epoch ends there, before the drain begins
+/// (decision 0169 item 2). The frame received with it is neither read nor journaled, nothing
+/// reconnects, and the epoch is let go with a close frame, journaled closed and its end told
+/// once; decoder replay hands on the same.
+#[tokio::test]
+async fn a_reconnect_of_the_order_connection_asked_before_the_drain_call_ends_its_drain() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let hooks = vec![(
+        VenueMode::CancelOnly,
+        Hook::Drain(Duration::from_secs(1), None),
+    )];
+    let handler = Drains::new(&log, hooks);
+    let slot = Rc::clone(&handler.keep.control);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send_all(["quit", "mode|m=halted"].map(str::to_owned));
+        let heard = (t.next().await, a.next().await);
+        (heard, t, a, trade, account)
+    };
+    let (run, (heard, t, a, mut trade, mut account)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert_eq!(heard, (None, None));
+    assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::CancelOnly))]);
+    assert_eq!(ends(&log), [(1, key(0)), (1, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (0, 0));
+    assert_eq!(counters.attempts, 2);
+    assert_eq!(session.stale(Input::Event), 0);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+    let records = &kept.borrow().0;
+    let unread = |r: &Record| inbound(r, key(0), "mode|m=halted");
+    assert!(!records.iter().any(unread));
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// An input of the account stream taken before the drain call asking to reconnect that stream,
+/// its reconnect reached only once the write before it, held by a peer that stopped reading,
+/// completes after the call: the frame received behind it on the account stream is neither
+/// read nor journaled, while the order connection's frame is drained, nothing reconnects, and
+/// both epochs are let go as the drain's end lets them go; decoder replay hands on the same
+/// (decision 0169 item 2).
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_of_the_account_stream_asked_before_the_drain_call_ends_its_drain() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        a.send_all(["both|kb=65536", "mode|m=postonly"].map(str::to_owned));
+        let release = a.hold();
+        settle(|| in_write_on(&watch, acct(0))).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        t.send("mode|m=halted");
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let account_heard = heard_until_closed(&mut a).await;
+        let heard = t.next().await;
+        (heard, account_heard, t, a, trade, account, control)
+    };
+    let (run, (heard, account_heard, t, a, mut trade, mut account, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!((heard, account_heard), (None, vec!["big".to_owned()]));
+    assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::Halted))]);
+    assert_eq!(ends(&log), [(1, key(0)), (1, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (1, 0));
+    assert_eq!(counters.attempts, 2);
+    assert_eq!(session.stale(Input::Event), 0);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+    let records = &kept.borrow().0;
+    let unread = |r: &Record| inbound(r, acct(0), "mode|m=postonly");
+    assert!(!records.iter().any(unread));
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// An input of the order connection taken before the drain call asking the account stream to
+/// reconnect, routed there (0115 item 4) behind a write that completes after the call: the
+/// account stream's drain ends before it begins, so the frames that came to it meanwhile are
+/// neither read nor journaled, while the frame behind the input on the order connection is
+/// drained and nothing reconnects; decoder replay hands on the same (decision 0169 item 2).
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_routed_to_the_account_stream_before_the_drain_call_ends_its_drain() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send_all(["away|to=2|kb=65536", "mode|m=halted"].map(str::to_owned));
+        let release = t.hold();
+        settle(|| in_write(&watch)).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        a.send_all(["mode|m=postonly", "mode|m=cancelonly"].map(str::to_owned));
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let heard = heard_until_closed(&mut t).await;
+        let account_heard = a.next().await;
+        (heard, account_heard, t, a, trade, account, control)
+    };
+    let (run, (heard, account_heard, t, a, mut trade, mut account, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!((heard, account_heard), (vec!["big".to_owned()], None));
+    assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::Halted))]);
+    assert_eq!(ends(&log), [(1, key(0)), (1, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (1, 0));
+    assert_eq!((counters.attempts, counters.refused_effects), (2, 0));
+    assert_eq!(session.stale(Input::Event), 0);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+    let records = &kept.borrow().0;
+    let on_account =
+        |r: &Record| matches!(r, Record::Inbound { stamp, .. } if stamp.conn == acct(0));
+    assert_eq!(records.iter().filter(|r| on_account(r)).count(), 0);
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// Accepts one connection on `listener` and answers its upgrade by hand, the text frame `text` in
+/// the same write as the `101`, so the client holds the frame once its handshake has ended, with
+/// no read of its own to wait for; then hands the connection over as the server's end.
+async fn accept_with_frame(
+    listener: &TcpListener,
+    text: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut seen = Vec::new();
+    while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).await.unwrap();
+        seen.push(byte[0]);
+    }
+    let head = String::from_utf8(seen).unwrap();
+    let key = head.split("\r\n").find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("sec-websocket-key")
+            .then(|| value.trim().to_owned())
+    });
+    let accept = derive_accept_key(key.unwrap().as_bytes());
+    let mut out = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(&[0x81, u8::try_from(text.len()).unwrap()]);
+    out.extend_from_slice(text.as_bytes());
+    stream.write_all(&out).await.unwrap();
+    tokio_tungstenite::WebSocketStream::from_raw_socket(stream, Role::Server, None).await
+}
+
+/// A drain asked while the order connection's `on_open` runs, which also asks to reconnect it:
+/// none of what `on_open` asked for is executed, and its reconnect, not made, ends the epoch
+/// before the drain begins (decision 0169 item 2), so the frame its server sent in the write that
+/// opened the connection, there to be read without waiting, is neither read nor journaled; the
+/// trade server hears the close alone, nothing reconnects, and decoder replay hands on the same.
+#[tokio::test]
+async fn a_reconnect_on_open_asks_as_the_drain_is_asked_ends_the_order_connections_drain() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let trade_url = format!("ws://{}/t", listener.local_addr().unwrap());
+    let mut account = ScriptedWs::start().await;
+    let (mut config, _) = setup(Two::leak(), &trade_url, &account.url(), floor(10));
+    config.cfg.insert(OPEN_BYE, "1");
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let handler = Drains::new(&log, Vec::new());
+    let reports = Rc::clone(&handler.reports);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    let sink = Rc::new(RefCell::new(OpenDrain {
+        kept: Kept::default(),
+        control: Some(control),
+        orders: Some(session.orders()),
+        submitted: None,
+        at_on_open: true,
+        opened: false,
+    }));
+    session.set_journal(Journal::new(Rc::clone(&sink)));
+    let script = async move {
+        let mut a = account.accept().await;
+        assert!(a.recv().await.starts_with("auth|ts="));
+        let mut t = accept_with_frame(&listener, "mode|m=halted").await;
+        let mut heard = Vec::new();
+        while let Some(Ok(message)) = t.next().await {
+            heard.push(message);
+        }
+        (heard, a.next().await, a, account)
+    };
+    let (run, (heard, account_heard, a, mut account)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    assert!(
+        matches!(
+            heard[..],
+            [tokio_tungstenite::tungstenite::Message::Close(_)]
+        ),
+        "{heard:?}"
+    );
+    assert_eq!(account_heard, None);
+    assert!(a.client_closed());
+    assert!(account.try_accept().is_none());
+    let fee = sink.borrow().submitted.unwrap().unwrap();
+    assert_eq!(*reports.borrow(), [(fee, Err(NotSentReason::Disconnected))]);
+    assert!(events(&log).is_empty(), "{:?}", told(&log));
+    assert_eq!(ends(&log), [(0, key(0)), (0, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (0, 0));
+    assert_eq!(counters.attempts, 2);
+    let sink = sink.borrow();
+    let records = &sink.kept.0;
+    let unread = |r: &Record| inbound(r, key(0), "mode|m=halted");
+    assert!(!records.iter().any(unread));
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// An input of the order connection taken before the drain call asking to reconnect that
+/// connection, its reconnect reached only once the write before it, held by a peer that stopped
+/// reading, completes after the call: the reconnect is not made, but the epoch ends there, its
+/// end told before the drain begins, and the drain takes the account stream alone (decision 0169
+/// items 2 and 6). What came to the account stream meanwhile is handed on after the order
+/// connection's end, while neither the frame waiting on the order connection nor the result of
+/// its request that came back is read or journaled; the order connection is let go with a close
+/// frame, nothing reconnects, and decoder replay hands on the same.
+#[tokio::test(start_paused = true)]
+async fn an_order_connection_reconnect_asked_before_the_drain_call_ends_its_epoch_before_the_drain()
+{
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let mut http = ScriptedHttp::start().await;
+    let (mut config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    config.cfg.insert(HTTP, &http.url(""));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send("ask|path=/late");
+        let late = http.request().await;
+        t.send_all(["last|kb=65536|to=1", "mode|m=halted"].map(str::to_owned));
+        let release = t.hold();
+        settle(|| in_write(&watch)).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        tokio::spawn(late.answer("HTTP/1.1 200 OK", "late"));
+        a.send_all(["mode|m=postonly", "mode|m=cancelonly"].map(str::to_owned));
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let heard = heard_until_closed(&mut t).await;
+        let account_heard = a.next().await;
+        (heard, account_heard, t, a, trade, account, http, control)
+    };
+    let (run, (heard, account_heard, t, a, mut trade, mut account, mut http, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!((heard, account_heard), (vec!["big".to_owned()], None));
+    let want = [
+        (acct(0), mode(VenueMode::PostOnly)),
+        (acct(0), mode(VenueMode::CancelOnly)),
+    ];
+    assert_eq!(modes_on(&log), want);
+    assert_eq!(ends(&log), [(0, key(0)), (2, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (2, 0));
+    assert_eq!((counters.attempts, counters.write_stalls), (2, 0));
+    assert_eq!(session.stale(Input::Event), 0);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+    assert!(http.try_request().is_none());
+    let records = &kept.borrow().0;
+    assert!(!records.iter().any(|r| inbound(r, key(0), "mode|m=halted")));
+    assert!(
+        !records
+            .iter()
+            .any(|r| matches!(r, Record::HttpResult { .. }))
+    );
+    let closed = first(records, |r| is_control(r, &ControlEvent::Closed(key(0))));
+    let drained = first(records, |r| inbound(r, acct(0), "mode|m=postonly"));
+    assert!(closed < drained, "{closed} {drained}");
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// An input of the order connection taken before the drain call asking to reconnect that
+/// connection, then the account stream, both reconnects reached only after the call: the first
+/// ends the order connection's epoch before the drain begins, and the second, which that end
+/// would have kept from being reached, ends no drain, so the account stream is drained as it
+/// would have stayed open (decision 0169 items 2 and 3).
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_behind_one_ending_the_order_connections_epoch_before_the_drain_call_ends_no_drain()
+ {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send_all(["last|kb=65536|to=1,2", "mode|m=halted"].map(str::to_owned));
+        let release = t.hold();
+        settle(|| in_write(&watch)).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        a.send_all(["mode|m=postonly", "mode|m=cancelonly"].map(str::to_owned));
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let heard = heard_until_closed(&mut t).await;
+        let account_heard = a.next().await;
+        (heard, account_heard, t, a, trade, account, control)
+    };
+    let (run, (heard, account_heard, t, a, mut trade, mut account, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!((heard, account_heard), (vec!["big".to_owned()], None));
+    let want = [
+        (acct(0), mode(VenueMode::PostOnly)),
+        (acct(0), mode(VenueMode::CancelOnly)),
+    ];
+    assert_eq!(modes_on(&log), want);
+    assert_eq!(ends(&log), [(0, key(0)), (2, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (2, 0));
+    assert_eq!(counters.attempts, 2);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+    let records = &kept.borrow().0;
+    assert!(!records.iter().any(|r| inbound(r, key(0), "mode|m=halted")));
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// A drained input of the order connection asking to reconnect that connection, then the
+/// account stream: the drain reads nothing more on the order connection, but the account
+/// stream's reconnect, which the first would have kept from being reached, ends no drain, so
+/// what came to that stream is handed on; both epochs end at the drain's end (decision 0169
+/// items 3 and 6).
+#[tokio::test(start_paused = true)]
+async fn a_drained_input_reconnecting_its_own_stream_first_leaves_the_account_stream_drained() {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        let frames = ["big|kb=65536", "last|to=1,2", "mode|m=halted"];
+        t.send_all(frames.map(str::to_owned));
+        let release = t.hold();
+        settle(|| in_write(&watch)).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        a.send_all(["mode|m=postonly", "mode|m=cancelonly"].map(str::to_owned));
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let heard = heard_until_closed(&mut t).await;
+        let account_heard = a.next().await;
+        (heard, account_heard, t, a, trade, account, control)
+    };
+    let (run, (heard, account_heard, t, a, mut trade, mut account, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!((heard, account_heard), (vec!["big".to_owned()], None));
+    let want = [
+        (acct(0), mode(VenueMode::PostOnly)),
+        (acct(0), mode(VenueMode::CancelOnly)),
+    ];
+    assert_eq!(modes_on(&log), want);
+    assert_eq!(ends(&log), [(2, key(0)), (2, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (3, 0));
+    assert_eq!(counters.attempts, 2);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+    let records = &kept.borrow().0;
+    assert!(!records.iter().any(|r| inbound(r, key(0), "mode|m=halted")));
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// An input of the order connection taken before the drain call asking, behind a write its peer
+/// holds back, to reconnect the account stream: that reconnect, reached only after the call, is
+/// never routed there, and ends the account stream's drain before it begins, so what came to
+/// that stream meanwhile is neither read nor journaled, while the frame behind the input on the
+/// order connection is drained; nothing reconnects, and decoder replay hands on the same
+/// (decision 0169 item 2).
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_of_the_account_stream_asked_behind_a_write_before_the_drain_call_ends_its_drain()
+ {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        t.send_all(["last|kb=65536|to=2", "mode|m=halted"].map(str::to_owned));
+        let release = t.hold();
+        settle(|| in_write(&watch)).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        a.send_all(["mode|m=postonly", "mode|m=cancelonly"].map(str::to_owned));
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let heard = heard_until_closed(&mut t).await;
+        let account_heard = a.next().await;
+        (heard, account_heard, t, a, trade, account, control)
+    };
+    let (run, (heard, account_heard, t, a, mut trade, mut account, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!((heard, account_heard), (vec!["big".to_owned()], None));
+    assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::Halted))]);
+    assert_eq!(ends(&log), [(1, key(0)), (1, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (1, 0));
+    assert_eq!((counters.attempts, counters.refused_effects), (2, 0));
+    assert_eq!(session.stale(Input::Event), 0);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+    let records = &kept.borrow().0;
+    let on_account =
+        |r: &Record| matches!(r, Record::Inbound { stamp, .. } if stamp.conn == acct(0));
+    assert_eq!(records.iter().filter(|r| on_account(r)).count(), 0);
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// An input of the account stream taken while the order connection waits to reconnect, asking,
+/// behind a write its peer holds back, to reconnect its own stream: that reconnect, reached only
+/// after the drain call, is not made, and ends the account stream's drain, which begins with the
+/// order connection still waiting, so the frame behind the input is neither read nor journaled;
+/// nothing reconnects, and the account stream is let go with a close frame (decision 0169 item
+/// 2).
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_asked_before_the_drain_call_while_the_order_connection_waits_ends_that_streams_drain()
+ {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(60_000));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let (watch, told_ends) = (Rc::clone(&kept), Rc::clone(&log));
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        // The order connection drops, and waits out its floor on the held clock.
+        t.drop_conn();
+        settle(|| ended(&told_ends) == [key(0)]).await;
+        a.send_all(["both|kb=65536", "mode|m=postonly"].map(str::to_owned));
+        let release = a.hold();
+        settle(|| in_write_on(&watch, acct(0))).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let account_heard = heard_until_closed(&mut a).await;
+        (account_heard, a, trade, account, control)
+    };
+    let (run, (account_heard, a, mut trade, mut account, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!(account_heard, ["big".to_owned()]);
+    assert!(events(&log).is_empty(), "{:?}", told(&log));
+    assert_eq!(ends(&log), [(0, key(0)), (0, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (0, 0));
+    assert_eq!(counters.attempts, 2);
+    assert!(a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+    let records = &kept.borrow().0;
+    assert!(
+        !records
+            .iter()
+            .any(|r| inbound(r, acct(0), "mode|m=postonly"))
+    );
+    closed_once_and_replayed(records, &cfg, &log);
+}
+
+/// An input of the account stream taken before the drain call asking, behind a write its peer
+/// holds back, to reconnect the order connection (0115 item 4): that reconnect, reached only
+/// after the call, is not made, but the order connection's epoch ends there, its end told before
+/// the drain begins, so the frame waiting on it is neither read nor journaled, while the frame
+/// behind the input on the account stream is drained after that end; nothing reconnects, and
+/// decoder replay hands on the same (decision 0169 items 2 and 6).
+#[tokio::test(start_paused = true)]
+async fn an_account_stream_input_asking_before_the_drain_call_to_reconnect_the_order_connection_ends_its_epoch()
+ {
+    let thaw = freeze();
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let cfg = config.cfg.clone();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Drains::new(&log, Vec::new())).unwrap();
+    let kept = Rc::new(RefCell::new(Kept::default()));
+    session.set_journal(Journal::new(Rc::clone(&kept)));
+    let watch = Rc::clone(&kept);
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        a.send_all(["last|kb=65536|to=1", "mode|m=postonly"].map(str::to_owned));
+        let release = a.hold();
+        settle(|| in_write_on(&watch, acct(0))).await;
+        control.drain_then_stop(bound(Duration::MAX));
+        t.send("mode|m=halted");
+        real_wait(ms(200)).await;
+        release.send(()).unwrap();
+        let account_heard = heard_until_closed(&mut a).await;
+        let heard = heard_until_closed(&mut t).await;
+        (heard, account_heard, t, a, trade, account, control)
+    };
+    let (run, (heard, account_heard, t, a, mut trade, mut account, control)) =
+        tokio::join!(session.run(), script);
+    drop(thaw);
+    run.unwrap();
+    drop(control);
+    assert_eq!((heard, account_heard), (Vec::new(), vec!["big".to_owned()]));
+    assert_eq!(modes_on(&log), [(acct(0), mode(VenueMode::PostOnly))]);
+    assert_eq!(ends(&log), [(0, key(0)), (1, acct(0))]);
+    let counters = session.counters();
+    assert_eq!((counters.drained, counters.drains_cut), (1, 0));
+    assert_eq!((counters.attempts, counters.refused_effects), (2, 0));
+    assert_eq!(session.stale(Input::Event), 0);
+    assert!(t.client_closed() && a.client_closed());
+    assert!(trade.try_accept().is_none() && account.try_accept().is_none());
+    let records = &kept.borrow().0;
+    assert!(!records.iter().any(|r| inbound(r, key(0), "mode|m=halted")));
+    let closed = first(records, |r| is_control(r, &ControlEvent::Closed(key(0))));
+    let drained = first(records, |r| inbound(r, acct(0), "mode|m=postonly"));
+    assert!(closed < drained, "{closed} {drained}");
+    closed_once_and_replayed(records, &cfg, &log);
 }

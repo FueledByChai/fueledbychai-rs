@@ -51,7 +51,8 @@ use crate::session_core::IngestClock;
 pub enum SubmitRefusal {
     /// The authorization is for another account than the session's.
     OtherAccount,
-    /// The session has run, or was dropped: it takes no more commands.
+    /// The session has run, was dropped, or its drain has begun (decision 0169): it takes no
+    /// more commands.
     Ended,
     /// Not sent, `NotSent(Backpressure)`: the commands already waiting for the connection fill
     /// the bound its class may use (design §5.4, decision 0105). Nothing of it reached the
@@ -439,18 +440,32 @@ impl Shared {
         self.ready.set(epoch);
     }
 
+    /// The session's drain has begun (decision 0169 item 5), or it has run or dropped: it takes
+    /// no more commands, none still waiting is sent, and none is in progress. Of those waiting,
+    /// the request [kept](Shared::keep) is left for [`Shared::withdraw`], and the others are
+    /// handed back in the order submitted. The epoch's readiness is kept: a drain's events still
+    /// move it (0058), though nothing is placed.
+    pub(crate) fn stop_taking(&self) -> Vec<Queued> {
+        self.ended.set(true);
+        self.sending.set(false);
+        let waiting = std::mem::take(&mut *self.queue.borrow_mut());
+        let kept = self.kept.get();
+        let (left, back): (Vec<Queued>, Vec<Queued>) = waiting
+            .into_iter()
+            .partition(|queued| Some(queued.rpc) == kept);
+        for queued in left {
+            self.unsent(queued);
+        }
+        back
+    }
+
     /// The session has run or dropped, or its run was dropped: no more commands, none still
     /// waiting is sent, and none is in progress; of those waiting only the request
     /// [kept](Shared::keep) is kept, for [`Shared::withdraw`]. The others are dropped
     /// unreported, an authorization unspent, so its orders are released (decision 0152).
     pub(crate) fn end(&self) {
-        self.ended.set(true);
         self.ready.set(None);
-        self.sending.set(false);
-        let unsent = std::mem::take(&mut *self.queue.borrow_mut());
-        for queued in unsent {
-            self.unsent(queued);
-        }
+        drop(self.stop_taking());
     }
 }
 
@@ -504,7 +519,7 @@ impl ExecOrders {
         self.shared.idle()
     }
 
-    /// Whether the session has run or dropped, taking no more commands.
+    /// Whether the session has run or dropped, or its drain has begun, taking no more commands.
     pub(crate) fn ended(&self) -> bool {
         self.shared.ended.get()
     }
@@ -526,11 +541,13 @@ impl ExecOrders {
 
     /// Submits the order-affecting command fbc-oms authorized, spending the authorization: its
     /// request id, or why nothing was submitted (an authorization for another account, or a
-    /// session that has ended, either dropped unspent, so its orders are released at its
-    /// registry's next mutating call, decision 0152). The session keeps the authorization until
-    /// its turn takes it over, just before fbc-oms's submit-time re-check: one the check refuses
-    /// is reported `NotSent(StaleAuthorization)`, nothing reserved or written (decisions 0057,
-    /// 0060, 0062); one still waiting when the session ends is dropped unspent and released.
+    /// session that has ended or begun its drain, either dropped unspent, so its orders are
+    /// released at its registry's next mutating call, decisions 0152 and 0169 item 5). The
+    /// session keeps the authorization until its turn takes it over, just before fbc-oms's
+    /// submit-time re-check: one the check refuses is reported `NotSent(StaleAuthorization)`,
+    /// nothing reserved or written (decisions 0057, 0060, 0062); one still waiting when the
+    /// session ends is dropped unspent and released, and one still waiting when its drain begins
+    /// is reported `NotSent(Disconnected)` and released (decision 0169 item 5).
     pub fn submit(&self, auth: Authorization) -> Result<RpcId, SubmitRefusal> {
         if auth.account() != self.shared.acct {
             return Err(SubmitRefusal::OtherAccount);
@@ -550,10 +567,12 @@ impl ExecOrders {
     /// pushed its `ResyncEnd` to the handler. It is true already while the handler is handed the
     /// last of those two, and a place submitted then goes out once the handler returns. Until then a place, a batch of places or an amend is
     /// `NotSent(Disconnected)`, with no nonce reserved and nothing written; a cancel, a
-    /// cancel-many, an instrument cancel-all and a control command are not held.
+    /// cancel-many, an instrument cancel-all and a control command are not held. False once the
+    /// session has ended or its drain has begun (decision 0169 item 5).
     pub fn may_place(&self) -> bool {
         let gate = self.shared.gate.borrow();
-        self.shared.ready().is_some_and(|epoch| gate.placing(epoch))
+        let ready = self.shared.ready().is_some_and(|epoch| gate.placing(epoch));
+        ready && !self.shared.ended.get()
     }
 
     /// Whether the session's current epoch takes places and amends on `inst`: it
@@ -570,12 +589,11 @@ impl ExecOrders {
     /// cover them, on a venue that does not declare that it does (`covers_open_orders`). Each
     /// holds its market until an order event or an order query's answer shows it ended; the
     /// consumer cancels them through fbc-oms ([`ExecHandler::on_unprotected`]
-    /// (crate::ExecHandler::on_unprotected)). Empty before the resync has ended.
+    /// (crate::ExecHandler::on_unprotected)). Empty before the resync has ended, and once the
+    /// session has ended or its drain has begun (decision 0169 item 5).
     pub fn unprotected(&self) -> Vec<VenueOrderSnapshot> {
-        let gate = self.shared.gate.borrow();
-        let ready = self.shared.ready().is_some_and(|epoch| gate.placing(epoch));
-        if ready {
-            gate.unprotected()
+        if self.may_place() {
+            self.shared.gate.borrow().unprotected()
         } else {
             Vec::new()
         }
@@ -1235,5 +1253,51 @@ mod tests {
             orders.submit_control(ControlCommand::FeeQuery),
             Err(SubmitRefusal::Ended)
         );
+    }
+
+    /// Decision 0169 item 5: the drain's beginning hands back every command waiting but the
+    /// shard host's kept one, which it leaves for the host to withdraw, in the order submitted;
+    /// from then on the session takes no command, and reads as placing nothing whatever its
+    /// gate says, while its epoch stays authenticated.
+    #[test]
+    fn a_draining_session_hands_back_what_waits_keeps_the_hosts_command_and_takes_no_more() {
+        use crate::exec_gate::Settled;
+        let shared = Shared::new(
+            AccountKey::new(2),
+            RpcIds::default(),
+            true,
+            false,
+            true,
+            IngestClock::new(),
+            roomy(),
+        );
+        let orders = ExecOrders {
+            shared: Rc::clone(&shared),
+        };
+        // Epoch 3 authenticated, armed and resynced: it places.
+        shared.set_ready(Some(3));
+        {
+            let mut gate = shared.gate.borrow_mut();
+            gate.authenticated(3);
+            gate.settle(3, Settled::Arm { accepted: true });
+            gate.settle(3, Settled::Resync);
+        }
+        let inst = InstrumentId::new(1);
+        assert!(orders.may_place() && orders.may_place_on(inst));
+        let fee = || orders.submit_control(ControlCommand::FeeQuery).unwrap();
+        let (first, kept, third) = (fee(), fee(), fee());
+        shared.keep(kept);
+        let handed: Vec<RpcId> = shared.stop_taking().iter().map(|q| q.rpc).collect();
+        assert_eq!(handed, [first, third]);
+        assert!(shared.withdraw(kept).is_some());
+        assert!(orders.ended() && orders.idle());
+        assert_eq!(shared.ready(), Some(3));
+        assert_eq!(
+            orders.submit_control(ControlCommand::FeeQuery),
+            Err(SubmitRefusal::Ended)
+        );
+        assert!(!orders.may_place());
+        assert!(!orders.may_place_on(inst));
+        assert!(orders.unprotected().is_empty());
     }
 }

@@ -8,10 +8,10 @@ program's flags.
 | Program | What it does |
 | --- | --- |
 | `md_watch` | Prints live Paradex, Binance USD-M and Hibachi touches and books through fbc-runtime. No orders, no credentials. See below. |
-| `testnet_trade` | Paradex TESTNET only: places one post-only order well away from the touch through fbc-oms, cancels it, and Stops (FBC-x69b). |
+| `testnet_trade` | Paradex TESTNET only: places one post-only order well away from the touch through fbc-oms, cancels it, Stops, drains its session and audits after it (FBC-x69b; FBC-s3p2, decision 0169). |
 | `testnet_quote` | A plumbing test, not a strategy: keeps one post-only order a side a fixed offset behind the touch through fbc-oms's execution planner, cancel-and-replace only, until Ctrl-C, `--duration` or `--cycles`, then Stops (FBC-elg7). Paradex TESTNET, or with `--mainnet` a supervised short session on Paradex MAINNET (FBC-tyft). See below. |
 | `paradex_testnet_acceptance` | Paradex TESTNET only: FBC-8xr's acceptance run. It writes the evidence report that the snapshot-trust decision (FBC-2f7w) cites (FBC-xji8). |
-| `mainnet_smoke` | Paradex MAINNET, real money: testnet_trade's round trip (one post-only order of `--order-usd`, the operator's own size, well away from the touch, its cancel, Stop) on a separate small account, behind `--mainnet` and `--sole-trader` (FBC-p0aa). It Starts only after a trustworthy resync seeded the market (Paradex's snapshot source is trustworthy, decision 0094) and the account is flat. See below. |
+| `mainnet_smoke` | Paradex MAINNET, real money: testnet_trade's round trip (one post-only order of `--order-usd`, the operator's own size, well away from the touch, its cancel, Stop, the session's drain and the audit after it) on a separate small account, behind `--mainnet` and `--sole-trader` (FBC-p0aa). It Starts only after a trustworthy resync seeded the market (Paradex's snapshot source is trustworthy, decision 0094) and the account is flat. See below. |
 | `qfex_preprod_probe` | QFEX PRE-PRODUCTION, or with `--production` QFEX PRODUCTION (decision 0143): stage one of decision 0132 item 7's probe (FBC-l931). It arms cancel-on-disconnect once per account and records what answers the arm, placing nothing; with `--hold-secs` it first holds one trade connection that never arms and records each server ping and close (decision 0146); with `--production --trades-by-order` it makes the read-only capture of decision 0164 item 5's per-order `get_user_trades` read that decision 0164 item 11 asks for (FBC-cz6w). See below. With `--production --place-stages`, the place stages (FBC-9sk2, decision 0148): each named account's drop test, then on each in turn a crossing post-only, a taker IOC whose fill is flattened, and stage three's pages at a page size of 1, its report answering decision 0132's list for each named account. |
 
 ## md_watch
@@ -175,6 +175,14 @@ still disagrees Stops the run (kill switch + cancel all, nothing placed after) a
 "check the position by hand". The check logs in over REST on its own (`src/auth_rest.rs`, the
 acceptance program's reader), so the run makes one more `POST /auth` and reads its credentials
 from the environment twice.
+
+**The drain after Stop** (FBC-s3p2, decision 0169 item 9). Once Stop is done, `testnet_trade`
+(so `mainnet_smoke`) asks its session to drain then stop within a 1 s bound and waits at most
+5 s for it: the session hands on every frame and HTTP answer it had already received, then
+closes, and a `DRAIN` line says how many. The checks `DONE` reports run after it, so a fill, a
+position or an order event that came in just before Stop counts. A drain the bound cut, or a
+session that did not end within the wait, is a `NOTE` and fails the run. The other samples still
+stop their sessions at once.
 
 Prerequisites:
 

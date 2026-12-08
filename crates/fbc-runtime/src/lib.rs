@@ -129,6 +129,7 @@ mod auth;
 mod books;
 mod bounds;
 mod connector;
+mod drain_bound;
 mod epoch;
 mod error;
 mod exact;
@@ -182,6 +183,7 @@ const _: () = assert!(
 pub use books::{BookHandler, BookKeeper, MdBooks, TradingBookConflict, TradingBooks};
 pub use bounds::{BoundError, InFlight, ReservedBound};
 pub use connector::{Connector, ProxyConfig};
+pub use drain_bound::{DrainBound, DrainBoundError};
 pub use epoch::{Admit, EpochError, Epochs, Input};
 pub use error::{Cause, NetError, Step};
 pub use exact::{ExactReport, OutboundDiff};

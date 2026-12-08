@@ -54,6 +54,16 @@
 //! are answered, the comparison runs again on every run, fills or not; a mismatch that persists
 //! there fails the run with both readings.
 //!
+//! **After Stop** (FBC-s3p2, decision 0169 item 9). Once Stop's cancels are answered, the
+//! comparison run and the market disarmed, the run prints the notes it has not printed, asks the
+//! session to drain then stop within [`DRAIN_BOUND`] and waits at most [`DRAIN_WAIT`] for its run
+//! to end ([`drive_then_drain`]). The drain hands on every frame and HTTP answer the session had
+//! already received, so a fill, a position or an order event that came in just before Stop
+//! reaches the registry. A `DRAIN` line says how many it handed on, then the run audits: the
+//! notes since (but the drain's own close), every order of ours ended cancelled, the inventory
+//! unmoved and the account's changes. A drain the bound cut, or a run that did not end as a drain
+//! ends within the wait, is a `NOTE` and fails the run ([`drain_notes`]).
+//!
 //! **What is not built here.** No order query on the Unknown ladder yet (FBC-m8vm): an order
 //! whose acknowledgement times out is `Unknown`, and Stop's cancel of every order of ours on the
 //! market, by client id, is what ends it. No instrument discovery (FBC-l5o): the tick, size step
@@ -74,7 +84,7 @@ use fbc_oms::{
     MarketCapsConfig, OrdState, PreTradeCaps, Registry, ResyncSnapshot, Routed, TerminalKind,
     TestnetRun,
 };
-use fbc_runtime::{Connector, ExecControl, ExecOrders, ExecSession};
+use fbc_runtime::{Connector, DrainBound, ExecControl, ExecCounters, ExecOrders, ExecSession};
 use fbc_venue_paradex::ParadexFactory;
 use fbc_venue_paradex::md::rest::OrderbookSnapshot;
 use rust_decimal::Decimal;
@@ -87,7 +97,7 @@ use crate::args::{
 use crate::link::{Link, LinkHandler, Note, async_reject};
 use crate::positions::{PositionCheck, failure, fill_seen, fills_in};
 use crate::testnet::{
-    ACCOUNT_LABEL, ACCT, INST, LOGIN_REFUSALS, Lines, REFUSAL_CAUSES, VENUE, drive_with,
+    ACCOUNT_LABEL, ACCT, INST, LOGIN_REFUSALS, Lines, REFUSAL_CAUSES, VENUE, drive_then_drain,
     px_or_none, wall_now,
 };
 use crate::testnet::{
@@ -127,6 +137,41 @@ fn session_config(
     opts: &Options,
 ) -> Result<fbc_runtime::ExecSessionConfig, String> {
     crate::testnet::session_config(venue, cfg, creds, specs, &opts.proxy, opts.namespace)
+}
+
+/// The bound on the session's drain after Stop (decision 0169 item 9): the sample's number,
+/// fixed as its other timings are.
+pub const DRAIN_BOUND: Duration = Duration::from_secs(1);
+/// How long the run waits for the session's run to end once it asked the drain, as it waited
+/// after the control's drop until 0169.
+pub const DRAIN_WAIT: Duration = Duration::from_secs(5);
+
+/// What the run says of the session's drain after Stop (decision 0169 item 9), each a `NOTE`
+/// that fails the run: a drain the bound cut, which left what it had not read unread, and a run
+/// that did not end as a drain ends within [`DRAIN_WAIT`] (`ended`'s why).
+pub fn drain_notes(ended: &Result<(), String>, counters: &ExecCounters) -> Vec<String> {
+    let mut notes = Vec::new();
+    if counters.drains_cut > 0 {
+        notes.push(format!(
+            "the session's drain was cut at its {} s bound: what it had not read was never \
+             handed on, and may have held a fill, a position or an order event",
+            DRAIN_BOUND.as_secs()
+        ));
+    }
+    if let Err(why) = ended {
+        notes.push(format!(
+            "the session's run did not end as a drain ends: {why}; what it had not handed on \
+             may have held a fill, a position or an order event"
+        ));
+    }
+    notes
+}
+
+/// Whether the run passes once its session has drained after Stop (decision 0169 item 9): the
+/// audit passed and the drain left no note ([`drain_notes`]), so a drain the bound cut or a run
+/// that did not end as a drain ends fails the run whatever the audit found.
+pub fn passes_after_drain(audited: bool, drain_notes: &[String]) -> bool {
+    audited && drain_notes.is_empty()
 }
 
 /// What a run did: whether every step happened, and how many places and cancels the session
@@ -379,18 +424,40 @@ pub async fn run_on(
         px: order.ticks,
         qty: order.qty,
     };
-    let ran = drive_with(
-        &mut session,
+    // After Stop the session drains then stops, and the run audits after it (decision 0169
+    // item 9): a fill, a position or an order event received just before the Stop is handed on
+    // first.
+    let bound = DrainBound::new(DRAIN_BOUND).map_err(|e| e.to_string())?;
+    let ran = drive_then_drain(
+        session.run(),
         driver.run(order, ns_lease, persisted, leases, control),
+        bound,
+        DRAIN_WAIT,
     )
     .await;
-    let mut ok = ran.unwrap_or_else(|ended| {
-        lines.line(format_args!(
-            "NOTE the session ended before the run did: {ended}; nothing more can be sent, and \
-             Paradex's cancel-on-disconnect cancels what the closed socket left resting"
-        ));
-        false
-    });
+    let mut ok = match ran {
+        Ok(((driver, stopped), ended)) => {
+            let counters = session.counters();
+            if ended.is_ok() {
+                lines.line(format_args!(
+                    "DRAIN {} frames and HTTP answers handed on after Stop",
+                    counters.drained
+                ));
+            }
+            let notes = drain_notes(&ended, &counters);
+            for note in &notes {
+                lines.line(format_args!("NOTE {note}"));
+            }
+            passes_after_drain(driver.audit(stopped), &notes)
+        }
+        Err(ended) => {
+            lines.line(format_args!(
+                "NOTE the session ended before the run did: {ended}; nothing more can be sent, \
+                 and Paradex's cancel-on-disconnect cancels what the closed socket left resting"
+            ));
+            false
+        }
+    };
     // A frame or HTTP answer the codec could not decode may have held a fill, a position or
     // an order event the run never saw: the run cannot say the account did not move.
     let undecoded = session.counters().decode_errors;
@@ -929,6 +996,18 @@ struct Planned {
     qty: Lots,
 }
 
+/// What the run found by Stop, kept for the audit after the session's drain.
+struct Stopped {
+    /// Every step happened.
+    ok: bool,
+    /// A mismatch after the first fill halted the run.
+    halted: bool,
+    /// Stop sent every cancel and each was accepted.
+    stopped: bool,
+    /// The comparison at Stop agreed.
+    positions: bool,
+}
+
 /// Waits for each step and makes the next (module documentation).
 struct Driver {
     link: Rc<RefCell<Link>>,
@@ -1013,6 +1092,12 @@ impl Driver {
     /// and a `WARN` line for an order of ours ended by a cancel the run did not send (FBC-aoh5:
     /// another program on the account, or the Paradex UI; with one order, no repeat follows).
     fn tell(&self) {
+        self.tell_notes(true);
+    }
+
+    /// [`Driver::tell`], a connection's end printed only when `epoch_ends` (after Stop, an
+    /// epoch's end is the drain's own close, which the `DRAIN` line reports, never a reconnect).
+    fn tell_notes(&self, epoch_ends: bool) {
         let link = self.link.borrow();
         let notes = &link.notes()[self.told.get()..];
         self.told.set(link.notes().len());
@@ -1041,7 +1126,7 @@ impl Driver {
                         "an order event of an order not ours: {routed:?}"
                     ));
                 }
-                Note::EpochEnd { key, why } => self.note(format_args!(
+                Note::EpochEnd { key, why } if epoch_ends => self.note(format_args!(
                     "the order socket's connection {key:?} ended: {why}; the session reconnects, \
                      logs in and arms again"
                 )),
@@ -1159,10 +1244,9 @@ impl Driver {
         link.outcome_of(rpc)
     }
 
-    /// The run: every step, then Stop whatever happened; true when every step happened, Stop
-    /// sent every cancel and each was accepted, every order of ours on the market ended
-    /// cancelled, none of them filled during the run, no fill moved the inventory, and no fill
-    /// not of our orders or position change came in.
+    /// The run: every step, then Stop whatever happened, every note so far printed; the driver
+    /// and what Stop found are handed back with the session's control, for the session's drain
+    /// and then the audit ([`Driver::audit`], decision 0169 item 9).
     async fn run(
         mut self,
         order: Planned,
@@ -1170,7 +1254,7 @@ impl Driver {
         persisted: u64,
         leases: Leases,
         control: ExecControl,
-    ) -> bool {
+    ) -> ((Driver, Stopped), ExecControl) {
         let ok = self.steps(order, ns_lease, persisted, leases).await;
         // What came in since the last wait (a connection's end, say) before Stop's lines.
         self.tell();
@@ -1185,11 +1269,34 @@ impl Driver {
         // Stop, with GET /positions compared against the registry once Stop's cancels are
         // answered, every run, before the market is disarmed and its leases released.
         let (stopped, positions) = self.stop().await;
+        // What came in during Stop, before the session drains.
+        self.tell();
+        let found = Stopped {
+            ok,
+            halted,
+            stopped,
+            positions,
+        };
+        ((self, found), control)
+    }
+
+    /// The audit once the session has drained after Stop and its run has ended (decision 0169
+    /// item 9): the notes since printed (but the drain's own close), then true when every step
+    /// happened, Stop sent every cancel and each was accepted, every order of ours on the market
+    /// ended cancelled, none of them filled during the run, no fill moved the inventory, and no
+    /// fill not of our orders or position change came in.
+    fn audit(&self, found: Stopped) -> bool {
+        self.tell_notes(false);
         let unmoved = self.inventory_unmoved();
         let cancelled = self.owned_cancelled();
         let account = self.account_unmoved();
-        drop(control);
-        ok && !halted && stopped && positions && unmoved && cancelled && account
+        found.ok
+            && !found.halted
+            && found.stopped
+            && found.positions
+            && unmoved
+            && cancelled
+            && account
     }
 
     /// True when every order of ours on the market ended cancelled: one still open, or ended

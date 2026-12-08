@@ -40,10 +40,10 @@ use fbc_core::{
 use fbc_journal::{JournalSink, Record, Recorded};
 use fbc_oms::{Admission, ControlCommand, FillLedger, FillRouted, LedgerConfig};
 use fbc_runtime::{
-    Changed, Connector, Decide, ExecHandler, ExecOrders, ExecSession, ExecSessionError,
-    IngestClock, Journal, Ladder, LadderSubmission, LadderWithdrawal, Liveness, MdSession,
-    MdSessionConfig, MdVenue, MdVenueConfig, Member, ProxyConfig, ReconnectPacing, ShardError,
-    ShardHost, Unsubmitted, WriteStall,
+    Changed, Connector, Decide, DrainBound, ExecControl, ExecHandler, ExecOrders, ExecSession,
+    ExecSessionError, IngestClock, Journal, Ladder, LadderSubmission, LadderWithdrawal, Liveness,
+    MdSession, MdSessionConfig, MdVenue, MdVenueConfig, Member, ProxyConfig, ReconnectPacing,
+    ShardError, ShardHost, Unsubmitted, WriteStall,
 };
 
 /// The price of the toy's trade the market-data server sends with its upgrade answer.
@@ -1094,4 +1094,152 @@ async fn a_ladder_command_whose_session_fails_before_reporting_it_is_handed_back
         unreachable!("matched above");
     };
     assert!(decide.oms.reg.withdraw(auth));
+}
+
+/// A decide pass that, on its first pass with an instrument, plans a fee query for its session
+/// and asks the session to drain, in that pass (`in_pass`) or as the host hands the command
+/// over; it keeps every call the host made of it.
+struct DrainsInPass {
+    orders: ExecOrders,
+    control: ExecControl,
+    in_pass: bool,
+    planned: bool,
+    handed: Vec<Handed>,
+}
+
+impl DrainsInPass {
+    fn drain(&self) {
+        let bound = DrainBound::new(Duration::from_secs(1)).unwrap();
+        self.control.drain_then_stop(bound);
+    }
+}
+
+impl Decide for DrainsInPass {
+    fn decide(&mut self, instruments: &[InstrumentId], ladder: &mut Ladder) {
+        if self.planned || instruments.is_empty() {
+            return;
+        }
+        self.planned = true;
+        ladder.push_control(&self.orders, ControlCommand::FeeQuery);
+        if self.in_pass {
+            self.drain();
+        }
+    }
+
+    fn unsubmitted(&mut self, command: Unsubmitted) {
+        self.handed.push(Handed::Unsubmitted(control_of(&command)));
+    }
+
+    fn submitted(&mut self, submission: LadderSubmission<'_>) {
+        let (account, rpc) = (submission.account(), submission.rpc());
+        let command = submission.command().clone();
+        self.handed.push(Handed::Submitted(account, rpc, command));
+        if !self.in_pass {
+            self.drain();
+        }
+    }
+
+    fn withdrawn(&mut self, withdrawal: LadderWithdrawal) {
+        let control = control_of(withdrawal.command());
+        let (account, rpc) = (withdrawal.account(), withdrawal.rpc());
+        self.handed.push(Handed::Withdrawn(account, rpc, control));
+    }
+}
+
+/// An order-entry handler that marks an instrument changed on its first event, so the host
+/// runs a pass, and keeps every report of a command.
+struct MarksOnce {
+    changed: Changed,
+    marked: bool,
+    reports: Rc<RefCell<Vec<SubmitHandle>>>,
+}
+
+impl ExecHandler for MarksOnce {
+    fn on_exec(&mut self, _: Envelope<ExecEvent>) {
+        if !std::mem::replace(&mut self.marked, true) {
+            self.changed.mark(InstrumentId::new(1));
+        }
+    }
+
+    fn on_submitted(&mut self, handle: SubmitHandle) {
+        self.reports.borrow_mut().push(handle);
+    }
+}
+
+/// One session whose first event calls for a pass whose decide asks its drain, in the pass or
+/// as the host hands its fee query over: what the host handed back, what the session
+/// reported, and every text frame the venue heard.
+async fn drained_in_a_pass(in_pass: bool) -> (Vec<Handed>, Vec<SubmitHandle>, Vec<String>, u64) {
+    let clock = IngestClock::new();
+    let mut host = ShardHost::new(clock.clone());
+    let mut server = ScriptedWs::start().await;
+    let reserved = Reserved::default();
+    let mut config = session_config(&server.url(), &reserved);
+    config.clock = clock.clone();
+    let reports = Rc::default();
+    let handler = MarksOnce {
+        changed: host.changed(),
+        marked: false,
+        reports: Rc::clone(&reports),
+    };
+    let (mut exec, control) = ExecSession::new(config, handler).unwrap();
+    let mut decide = DrainsInPass {
+        orders: exec.orders(),
+        control,
+        in_pass,
+        planned: false,
+        handed: Vec::new(),
+    };
+    let script = async move {
+        let mut peer = server.accept().await;
+        let mut heard = vec![peer.recv().await];
+        peer.send("auth|ok=1|token=toy-session-token");
+        while let Some(text) = peer.next().await {
+            heard.push(text);
+        }
+        (heard, peer)
+    };
+    let members = vec![Member::exec(&mut exec)];
+    let (ran, (heard, peer)) = tokio::join!(host.run(members, &mut decide), script);
+    ran.unwrap();
+    assert!(peer.client_closed());
+    let reports = reports.borrow().clone();
+    (decide.handed, reports, heard, host.unsubmitted())
+}
+
+/// A ladder command for a session the pass asked to drain is handed back, never submitted or
+/// written: the session's drain began as the host polled it before the command's turn, and
+/// the host finds it taking no more (decision 0169 item 5, 0100 item 7).
+#[tokio::test]
+async fn a_ladder_command_for_a_session_asked_to_drain_in_the_pass_is_handed_back_never_written() {
+    let (handed, reports, heard, unsubmitted) = drained_in_a_pass(true).await;
+    let want = [Handed::Unsubmitted(Some(ControlCommand::FeeQuery))];
+    assert_eq!(handed, want);
+    assert_eq!(unsubmitted, 1);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert!(
+        !heard.iter().any(|text| text.starts_with("fees|")),
+        "{heard:?}"
+    );
+}
+
+/// A ladder command submitted as its session is asked to drain, before the session took it, is
+/// withdrawn and handed back under the account and request id it was handed over with, never
+/// reported by the session or written: the drain's beginning leaves the host's kept command for
+/// it (decision 0169 item 5, 0167).
+#[tokio::test]
+async fn a_ladder_command_submitted_as_the_session_is_asked_to_drain_is_withdrawn_unreported() {
+    let (handed, reports, heard, unsubmitted) = drained_in_a_pass(false).await;
+    let [Handed::Submitted(account, rpc, ref command), ref withdrawn] = handed[..] else {
+        panic!("{handed:?}");
+    };
+    assert_eq!(command, &VenueCommand::FeeQuery);
+    let back = Handed::Withdrawn(account, rpc, Some(ControlCommand::FeeQuery));
+    assert_eq!((account, withdrawn), (armed_oms::ACCT, &back));
+    assert_eq!(unsubmitted, 1);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert!(
+        !heard.iter().any(|text| text.starts_with("fees|")),
+        "{heard:?}"
+    );
 }

@@ -105,7 +105,7 @@ Lines (each step with the milliseconds since the start):
   STEP closed        the order event reporting the order cancelled, nothing of it filled
   STEP stop          kill switch on, cancel all sent (each order of ours still open, by venue
                      id: no resync shows every open order on Paradex's 6 s snapshot lag, so no
-                     instrument cancel-all), session closed
+                     instrument cancel-all); the session then drains and closes
   POSITION after the first fill: ...  GET /positions read after the first fill the session
                      sees, the market's size compared with the registry's position in lots
                      (with the time since the start and the fills applied)
@@ -115,6 +115,10 @@ Lines (each step with the milliseconds since the start):
   POSITION at Stop: ...  the same comparison once Stop's cancels are answered, on every run,
                      before STEP stop (the market still leased); a mismatch the re-read
                      confirms fails the run
+  DRAIN N ...        after STEP stop, the session drained: the N frames and HTTP answers it
+                     had already received handed on, then it closed (decision 0169); the
+                     checks DONE reports run after it, and a drain cut at its 1 s bound, or a
+                     session that did not end, fails the run
   TIMEOUT <step>     the step did not happen in time; the run Stops
   HALT <step>        the step was not waited for: the position check after the first fill
                      failed (POSITION re-read ... STILL DIFFER); the run Stops

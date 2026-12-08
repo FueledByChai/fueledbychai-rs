@@ -18,7 +18,10 @@ use fbc_journal::ControlEvent;
 use futures_util::{FutureExt, StreamExt};
 use tokio::time::Instant;
 
-use super::{Decoding, ExecHandler, ExecSessionError, Feed, Sink, context, together};
+use super::{
+    Decoding, DrainRun, Drained, ExecHandler, ExecSessionError, Feed, Sink, context, poll_drained,
+    read_drained, together,
+};
 use crate::auth::HandshakeHeaders;
 use crate::in_process::Link;
 use crate::journal::Journal;
@@ -367,6 +370,21 @@ impl Legs {
         self.legs.iter()
     }
 
+    /// The streams whose reconnect a leg's core did not execute because the session drains
+    /// ([`Core::reconnects_dropped`]), taken from every leg.
+    pub(super) fn take_reconnects_dropped(&mut self) -> Vec<StreamId> {
+        let legs = self.legs.iter_mut();
+        let dropped = legs.map(|leg| std::mem::take(&mut leg.core.reconnects_dropped));
+        dropped.flatten().collect()
+    }
+
+    /// Whether a leg's core did not execute a reconnect of `stream` because the session drains
+    /// ([`Core::reconnects_dropped`]).
+    pub(super) fn reconnect_dropped(&self, stream: StreamId) -> bool {
+        let mut legs = self.legs.iter();
+        legs.any(|leg| leg.core.reconnects_dropped.contains(&stream))
+    }
+
     /// Every leg journals into `journal` from now on.
     pub(super) fn set_journal(&mut self, journal: &Journal) {
         for leg in &mut self.legs {
@@ -431,21 +449,27 @@ impl Legs {
 
     /// The run ended: each open leg's epoch ends, journaled closed with a frame waiting on it
     /// stamped behind the close ([`Self::stop`]) and its socket closed (a close frame, if the
-    /// buckets admit one) when the session stopped, retired as a drop when it failed, as the
-    /// order connection's (0053), the handler told; no leg connects again, and the requests
-    /// still in flight are dropped.
-    pub(super) fn finish(&mut self, feed: &mut Feed<'_>) -> Result<(), ExecSessionError> {
+    /// buckets admit one) when the session stopped, closed so once `drained` after every input
+    /// the drain took (decision 0169 item 6), retired as a drop when it failed, as the order
+    /// connection's (0053), the handler told; no leg connects again, and the requests still in
+    /// flight are dropped.
+    pub(super) fn finish(
+        &mut self,
+        feed: &mut Feed<'_>,
+        drained: bool,
+    ) -> Result<(), ExecSessionError> {
         let stopped = stopped(feed);
         if stopped {
             self.stop(&*feed.codec);
         }
+        let closing = stopped || drained;
         for leg in &mut self.legs {
             leg.core.http.clear();
             if let Some(key) = leg.open_key() {
-                if let Some(socket) = leg.ws.as_mut().filter(|_| stopped) {
+                if let Some(socket) = leg.ws.as_mut().filter(|_| closing) {
                     close(socket, &leg.core.rates, key);
                 }
-                let then = if stopped { Then::Stop } else { Then::Drop };
+                let then = if closing { Then::Stop } else { Then::Drop };
                 leg.end(feed, key, then)?;
             }
             leg.state = State::Waiting(None);
@@ -501,6 +525,14 @@ pub(super) async fn take(
     // stamped: the run's end stamps only what still waits (decision 0115).
     if stopped(feed) {
         return Ok(false);
+    }
+    // Once the drain is asked, no attempt is made, a connection that opens is let go with the
+    // wake that brought it, not journaled opened and its codec never told, no codec timer
+    // fires, no silence is judged and no rotation taken; a frame or a result is taken as ever,
+    // its effects not executed (decision 0169 item 2). No leg is polled again: the drain reads
+    // only the open epochs, and the run's end leaves every leg waiting for nothing.
+    if draining(feed) && !matches!(wake, LegWake::Frame(..) | LegWake::Http(_)) {
+        return route(feed, primary, legs).await;
     }
     let leg = &mut legs.legs[i];
     let open = match wake {
@@ -583,7 +615,7 @@ pub(super) async fn take(
     if let Some(key) = leg.open_key().filter(|_| !stopped(feed)) {
         if !open {
             leg.end(feed, key, Then::Drop)?;
-        } else if leg.rotation_due() {
+        } else if leg.rotation_due() && !draining(feed) {
             // Found due after the input, whatever it was: `connection` hears a frame waiting
             // before the rotation, so a leg whose frames never stop would otherwise never rotate
             // (Codex P2 r4734784268 on PR #310).
@@ -614,6 +646,57 @@ fn stopped(feed: &Feed<'_>) -> bool {
     feed.stop.has_changed().is_err()
 }
 
+/// Whether the drain has been asked (decision 0169).
+fn draining(feed: &Feed<'_>) -> bool {
+    feed.draining()
+}
+
+/// The drain of every other endpoint with an open epoch, in plan order, once the order
+/// connection's is done (decision 0169 item 3): on each, every message a read gives without
+/// waiting, until one would wait, the connection ends or a drained input, here or on a
+/// connection drained before, asked to reconnect its stream, none when an input taken before
+/// the call did (decision 0169 item 2); then every result that has come back of the HTTP
+/// requests its calls asked for. Each is stamped, journaled in its open epoch and handed to the
+/// codec, its events to the handler, and counted; nothing the codec asks for is executed.
+/// Nothing more is read once the bound has passed (item 4) or the control has dropped (item 7).
+/// Each epoch stays open, for [`Legs::finish`] to end.
+pub(super) async fn drain(
+    feed: &mut Feed<'_>,
+    legs: &mut Legs,
+    run: &mut DrainRun,
+) -> Result<(), ExecSessionError> {
+    for leg in &mut legs.legs {
+        let Some(key) = leg.open_key() else {
+            continue;
+        };
+        while !stopped(feed) && !run.ended.contains(&leg.stream) {
+            let Drained::Took(Some(Ok(message))) = read_drained(&mut leg.ws, run).await else {
+                break;
+            };
+            run.taken += 1;
+            let rx = leg.ws.as_ref().and_then(Wire::kernel_rx);
+            let mut fx = Effects::new();
+            leg.decode(feed, key, rx, &message, &mut fx);
+            run.asked(&fx, leg.stream);
+        }
+        while !stopped(feed) {
+            let Drained::Took(done) = poll_drained(&mut leg.core.http, run).await else {
+                break;
+            };
+            run.taken += 1;
+            let codec = &*feed.codec;
+            let redact = |input: Inbound<'_>| codec.redact_inbound(input);
+            let stamped = leg.core.stamp_http(Some(&redact), done);
+            if let Some((stamp, done)) = leg.core.admit_http(stamped)? {
+                let mut fx = Effects::new();
+                feed.answer(&mut leg.core.epochs, stamp, done, &mut fx);
+                run.asked(&fx, leg.stream);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The session's error when a timer firing's nonces were mis-reserved.
 fn faulted(feed: &mut Feed<'_>) -> Result<(), ExecSessionError> {
     feed.fault.take().map_or(Ok(()), Err)
@@ -625,7 +708,8 @@ fn faulted(feed: &mut Feed<'_>) -> Result<(), ExecSessionError> {
 /// turn comes and attributed to the input that asked for it; one for a connection not open
 /// (the order connection while it waits to connect, `primary` `None`, or a leg between
 /// epochs) is refused and counted where it was asked for. A leg whose epoch it ends reconnects
-/// through its own pacing. Once the session has stopped, nothing more is executed. Whether the
+/// through its own pacing. Once the session has stopped or reads its drain call, nothing more
+/// is executed, a reconnect so dropped noted for the drain (decision 0169 item 2). Whether the
 /// order connection's epoch is still open (false when it is not given). Once that epoch has
 /// ended, in the batch that handed these back or as one of them ends it, the session takes no
 /// place before anything more is awaited, so no input taken meanwhile finds it placing on a
@@ -639,11 +723,11 @@ pub(super) async fn route(
         if primary.as_ref().is_some_and(|p| !p.open) {
             feed.orders.set_ready(None);
         }
-        if stopped(feed) {
-            primary.iter_mut().for_each(|p| p.core.spilled.clear());
-            legs.legs
-                .iter_mut()
-                .for_each(|leg| leg.core.spilled.clear());
+        // Nothing is routed once the drain is asked, and a reconnect so dropped ends the drain's
+        // reads on the stream it names (decision 0169 item 2).
+        if stopped(feed) || draining(feed) {
+            primary.iter_mut().for_each(|p| p.core.drop_spilled());
+            legs.legs.iter_mut().for_each(|leg| leg.core.drop_spilled());
             break;
         }
         let spilled = primary.as_mut().and_then(|p| p.core.spilled.pop_front());

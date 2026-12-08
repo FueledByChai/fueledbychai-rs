@@ -804,6 +804,16 @@ impl Exchange {
         let _ = self.reply.send((response, done));
         let _ = closed.await;
     }
+
+    /// Answers as [`Exchange::answer`] does, but keeps the connection alive (no `Connection:
+    /// close`), so the client's exchange ends only once it drops its side; returns once the
+    /// client has closed the connection.
+    pub async fn answer_keep_alive(self, head: &str, body: &str) {
+        let response = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let (done, closed) = oneshot::channel();
+        let _ = self.reply.send((response, done));
+        let _ = closed.await;
+    }
 }
 
 impl ScriptedHttp {

@@ -37,6 +37,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
 use crate::connector::Connector;
+use crate::drain_bound::DrainBound;
 use crate::epoch::{Admit, Epochs, Input};
 use crate::http::{self, Bytes, Response, StatusCode};
 use crate::journal::Journal;
@@ -433,6 +434,10 @@ pub(crate) struct Core {
     pub(crate) epochs: Epochs,
     /// Dropped with the consumer's control: the stop signal a pending write observes.
     pub(crate) stop: watch::Receiver<()>,
+    /// An order-entry session's drain, as the consumer asks it (decision 0169): once asked, a
+    /// write waiting takes no timer firing or HTTP result, and only the effects of a command
+    /// reported sent are executed. None on a market-data session.
+    pub(crate) drain: Option<watch::Receiver<Option<DrainBound>>>,
     /// Pending timers: deadline, order set, epoch, tag.
     timers: BinaryHeap<Reverse<(Instant, u64, u32, TimerTag)>>,
     timer_seq: u64,
@@ -457,6 +462,11 @@ pub(crate) struct Core {
     /// The frames and reconnects for a sibling stream the core took, in order, waiting for the
     /// session to execute them on their own connection.
     pub(crate) spilled: VecDeque<(Effect, Option<Stamp>)>,
+    /// The streams whose reconnect, asked for before the session read its drain call, was not
+    /// executed because the session drains, nothing reconnecting (decision 0169 item 2): the
+    /// order connection's epoch then ends before the drain begins, and the drain reads nothing
+    /// on another endpoint's stream, as on one a drained input asks to reconnect.
+    pub(crate) reconnects_dropped: Vec<StreamId>,
 }
 
 /// An HTTP request in flight.
@@ -505,6 +515,7 @@ impl Core {
             write_stall: config.write_stall,
             epochs: Epochs::new(config.conn),
             stop: config.stop,
+            drain: None,
             timers: BinaryHeap::new(),
             timer_seq: 0,
             http: FuturesUnordered::new(),
@@ -516,12 +527,45 @@ impl Core {
             inbound: TrafficClass::Normal,
             siblings: Vec::new(),
             spilled: VecDeque::new(),
+            reconnects_dropped: Vec::new(),
         }
     }
 
     /// The current connection epoch.
     pub(crate) fn current(&self) -> ConnKey {
         self.epochs.current()
+    }
+
+    /// Whether the session's drain has been asked (decision 0169).
+    pub(crate) fn draining(&self) -> bool {
+        self.drain
+            .as_ref()
+            .is_some_and(|asked| asked.borrow().is_some())
+    }
+
+    /// Notes `effects`, a batch in order that the core does not execute because the session
+    /// drains: each reconnect it asks for, up to the first of the core's own stream, which would
+    /// end the epoch before anything behind it is reached ([`Self::reconnects_dropped`],
+    /// decision 0169 items 2 and 3).
+    pub(crate) fn not_executed<'a>(&mut self, effects: impl IntoIterator<Item = &'a Effect>) {
+        for effect in effects {
+            if let Effect::Reconnect { stream, .. } = effect
+                && !self.reconnects_dropped.contains(stream)
+            {
+                self.reconnects_dropped.push(*stream);
+            }
+            if ends_epoch(effect, self.own) {
+                break;
+            }
+        }
+    }
+
+    /// Drops what waits to be executed on another stream's connection ([`Self::spilled`]), once
+    /// the session has stopped or reads its drain call, noted as not executed
+    /// ([`Self::not_executed`]).
+    pub(crate) fn drop_spilled(&mut self) {
+        let spilled = std::mem::take(&mut self.spilled);
+        self.not_executed(spilled.iter().map(|(effect, _)| effect));
     }
 
     /// Inputs whose codec's spans did not fit them.
@@ -811,9 +855,11 @@ impl Core {
         // `charged` speaks for the frames alone: each HTTP request is charged as it starts.
         let effects = fx.take().into_iter();
         let effects = effects
-            .map(|e| {
-                let frame_charged = charged && !is_http(&e);
-                (e, frame_charged, origin)
+            .map(|effect| Due {
+                charged: charged && !is_http(&effect),
+                effect,
+                origin,
+                reported: false,
             })
             .collect();
         self.run_effects(ws, inputs, effects).await
@@ -821,15 +867,26 @@ impl Core {
 
     /// Executes `fx` as [`Self::execute`] does, attributed to the input stamped `origin`, every
     /// frame and HTTP request in it already charged with the connection each request opens
-    /// ([`http_of`]), so none is charged again (PR #90 Reviewer B B7).
+    /// ([`http_of`]), so none is charged again (PR #90 Reviewer B B7). `reported` when they are
+    /// a command's the handler was told was sent, which a drain asked since still executes
+    /// (decision 0169 item 2).
     pub(crate) async fn execute_all_charged(
         &mut self,
         ws: &mut Option<impl Wire>,
         inputs: &mut dyn EpochInputs,
         mut fx: Effects,
         origin: Option<Stamp>,
+        reported: bool,
     ) -> Result<bool, SessionError> {
-        let effects = fx.take().into_iter().map(|e| (e, true, origin)).collect();
+        let effects = fx.take().into_iter();
+        let effects = effects
+            .map(|effect| Due {
+                effect,
+                charged: true,
+                origin,
+                reported,
+            })
+            .collect();
         self.run_effects(ws, inputs, effects).await
     }
 
@@ -837,20 +894,27 @@ impl Core {
     /// is attributed to ([`Self::execute`]). Once the control has dropped, or `inputs` halted,
     /// none is executed and the epoch has ended, so what a timer firing or an HTTP result asked
     /// for while a write waited is not executed after a stop that came as the write completed
-    /// (FBC-bnl).
+    /// (FBC-bnl). Once the drain has been asked, only a command's reported sent is executed;
+    /// every other is dropped uncharged with the rest of its batch, and the epoch stays open for
+    /// the session to end, the reconnects among them noted for it ([`Core::not_executed`],
+    /// decision 0169 item 2).
     async fn run_effects(
         &mut self,
         ws: &mut Option<impl Wire>,
         inputs: &mut dyn EpochInputs,
-        mut effects: VecDeque<(Effect, bool, Option<Stamp>)>,
+        mut effects: VecDeque<Due>,
     ) -> Result<bool, SessionError> {
         let key = self.current();
         let epoch = key.epoch;
         let own = self.own;
         let mut open = self.stop.has_changed().is_ok() && !inputs.halted();
         while open
-            && let Some((effect, charged, origin)) =
-                next_admitted(&mut effects, &self.rates, key, own, ws.is_some())
+            && let Some(Due {
+                effect,
+                charged,
+                origin,
+                ..
+            }) = next_admitted(&mut effects, self, key, ws.is_some())
         {
             match (effect, ws.as_mut()) {
                 (
@@ -953,13 +1017,16 @@ impl Core {
     /// for first, waits too: that reconnect ends the epoch before its turn, so it is never sent
     /// (Codex r4177934308); so does one asked for once the control has dropped or the inputs
     /// halted, which no effect follows (Reviewer B, B6). Once the inputs halted, no further
-    /// result or firing is taken while the write waits.
+    /// result or firing is taken while the write waits. Nor once the drain has been asked, which
+    /// takes the results itself once the write ends, and which the write reads as it waits; what
+    /// an input taken before asks for then waits with the batch, never started (decision 0169
+    /// item 2).
     async fn write(
         &mut self,
         ws: &mut impl Wire,
         inputs: &mut dyn EpochInputs,
         message: Message,
-        effects: &mut VecDeque<(Effect, bool, Option<Stamp>)>,
+        effects: &mut VecDeque<Due>,
     ) -> Result<bool, SessionError> {
         let (epoch, own) = (self.current().epoch, self.own);
         // A window past the end of the clock never runs out.
@@ -974,16 +1041,20 @@ impl Core {
             // Inputs that halted take no more: each input taken is journaled in the open epoch,
             // so it must reach the codec (Codex P1 r4215753453 on PR #115).
             let halted = inputs.halted();
+            // The drain, once asked, wakes the wait once, ahead of a timer falling due with it.
+            let draining = self.draining();
+            let taking = !halted && !draining;
             let woke = tokio::select! {
                 biased;
                 sent = &mut send => return Ok(sent.is_ok()),
                 _ = self.stop.changed() => return Ok(false),
-                _ = sleep_or_never(timer), if !halted => None,
+                () = asked(&mut self.drain), if !draining => continue,
+                _ = sleep_or_never(timer), if taking => None,
                 _ = sleep_or_never(stalled) => {
                     self.counters.write_stalls += 1;
                     return Ok(false);
                 }
-                Some(done) = self.http.next(), if !halted => Some(done),
+                Some(done) = self.http.next(), if taking => Some(done),
             };
             let mut more = Effects::new();
             let stamp = match woke {
@@ -1003,16 +1074,23 @@ impl Core {
             if let Some(stamp) = stamp {
                 // A stop the input brought, its handler dropping the control or the inputs
                 // halting, starts no request either: it would be charged and journaled after
-                // the stop, never sent (Reviewer B, B6).
+                // the stop, never sent (Reviewer B, B6); nor does a drain it brought (decision
+                // 0169 item 2).
                 let stopped = self.stop.has_changed().is_err() || inputs.halted();
-                let mut ends = stopped || effects.iter().any(|(e, ..)| ends_epoch(e, own));
+                let ends_any = |due: &Due| ends_epoch(&due.effect, own);
+                let mut ends = stopped || self.draining() || effects.iter().any(ends_any);
                 for effect in more.take() {
                     ends |= ends_epoch(&effect, own);
                     match effect {
                         ask @ Effect::Http { .. } if !ends => {
                             self.ask(inputs, epoch, ask, false);
                         }
-                        other => effects.push_back((other, false, Some(stamp))),
+                        effect => effects.push_back(Due {
+                            effect,
+                            charged: false,
+                            origin: Some(stamp),
+                            reported: false,
+                        }),
                     }
                 }
             }
@@ -1269,22 +1347,56 @@ pub(crate) fn http_of(effect: &Effect) -> Option<[Request; 2]> {
     Some([request, connect])
 }
 
-/// The next of `effects` to execute, with whether it was charged already and the input it is
-/// attributed to: a frame on stream `own` of a socket endpoint is charged on connection `key`
-/// as its turn comes, unless it was already, and one the buckets refuse is dropped unwritten
-/// (decision 0030); an HTTP request is charged as it starts ([`start_http`]).
+/// An effect of a batch waiting its turn ([`Core::run_effects`]).
+pub(crate) struct Due {
+    effect: Effect,
+    /// Whether it was charged already.
+    charged: bool,
+    /// The input it is attributed to.
+    origin: Option<Stamp>,
+    /// Whether it is of a command the handler was told was sent, which a drain asked since
+    /// still executes (decision 0169 item 2).
+    reported: bool,
+}
+
+/// The next of `effects` for `core` to execute: a frame on `core`'s own stream of a socket
+/// endpoint is charged on connection `key` as its turn comes, unless it was already, and one the
+/// buckets refuse is dropped unwritten (decision 0030); an HTTP request is charged as it starts
+/// ([`start_http`]). Once the drain has been asked, the first not of a command reported sent is
+/// dropped unexecuted and uncharged with the rest of the batch behind it, which holds only what
+/// a write took meanwhile, never a command's reported sent; the reconnects among them are noted
+/// for the drain ([`Core::not_executed`], decision 0169 item 2).
 fn next_admitted(
-    effects: &mut VecDeque<(Effect, bool, Option<Stamp>)>,
-    rates: &RateLimiter,
+    effects: &mut VecDeque<Due>,
+    core: &mut Core,
     key: ConnKey,
-    own: StreamId,
     socket: bool,
-) -> Option<(Effect, bool, Option<Stamp>)> {
-    std::iter::from_fn(|| effects.pop_front()).find_map(|(effect, charged, origin)| {
-        let request = frame_of(&effect, own, socket).filter(|_| !charged);
-        let admitted = request.is_none_or(|r| rates.charge(Instant::now(), key, &[r]).is_ok());
-        admitted.then_some((effect, charged, origin))
-    })
+) -> Option<Due> {
+    while let Some(due) = effects.pop_front() {
+        if core.draining() && !due.reported {
+            let rest = std::mem::take(effects);
+            let dropped = std::iter::once(&due).chain(&rest);
+            core.not_executed(dropped.map(|due| &due.effect));
+            return None;
+        }
+        let request = frame_of(&due.effect, core.own, socket).filter(|_| !due.charged);
+        if request.is_none_or(|r| core.rates.charge(Instant::now(), key, &[r]).is_ok()) {
+            return Some(due);
+        }
+    }
+    None
+}
+
+/// Resolves once the drain `asked` has been asked; never on a session that has no drain, nor
+/// once the control has dropped, which the stop's own channel says.
+pub(crate) async fn asked(asked: &mut Option<watch::Receiver<Option<DrainBound>>>) {
+    let dropped = match asked {
+        Some(asked) => asked.wait_for(Option::is_some).await.is_err(),
+        None => true,
+    };
+    if dropped {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// The request of the HTTP effect `ask`, for the codec of epoch `key`, as it runs beside the

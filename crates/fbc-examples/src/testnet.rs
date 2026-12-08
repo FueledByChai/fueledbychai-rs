@@ -12,7 +12,9 @@
 //!   ([`touch`], `GET /orderbook`).
 //! - **The session** ([`config`], [`session_config`]): order entry on the WebSocket, the REST
 //!   base for the login and the resync, the testnet chain id, reconnects paced, and the account's
-//!   one nonce source.
+//!   one nonce source; run beside the driver until it is done, then stopped by the control's
+//!   drop ([`drive_with`]) or drained then stopped (testnet_trade, [`drive_then_drain`], decision
+//!   0169).
 //! - **What both keep**: the client-id high-water mark in the lease directory ([`HighWater`]),
 //!   blocking work off the runtime's thread ([`off_thread`]), and the output on a thread of its
 //!   own ([`detached`]).
@@ -39,8 +41,8 @@ use fbc_journal::NonceSourceId;
 use fbc_oms::{ResyncReport, ResyncSnapshot};
 use fbc_runtime::http::{Bytes, Method, Request};
 use fbc_runtime::{
-    Connector, ExecSession, ExecSessionConfig, IngestClock, ProxyConfig, RateLimiter,
-    ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
+    Connector, DrainBound, ExecControl, ExecSession, ExecSessionConfig, IngestClock, ProxyConfig,
+    RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
 };
 use fbc_venue_paradex::auth::{CHAIN_ID, REFRESH, REST_URL, SIGNATURE_LIFETIME, TIMEOUT};
 use fbc_venue_paradex::factory::{EXEC_MODE, EXEC_URL, RPC_TIMEOUT};
@@ -531,6 +533,43 @@ pub async fn drive_with<H: fbc_runtime::ExecHandler, T>(
             let _ = tokio::time::timeout(Duration::from_secs(5), &mut running).await;
             Ok(ok)
         }
+    }
+}
+
+/// Runs the session's `running` beside `driver` until the driver is done and hands back the
+/// session's control, then asks the session to drain then stop within `bound` (decision 0169)
+/// and waits at most `wait` for the run to end: the driver's output, and `Ok(())` when the run
+/// ended within the wait as a drain ends, otherwise why not (it was still running, or it ended
+/// in an error). The control is dropped then, which stops a run still going at once (0169 item
+/// 7). The session's end before the driver's is an error. The driver is polled first, so the
+/// two are polled in a fixed order.
+pub async fn drive_then_drain<T, E: std::fmt::Display>(
+    running: impl Future<Output = Result<(), E>>,
+    driver: impl Future<Output = (T, ExecControl)>,
+    bound: DrainBound,
+    wait: Duration,
+) -> Result<(T, Result<(), String>), String> {
+    tokio::pin!(running);
+    tokio::pin!(driver);
+    tokio::select! {
+        biased;
+        (out, control) = &mut driver => {
+            control.drain_then_stop(bound);
+            let ended = match tokio::time::timeout(wait, &mut running).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("it ended in an error after its drain: {e}")),
+                Err(_) => Err(format!(
+                    "it did not end within {} s of its drain",
+                    wait.as_secs()
+                )),
+            };
+            drop(control);
+            Ok((out, ended))
+        }
+        ended = &mut running => Err(match ended {
+            Ok(()) => "stopped".to_owned(),
+            Err(e) => e.to_string(),
+        }),
     }
 }
 
