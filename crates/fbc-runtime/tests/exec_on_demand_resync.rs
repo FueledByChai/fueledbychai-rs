@@ -1,8 +1,11 @@
 //! FBC-rqz0's done line (decision 0171): on a venue that declares it, the consumer asks the
 //! order-entry session for a resync mid-epoch through `ExecOrders::resync`. The session asks the
 //! codec's resync at the end of the next turn at which the epoch still places, after the
-//! commands waiting, on the epoch's own connection and login; it holds no place or amend while
-//! the resync runs, and its rows add or release no order held unprotected (items 3 to 5). Each
+//! commands waiting, on the epoch's own connection and login; one requested while a turn takes
+//! its commands is the next turn's, so a cancel the handler submits with it goes first; it holds
+//! no place or amend while the resync runs, and its rows add or release no order held
+//! unprotected (items 3 to 5). The handler is told `Asked` as the ask's first read is journaled,
+//! before that read's write ends, and `Unwritten` when the codec asks no read (item 3). Each
 //! refusal comes at once with nothing written (item 1). Reads the buckets refuse as Normal
 //! traffic go unwritten, the safety reserve kept for cancels, and later asks are refused until
 //! the buckets would admit them, or for the rest of the session where they never could (item 3).
@@ -10,9 +13,10 @@
 //! over REST is `ResyncFailed`, the epoch kept (item 6). A request lapses with its epoch, a
 //! rotation, a stop or a drain asked before it is asked; an answer the drain hands on ends it; a
 //! drain brought as its reads are built leaves them written and told, and a stop brought then
-//! leaves them unwritten and untold (item 7). The journal replays to the same reports, events and
-//! counts, and exact replay finds unwritten only the reads that were not written: those the
-//! buckets refused, and those a stop overtook, which replay reads as `Unwritten` (item 8).
+//! leaves them uncharged, unwritten and untold, the buckets admitting them or not (item 7). The
+//! journal replays to the same reports, events and counts, and exact replay finds unwritten only
+//! the reads that were not written: those the buckets refused, and those a stop overtook, which
+//! replay reads as `Unwritten` (item 8).
 //! fbc-oms compares the answer at its watermark, taking the ask's time as the snapshot's request
 //! time, and views nothing (items 9 and 10); a place it authorized before an on-demand resync
 //! that registers an orphan is refused at submit.
@@ -46,10 +50,13 @@ use fbc_core::{
     ExecEndpoint, ExecEvent, ExecSink, FieldSpec, HttpFailure, HttpPlan, HttpResponse, HttpTag,
     Inbound, InboundSpans, InstrumentSpecDraft, LimitScope, MdCodec, MonoNs, NotSentReason, OpKind,
     PathStamps, RateLimit, RawFrame, RpcId, Secrets, SignedLots, SpecTable, StreamId, SubmitHandle,
-    Subscription, SymbolError, TagSet, TimerTag, VenueCaps, VenueCommand, VenueConfig, VenueError,
-    VenueFactory, VenueOrderSnapshot, WallNs, encode_cid,
+    Subscription, SymbolError, TagSet, TimerTag, TrafficClass, VenueCaps, VenueCommand,
+    VenueConfig, VenueError, VenueFactory, VenueOrderSnapshot, WallNs, encode_cid,
 };
-use fbc_journal::{JournalReader, JournalWriter, RedactionKey, SinkConfig, journal_queue};
+use fbc_journal::{
+    JournalReader, JournalSink, JournalWriter, Opaque, Record, Recorded, RedactionKey, SinkConfig,
+    journal_queue,
+};
 use fbc_oms::{
     AccountView, Admission, FillLedger, FillTime, LadderConfig, LedgerConfig, OrderKey,
     PositionCheck, ResyncReport, ResyncSnapshot,
@@ -93,13 +100,28 @@ type Log = Rc<RefCell<Vec<Heard>>>;
 type Hook = Rc<RefCell<Option<Box<dyn FnMut(&ExecEvent)>>>>;
 /// What the handler runs on each event's whole envelope, after its hook.
 type Whole = Rc<RefCell<Option<Box<dyn FnMut(&Envelope<ExecEvent>)>>>>;
+/// What the handler runs on each submission report, each on-demand report, each set of orders
+/// held unprotected and each epoch's end, as it is told it, before it keeps it.
+type Told = Rc<RefCell<Option<Box<dyn FnMut(&Heard)>>>>;
 
-/// Keeps what it is told, running its hooks on each event first.
+/// Keeps what it is told, running its hooks on each event, and its `told` hook on everything
+/// else, first.
 #[derive(Clone, Default)]
 struct Keep {
     log: Log,
     hook: Hook,
     whole: Whole,
+    told: Told,
+}
+
+impl Keep {
+    /// Runs the `told` hook on `heard`, then keeps it.
+    fn keep(&self, heard: Heard) {
+        if let Some(told) = self.told.borrow_mut().as_mut() {
+            told(&heard);
+        }
+        self.log.borrow_mut().push(heard);
+    }
 }
 
 impl ExecHandler for Keep {
@@ -115,21 +137,19 @@ impl ExecHandler for Keep {
 
     fn on_submitted(&mut self, handle: SubmitHandle) {
         let receipt = handle.receipt.map(drop);
-        self.log
-            .borrow_mut()
-            .push(Heard::Submitted(handle.rpc, receipt));
+        self.keep(Heard::Submitted(handle.rpc, receipt));
     }
 
     fn on_unprotected(&mut self, orders: &[VenueOrderSnapshot]) {
-        self.log.borrow_mut().push(Heard::Unprotected(orders.len()));
+        self.keep(Heard::Unprotected(orders.len()));
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {
-        self.log.borrow_mut().push(Heard::Ended(key));
+        self.keep(Heard::Ended(key));
     }
 
     fn on_resync(&mut self, report: OnDemandResync) {
-        self.log.borrow_mut().push(Heard::Resync(report));
+        self.keep(Heard::Resync(report));
     }
 }
 
@@ -353,6 +373,77 @@ async fn an_on_demand_resync_goes_after_what_waits_on_the_epochs_own_login_and_h
     assert_eq!((c.on_demand_resyncs, c.on_demand_unwritten), (2, 0));
     assert_eq!((c.on_demand_timeouts, c.resync_timeouts), (0, 0));
     assert_eq!((c.unready_refusals, c.in_flight_refusals), (0, 0));
+}
+
+/// Item 3: a request taken while the turn takes its commands is the next turn's. The handler,
+/// told a place was sent, submits a cancel and asks the resync in that call: the cancel goes out
+/// first, at the next turn, and the resync's read is asked at that turn's end, behind it, so a
+/// cancel submitted with the request is written before the read.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_submitted_with_the_request_as_a_place_is_sent_goes_before_the_read() {
+    let thaw = freeze();
+    let mut server = ScriptedWs::start().await;
+    let config = session_config(&server.url(), &Reserved::default());
+    let (mut session, control, orders, keep) = keep_session(config);
+    let (log, told) = (Rc::clone(&keep.log), Rc::clone(&keep.told));
+    let oms = Rc::new(RefCell::new(Oms::armed()));
+    let cancelled = Rc::new(Cell::new(None));
+    let requested = Rc::new(Cell::new(None));
+    let (took, asked_for) = (Rc::clone(&cancelled), Rc::clone(&requested));
+    let script = async move {
+        let mut peer = server.accept().await;
+        ready(&mut peer, &log, &orders).await;
+        let (place, cancel) = {
+            let mut oms = oms.borrow_mut();
+            (oms.place(), oms.cancel())
+        };
+        let placed = orders.submit(place).unwrap();
+        // Told the place was sent, the handler submits the cancel and asks the resync.
+        let (asking, mut cancel) = (orders.clone(), Some(cancel));
+        *told.borrow_mut() = Some(Box::new(move |h| {
+            if *h == Heard::Submitted(placed, Ok(())) {
+                let cancel = cancel.take().unwrap();
+                took.set(Some(asking.submit(cancel).unwrap()));
+                asked_for.set(Some(asking.resync()));
+            }
+        }));
+        let frames = [peer.recv().await, peer.recv().await, peer.recv().await];
+        *told.borrow_mut() = None;
+        let cancelled = cancelled.get().unwrap();
+        assert_eq!(requested.get(), Some(Ok(())));
+        assert!(
+            frames[0].starts_with(&format!("place|rpc={}|", placed.0)),
+            "{frames:?}"
+        );
+        assert!(
+            frames[1].starts_with(&format!("cancel|rpc={}|", cancelled.0)),
+            "{frames:?}"
+        );
+        let w2 = watermark(&frames[2]);
+        settle(|| reports(&log).len() == 1).await;
+        assert_eq!(asked(&log, 0).1.0.to_string(), w2);
+        answer(&peer, &w2, &[]);
+        settle(|| ends(&log) == 2).await;
+        churn().await;
+        assert!(peer.quiet());
+        drop(control);
+        while peer.next().await.is_some() {}
+        (placed, cancelled)
+    };
+    let (run, (placed, cancelled)) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    // The cancel was reported sent, at the next turn, before the resync was asked at its end.
+    let log = keep.log.borrow();
+    let at = |h: &Heard| log.iter().position(|x| x == h).unwrap();
+    let ask = log
+        .iter()
+        .position(|h| matches!(h, Heard::Resync(_)))
+        .unwrap();
+    assert!(at(&Heard::Submitted(placed, Ok(()))) < at(&Heard::Submitted(cancelled, Ok(()))));
+    assert!(at(&Heard::Submitted(cancelled, Ok(()))) < ask);
+    let c = session.counters();
+    assert_eq!((c.on_demand_resyncs, c.on_demand_unwritten), (1, 0));
 }
 
 /// Item 1: each refusal comes at once, nothing written: the epoch does not place (before the
@@ -910,45 +1001,49 @@ async fn a_request_taken_as_the_control_drops_is_never_asked() {
 type Slot = Mutex<Option<ExecControl>>;
 
 /// What an [`ActingCodec`] does with the control in its slot once it has built an on-demand
-/// resync.
+/// resync, or with the resync itself.
 #[derive(Clone, Copy)]
 enum Act {
     /// Asks the session's drain.
     Drain,
     /// Drops the control: the session's stop.
     Stop,
+    /// Asks no read for it: the toy's resync is built, and nothing it asks for is handed on.
+    Silent,
 }
 
-/// The toy as [`HELD`] declares it, whose codec asks the session's drain, or brings its stop,
-/// from within each on-demand resync it is asked: as another thread would after the turn read
-/// neither, before the resync's reads are written.
+/// The toy as `venue` declares it ([`HELD`], or one built with other limits), whose codec asks
+/// the session's drain, or brings its stop, from within each on-demand resync it is asked: as
+/// another thread would after the turn read neither, before the resync's reads are written; or
+/// asks no read for it.
 struct ActsAsAsked {
+    venue: &'static Held,
     slot: &'static Slot,
     act: Act,
 }
 
 impl VenueFactory for ActsAsAsked {
     fn id(&self) -> &'static str {
-        HELD.id()
+        self.venue.id()
     }
 
     fn config_schema(&self) -> &'static [FieldSpec] {
-        HELD.config_schema()
+        self.venue.config_schema()
     }
 
     fn caps(&self, cfg: &VenueConfig) -> Result<VenueCaps, ConfigError> {
-        HELD.caps(cfg)
+        self.venue.caps(cfg)
     }
 
     fn parse_fbc_common_symbol(&self, s: &str) -> Result<AssetKey, SymbolError> {
-        HELD.parse_fbc_common_symbol(s)
+        self.venue.parse_fbc_common_symbol(s)
     }
 
     fn discover(
         &self,
         cfg: &VenueConfig,
     ) -> Result<HttpPlan<Vec<InstrumentSpecDraft>>, VenueError> {
-        HELD.discover(cfg)
+        self.venue.discover(cfg)
     }
 
     fn plan_md(
@@ -957,15 +1052,15 @@ impl VenueFactory for ActsAsAsked {
         specs: &SpecTable,
         subs: &BTreeSet<Subscription>,
     ) -> Result<Vec<EndpointPlan>, VenueError> {
-        HELD.plan_md(cfg, specs, subs)
+        self.venue.plan_md(cfg, specs, subs)
     }
 
     fn md_codec(&self, cfg: &VenueConfig, ep: &EndpointPlan) -> Box<dyn MdCodec> {
-        HELD.md_codec(cfg, ep)
+        self.venue.md_codec(cfg, ep)
     }
 
     fn plan_exec(&self, cfg: &VenueConfig) -> Result<Vec<ExecEndpoint>, VenueError> {
-        HELD.plan_exec(cfg)
+        self.venue.plan_exec(cfg)
     }
 
     fn exec_codec(
@@ -982,7 +1077,9 @@ impl VenueFactory for ActsAsAsked {
                 resyncs: 0,
             })
         };
-        HELD.exec_codec(cfg, creds).map(|built| built.map(wrap))
+        self.venue
+            .exec_codec(cfg, creds)
+            .map(|built| built.map(wrap))
     }
 
     fn test_connection(
@@ -990,12 +1087,12 @@ impl VenueFactory for ActsAsAsked {
         cfg: &VenueConfig,
         creds: Secrets,
     ) -> Option<Result<HttpPlan<AccountSummary>, VenueError>> {
-        HELD.test_connection(cfg, creds)
+        self.venue.test_connection(cfg, creds)
     }
 }
 
-/// The toy's codec, doing `act` with the control in `slot` once it has built each resync after
-/// the first, which is the epoch's own.
+/// The toy's codec, doing `act` with the control in `slot`, or with the resync, once it has
+/// built each resync after the first, which is the epoch's own.
 struct ActingCodec {
     inner: Box<dyn ExecCodec>,
     slot: &'static Slot,
@@ -1057,9 +1154,14 @@ impl ExecCodec for ActingCodec {
     }
 
     fn resync(&mut self, ctx: &EncodeCtx, fx: &mut Effects) {
-        self.inner.resync(ctx, fx);
         self.resyncs += 1;
-        if self.resyncs == 1 {
+        let on_demand = self.resyncs > 1;
+        if on_demand && matches!(self.act, Act::Silent) {
+            self.inner.resync(ctx, &mut Effects::new());
+            return;
+        }
+        self.inner.resync(ctx, fx);
+        if !on_demand {
             return;
         }
         let mut slot = self.slot.lock().unwrap();
@@ -1070,6 +1172,7 @@ impl ExecCodec for ActingCodec {
                 }
             }
             Act::Stop => drop(slot.take()),
+            Act::Silent => {}
         }
     }
 
@@ -1100,7 +1203,11 @@ async fn a_drain_asked_as_the_resync_is_built_leaves_it_written_and_told_asked()
     let mut server = ScriptedWs::start().await;
     let slot: &'static Slot = Box::leak(Box::new(Mutex::new(None)));
     let act = Act::Drain;
-    let venue: &'static ActsAsAsked = Box::leak(Box::new(ActsAsAsked { slot, act }));
+    let venue: &'static ActsAsAsked = Box::leak(Box::new(ActsAsAsked {
+        venue: &HELD,
+        slot,
+        act,
+    }));
     let mut config = session_config(&server.url(), &Reserved::default());
     config.venue = venue;
     let cfg = config.cfg.clone();
@@ -1238,10 +1345,12 @@ async fn an_asked_request_answered_during_the_drain_is_handed_on() {
 }
 
 /// Items 3 and 7: the consumer's stop, brought from another thread after the turn read none and
-/// before the on-demand resync's read is written, leaves that read unwritten and the handler told
-/// nothing of it, though the codec was asked; the session ends. Item 8: the journal holds the
-/// context with no write behind it, so its replay hands `Unwritten`, as item 8 reads any record
-/// after the context that is not its write, and exact replay counts the read unwritten.
+/// before the on-demand resync's read is charged, leaves that read uncharged (an account limit
+/// counting resync reads, which would admit it, keeps only the epoch's own read), unwritten and
+/// untold, though the codec was asked and the session counts the ask, and nothing unwritten;
+/// the session ends. Item 8: the journal holds the context with no write behind it, so its
+/// replay hands `Unwritten`, as item 8 reads any record after the context that is not its
+/// write, and exact replay counts the read unwritten.
 #[tokio::test(start_paused = true)]
 async fn a_stop_brought_as_the_resync_is_built_writes_nothing_of_it_and_tells_nothing() {
     let thaw = freeze();
@@ -1258,24 +1367,41 @@ async fn a_stop_brought_as_the_resync_is_built_writes_nothing_of_it_and_tells_no
         .spawn(JournalWriter::create(&root, SHARD, redaction_key()).unwrap())
         .unwrap();
     let mut server = ScriptedWs::start().await;
+    let limits = vec![RateLimit {
+        scope: LimitScope::Account,
+        ops: TagSet::of(&[OpKind::Query, OpKind::Cancel]),
+        per: Duration::from_secs(1),
+        units: 4,
+    }];
+    let held = Held::with_limits(limits);
     let slot: &'static Slot = Box::leak(Box::new(Mutex::new(None)));
     let act = Act::Stop;
-    let venue: &'static ActsAsAsked = Box::leak(Box::new(ActsAsAsked { slot, act }));
-    let mut config = session_config(&server.url(), &Reserved::default());
+    let venue: &'static ActsAsAsked = Box::leak(Box::new(ActsAsAsked {
+        venue: held,
+        slot,
+        act,
+    }));
+    let reserve = SafetyReserve::percent(0).unwrap();
+    let mut config = session_config_for(held, reserve, &server.url(), &Reserved::default());
     config.venue = venue;
-    let cfg = config.cfg.clone();
+    let (cfg, rates) = (config.cfg.clone(), config.limiter.clone());
     let (mut session, control, orders, keep) = keep_session(config);
     *slot.lock().unwrap() = Some(control);
     session.set_journal(Journal::new(Rc::new(RefCell::new(queue))));
     let log = Rc::clone(&keep.log);
+    let used = move || rates.used(Instant::now(), 0, BucketKey::Shared);
     let script = async move {
         let mut peer = server.accept().await;
         ready(&mut peer, &log, &orders).await;
+        // The epoch's own resync took one unit; the ask, which the buckets would admit, takes
+        // none once the stop is read.
+        assert_eq!(used(), 1);
         assert_eq!(orders.resync(), Ok(()));
         let mut frames = Vec::new();
         while let Some(frame) = peer.next().await {
             frames.push(frame);
         }
+        assert_eq!(used(), 1);
         frames
     };
     let (run, frames) = tokio::join!(session.run(), script);
@@ -1284,12 +1410,13 @@ async fn a_stop_brought_as_the_resync_is_built_writes_nothing_of_it_and_tells_no
     assert!(slot.lock().unwrap().is_none());
     assert!(frames.is_empty(), "{frames:?}");
     assert!(reports(&keep.log).is_empty());
-    assert_eq!(session.counters().on_demand_resyncs, 1);
+    let c = session.counters();
+    assert_eq!((c.on_demand_resyncs, c.on_demand_unwritten), (1, 0));
     drop(session);
     writer.close().unwrap();
     let again = Keep::default();
     let config = ExecReplayConfig {
-        venue: &HELD,
+        venue: held,
         cfg,
         creds: Secrets::new(),
         ns: OWN_NS,
@@ -1305,6 +1432,421 @@ async fn a_stop_brought_as_the_resync_is_built_writes_nothing_of_it_and_tells_no
     assert_eq!(replay.counters().on_demand_resyncs, 1);
     let exact = replay.exact().unwrap();
     assert_eq!((exact.unwritten, exact.differences.len()), (1, 0));
+}
+
+/// Items 3, 7 and 8: the consumer's stop, brought from another thread after the turn read none
+/// and before the on-demand resync's read is charged, while the buckets would refuse that read
+/// (an account limit counting resync reads and cancels, half of it kept for safety traffic, its
+/// Normal half filled by the ask before), leaves the read uncharged, unwritten and untold,
+/// though the codec was asked: the session counts the ask and nothing unwritten, as it charges
+/// nothing once the stop is read; the session ends. Item 8: the journal holds the context with
+/// no write behind it, so its replay hands `Unwritten` for that ask, and exact replay counts
+/// the read unwritten.
+#[tokio::test(start_paused = true)]
+async fn a_stop_brought_as_a_resync_the_buckets_refuse_is_built_tells_the_handler_nothing_of_it() {
+    let thaw = freeze();
+    let root = fresh_dir("on-demand-stop-refused");
+    let (queue, sink) = journal_queue(
+        SinkConfig {
+            budget_bytes: 1 << 20,
+            soft_limit_pct: 85,
+        },
+        redaction_key(),
+    )
+    .unwrap();
+    let writer = sink
+        .spawn(JournalWriter::create(&root, SHARD, redaction_key()).unwrap())
+        .unwrap();
+    let mut server = ScriptedWs::start().await;
+    let limits = vec![RateLimit {
+        scope: LimitScope::Account,
+        ops: TagSet::of(&[OpKind::Query, OpKind::Cancel]),
+        per: Duration::from_secs(1),
+        units: 4,
+    }];
+    let held = Held::with_limits(limits);
+    let slot: &'static Slot = Box::leak(Box::new(Mutex::new(None)));
+    let act = Act::Stop;
+    let venue: &'static ActsAsAsked = Box::leak(Box::new(ActsAsAsked {
+        venue: held,
+        slot,
+        act,
+    }));
+    let reserve = SafetyReserve::percent(50).unwrap();
+    let mut config = session_config_for(held, reserve, &server.url(), &Reserved::default());
+    config.venue = venue;
+    let (cfg, rates) = (config.cfg.clone(), config.limiter.clone());
+    let (mut session, control, orders, keep) = keep_session(config);
+    session.set_journal(Journal::new(Rc::new(RefCell::new(queue))));
+    let log = Rc::clone(&keep.log);
+    let used = move || rates.used(Instant::now(), 0, BucketKey::Shared);
+    let script = async move {
+        let mut peer = server.accept().await;
+        ready(&mut peer, &log, &orders).await;
+        // The epoch's own resync took one unit, as safety traffic; the first ask, built with the
+        // slot empty, takes the Normal half's last.
+        assert_eq!(used(), 1);
+        orders.resync().unwrap();
+        let first = peer.recv().await;
+        let w2 = watermark(&first);
+        answer(&peer, &w2, &[position(0)]);
+        settle(|| ends(&log) == 2).await;
+        assert_eq!(used(), 2);
+        // The next ask's codec drops the control as it builds the ask, whose read the full
+        // Normal half would refuse: the stop is read first, and nothing is charged.
+        *slot.lock().unwrap() = Some(control);
+        assert_eq!(orders.resync(), Ok(()));
+        let mut frames = vec![first];
+        while let Some(frame) = peer.next().await {
+            frames.push(frame);
+        }
+        assert_eq!(used(), 2);
+        frames
+    };
+    let (run, frames) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    assert!(slot.lock().unwrap().is_none());
+    // After the handshake, only the first ask's read was written, and only it was told.
+    let (at, wall) = asked(&keep.log, 0);
+    assert_eq!(reports(&keep.log), [OnDemandResync::Asked { at, wall }]);
+    assert_eq!(frames, [format!("resync|ts={}", wall.0)]);
+    let c = session.counters();
+    assert_eq!((c.on_demand_resyncs, c.on_demand_unwritten), (2, 0));
+    drop(session);
+    writer.close().unwrap();
+
+    let again = Keep::default();
+    let config = ExecReplayConfig {
+        venue: held,
+        cfg,
+        creds: Secrets::new(),
+        ns: OWN_NS,
+        specs: exec_toy::specs(),
+        conn: CONN,
+        compare_outbound: true,
+    };
+    let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
+    replay
+        .run(JournalReader::open(&root, SHARD).unwrap())
+        .unwrap();
+    let mut told = replayed(&keep.log);
+    told.push(Heard::Resync(OnDemandResync::Unwritten));
+    assert_eq!(replayed(&again.log), told);
+    let counted = replay.counters();
+    // The epoch's own resync and the two asked of the codec.
+    assert_eq!((counted.on_demand_resyncs, counted.resyncs), (2, 3));
+    let exact = replay.exact().unwrap();
+    assert_eq!((exact.unwritten, exact.differences.len()), (1, 0));
+}
+
+/// Items 3, 7 and 8, with 0169 item 2: the consumer's drain, asked from another thread after the
+/// turn read none and before the on-demand resync's read is charged, while the buckets would
+/// refuse that read (an account limit counting resync reads and cancels, half of it kept for
+/// safety traffic, its Normal half filled by the ask before), leaves the ask to go on as at any
+/// turn: nothing of it is written or charged, the handler is told `Unwritten` and it is counted
+/// unwritten; the drain then ends the session with nothing more written. Item 8: the journal holds
+/// the context with no write behind it, so its replay hands the same reports and events, and exact
+/// replay counts the read unwritten, with no difference.
+#[tokio::test(start_paused = true)]
+async fn a_drain_asked_as_a_resync_the_buckets_refuse_is_built_leaves_it_unwritten_and_told_so() {
+    let thaw = freeze();
+    let root = fresh_dir("on-demand-drain-refused");
+    let (queue, sink) = journal_queue(
+        SinkConfig {
+            budget_bytes: 1 << 20,
+            soft_limit_pct: 85,
+        },
+        redaction_key(),
+    )
+    .unwrap();
+    let writer = sink
+        .spawn(JournalWriter::create(&root, SHARD, redaction_key()).unwrap())
+        .unwrap();
+    let mut server = ScriptedWs::start().await;
+    let limits = vec![RateLimit {
+        scope: LimitScope::Account,
+        ops: TagSet::of(&[OpKind::Query, OpKind::Cancel]),
+        per: Duration::from_secs(1),
+        units: 4,
+    }];
+    let held = Held::with_limits(limits);
+    let slot: &'static Slot = Box::leak(Box::new(Mutex::new(None)));
+    let act = Act::Drain;
+    let venue: &'static ActsAsAsked = Box::leak(Box::new(ActsAsAsked {
+        venue: held,
+        slot,
+        act,
+    }));
+    let reserve = SafetyReserve::percent(50).unwrap();
+    let mut config = session_config_for(held, reserve, &server.url(), &Reserved::default());
+    config.venue = venue;
+    let (cfg, rates) = (config.cfg.clone(), config.limiter.clone());
+    let (mut session, control, orders, keep) = keep_session(config);
+    session.set_journal(Journal::new(Rc::new(RefCell::new(queue))));
+    let log = Rc::clone(&keep.log);
+    let used = move || rates.used(Instant::now(), 0, BucketKey::Shared);
+    let script = async move {
+        let mut peer = server.accept().await;
+        ready(&mut peer, &log, &orders).await;
+        // The epoch's own resync took one unit, as safety traffic; the first ask, built with the
+        // slot empty, takes the Normal half's last.
+        assert_eq!(used(), 1);
+        orders.resync().unwrap();
+        let first = peer.recv().await;
+        let w2 = watermark(&first);
+        answer(&peer, &w2, &[position(0)]);
+        settle(|| ends(&log) == 2).await;
+        assert_eq!(used(), 2);
+        // The next ask's codec asks the drain as it builds the ask, whose read the full Normal
+        // half refuses: the ask goes on, unwritten, and the drain then ends the session.
+        *slot.lock().unwrap() = Some(control);
+        assert_eq!(orders.resync(), Ok(()));
+        let mut frames = vec![first];
+        while let Some(frame) = peer.next().await {
+            frames.push(frame);
+        }
+        assert_eq!(used(), 2);
+        frames
+    };
+    let (run, frames) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    // The drain was asked, not the stop: the control is still in the slot.
+    assert!(slot.lock().unwrap().is_some());
+    // After the handshake, only the first ask's read was written; the second was told unwritten.
+    let (at, wall) = asked(&keep.log, 0);
+    let told = [
+        OnDemandResync::Asked { at, wall },
+        OnDemandResync::Unwritten,
+    ];
+    assert_eq!(reports(&keep.log), told);
+    assert_eq!(frames, [format!("resync|ts={}", wall.0)]);
+    // The drain ended the epoch, and the session, within its bound.
+    assert!(heard(&keep.log, &Heard::Ended(key(0))));
+    let c = session.counters();
+    assert_eq!((c.on_demand_resyncs, c.on_demand_unwritten), (2, 1));
+    assert_eq!((c.on_demand_timeouts, c.drains_cut), (0, 0));
+    drop(session);
+    writer.close().unwrap();
+
+    let again = Keep::default();
+    let config = ExecReplayConfig {
+        venue: held,
+        cfg,
+        creds: Secrets::new(),
+        ns: OWN_NS,
+        specs: exec_toy::specs(),
+        conn: CONN,
+        compare_outbound: true,
+    };
+    let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
+    replay
+        .run(JournalReader::open(&root, SHARD).unwrap())
+        .unwrap();
+    assert_eq!(replayed(&again.log), replayed(&keep.log));
+    let counted = replay.counters();
+    // The epoch's own resync and the two asked of the codec.
+    assert_eq!((counted.on_demand_resyncs, counted.resyncs), (2, 3));
+    let exact = replay.exact().unwrap();
+    assert_eq!((exact.unwritten, exact.differences.len()), (1, 0));
+}
+
+/// The kind of the record the handler of
+/// [`the_handler_is_told_asked_as_the_asks_first_read_is_journaled_before_its_write_ends`]
+/// journals as it is told an ask.
+const TOLD_ASKED: u16 = 71;
+
+/// Items 3 and 8: the handler is told `Asked` as the ask's first read is journaled, before that
+/// read's write has ended. What it journals then, a record of its own through the session's
+/// sink, lies straight after that read and before the write's result, where decoder replay,
+/// which hands `Asked` at the record after the context, hands it too, before any input the
+/// write let in. The journal replays to the same reports and events, exactly.
+#[tokio::test(start_paused = true)]
+async fn the_handler_is_told_asked_as_the_asks_first_read_is_journaled_before_its_write_ends() {
+    let thaw = freeze();
+    let root = fresh_dir("on-demand-told-at-read");
+    let (queue, sink) = journal_queue(
+        SinkConfig {
+            budget_bytes: 1 << 20,
+            soft_limit_pct: 85,
+        },
+        redaction_key(),
+    )
+    .unwrap();
+    let writer = sink
+        .spawn(JournalWriter::create(&root, SHARD, redaction_key()).unwrap())
+        .unwrap();
+    let queue = Rc::new(RefCell::new(queue));
+    let mut server = ScriptedWs::start().await;
+    let config = session_config(&server.url(), &Reserved::default());
+    let cfg = config.cfg.clone();
+    let (mut session, control, orders, keep) = keep_session(config);
+    session.set_journal(Journal::new(Rc::clone(&queue)));
+    let noting = Rc::clone(&queue);
+    *keep.told.borrow_mut() = Some(Box::new(move |h| {
+        if let Heard::Resync(OnDemandResync::Asked { at, wall }) = *h {
+            let record = Record::Consumer {
+                at,
+                kind: TOLD_ASKED,
+                input: false,
+                ingest_seq: None,
+                bytes: Opaque(Vec::new()),
+            };
+            let kept = noting
+                .borrow_mut()
+                .record(TrafficClass::Normal, wall, &record);
+            assert_eq!(kept, Recorded::Ok);
+        }
+    }));
+    let log = Rc::clone(&keep.log);
+    let script = async move {
+        let mut peer = server.accept().await;
+        ready(&mut peer, &log, &orders).await;
+        assert_eq!(orders.resync(), Ok(()));
+        let w2 = watermark(&peer.recv().await);
+        settle(|| reports(&log).len() == 1).await;
+        answer(&peer, &w2, &[]);
+        settle(|| ends(&log) == 2).await;
+        drop(control);
+        while peer.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    *keep.told.borrow_mut() = None;
+    assert_eq!(reports(&keep.log).len(), 1);
+    drop(session);
+    writer.close().unwrap();
+
+    let records: Vec<Record> = JournalReader::open(&root, SHARD)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let ask = records
+        .iter()
+        .rposition(|r| matches!(r, Record::EncodeCtx { rpc: None, .. }))
+        .unwrap();
+    let after = &records[ask + 1..ask + 4];
+    assert!(
+        matches!(after[0], Record::Outbound { rpc: None, .. }),
+        "{after:?}"
+    );
+    assert!(
+        matches!(
+            after[1],
+            Record::Consumer {
+                kind: TOLD_ASKED,
+                ..
+            }
+        ),
+        "{after:?}"
+    );
+    assert!(
+        matches!(after[2], Record::WriteResult { rpc: None, .. }),
+        "{after:?}"
+    );
+
+    let again = Keep::default();
+    let config = ExecReplayConfig {
+        venue: &HELD,
+        cfg,
+        creds: Secrets::new(),
+        ns: OWN_NS,
+        specs: exec_toy::specs(),
+        conn: CONN,
+        compare_outbound: true,
+    };
+    let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
+    replay
+        .run(JournalReader::open(&root, SHARD).unwrap())
+        .unwrap();
+    assert_eq!(replayed(&again.log), replayed(&keep.log));
+    let exact = replay.exact().unwrap();
+    assert_eq!((exact.unwritten, exact.differences.len()), (0, 0));
+}
+
+/// Items 3, 5 and 8: an ask whose codec asks no read for it journals nothing behind its context.
+/// Once the call's effects have run, the handler is told `Unwritten`, counted, and the request
+/// ends with no deadline standing and nothing held for the buckets, so the next request is taken
+/// and told so too. The journal replays to the same reports and events, exactly.
+#[tokio::test(start_paused = true)]
+async fn an_ask_whose_codec_asks_no_read_is_told_unwritten_live_and_in_replay() {
+    let thaw = freeze();
+    let root = fresh_dir("on-demand-no-read");
+    let (queue, sink) = journal_queue(
+        SinkConfig {
+            budget_bytes: 1 << 20,
+            soft_limit_pct: 85,
+        },
+        redaction_key(),
+    )
+    .unwrap();
+    let writer = sink
+        .spawn(JournalWriter::create(&root, SHARD, redaction_key()).unwrap())
+        .unwrap();
+    let mut server = ScriptedWs::start().await;
+    let slot: &'static Slot = Box::leak(Box::new(Mutex::new(None)));
+    let act = Act::Silent;
+    let venue: &'static ActsAsAsked = Box::leak(Box::new(ActsAsAsked {
+        venue: &HELD,
+        slot,
+        act,
+    }));
+    let mut config = session_config(&server.url(), &Reserved::default());
+    config.venue = venue;
+    config.resync_deadline = ResyncDeadline::new(Duration::from_secs(2)).unwrap();
+    let cfg = config.cfg.clone();
+    let (mut session, control, orders, keep) = keep_session(config);
+    session.set_journal(Journal::new(Rc::new(RefCell::new(queue))));
+    let log = Rc::clone(&keep.log);
+    let script = async move {
+        let mut peer = server.accept().await;
+        ready(&mut peer, &log, &orders).await;
+        assert_eq!(orders.resync(), Ok(()));
+        settle(|| !reports(&log).is_empty()).await;
+        assert_eq!(reports(&log), [OnDemandResync::Unwritten]);
+        // Ended, and held for nothing: the next is taken, and told so too.
+        assert_eq!(orders.resync(), Ok(()));
+        settle(|| reports(&log).len() == 2).await;
+        // No deadline stands for either.
+        advance(Duration::from_secs(3)).await;
+        churn().await;
+        assert!(!heard(&log, &Heard::Ended(key(0))));
+        assert!(orders.may_place());
+        assert!(peer.quiet());
+        drop(control);
+        while peer.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let unwritten = OnDemandResync::Unwritten;
+    assert_eq!(reports(&keep.log), [unwritten, unwritten]);
+    let c = session.counters();
+    assert_eq!((c.on_demand_resyncs, c.on_demand_unwritten), (2, 2));
+    assert_eq!((c.on_demand_timeouts, c.resync_timeouts), (0, 0));
+    drop(session);
+    writer.close().unwrap();
+
+    let again = Keep::default();
+    let config = ExecReplayConfig {
+        venue,
+        cfg,
+        creds: Secrets::new(),
+        ns: OWN_NS,
+        specs: exec_toy::specs(),
+        conn: CONN,
+        compare_outbound: true,
+    };
+    let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
+    replay
+        .run(JournalReader::open(&root, SHARD).unwrap())
+        .unwrap();
+    assert_eq!(replayed(&again.log), replayed(&keep.log));
+    assert_eq!(replay.counters().on_demand_resyncs, 2);
+    let exact = replay.exact().unwrap();
+    assert_eq!((exact.unwritten, exact.differences.len()), (0, 0));
 }
 
 // ---------------------------------------------------------------------------------------------

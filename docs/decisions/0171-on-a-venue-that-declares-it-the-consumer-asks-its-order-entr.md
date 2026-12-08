@@ -1,4 +1,4 @@
-# 0171 — On a venue that declares it, the consumer asks its order-entry session for a resync mid-epoch, one at a time, read on the session's own login as normal traffic and holding no place; a failed read ends it with a new event, an unanswered one ends its epoch, and fbc-oms compares its answer at its watermark and views nothing from it, amending 0055, 0058, 0094's condition, 0157 item 8 and 0165 items 5, 7, 8 and 9, augmenting 0014, 0057, 0073 item 2, 0080, 0108, 0138 item 3, 0155 items 2 and 7 and 0169
+# 0171 — On a venue that declares it, the consumer asks its order-entry session for a resync mid-epoch, one at a time, read on the session's own login as normal traffic and holding no place; a failed read ends it with a new event, an unanswered one ends its epoch, and fbc-oms compares its answer at its watermark and views nothing from it, amending 0049, 0055, 0058, 0071 item 3, 0094's condition, 0157 item 8 and 0165 items 5, 7, 8 and 9, augmenting 0014, 0057, 0073 item 2, 0080, 0108, 0138 item 3, 0155 items 2 and 7 and 0169
 
 Status: accepted
 Date: 2026-12-04
@@ -18,12 +18,14 @@ Date: 2026-12-04
     order connection authenticated. It takes no place, batch of places or amend until the venue
     has accepted the arm and that resync's `ResyncEnd` has reached the handler (0058).
   - Its frames and HTTP reads, each read with the connection it opens, are charged together at
-    the codec's label (Safety for every codec here, 0073 item 2). Buckets that refuse them end
-    the epoch as a drop (`together`), so the codec never waits on a read that never went.
+    the codec's label (Safety for every codec here, 0073 item 2). Buckets that refuse them for
+    now end the epoch as a drop, and frames and reads that could never fit together end the
+    session (`together`, `ExecSessionError::ResyncNeverFits`), so the codec never waits on a read
+    that never went.
   - The consumer's `ResyncDeadline` bounds that resync (FBC-nwpr). Past it, the epoch ends as a
     drop, with no close frame.
   - What that resync shows resting of ours was placed on an earlier epoch, since the epoch holds
-    every place until it ends (0080).
+    every place until that resync ends (0058, 0080).
   - 0108's evidence rule relies on one resync in flight per session. 0165 item 9 notes that a
     resync asked mid-epoch touches 0058's one resync per epoch and 0108's one in flight.
 - **The codec contract.** `ExecCodec::resync(ctx, fx)` asks for reads and pushes nothing
@@ -120,19 +122,20 @@ Date: 2026-12-04
   private channels are confirmed (0165 item 4). A snapshot requested at its true time, 6 s or
   more after that report, would view the account and let the registry build an instrument
   cancel-all. 0165 items 7 and 9 keep that from Paradex until item 4 holds for it.
-- **A session's end.** From a drain's beginning `ExecOrders` refuses every command and the
-  session sends no resync. The drain still hands on the HTTP results that have come back (0169
-  items 3 and 5).
+- **A session's end.** From its reading of a drain's call the session sends no resync (0169
+  item 2). From the drain's beginning `ExecOrders` refuses every command (0169 item 5). The drain
+  still hands on the HTTP results that have come back (0169 item 3).
 
 ## Decision
 
-This amends 0055 (an on-demand snapshot's rows), 0058 (a second resync on an epoch), 0094's
-condition (an on-demand snapshot's `Desync`), 0157 item 8 and 0165 items 5, 7, 8 and 9 (an
-on-demand snapshot's request time and view). It augments 0014, 0057, 0073 item 2, 0080, 0108,
+This amends 0049 (SimVenue's second resync call), 0055 (an on-demand snapshot's rows), 0058 (a
+second resync on an epoch), 0071 item 3 (Paradex's failed on-demand read), 0094's condition (an
+on-demand snapshot's `Desync`), 0157 item 8 and 0165 items 5, 7, 8 and 9 (an on-demand
+snapshot's request time and view). It augments 0014, 0057, 0073 item 2, 0080, 0108,
 0138 item 3, 0155 items 2 and 7, and 0169. It supersedes nothing.
 
 1. **The request.** `ExecOrders::resync()` asks the session for a resync on its current epoch. It
-   returns `Ok(())` once the request is taken, for the session's next turn.
+   returns `Ok(())` once the request is taken. The session asks it at the end of a turn (item 3).
    - It is not a command. It carries no request id, no outcome and no deadline in the request
      table. It takes no place in the outbound bound or the in-flight table (0105), and it is not
      a `ControlCommand`.
@@ -152,12 +155,16 @@ on-demand snapshot's request time and view). It augments 0014, 0057, 0073 item 2
    `ResyncEnd`. Such a call is an on-demand resync, and on it the codec:
    - (a) starts a read that replaces any resync it holds unanswered, and takes no answer of an
      earlier call's read for a later call's;
-   - (b) asks reads that are all frames on the order connection's stream, or all HTTP requests,
-     and asks none for it afterwards (no retry, no next page);
+   - (b) asks at least one read. Its reads are all frames on the order connection's stream or all
+     HTTP requests, and none carries a request id. It asks none for it afterwards (no retry, no
+     next page). So, once the buckets admit them, the session journals one of them straight after
+     its context (item 8), unless the codec asks a reconnect of that stream before the first or
+     the session reads a stop first (item 7);
    - (c) pushes its answer whole from one input: a `ResyncBegin` carrying that call's `ctx.wall`
      as its watermark, its rows, and its `ResyncEnd`;
    - (d) on an HTTP read that fails or comes back with a status other than success, pushes
-     `ExecEvent::ResyncFailed { watermark }` once (item 6), asks no reconnect, and ignores the
+     `ExecEvent::ResyncFailed { watermark }` once, carrying that call's `ctx.wall` (item 6), asks
+     no reconnect, and ignores the
      answers to its other reads, which are then no decode error. An answer that does not decode
      is a decode error with nothing pushed (0014 item 2);
    - (e) forgets nothing of the orders it placed when it ends;
@@ -165,24 +172,45 @@ on-demand snapshot's request time and view). It augments 0014, 0057, 0073 item 2
 
    The values:
    - **The conformance toy:** `Native`. FBC-rqz0 changes its REST variant so that an on-demand
-     read that fails or comes back with another status pushes `ResyncFailed` and asks no retry
-     ((b), (d)).
-   - **Paradex:** `Native`. FBC-rqz0 changes `src/exec/read_only.rs` so that an on-demand read
-     that fails or is refused pushes `ResyncFailed`, asks no reconnect, and leaves the token and
-     the connection as they are. The answer under the other tag of a resync so ended is ignored
-     ((d)). One that does not decode still drops the resync and asks a reconnect, as today.
+     read that fails or comes back with another status pushes `ResyncFailed`, and an on-demand
+     answer that does not decode pushes nothing, neither asking a retry ((b), (d)). It changes its
+     frame variant so that the answer to a resync an on-demand call replaced is skipped, whole or
+     the rest of it once begun, and is not refused ((a)).
+   - **Paradex:** `Native`. FBC-rqz0 changes `src/exec/read_only.rs` so that an on-demand read that
+     fails or comes back with an error status pushes `ResyncFailed`, asks no reconnect, and leaves
+     the token and the connection as they are. The answer under the other tag of a resync so ended
+     is ignored ((d)), and so are the answers to the unanswered reads of an on-demand resync a later
+     call replaces ((a)), neither being a decode error. One that does not decode still drops the
+     resync and asks a reconnect, as today.
    - **QFEX:** `Unsupported` in `probe_exec_caps`, which `supervised_exec_caps` takes, so in every
      mode. Fence (b) would end a supervised epoch, and 0164 item 8 would forget a resting order of
      ours. The record admitting unattended running (FBC-i6v1) decides again.
    - **SimVenue:** it declares what the consumer gives it. Its codec meets the contract once a
      call replaces a resync it holds unanswered and an answer to a replaced one is ignored, which
      FBC-rqz0 changes in `src/codec.rs`.
-3. **The ask.** At the end of the next turn at which the epoch the request was taken on is still
-   current and places (its stream authenticated and 0058's gate placing), the session asks the
-   codec's `resync` on the order connection (0115). It does so after `prepare` and after the
-   commands waiting are taken, so a cancel submitted with the request is written first. A request
-   whose epoch does not place at a turn's end is kept until a turn at which it does, or until its
-   epoch ends (item 7). To ask, the session:
+3. **The ask.** At the end of the first turn that finds the request taken before it takes the
+   commands waiting, and at which the epoch the request was taken on is still current and places
+   (its stream authenticated and 0058's gate placing), the session asks the codec's `resync` on
+   the order connection (0115). It does so after `prepare` and after the commands waiting are
+   taken.
+   - That is the turn under way when the handler takes the request as it is handed that turn's
+     input. A request taken while a turn takes the commands waiting is asked at the end of the
+     turn after. It may be taken by the handler in any call it gets meanwhile (told what became of
+     a command, handed a tick-to-wire sample, or handed an HTTP result taken while a write waits).
+     It may also be taken by another member of the shard, or by the consumer's decide pass, while
+     the session yields. So a cancel submitted to the same
+     session with the request, before or after it in the same call, is written, or reported not
+     sent, before its reads.
+   - The shard host submits a decide pass's ladder commands one at a time once the pass returns,
+     each once every order-entry session holds no command (0100), and a request is no command. So
+     the reads of a request the pass took may go before the pass's ladder commands. A consumer
+     that wants a ladder command written before the reads, on the request's own session, takes the
+     request when the host hands it that command (`Decide::submitted`). A ladder command
+     submitted after that one may still go after the reads.
+   - A request whose epoch does not place at a turn's end is kept until a turn at which it does,
+     or until its epoch ends (item 7).
+
+   To ask, the session:
    - reserves exactly the nonces `nonces_for(CtxCall::Resync)` asks for, and journals them and
      the context as for the epoch's own resync (0078). A nonce source that refuses, or reserves a
      short block, ends the session (`ExecSessionError::NonceRefused`, `Nonces`), as there;
@@ -191,21 +219,34 @@ on-demand snapshot's request time and view). It augments 0014, 0057, 0073 item 2
      A venue that reads over HTTP carries the session's token as for the epoch's resync
      (Paradex's in a redacted header, 0071), and each HTTP read opens the connection the runtime
      opens for every HTTP request (0058);
+   - if the session has stopped by then, charges and writes nothing of it and tells the handler
+     nothing (item 7). The journal then holds the context with no read after it, as it holds the
+     epoch's own resync's (0058), which the session charges nothing of after a stop;
    - charges what that call asked for together: its frames on the order connection and its HTTP
      reads, each read with the connection it opens (0058, 0115). It charges them as Normal traffic
      whatever their label, as 0073 item 1 charges a control command, so they stop at each bucket's
      safety reserve. They keep their label for the journal;
    - if the buckets admit them, writes them, and its deadline runs from the context's `mono`
-     (item 6). Then it tells the handler `ExecHandler::on_resync(OnDemandResync::Asked { at, wall
-     })`, where `at` and `wall` are the context's `mono` and `wall`: the snapshot's request time
-     and its watermark. This happens unless the session stopped while they were written;
+     (item 6). As it journals the first of them (or would, with no journal set or a sink that
+     drops the record), before its write is awaited or any other input taken, it tells the
+     handler `ExecHandler::on_resync(OnDemandResync::Asked { at, wall })`, where `at` and `wall`
+     are the context's `mono` and `wall`: the snapshot's request time and its watermark. It reads
+     the stop just after it journals that read, and tells nothing once the session has stopped
+     (item 7). When none of the admitted reads is journaled (a codec breaking item 2 (b), or a
+     reconnect of the order connection's stream before the first), the request ends, its deadline
+     gone, with no hold. Unless the session has stopped or failed, the handler is told
+     `Unwritten` and it is counted (`ExecCounters::on_demand_unwritten`). Once the session has
+     stopped or failed, it is neither told nor counted;
    - if the buckets refuse them, writes nothing of them, tells the handler
-     `OnDemandResync::Unwritten`, and counts it (`ExecCounters::on_demand_unwritten`). The request
+     `OnDemandResync::Unwritten` unless the session has stopped, and counts it, stopped or not
+     (`ExecCounters::on_demand_unwritten`). The request
      ends and the epoch goes on. Unlike the epoch's own resync (0058, `together`), the codec is
-     left holding a read that never went, which item 2 (f) makes harmless. Until the buckets would
-     admit the refused reads, `ExecOrders::resync` is refused `RateBudget`, with nothing reserved
-     or journaled. When the buckets could never admit them as Normal traffic, it is refused so for
-     the rest of the session.
+     left holding a read that never went, which item 2 (f) makes harmless. Until the instant the
+     refusal gives (when the refusing buckets would admit those reads if nothing else were charged
+     meanwhile, or a provider's hold ends), `ExecOrders::resync` is refused `RateBudget`, with
+     nothing reserved or journaled. A request taken after that instant is asked and its reads are
+     charged again, so it may go unwritten again. When the buckets could never admit them as
+     Normal traffic, it is refused so for the rest of the session.
 
    Each on-demand resync the session asks is counted (`ExecCounters::on_demand_resyncs`).
 4. **0058's gate is not held.** An on-demand resync neither closes nor reopens the gate. A place,
@@ -245,25 +286,39 @@ on-demand snapshot's request time and view). It augments 0014, 0057, 0073 item 2
      the session reconnects through the pacing.
    - An HTTP read comes back failed at its own timeout (0014 item 3). So a deadline above the
      reads' timeout ends the epoch only for a frame read the venue leaves unanswered, or for a
-     codec that pushes neither event.
+     codec that pushes neither event (for an answer that does not decode, item 2 (d), where it
+     asks no reconnect).
    - The session cannot drop a resync the codec holds. Ending the epoch resets it at the next
      `on_open`.
 7. **An epoch that ends, a drain, a stop.**
    - A request not yet asked when its epoch ends is never asked. One asked whose `ResyncEnd` or
      `ResyncFailed` did not reach the handler is never applied. Neither is reported again;
      `ExecHandler::on_epoch_end` tells the end.
-   - From a drain's beginning, `ExecOrders::resync` is refused `Ended`, and a request not yet
-     asked is never asked (0169 item 5). A drain called after the turn read the call, while an
-     ask is being built, does not stop that ask: its reads are written whole and the handler is
-     told `Asked`, as 0169 item 2 finishes writing a command already being written. If the drain
-     hands on (0169 item 3) the `ResyncEnd` or `ResyncFailed` of an asked request, that event
-     ends it as at any turn.
-   - A stopped or failed session hands on nothing more of a request, as of commands (0057). A
-     stop that comes while an ask is being built or written tells the handler nothing of it.
+   - A turn asks no request once the session has read a drain's call (0169 item 2). A request
+     not yet asked then is never asked, and nothing of it is reported. `ExecOrders::resync` still
+     takes a request until the drain begins, and refuses it `Ended` from then on (0169 item 5).
+     From the session's reading of the call on, an asked request's deadline ends no epoch (0169
+     item 2).
+   - A drain called once the turn has found none at its end, while the ask is being built or its
+     reads written, does not stop that ask, whoever calls it (another task or thread, or the
+     handler as it is told `Asked` or handed an input taken while a read's write waits): its reads
+     are charged as at any turn (item 3). Admitted, they are written whole and the
+     handler is told `Asked`, as 0169 item 2 finishes writing a command already being written.
+     Refused, none is written and the handler is told `Unwritten`. If the drain hands on (0169
+     item 3) the `ResyncEnd` or `ResyncFailed` of an asked request, that event ends it as at any
+     turn.
+   - A stopped or failed session hands on nothing more of a request, as of commands (0057). The
+     session reads the stop straight after it asks the codec. Found there, nothing of the ask is
+     charged (item 3). A stop it reads later leaves admitted reads charged, and refused ones,
+     which charge nothing, still counted unwritten. Admitted reads none of which was journaled
+     are then neither told nor counted (item 3). Once it has read the stop, the session begins no
+     read of the ask and tells the handler nothing of it. It reads the stop just after it journals
+     the first read, before it tells `Asked`, so a stop that comes as that read is journaled can
+     leave the read journaled, and even written, with the handler told nothing (item 8).
 8. **The journal and replay.**
    - No record kind or format version is added. An on-demand resync is journaled as the epoch's is:
-     its nonces, its context with no request id under Normal, its frames and requests under their
-     label, and its answers under Safety (0078).
+     its nonces under Safety, its context with no request id under Normal, its frames and requests
+     under their label, and its answers under Safety (0078).
    - **Decoder replay (0138)** reads a context with no request id that no `on_open` or timer waits
      for (0138 item 3 (b)) as follows:
      - it is an on-demand resync's when the order connection's open epoch places then (its stream
@@ -271,41 +326,84 @@ on-demand snapshot's request time and view). It augments 0014, 0057, 0073 item 2
        says), and the epoch's resync otherwise, as 0138 item 3 (b) has it;
      - for an on-demand one it calls the codec's `resync` with the context. It then reads the
        record straight after the context as 0138 item 3 (d) reads the arm's;
-     - when that record is a frame written on that epoch or an HTTP request asked on it, with no
-       request id, the replay hands the handler `Asked` with the context's `mono` and `wall`.
-       Otherwise it hands `Unwritten`, before it takes that record. Across a `Degraded` marker
-       there, it hands `Unwritten`, and the replay is not exact;
+     - when that record is, with no request id, a frame of that epoch, journaled as its write
+       began whatever the write's result, or an HTTP request asked on that epoch, the replay hands
+       the handler `Asked` with the context's `mono` and `wall`.
+       Otherwise it hands `Unwritten`, before it takes that record;
+     - across a gap it may hand otherwise than live, which tells `Asked` as it offers the first
+       read to the journal, whatever the sink keeps. The context is journaled under Normal, and
+       the nonces and the reads under Safety (the reads at their label, Safety for every codec
+       here). The sink writes a Safety record it keeps from its reserve ahead of the gap's
+       `Degraded` marker. So where the sink dropped the first read, the record after the context
+       is that marker or a Safety record the sink kept from its reserve. Where that record is a
+       later read of the same ask (Paradex's second HTTP read, say), the replay hands `Asked`, as
+       live told it. Otherwise it hands `Unwritten`, as 0138 item 3 (d) counts an arm not sent
+       there. The handler then hears that ask's answer after `Unwritten`, and fbc-live's link
+       applies none of it (item 10). Where the sink dropped the
+       context and kept its reads, the replay asks no resync and hands neither. Where it dropped a
+       timer's firing or an endpoint's `Opened` and kept the context that followed, on an epoch
+       that places, the replay takes that context for an on-demand resync's and hands a report
+       live never told. Where it kept such a firing or opening, dropped that call's context, and
+       the next context it kept is an ask's, with no input, `Opened` or `Closed` of its own
+       connections between, the replay makes that call with the ask's context, asks no resync
+       and hands neither. Such a replay is unreproduced, as 0138 leaves every replay across a gap
+       (0142 item 7);
      - a replay whose control has dropped hands neither;
      - `ExecReplayCounters::resyncs` counts every call of the codec's `resync`, and
        `on_demand_resyncs` counts the on-demand ones among them.
 
-     Live, nothing but a stop comes between the context and its writes: the session tells the
-     handler only once they are written or refused. A stop that comes after the context is the
-     one exception. Live tells the handler nothing of the ask (item 7). The replay reads only
-     what the journal holds after the context, so it hands `Asked` if a read of the ask was
-     written before the stop and `Unwritten` if none was. The session ends there either way, so
-     nothing more is handed on.
+     Live, the session journals the ask's first read straight after its context, awaiting
+     nothing between them, and tells the handler `Asked` as it journals that read, before any
+     input it takes while a frame of the ask waits to be written (item 3). Where the buckets
+     refuse the reads, or none is journaled, it tells `Unwritten` before it journals anything
+     after the context, for a codec that keeps item 2 (b). So, outside a gap, the replay hands
+     each where live tells it, with one exception: a stop the session reads after it asks the
+     codec and before it tells the handler anything of the ask (at its check straight after the
+     codec, as the buckets refuse the reads, once the admitted effects end with none journaled,
+     or just after the first read is journaled), whether it came before or after the context.
+     Live tells the handler nothing of the ask (item 7). The replay reads only what the journal
+     holds and hands what the record after the context says: `Unwritten` where no read of the ask
+     lies there (the `Closed` that follows, say), and `Asked` where its first read was journaled
+     before the session read the stop, whenever the stop came. It hands nothing where the journal
+     ends at the context, and neither once its own control has dropped. The session ends there
+     either way, so nothing more of the ask is handed on, live or in the replay, though both tell
+     the epoch's end.
    - **Exact replay** counts the reads of an `Unwritten` ask as unwritten, as 0142 item 6 counts
-     what the buckets refused.
+     what the buckets refused. The exceptions are a read paired with a later journaled record it
+     did not reproduce, which that difference stands for (0142 item 5), and those 0142 item 8
+     excludes: a read found unwritten, or
+     still unmatched at the report, once a `Degraded` marker has been read since it was asked,
+     and one found unwritten at a record a later marker's gap covers. A read journaled after
+     such a marker is matched.
 9. **fbc-oms.** `Registry::resync_on_demand(cfg, caps, snap, key)` applies a snapshot as
    `Registry::resync` does: 0055's compare at the watermark, the ladder, orphans, sightings, the
    seed of a market not seeded yet, and the report. It differs in three ways:
    - it never views the account's open orders (0165). Its `requested_at` may lie the lag bound
      after a live report that 0165 item 4 does not yet back on Paradex. A view comes only from an
      epoch's own resync, as today;
-   - a row of an order the registry holds that is not on the Unknown ladder is applied by
-     `OrderRecord::apply_shown`:
+   - a row of an order the registry holds that is not on the Unknown ladder, and not an orphan's
+     on a market the snapshot is no evidence of orphans on (`stale_markets`: requested no later
+     than the market's seed, or before a resync the market was already compared with), is applied
+     by `OrderRecord::apply_shown`:
+     - a row of an order already ended is ignored here. A terminal row is noted as the venue's own
+       ending under its venue id, as an update's would be. An order ended Lost that a row shows
+       open may still be registered again, as below;
+     - a row naming a venue id the order's amends superseded is ignored, as an update naming one
+       is;
      - a terminal row ends the order, as an order update does whatever its key
        (`OrderRecord::apply_update`);
      - any other row sets the order's venue id where it has none, following the ids its amends
-       superseded, raises `cum_venue`, and moves a PendingNew order to Open or PartiallyFilled, as
-       an update showing it resting would. A row naming a superseded venue id is ignored, as an
-       update naming one is;
-     - it moves nothing else: not the order's price or total, not its last applied key, not a
+       superseded, and raises `cum_venue`. A row showing the order open moves a PendingNew order
+       to Open, or to PartiallyFilled once something is filled, and an Open one to
+       PartiallyFilled once the raised `cum_venue` shows a fill, as an update showing it resting
+       would. A row showing it amended moves no state and records no amend, though an amended
+       update may record the amend's venue ids, or end the order Filled once the fills counted on
+       it cover every total the venue may hold. Such a
+       row moves nothing else: not the order's price or total, not its last applied key, not a
        command in flight.
 
-     The ladder's rows, a stale orphan's rows and the rows that register an order (0055, 0108)
-     are applied as `resync` applies them;
+     The ladder's rows, such an orphan's rows (each counting only the fill it reports) and the
+     rows that register an order (0055, 0108) are applied as `resync` applies them;
    - its report says that it was one (`ResyncReport::on_demand`).
 10. **fbc-live.**
     - **The request and the reports.** `Link::resync(orders)` calls `ExecOrders::resync()` and
@@ -349,13 +447,24 @@ on-demand snapshot's request time and view). It augments 0014, 0057, 0073 item 2
 11. **Where earlier records change.**
     - **0014:** `ExecEvent::ResyncFailed`, and item 2's contract for a call of `resync` after an
       epoch's first `ResyncEnd`.
+    - **0049:** "One resync is in flight at a time: while one is unanswered, another call writes
+      nothing" becomes: a call while one is unanswered replaces it and writes its own frame, so
+      more than one may be in flight, and the replaced one's answer is ignored, not refused,
+      whether it comes before or after the later one's (item 2).
     - **0055:** later resyncs may now come mid-epoch. An on-demand snapshot's rows of held orders
-      set no price, total or ordering key (item 9), where "every resync applies its orders ... as
-      order updates".
+      off the Unknown ladder set no price, total or ordering key unless they end the order or
+      register it again as an orphan (an order ended Lost that a row shows open, 0108) (item 9),
+      where "every resync applies its orders ... as order updates".
     - **0057:** `ExecOrders` takes a request that is not a command (item 1).
     - **0058:** "the resync, once authenticated, every epoch" becomes one resync per epoch, which
       the gate waits for and whose refused reads end the epoch, plus on-demand ones that hold
       nothing (items 3 to 7). Its gate is as written.
+    - **0071 item 3:** on Paradex, an on-demand read that fails or comes back with an error
+      status pushes `ResyncFailed` and asks no reconnect (item 2). One that does not decode
+      still drops the resync and asks a reconnect, as does every failed read of the epoch's own
+      resync. So, for an on-demand resync, 0071's title holds only for an answer that does not
+      decode, and its Consequences' "A transient REST error during a resync costs a reconnect"
+      only for a read still unanswered at the deadline (item 6).
     - **0073 item 2:** "the resync" that keeps the reserve is the epoch's own. An on-demand one is
       charged as item 1 charges a control command.
     - **0080:** "the epoch's resync" whose rows make an order unprotected, and "while a resync
@@ -369,8 +478,9 @@ on-demand snapshot's request time and view). It augments 0014, 0057, 0073 item 2
       `resync_disagreements` (item 10).
     - **0157 item 8:** for an on-demand snapshot, the consumer's resync bound covers the time from
       its context's `mono` to the `Registry::resync_on_demand` call. That is the deadline and the
-      turn under way when it passes, which the bound item 8 sizes already covers. It also covers
-      a drain's bound, for an answer the drain hands on (0169).
+      turn under way when it passes, which the bound item 8 sizes already covers. For an answer a
+      drain hands on (0169), that time also takes in the drain's bound, which the consumer's
+      resync bound then covers too.
     - **0165 item 5:** fbc-live's `requested_at` for an on-demand snapshot is its asked `at`.
     - **0165 item 7:** a consumer on Paradex applies an on-demand snapshot at its asked time, with
       no view. Every other snapshot keeps "no later than its live report".
@@ -404,14 +514,22 @@ below, which the Decision states. Another option changes the items named.
 - **QFEX (item 2).**
   - (a) `Unsupported` in every mode now, and a ticket filed for QFEX's codec to serve it, blocking
     FBC-i6v1. Recommended: under `production_supervised` fence (b) would end the session's only
-    epoch (0166 rule (a)), and with no mode 0164 item 8's forgetting needs a QFEX record of its
-    own.
-  - (b) This ticket also makes QFEX's codec with no mode serve it, with 0164 item 8 forgetting
-    only orders placed before the request, while `production_supervised` stays `Unsupported`.
-    That needs an amendment of 0164 here, and no capture shows a mid-epoch read.
+    epoch (0166 rule (a)), and with no mode the codec's resync breaks item 2 as option (b)
+    says, and 0164's forgetting needs a QFEX record of its own.
+  - (b) This ticket also makes QFEX's codec with no mode serve it, `Native` on the tests' factory
+    alone, which builds it. Its resync breaks item 2 today: one call asks a signed HTTP read beside
+    a frame page, and later pages follow ((b)); a failed positions read asks a reconnect ((d)); and
+    a resync held after `Unwritten` refuses every query `Backpressure` and makes the next call end
+    the epoch ((a), (f)). So (b) also rebuilds that resync for an on-demand call, amending 0164
+    items 1, 4 and 9 here for that call, and items 2, 3 and 8 so that an on-demand `ResyncEnd`
+    forgets nothing, its heard trade ids included, as this record's item 2 (e) asks. The probe modes
+    and `production_supervised` stay `Unsupported`, and with no mode the factory declares `exec:
+    None`, so no configuration the factory builds serves it before a later record. No capture shows
+    a mid-epoch read.
 - **A failed on-demand read (items 2 and 6).**
   - (a) It ends the request with `ExecEvent::ResyncFailed`, and the epoch goes on. The deadline
-    ends the epoch only for a read still unanswered at it. Recommended.
+    ends the epoch only for a read still unanswered at it, or one whose answer does not decode
+    (item 2 (d)) where the codec asks no reconnect for it. Recommended.
     - A consumer's position read that meets a provider's refusal, an error status or a timeout
       costs no reconnect.
     - The failure is decoded from the journaled result, so decoder replay hands it on as live.
@@ -467,9 +585,19 @@ answered, quoted exactly: "Yes, all recommended". The owner chose (a) for each o
 - **A method `ExecCodec::resync_on_demand`:** not taken. Each `Native` codec tells an on-demand
   call by its own state (a `ResyncEnd` already pushed on the connection), so decoder replay, which
   calls `resync`, reproduces it with nothing more reaching the codec.
-- **Telling the handler `Asked` before the reads are written:** not taken. Records the handler
-  writes in that call (its own annotations, a backpressure refusal) would come between the context
-  and the write, which decoder replay reads by (item 8).
+- **Telling the handler `Asked` before its first read is journaled:** not taken. Records the
+  handler writes in that call (its own annotations, a backpressure refusal) would come between the
+  context and the read, which decoder replay reads by (item 8).
+- **Telling it once every read is written:** not taken. While a frame of the ask waits to be
+  written the session takes HTTP results and hands their events on. The journal holds them after
+  the ask's first read, so decoder replay would hand `Asked` before them where live told it after
+  them, and a stop or failure among them would leave live telling nothing where the replay hands
+  `Asked`.
+- **Asking a request at the end of the turn that took it, whenever it was taken:** rejected. A
+  cancel the handler submits with it while that turn takes its commands would wait for the next
+  turn, behind the reads.
+- **Holding a request while any command waits:** rejected. A handler that submits as it is told of
+  each command, or a busy member of the shard, would hold it with no deadline.
 - **fbc-live keeping the authentication as its `requested_at`:** rejected (Context). It degrades
   the compare and the seed's log, and makes an on-demand snapshot in the seed's epoch no evidence
   of orphans.
@@ -509,8 +637,10 @@ answered, quoted exactly: "Yes, all recommended". The owner chose (a) for each o
   snapshot's watermark, journaled and replayed. A handler that wraps `LinkHandler` hands
   `on_resync` on, or the link refuses its on-demand snapshots as problems.
 - **Paradex.**
-  - A failed or refused on-demand read ends that read alone. An undecodable answer asks a
-    reconnect, as today.
+  - An on-demand read that fails or comes back with an error status ends that on-demand resync
+    with `ResyncFailed`, its other read's answer ignored, and not its epoch. An on-demand resync
+    whose reads the buckets refuse (charged together, all or none) is `Unwritten` (item 3). An
+    undecodable answer asks a reconnect, as today.
   - A read still unanswered at the deadline ends the epoch as a drop with no close frame.
     Paradex's cancel-on-disconnect then cancels the orders placed on the connection, as on
     0094's dropped sockets, and places wait for the next epoch's resync.
@@ -521,8 +651,9 @@ answered, quoted exactly: "Yes, all recommended". The owner chose (a) for each o
 - **The ladder.** Each on-demand snapshot is one more snapshot to 0005's ladder, so a consumer
   that asks often reaches `absent_snapshots` sooner. It counts no absence within `absence_settle`
   of an order's send (0109). Mid-epoch it counts one while the connection that carried the order
-  is still open, so the consumer's settle also covers the time from a send to the venue's receipt
-  on a live connection, which 0109's lag excludes.
+  is still open, so `absence_settle` (the longer of the consumer's settle and the venue's bound)
+  must also cover the time from a send to the venue's receipt on a live connection, which 0109's
+  measured lags exclude and its declared bound covers only by its margin.
 - **The journal.** Each on-demand resync's answers take the journal's room under Safety at the
   consumer's pace, as 0078 has every answer an order-entry session receives. A Normal gap that
   drops its context leaves decoder replay that call unmade, as 0138 has it for the epoch's own.
@@ -547,36 +678,63 @@ answered, quoted exactly: "Yes, all recommended". The owner chose (a) for each o
     - each refusal, `Unwritten` with the reserve intact, `RateBudget` after it and for good when
       the reads never fit;
     - a `ResyncFailed` keeping the epoch, and the deadline ending it;
-    - a stop and an epoch's end before the answer;
+    - a request taken as the control drops, never asked; one taken as the rotation falls due,
+      lapsing; and one whose connection drops before its answer, lapsing with its epoch;
+    - a stop, and a drain, as an ask is built, with the buckets admitting or refusing its reads;
+      a cancel the handler submits with the request as it is told of a place written first;
+      `Asked` told as the first read is journaled, before its write ends; an ask with no read
+      told `Unwritten`;
+    - an answer the drain hands on ending its request, and a request taken as the handler asks
+      the drain never asked;
+    - a place authorized before an on-demand resync that registers an orphan on its market
+      refused at submit;
     - the journal replayed by `ExecReplay` handing on the same `Asked` and `Unwritten`.
-  - `crates/fbc-oms/tests/resync.rs` and `tests/view_restore.rs`'s oracle: it views nothing; a row
-    keeps the amended total; an amend confirmed after a row; a delayed older update still stale.
-  - `crates/fbc-live/tests/on_demand_resync.rs` and `tests/positions.rs`: the link's request time,
+  - `crates/fbc-runtime/tests/exec_replay.rs`, on hand-built journals: the record after an
+    on-demand context read as its write only on the order connection's asking epoch with no
+    request id, a replay whose control has dropped handing neither, and a `Degraded` marker
+    there.
+  - `crates/fbc-oms/tests/resync.rs` and `tests/view_restore.rs`'s oracle: it compares at its
+    watermark as `resync` does and views nothing; a row opens a PendingNew order, ends one when
+    terminal, moves no state when amended, and is ignored under a superseded id or by an ended
+    order; a row keeps the amended total; an amend confirmed after a row; a delayed older update
+    still stale; a market left unseeded seeded; orphans registered and sightings lifted as
+    `resync` does.
+  - `crates/fbc-live/tests/on_demand_resync.rs`, `tests/handler.rs` (the sixth entry point handed
+    on) and `tests/positions.rs`: the link's request time,
     no view on a non-zero bound, a snapshot with no ask refused, a `ResyncFailed`, a replayed link
     applying the same snapshot, and the reading and its re-read.
   - The conformance toy's `tests/toy_answers.rs` and `tests/toy_rest_resync.rs`, and its caps
     audit.
-  - Paradex's `tests/exec_read_only.rs`, `tests/rehearsal.rs` (two reads with the session's token,
-    no second login, no `order.cancel_all`, a failed read keeping the epoch) and
+  - Paradex's `tests/exec_codec.rs` (a failed read or one answered with an error status
+    `ResyncFailed` once with the connection kept, an undecodable answer a reconnect, a replaced
+    resync's answers ignored), `tests/exec_read_only.rs`, `tests/rehearsal.rs` (two reads with the
+    session's token, no second login, no `order.cancel_all`, a failed read keeping the epoch) and
     `tests/exec_caps.rs`.
-  - QFEX's `tests/probe_mode.rs`, `tests/supervised.rs` and `tests/supervised_session.rs`
-    (`Unsupported`, nothing written).
+  - QFEX's `tests/supervised.rs` (`Unsupported` in every mode) and `tests/supervised_session.rs`
+    (refused `Unsupported`, nothing written, under `production_supervised` and `preprod_probe`),
+    and `tests/probe_mode.rs`'s count of the caps' fields.
   - fbc-sim's replacement test.
 
 ## What would show this was wrong
 
 - Under option (a) of the gate, a place or amend refused `NotSent(Disconnected)` by the gate
-  (`unready_refusals` moving) while an on-demand resync ran on an epoch that placed before it.
-- Two resyncs in flight on one session, or an on-demand snapshot applied with a `requested_at`
+  (`unready_refusals` moving) while an on-demand resync ran on an epoch that placed before it,
+  other than from the turn that finds the epoch's rotation due (0160).
+- Two on-demand requests taken and not ended on one session, a snapshot applied whose request
+  had ended before its `ResyncEnd` was handed on (its reads `Unwritten`, its `ResyncFailed`
+  handed on, or its epoch ended), or an on-demand snapshot applied with a `requested_at`
   other than its ask's `mono` or a watermark other than its ask's `wall`.
 - An instrument cancel-all built on a view an on-demand resync restored.
-- An order's price, total or last applied key moved by an on-demand row, or an amend left
-  unconfirmed by the stream's confirmation after one.
+- An order's price, total or last applied key moved by an on-demand row that `apply_shown`
+  applies and that does not end the order, or an amend that the stream's confirmation would tie
+  with no on-demand row before it, left unconfirmed when an on-demand row that does not end the
+  order came between.
 - On Paradex, an on-demand snapshot's `Desync` that persists through the re-read once every fill
   has arrived, with nothing filled between a watermark and its read (0094's falsifier).
-- On a venue declaring `Native`, a failed on-demand read that ends its epoch, an answer to a
-  failed or replaced read taken as a later read's or counted as a decode error, an on-demand
-  resync written and answered that never ends, or a codec unable to serve the next one after an
-  `Unwritten` or a `ResyncFailed`.
-- Decoder replay handing `Asked` or `Unwritten` at another place or with other values than live,
-  or none where live handed one, outside a journal gap.
+- On a venue declaring `Native`, an on-demand HTTP read that fails or comes back with a status
+  other than success (item 2 (d)) ending its epoch, an answer to a failed or replaced read taken
+  as a later read's or counted as a decode error, an on-demand resync written and answered that
+  never ends, or a codec unable to serve the next one after an `Unwritten` or a `ResyncFailed`.
+- Decoder replay whose control stands handing `Asked` or `Unwritten` at another place or with
+  other values than live, or none where live handed one, for a codec that keeps item 2 (b),
+  outside a journal gap and item 8's stop.

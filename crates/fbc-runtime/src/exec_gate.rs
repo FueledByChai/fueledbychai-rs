@@ -19,9 +19,10 @@
 //! before its arm and resync, while cancels and control commands go through.
 //!
 //! **An on-demand resync (decision 0171).** Once an epoch places, the consumer may ask a further
-//! resync of it ([`Gate::request_on_demand`]), one at a time: requested, then asked at a turn's
-//! end at which the epoch still places ([`Gate::take_requested`]), and ended as its `ResyncEnd`
-//! or `ResyncFailed` is handed to the handler, as its reads go unwritten, or with its epoch. It
+//! resync of it ([`Gate::request_on_demand`]), one at a time: requested, then asked at the end
+//! of a turn that found it requested before taking its commands and at which the epoch still
+//! places ([`Gate::take_requested`]), and ended as its `ResyncEnd` or `ResyncFailed` is handed
+//! to the handler, as its reads go unwritten (refused, or none journaled), or with its epoch. It
 //! neither closes nor reopens the gate ([`Gate::placing`] reads only the epoch's own arm and
 //! resync), and its rows add no order to the unprotected set and release none (item 4).
 //!
@@ -335,9 +336,10 @@ impl Gate {
         idle
     }
 
-    /// Whether `epoch`'s on-demand resync is to be asked now: requested, and the epoch places.
-    /// One requested on an epoch that does not place now is kept until a turn at which it does,
-    /// or until its epoch ends (decision 0171 item 3).
+    /// Whether `epoch`'s on-demand resync is due: requested, and the epoch places. It reads and
+    /// changes nothing: the session reads it before a turn takes its commands, and again as it
+    /// asks at that turn's end. One requested on an epoch that does not place now is kept until a
+    /// turn at which it does, or until its epoch ends (decision 0171 item 3).
     pub(crate) fn take_requested(&self, epoch: u32) -> bool {
         self.placing(epoch)
             && self
@@ -345,12 +347,16 @@ impl Gate {
                 .is_some_and(|e| e.on_demand == OnDemand::Requested)
     }
 
-    /// `epoch`'s on-demand resync was asked of the codec and its reads written.
+    /// `epoch`'s on-demand resync was asked of the codec; its reads are charged next, unless a
+    /// stop is read first and the epoch ends with the session, and [`Gate::on_demand_unwritten`]
+    /// ends it if the buckets refuse them or, admitted, none of them is journaled.
     pub(crate) fn on_demand_asked(&mut self, epoch: u32) {
         self.update(epoch, |e| e.on_demand = OnDemand::Asked);
     }
 
-    /// `epoch`'s on-demand resync's reads went unwritten: it ends (decision 0171 item 5).
+    /// `epoch`'s on-demand resync's reads went unwritten, refused by the buckets or, admitted,
+    /// none of them journaled: it ends (decision 0171 item 5). Decoder replay ends it so where
+    /// the record after its context is no read of it.
     pub(crate) fn on_demand_unwritten(&mut self, epoch: u32) {
         self.update(epoch, |e| e.on_demand = OnDemand::Idle);
     }

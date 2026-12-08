@@ -82,8 +82,9 @@
 //! seeded market (0005's I7, decision 0108; `src/orphans.rs`). A later resync may come
 //! mid-epoch, asked by the consumer ([`Registry::resync_on_demand`], decision 0171 item 9): it
 //! views nothing, and its rows of the orders the registry holds off the Unknown ladder set no
-//! price, total or ordering key (`OrderRecord::apply_shown`), since a row read before an amend
-//! the stream has since confirmed would set the order back.
+//! price, total or ordering key unless they end the order or register it again as an orphan
+//! (one ended Lost that a row shows open, decision 0108) (`OrderRecord::apply_shown`), since a
+//! row read before an amend the stream has since confirmed would set the order back.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -233,8 +234,9 @@ pub struct ResyncReport {
     /// for each ([`Registry::cancel_everything`]), repeated on each resync (decision 0012).
     pub cancel_everything: Vec<InstrumentId>,
     /// It was a resync the consumer asked mid-epoch, applied by [`Registry::resync_on_demand`]
-    /// (decision 0171 item 9): it viewed nothing, and set no price, total or ordering key of an
-    /// order it showed.
+    /// (decision 0171 item 9): it viewed nothing, and its rows of the orders the registry held
+    /// off the Unknown ladder set no price, total or ordering key unless they ended the order or
+    /// registered it again as an orphan (one ended Lost that a row showed open, decision 0108).
     pub on_demand: bool,
 }
 
@@ -722,17 +724,24 @@ impl Registry {
     /// Applies the snapshot of a resync the consumer asked mid-epoch, delivered under `key`
     /// (decision 0171 item 9), as [`Registry::resync`] applies one: 0055's compare at its
     /// watermark, the Unknown ladder, the orphans, the sightings of orders not ours, the seed of
-    /// a market not seeded yet, and the report, which says it was one
-    /// ([`ResyncReport::on_demand`]). It differs in two ways:
+    /// a market not seeded yet, and the report. It differs in three ways:
     /// - it never views the account's open orders (decision 0165): its `requested_at` may lie
     ///   the lag bound after a live report the venue does not yet back (0165 item 4), so a view
     ///   comes only from an epoch's own resync;
-    /// - a row of an order the registry holds that is not on the Unknown ladder sets the
-    ///   order's venue id where it has none, raises its venue cumulative fill, opens a PendingNew
-    ///   order the row shows resting and ends one the row shows ended, but moves nothing else: no
-    ///   price, total, ordering key or command in flight. A row read before an amend the stream
-    ///   has since confirmed would set the order back, and a venue-less key would untie its
-    ///   later updates.
+    /// - a row of an order the registry holds that is not on the Unknown ladder, unless it is an
+    ///   orphan's on a market the snapshot is no evidence of orphans on (it may have been read
+    ///   before that market's seed or a resync it was compared with), is applied by
+    ///   `OrderRecord::apply_shown`: one of an order already ended, or naming a venue id the
+    ///   order's amends superseded, is ignored, as an order update would be; otherwise one showing
+    ///   the order ended ends it, as an order update would whatever its key; any other sets the
+    ///   order's venue id where it has none, raises its venue cumulative fill and, showing it open
+    ///   (an amended row moves no state), moves it to Open, or PartiallyFilled once something is
+    ///   filled, as an update showing it open would, but moves nothing else: no price, total,
+    ///   ordering key or command in flight. A row read before an amend the stream has since
+    ///   confirmed would set the order back, and a venue-less key would untie its later updates.
+    ///   The Unknown ladder's rows, such an orphan's rows (which count only the fill they report)
+    ///   and the rows that register an order are applied as [`Registry::resync`] applies them;
+    /// - its report says it was one ([`ResyncReport::on_demand`]).
     ///
     /// fbc-live applies it with `requested_at` the ask's own time (decision 0171 item 10).
     pub fn resync_on_demand(

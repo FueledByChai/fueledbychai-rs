@@ -645,16 +645,21 @@ impl ExecOrders {
     }
 
     /// Asks the session for a resync on its current epoch (decision 0171): `Ok` once the request
-    /// is taken, for the session's next turn, which asks the codec's resync at its end on the
-    /// order connection, if the epoch still places then, and tells the handler
-    /// ([`ExecHandler::on_resync`](crate::ExecHandler::on_resync)) whether its reads were
-    /// written. Its answer is handed on as `ResyncBegin`, its rows and `ResyncEnd`, or as
-    /// `ResyncFailed`. It holds no place or amend while it runs. It is not a command: no request
-    /// id, outcome or deadline in the request table, and no place in the outbound bound or the
-    /// in-flight table. It is refused at once, nothing kept, in this order: the session ended or
-    /// began its drain, the venue declares none, the epoch does not place, one taken on this
-    /// epoch has not ended, or the buckets refused the last one's reads
-    /// ([`ResyncRefusal`]).
+    /// is taken. The first turn that finds it requested before taking the commands waiting asks
+    /// the codec's resync at its end on the order connection, if the epoch still places then and
+    /// the session is not stopped or draining: the turn under way when a handler takes it with
+    /// that turn's input, the next turn when it is taken between turns, or, for a request taken
+    /// while a turn takes its commands (from `on_submitted`, say), the turn after, so a cancel
+    /// submitted with it goes first. The handler is told
+    /// ([`ExecHandler::on_resync`](crate::ExecHandler::on_resync)) `Asked` as its first read is
+    /// journaled, before that read is written, or `Unwritten` once none of it was written, unless
+    /// the session stopped first. Its answer is handed on as
+    /// `ResyncBegin`, its rows and `ResyncEnd`, or as `ResyncFailed`. It holds no place or amend
+    /// while it runs. It is not a command: no request id, outcome or deadline in the request
+    /// table, and no place in the outbound bound or the in-flight table. It is refused at once,
+    /// nothing kept, in this order: the session ended or began its drain, the venue declares
+    /// none, the epoch does not place, one taken on this epoch has not ended, or the buckets
+    /// refused the last one's reads ([`ResyncRefusal`]).
     pub fn resync(&self) -> Result<(), ResyncRefusal> {
         let shared = &self.shared;
         if shared.ended.get() {

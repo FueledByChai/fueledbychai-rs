@@ -1128,14 +1128,16 @@ pub trait ExecCodec: Send {
     /// call the codec (decision 0171 item 2):
     /// - (a) starts a read that replaces any resync it holds unanswered, and takes no answer of
     ///   an earlier call's read for a later call's;
-    /// - (b) asks reads that are all frames on the order connection's stream, or all HTTP
-    ///   requests, and asks none for it afterwards (no retry, no next page);
+    /// - (b) asks at least one read, all of them frames on the order connection's stream or all
+    ///   HTTP requests, none carrying a request id, and asks none for it afterwards (no retry, no
+    ///   next page);
     /// - (c) pushes its answer whole from one input: a `ResyncBegin` carrying that call's
     ///   `ctx.wall` as its watermark, its rows, and its `ResyncEnd`;
     /// - (d) on an HTTP read that fails or comes back with a status other than success, pushes
-    ///   [`ExecEvent::ResyncFailed`] once, asks no reconnect, and ignores the answers to its
-    ///   other reads, which are then no decode error; an answer that does not decode is a
-    ///   decode error with nothing pushed (decision 0014 item 2);
+    ///   [`ExecEvent::ResyncFailed`] once, carrying that call's `ctx.wall` as its watermark, asks
+    ///   no reconnect, and ignores the answers to its other reads, which are then no decode
+    ///   error; an answer that does not decode is a decode error with nothing pushed (decision
+    ///   0014 item 2);
     /// - (e) forgets nothing of the orders it placed when it ends;
     /// - (f) holds nothing that acts later of a read the session never wrote.
     fn resync(&mut self, ctx: &EncodeCtx, fx: &mut Effects);

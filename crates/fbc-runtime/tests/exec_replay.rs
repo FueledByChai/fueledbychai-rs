@@ -15,7 +15,9 @@
 //! record, inputs of an epoch that is not open and other sessions' requests, contexts the
 //! journal lost or no epoch can take, a command not supplied, an arm the codec refused or the
 //! session did not write, a deadline fired while the session waited to reconnect, epochs whose
-//! opening or closing the journal lost, gaps, a second planned endpoint, and a control dropped.
+//! opening or closing the journal lost, gaps, a second planned endpoint, a control dropped, and
+//! an on-demand resync's context, its read on another connection and a control dropped around it
+//! (decision 0171 item 8).
 //!
 //! Exact replay's comparison (FBC-qwq, decisions 0006 and 0142; its done line is
 //! `tests/exact_replay.rs`) is held here to hand-built records too: frames and requests matched
@@ -62,8 +64,8 @@ use fbc_oms::ControlCommand;
 use fbc_runtime::{
     Connector, ExactReport, ExecControl, ExecHandler, ExecReplay, ExecReplayConfig,
     ExecReplayCounters, ExecSession, ExecSessionConfig, ExecSessionError, IngestClock, Journal,
-    OutboundDiff, ProxyConfig, RateLimiter, ReconnectPacing, ReplayError, ResyncDeadline, RpcIds,
-    SafetyReserve, SessionError, WriteStall,
+    OnDemandResync, OutboundDiff, ProxyConfig, RateLimiter, ReconnectPacing, ReplayError,
+    ResyncDeadline, RpcIds, SafetyReserve, SessionError, WriteStall,
 };
 use tokio::time::advance;
 
@@ -2565,4 +2567,257 @@ fn exact_replay_compares_a_requests_secret_headers_by_their_length() {
         .map(|d| tag(d.replayed.as_ref()))
         .collect();
     assert_eq!(replayed, [Some(2), Some(3)]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// An on-demand resync's context (decision 0171 item 8), on hand-built records.
+// ---------------------------------------------------------------------------------------------
+
+/// Keeps each on-demand resync's report a replay hands it, and nothing else.
+#[derive(Clone, Default)]
+struct Reports(Rc<RefCell<Vec<OnDemandResync>>>);
+
+impl Reports {
+    fn heard(&self) -> Vec<OnDemandResync> {
+        self.0.borrow().clone()
+    }
+}
+
+impl ExecHandler for Reports {
+    fn on_exec(&mut self, _: Envelope<ExecEvent>) {}
+
+    fn on_resync(&mut self, report: OnDemandResync) {
+        self.0.borrow_mut().push(report);
+    }
+}
+
+/// A replay of the toy as [`comparing_replay`] builds it, handing its reports to `reports`, and
+/// its control.
+fn reporting_replay(reports: &Reports) -> (ExecReplay<Reports>, ExecControl) {
+    let config = ExecReplayConfig {
+        compare_outbound: true,
+        ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
+    };
+    ExecReplay::new(config, reports.clone()).unwrap()
+}
+
+/// [`opened_and_armed`], then the epoch's own resync over REST (tag 1) asked and written, the arm
+/// accepted and the resync's answer handed on: the epoch places, so the next context with no
+/// request id is an on-demand resync's, whose read the toy asks under tag 2.
+fn placing() -> Vec<Record> {
+    let mut records = opened_and_armed();
+    records.extend([
+        ctx(None, 12, &[]),
+        asked_for(key(0), 1, "http://127.0.0.1:1/resync?ts=12"),
+        frame(2, key(0), "item|rpc=1|i=0|res=ok"),
+        result(3, key(0), 1, "rsbegin|wm=12\nrsend"),
+    ]);
+    records
+}
+
+/// The toy's on-demand read for a context at wall time 20.
+const ON_DEMAND_READ: &str = "http://127.0.0.1:1/resync?ts=20";
+
+/// The report of that read written: [`ctx`]'s `mono` and wall time 20.
+const ASKED: OnDemandResync = OnDemandResync::Asked {
+    at: MonoNs(5),
+    wall: WallNs(20),
+};
+
+/// Where a replay's control drops, against an on-demand resync's context.
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum StopAt {
+    /// It stands.
+    Never,
+    /// Before the context is fed.
+    BeforeContext,
+    /// Between the context and the record after it.
+    AfterContext,
+}
+
+/// Decision 0171 item 8: a replay whose control has dropped hands an on-demand resync's report to
+/// no one, `Asked` or `Unwritten`, though it still asks the codec's resync, counts it, and feeds
+/// its answer, whose events it drops and counts: the control dropped before the context or
+/// between the context and the record after it, the read written there or not. Its control
+/// standing, it hands each.
+#[test]
+fn a_replay_whose_control_has_dropped_hands_no_on_demand_report() {
+    for stop in [StopAt::Never, StopAt::BeforeContext, StopAt::AfterContext] {
+        for written in [true, false] {
+            let reports = Reports::default();
+            let (mut replay, control) = reporting_replay(&reports);
+            let mut control = Some(control);
+            replay.run(placing().into_iter().map(Ok)).unwrap();
+            if stop == StopAt::BeforeContext {
+                drop(control.take());
+            }
+            replay.feed(&ctx(None, 20, &[])).unwrap();
+            if stop == StopAt::AfterContext {
+                drop(control.take());
+            }
+            let mut after = Vec::new();
+            if written {
+                after.push(asked_for(key(0), 2, ON_DEMAND_READ));
+                after.push(result(4, key(0), 2, "rsbegin|wm=20\nrsend"));
+            }
+            after.push(closed(key(0)));
+            replay.run(after.into_iter().map(Ok)).unwrap();
+            let told = match (stop, written) {
+                (StopAt::Never, true) => vec![ASKED],
+                (StopAt::Never, false) => vec![OnDemandResync::Unwritten],
+                _ => Vec::new(),
+            };
+            assert_eq!(reports.heard(), told, "{stop:?}, written: {written}");
+            let c = replay.counters();
+            let resyncs = (c.resyncs, c.on_demand_resyncs);
+            assert_eq!(resyncs, (2, 1), "{stop:?}, written: {written}");
+            // The answer's begin and end, dropped once the control has.
+            let dropped = if written && stop != StopAt::Never {
+                2
+            } else {
+                0
+            };
+            assert_eq!(c.stopped, dropped, "{stop:?}, written: {written}");
+            drop(control);
+        }
+    }
+}
+
+/// Decision 0171 item 8: an on-demand resync's read counts as written only where the record
+/// straight after its context is a frame written or an HTTP request asked on the order
+/// connection's open epoch with no request id. Straight after it, a frame or a request of
+/// another connection the journal holds, with no request id (a market-data session's on the
+/// shard's journal: its subscription, its book's REST snapshot, or a request alike byte for
+/// byte), is no write of it: the replay hands `Unwritten`, and exact replay counts the read the
+/// codec asked for unwritten. The order connection's own request there hands `Asked` at the
+/// context's `mono` and `wall`, matched.
+#[test]
+fn an_on_demand_read_counts_as_written_only_on_the_order_connections_open_epoch() {
+    let md = ConnKey { conn: 9, epoch: 0 };
+    let cases = [
+        (asked_for(key(0), 2, ON_DEMAND_READ), ASKED, (4, 0)),
+        (
+            wrote(md, None, "subscribe|sym=TOYA-PERP"),
+            OnDemandResync::Unwritten,
+            (3, 1),
+        ),
+        (
+            asked_for(md, 1, "http://127.0.0.1:1/depth?sym=TOYA-PERP"),
+            OnDemandResync::Unwritten,
+            (3, 1),
+        ),
+        (
+            asked_for(md, 2, ON_DEMAND_READ),
+            OnDemandResync::Unwritten,
+            (3, 1),
+        ),
+    ];
+    for (next, told, (matched, unwritten)) in cases {
+        let reports = Reports::default();
+        let (mut replay, _control) = reporting_replay(&reports);
+        let mut records = placing();
+        records.extend([ctx(None, 20, &[]), next.clone(), closed(key(0))]);
+        replay.run(records.into_iter().map(Ok)).unwrap();
+        assert_eq!(reports.heard(), [told], "{next:?}");
+        let c = replay.counters();
+        let counted = (c.on_demand_resyncs, c.foreign_requests);
+        assert_eq!(counted, (1, 0), "{next:?}");
+        let exact = replay.exact().unwrap();
+        let expected = ExactReport {
+            matched,
+            unwritten,
+            ..ExactReport::default()
+        };
+        assert_eq!(exact, expected, "{next:?}");
+    }
+}
+
+/// Decision 0171 item 8, beside the last: straight after an on-demand resync's context, a write
+/// of the order connection that carries a request id (a command's frame, or a request alike the
+/// read byte for byte but for its request id), or one with none on another epoch of the order
+/// connection (a request alike the read byte for byte, or the toy's resync frame), is no write of
+/// the read: the replay hands `Unwritten`. Exact replay reports that record a difference: in the
+/// place of the read the codec asked for where it is a request of the read's epoch under the
+/// read's tag, which then stands for the read, and in the place of nothing otherwise, the read
+/// then counted unwritten at its epoch's end.
+#[test]
+fn an_on_demand_read_counts_as_written_only_with_no_request_id_and_on_the_asking_epoch() {
+    let read = asked_at(MonoNs(0), key(0), 2, ON_DEMAND_READ);
+    let mut commanded = asked_for(key(0), 2, ON_DEMAND_READ);
+    if let Record::HttpRequest { rpc, .. } = &mut commanded {
+        *rpc = Some(RpcId(2));
+    }
+    let cases = [
+        (wrote(key(0), Some(2), &queried(2, "V-1")), None),
+        (commanded, Some(read)),
+        (asked_for(key(1), 2, ON_DEMAND_READ), None),
+        (wrote(key(1), None, "resync|ts=20"), None),
+    ];
+    for (next, paired) in cases {
+        let reports = Reports::default();
+        let (mut replay, _control) = reporting_replay(&reports);
+        let mut records = placing();
+        records.extend([ctx(None, 20, &[]), next.clone(), closed(key(0))]);
+        replay.run(records.into_iter().map(Ok)).unwrap();
+        assert_eq!(reports.heard(), [OnDemandResync::Unwritten], "{next:?}");
+        let c = replay.counters();
+        let counted = (c.on_demand_resyncs, c.foreign_requests);
+        assert_eq!(counted, (1, 0), "{next:?}");
+        let exact = replay.exact().unwrap();
+        // The authentication, the arm and the epoch's own read matched; the read asked for
+        // unwritten unless the record stands for it.
+        let expected = ExactReport {
+            matched: 3,
+            unwritten: u64::from(paired.is_none()),
+            excluded: 0,
+            differences: vec![OutboundDiff {
+                journaled: next.clone(),
+                replayed: paired,
+            }],
+        };
+        assert_eq!(exact, expected, "{next:?}");
+    }
+}
+
+/// Decision 0171 item 8: a `Degraded` marker straight after an on-demand resync's context hands
+/// `Unwritten`, before the marker is taken, and counts a gap, whether the ask's read the journal
+/// kept lies after it or none does. Exact replay excludes the read the marker may explain when
+/// the journal holds none, and matches it when it lies after the marker; either way it is exact.
+#[test]
+fn a_degraded_marker_straight_after_an_on_demand_context_hands_unwritten() {
+    for kept in [false, true] {
+        let reports = Reports::default();
+        let (mut replay, _control) = reporting_replay(&reports);
+        // Numbered as the sink numbered them: `placing` is 0 to 9, the context 10, and the
+        // marker names the one record after it it dropped.
+        let mut records = placing();
+        records.extend([
+            ctx(None, 20, &[]),
+            Record::Marker(Marker::Degraded {
+                from_seq: 11,
+                dropped: 1,
+            }),
+        ]);
+        if kept {
+            records.push(asked_for(key(0), 2, ON_DEMAND_READ));
+        }
+        records.push(closed(key(0)));
+        replay.run(records.into_iter().map(Ok)).unwrap();
+        assert_eq!(reports.heard(), [OnDemandResync::Unwritten], "kept: {kept}");
+        let c = replay.counters();
+        assert_eq!((c.on_demand_resyncs, c.gaps), (1, 1), "kept: {kept}");
+        let exact = replay.exact().unwrap();
+        // The authentication, the arm and the epoch's own read matched, and the on-demand read
+        // too where it lies after the marker; otherwise excluded, the marker read since it was
+        // asked for.
+        let (matched, excluded) = if kept { (4, 0) } else { (3, 1) };
+        let expected = ExactReport {
+            matched,
+            unwritten: 0,
+            excluded,
+            differences: Vec::new(),
+        };
+        assert_eq!(exact, expected, "kept: {kept}");
+        assert!(exact.is_exact(), "kept: {kept}");
+    }
 }

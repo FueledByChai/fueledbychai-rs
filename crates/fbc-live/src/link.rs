@@ -51,16 +51,20 @@
 //!   registry refuses is noted as refused ([`Note::ResyncRefused`]): the session opened its gate
 //!   at `ResyncEnd` all the same, so the consumer must not place on it.
 //! - **On-demand resyncs** (decision 0171 item 10). [`Link::resync`] asks the session for a resync
-//!   mid-epoch ([`ExecOrders::resync`]) and records the request; the session reports its ask, or
-//!   its reads refused by the buckets, to [`Link::on_resync`], whoever requested it (a decoder
-//!   replay, or the consumer's own call on the session's [`ExecOrders`]), and [`Link::on_demand`]
-//!   gives the latest request's state ([`OnDemand`]). The first snapshot after the order
+//!   mid-epoch ([`ExecOrders::resync`]) and records the request; the session reports its ask as
+//!   it journals the ask's first read, before writing it, or its reads left unwritten (refused by
+//!   the buckets, or none of them journaled), to [`Link::on_resync`], whoever requested it (a
+//!   decoder replay, or the consumer's own call on the session's [`ExecOrders`]), unless the
+//!   session stopped first, and [`Link::on_demand`] gives the latest request's state
+//!   ([`OnDemand`]). The first snapshot after the order
 //!   connection's latest authentication is the epoch's own; a later one on that epoch is an
-//!   on-demand one, applied through [`Registry::resync_on_demand`] with its `requested_at` the
-//!   held ask's time when the held ask's watermark is its, so it views nothing (decision 0165) and
-//!   moves no order's price, total or ordering key, and otherwise noted as a problem and not
-//!   applied (a late answer, or a handler that wraps [`LinkHandler`] without handing
-//!   [`ExecHandler::on_resync`] on). Its [`Note::Resynced`] report says it was one. A failed read
+//!   on-demand one. When the held ask's watermark is its, it is applied through
+//!   [`Registry::resync_on_demand`] with its `requested_at` the held ask's time, so it views
+//!   nothing (decision 0165), and its rows of the orders the registry holds off the Unknown
+//!   ladder set no price, total or ordering key unless they end the order (decision 0171 item
+//!   9). Otherwise it is noted as a problem and not applied (a late answer, or a handler that
+//!   wraps [`LinkHandler`] without handing [`ExecHandler::on_resync`] on). Its
+//!   [`Note::Resynced`] report says it was one. A failed read
 //!   (`ExecEvent::ResyncFailed`) whose watermark is the held ask's ends the request; any other is
 //!   a problem. The order connection's epoch end lapses a request not yet answered. The link
 //!   starts none of its own: [`LadderPass::resync_wanted`] is something the consumer may answer
@@ -861,14 +865,17 @@ pub struct FillRefusal {
 pub enum OnDemand {
     /// [`Link::resync`] requested it and the session has not yet asked it.
     Requested,
-    /// The session wrote its reads at `at`, its context's time, on the shard's monotonic clock.
+    /// The session asked it with a context of `at`, on the shard's monotonic clock, and journaled
+    /// its first read, told before that read was written (decision 0171 item 3).
     Asked { at: MonoNs },
     /// Its snapshot reached the link at `landed`, the receive time of its `ResyncEnd`, and was
     /// applied ([`Note::Resynced`]) or refused ([`Note::ResyncRefused`]).
     Answered { at: MonoNs, landed: MonoNs },
     /// A read of it failed or was refused (`ExecEvent::ResyncFailed`): nothing of it applied.
     Failed { at: MonoNs },
-    /// The buckets refused its reads: nothing of it was written.
+    /// Nothing of it was written: the buckets refused its reads, or, admitted, none of them was
+    /// journaled, the codec asking none or a reconnect of the order connection's stream coming
+    /// first (decision 0171 item 3).
     Unwritten,
     /// The order connection's epoch ended before it was answered.
     Lapsed,

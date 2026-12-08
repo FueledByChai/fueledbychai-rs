@@ -392,6 +392,12 @@ pub(crate) trait EpochInputs {
     fn halted(&self) -> bool {
         false
     }
+    /// A read was just offered to the journal (journaled, dropped by a full sink, or with no
+    /// journal set): a frame of the session's own stream or an HTTP request, either carrying no
+    /// order-entry request, before the frame's write is awaited or the request starts. An
+    /// order-entry session tells its handler an on-demand resync asked at its first read
+    /// (decision 0171 items 3 and 8). Nothing, by default.
+    fn journaled_read(&mut self) {}
 }
 
 /// The consumer's control of a session, as the core waits on it between epochs.
@@ -868,7 +874,8 @@ impl Core {
     /// Executes `fx` as [`Self::execute`] does, attributed to the input stamped `origin`, every
     /// frame and HTTP request in it already charged with the connection each request opens
     /// ([`http_of`]), so none is charged again (PR #90 Reviewer B B7). `reported` when they are
-    /// a command's the handler was told was sent, which a drain asked since still executes
+    /// a command's the handler was told was sent, or an on-demand resync's reads asked before
+    /// the session read a drain (decision 0171 item 7), which a drain asked since still executes
     /// (decision 0169 item 2).
     pub(crate) async fn execute_all_charged(
         &mut self,
@@ -891,11 +898,14 @@ impl Core {
     }
 
     /// Executes `effects` in order, each with whether it was charged already and the input it
-    /// is attributed to ([`Self::execute`]). Once the control has dropped, or `inputs` halted,
+    /// is attributed to ([`Self::execute`]); a frame of the own stream that carries no
+    /// order-entry request tells `inputs` once journaled, before its write
+    /// ([`EpochInputs::journaled_read`]). Once the control has dropped, or `inputs` halted,
     /// none is executed and the epoch has ended, so what a timer firing or an HTTP result asked
     /// for while a write waited is not executed after a stop that came as the write completed
-    /// (FBC-bnl). Once the drain has been asked, only a command's reported sent is executed;
-    /// every other is dropped uncharged with the rest of its batch, and the epoch stays open for
+    /// (FBC-bnl). Once the drain has been asked, only a command's reported sent, or an on-demand
+    /// resync's reads asked before the session read the drain, is executed; every other is
+    /// dropped uncharged with the rest of its batch, and the epoch stays open for
     /// the session to end, the reconnects among them noted for it ([`Core::not_executed`],
     /// decision 0169 item 2).
     async fn run_effects(
@@ -948,6 +958,11 @@ impl Core {
                         opcode,
                         frame,
                     });
+                    // Told before the write is awaited, so ahead of any input it lets in, as a
+                    // replay reads the journal (decision 0171 item 8).
+                    if rpc.is_none() {
+                        inputs.journaled_read();
+                    }
                     open = self.write(ws, inputs, message, &mut effects).await?;
                     if open {
                         let (at, now) = self.clock.now();
@@ -1100,7 +1115,8 @@ impl Core {
     /// Starts the HTTP request `ask` for the codec of `epoch` ([`start_http`]), journaled as it
     /// starts, under its class and the epoch that asked; `charged` when it and the connection it
     /// opens were charged already. One that carries an order-entry request tells `inputs`, so
-    /// the request's deadline runs from now ([`EpochInputs::asked_rpc`]).
+    /// the request's deadline runs from now ([`EpochInputs::asked_rpc`]); one that carries none
+    /// tells `inputs` it was journaled ([`EpochInputs::journaled_read`]).
     fn ask(&mut self, inputs: &mut dyn EpochInputs, epoch: u32, ask: Effect, charged: bool) {
         // The timeout runs from the ask, so journaling the request counts against it (Codex
         // r4178197281).
@@ -1141,6 +1157,11 @@ impl Core {
                     req,
                 };
                 journal.record_ref(*class, wall, record);
+            }
+            // Told before the request starts, as a replay reads the journal (decision 0171 item
+            // 8).
+            if rpc.is_none() {
+                inputs.journaled_read();
             }
         }
         let (rates, connector) = (&self.rates, &self.connector);
@@ -1354,7 +1375,8 @@ pub(crate) struct Due {
     charged: bool,
     /// The input it is attributed to.
     origin: Option<Stamp>,
-    /// Whether it is of a command the handler was told was sent, which a drain asked since
+    /// Whether it is of a command the handler was told was sent, or of an on-demand resync
+    /// asked before the session read a drain (decision 0171 item 7), which a drain asked since
     /// still executes (decision 0169 item 2).
     reported: bool,
 }

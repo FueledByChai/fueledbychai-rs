@@ -1215,16 +1215,19 @@ impl OrderRecord {
     /// Applies a row of a resync the consumer asked mid-epoch that shows this order, the
     /// snapshot delivered under `key` (decision 0171 item 9).
     ///
-    /// A terminal order ignores it, noting the venue's own ending under its id as an update
-    /// would. A row naming a venue id an amend replaced is ignored, as an update naming one is.
-    /// A terminal row ends the order, as an order update does whatever its key. Any other row
-    /// sets the order's venue id where it has none, following the ids its amends superseded,
-    /// and raises `cum_venue`; an Open row also moves a PendingNew or Unknown order to Open,
-    /// or PartiallyFilled once something is filled, as an update showing it resting would, and
-    /// an amended row moves no state, as an amended update moves none. It moves nothing else:
-    /// not the order's price or total, not its last applied key, not a command in flight. A
-    /// row may have been read before an amend the stream has since confirmed, and a venue-less
-    /// key would untie the order's later updates ([`Self::apply_update`]).
+    /// A terminal order ignores it, noting the venue's own ending under its id as an update would.
+    /// A row naming a venue id an amend replaced is ignored, as an update naming one is. A terminal
+    /// row ends the order, as an order update does whatever its key. Any other row sets the order's
+    /// venue id where it has none, following the ids its amends superseded, and raises `cum_venue`;
+    /// an Open row also moves a PendingNew order to Open, or PartiallyFilled once something is
+    /// filled, and an Open one to PartiallyFilled once the raised `cum_venue` shows a fill, as an
+    /// update showing it resting would, and an amended row moves no state and records no amend,
+    /// though an amended update may record the amend's venue ids or end the order Filled once the
+    /// fills counted on it cover every total the venue may hold. It moves nothing else: not the
+    /// order's price or total, not its last applied key, not a command in flight. A row may have
+    /// been read before an amend the stream has since confirmed, and a venue-less key would untie
+    /// the order's later updates ([`Self::apply_update`]). An Unknown order never reaches it: it is
+    /// on the Unknown ladder, whose rows `Registry::on_resync` applies.
     pub(crate) fn apply_shown(&mut self, snap: &VenueOrderSnapshot, key: OrderKey) -> Applied {
         if self.state.is_terminal() {
             if terminal_kind(&snap.state).is_some() {

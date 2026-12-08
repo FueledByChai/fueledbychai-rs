@@ -36,23 +36,37 @@
 //!   resync's when that epoch places then, as the gate the replay moves says (decision 0171 item
 //!   8), and the epoch's own otherwise. For an on-demand one the handler is told
 //!   [`OnDemandResync::Asked`](crate::OnDemandResync::Asked) with the context's `mono` and `wall`
-//!   where the record after its context is a frame written or an HTTP request asked on that
-//!   epoch with no request id, as live the session journals its reads straight after the
-//!   context, and [`OnDemandResync::Unwritten`](crate::OnDemandResync::Unwritten) otherwise, a
-//!   `Degraded` marker there included, before that record is taken; neither once the replay's
-//!   control has dropped ([`ExecHandler::on_resync`]). One with a
-//!   request id an encode's (0057): the session's own cancel-on-disconnect arm where the session
-//!   sends it, its epoch authenticated with the arm due, as the gate the live session runs says,
-//!   built from the same caps; otherwise a command the consumer submitted, which the journal does
-//!   not hold (it holds its context, nonces and outbound bytes), so the caller supplies it by
-//!   request id ([`ExecReplay::set_commands`], decision 0138), and a context whose command it
-//!   does not supply calls nothing
-//!   and is counted ([`ExecReplayCounters::unsupplied`]): what answers that request may then
-//!   decode otherwise than live. The arm counts as sent, so that its answer settles its epoch's
-//!   arm as live, only where the record after its context is its frame written on that epoch:
-//!   live, the session journals the frame as it writes it, straight after the context, and
-//!   writes none of an arm whose effects do not carry it or the buckets refused, which fails
-//!   the epoch's arm (0058, 0073, 0081); an arm the codec refused fails it at once, as live;
+//!   where the record straight after its context is a frame written or an HTTP request asked on
+//!   that epoch with no request id: live, the session journals nothing between an ask's context and
+//!   its first read, and tells the handler `Asked` as it journals that read. Any other record there
+//!   (the next context, a `Closed`, another connection's record, a write carrying a request id or
+//!   of another epoch, or a `Degraded` marker) hands
+//!   [`OnDemandResync::Unwritten`](crate::OnDemandResync::Unwritten) and ends the request, as live
+//!   where the buckets refused its reads or none was journaled. Across a gap the replay may hand
+//!   otherwise than live: where the sink dropped the first read, live having told `Asked`, the
+//!   record there is the gap's marker or a Safety record the sink kept from its reserve ahead of
+//!   it, and the replay hands `Unwritten` unless that record is a later read of the ask, exact
+//!   replay excluding or matching that read as the marker explains it (decision 0142 item 8); where
+//!   the sink dropped the context, the replay asks no resync and hands neither; where it dropped a
+//!   timer's firing or an endpoint's `Opened` and kept the context after it, on an epoch that
+//!   places, the replay takes that context for an on-demand resync's and hands a report live never
+//!   told; and where it kept such a firing or opening, dropped that call's context, and the next
+//!   context it kept is an ask's, with no input, `Opened` or `Closed` of its own connections
+//!   between, the replay makes that call with the ask's context, asks no resync and hands neither.
+//!   Each is handed before that record is taken, and neither once the replay's control has dropped
+//!   ([`ExecHandler::on_resync`]). Where a stop overtook the ask, live told nothing, and the replay
+//!   hands what that record says. One with a request id an encode's (0057): the session's own
+//!   cancel-on-disconnect arm where the session sends it, its epoch authenticated with the arm due,
+//!   as the gate the live session runs says, built from the same caps; otherwise a command the
+//!   consumer submitted, which the journal does not hold (it holds its context, nonces and outbound
+//!   bytes), so the caller supplies it by request id ([`ExecReplay::set_commands`], decision 0138),
+//!   and a context whose command it does not supply calls nothing and is counted
+//!   ([`ExecReplayCounters::unsupplied`]): what answers that request may then decode otherwise than
+//!   live. The arm counts as sent, so that its answer settles its epoch's arm as live, only where
+//!   the record after its context is its frame written on that epoch: live, the session journals
+//!   the frame as it writes it, straight after the context, and writes none of an arm whose effects
+//!   do not carry it or the buckets refused, which fails the epoch's arm (0058, 0073, 0081); an arm
+//!   the codec refused fails it at once, as live;
 //! - every event the codec pushes is stamped with its input's stamp and handed to the consumer's
 //!   [`ExecHandler`] through the function the live session hands it through: the order
 //!   connection's authentication, the arm's answer, the resync's end and what the event shows of
@@ -226,8 +240,8 @@ pub struct ExecReplay<H> {
     /// next record says whether the session wrote it.
     arm: Option<(ConnKey, RpcId)>,
     /// The on-demand resync the codec was just asked, with the epoch it was asked on and its
-    /// context's `mono` and `wall`, until the next record says whether the session wrote its
-    /// reads (decision 0171 item 8).
+    /// context's `mono` and `wall`, until the next record says whether the session journaled a
+    /// read of it (decision 0171 item 8).
     on_demand: Option<(ConnKey, MonoNs, WallNs)>,
     /// The readiness and gate the events move, as the live session's do.
     orders: Rc<Shared>,
@@ -505,11 +519,20 @@ impl<H: ExecHandler> ExecReplay<H> {
         }
     }
 
-    /// The on-demand resync asked on epoch `key` with a context of `at` and `wall` had its reads
-    /// written where `record`, the one after its context, is a frame written or an HTTP request
-    /// asked on that epoch with no request id; otherwise the buckets refused them and it ended.
-    /// The handler is told which, as live, unless the replay's control has dropped (decision
-    /// 0171 item 8).
+    /// The on-demand resync asked on epoch `key` with a context of `at` and `wall` had a read
+    /// journaled where `record`, the one straight after its context, is a frame written or an HTTP
+    /// request asked on that epoch with no request id: its first, live telling the handler `Asked`
+    /// as it journaled it unless a stop came as it did, when live told nothing; or, across a gap
+    /// that dropped the first, a later one the sink kept from its reserve, live having told
+    /// `Asked`. Otherwise no read of it lies there: the buckets refused its reads, the codec asked
+    /// none or a reconnect came first, and live ended it, telling `Unwritten`; a stop or the
+    /// session's failure overtook it, live telling nothing; or the sink dropped its first read,
+    /// live having told `Asked` and gone on, and the gap's `Degraded` marker or another Safety
+    /// record the sink kept from its reserve lies there, so the replay alone ends it. Across a gap
+    /// that dropped a timer's firing (a Normal record) or an endpoint's `Opened` (a Safety one),
+    /// the context may instead be that call's, live having asked no resync and told nothing, and
+    /// either report is one live never told. The handler is told `Asked` or `Unwritten` as `record`
+    /// says, unless the replay's control has dropped (decision 0171 item 8).
     fn read_written(&mut self, (key, at, wall): (ConnKey, MonoNs, WallNs), record: &Record) {
         let written = matches!(
             record,
