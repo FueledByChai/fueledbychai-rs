@@ -25,9 +25,14 @@
 //!   admission's measure (ordinary, PendingNew and Unknown orders and the fills the venue
 //!   reported that the inventory does not hold yet), but the emulated ones: one whose exposure,
 //!   with the cross's and the others', would pass the position is cancelled and waited for.
-//! - A venue IOC's remainder is cancelled once a fill is reported on it or the risk-reject
-//!   window has passed since its acknowledgement, never before; a synthetic one at once; either
-//!   built only where one cancel names it by venue or client id.
+//! - A venue IOC's remainder, its intent still wanted, is cancelled once a fill is reported on
+//!   it or the risk-reject window has passed since its acknowledgement, never before either but
+//!   by Exit's cancel of one its admission refuses as it rests (0168 item 5) or a withdrawal's
+//!   cancel; a synthetic one at once; either is built only where one cancel names it by venue or
+//!   client id. An intent withdrawn or set to zero has its order cancelled at once with the
+//!   side's removal reason, and such a cancel waiting for the order's acknowledgement is carried
+//!   through, with no reason, though the intent is wanted again before it comes (0110 point 5,
+//!   which 0156 item 7 leaves standing; the owner is asked to confirm this reading).
 //! - The state, Exit's admission and both caps judge it with no inventory-cap exemption; after
 //!   a fill moved the position it is refused at submit and planned again; at most one is live.
 //!
@@ -2229,6 +2234,291 @@ fn an_unflagged_crossing_intent_waits_for_an_emulated_order_it_would_pass_the_po
     }
 }
 
+/// A registry long 10 on [`unflagged_emulating`] caps, in `mode`, with an emulated maker exit of
+/// 4 acknowledged at level 0 and an ordinary ask of 5 at level 1 left `ordinary`: acknowledged
+/// (Open), PendingNew (handed to a gateway, no outcome) or Unknown. Returns the registry, its
+/// planner, a mint, the book resting both, the emulated order and the ask.
+fn beside_emulated_and_ordinary(
+    ordinary: OrdState,
+    mode: Mode,
+) -> (
+    Registry,
+    ExecutionPlanner,
+    CidMint,
+    DesiredBook,
+    [ClientOrderId; 2],
+) {
+    let caps = unflagged_emulating();
+    let mut reg = quoting_resting_on(false, 10, WIDE);
+    let mut mint = mint();
+    let mut p = planner();
+    let rests = book()
+        .with(Side::Sell, 0, maker(4))
+        .with(Side::Sell, 1, limit(10_030, 5));
+    let plan = plan_and_send(&mut p, &rests, &mut reg, &caps, &mut mint, MonoNs(0));
+    let [e, o] = by_level(&plan)[..] else {
+        panic!("expected two places, got {:?}", shape(&plan));
+    };
+    sent(plan);
+    ack_at(&mut reg, e, "e1", AckLevel::Final, ms(1));
+    match ordinary {
+        OrdState::Open => ack_at(&mut reg, o, "o1", AckLevel::Final, ms(1)),
+        OrdState::PendingNew => {}
+        OrdState::Unknown => {
+            let item = ItemRef {
+                idx: 0,
+                cid: Some(o),
+                vid: None,
+            };
+            reg.on_outcome(o, OrderOp::Place, &item, &SubmitOutcome::Unknown, ms(1))
+                .unwrap();
+        }
+        other => panic!("no ask is left {other:?} here"),
+    }
+    assert_eq!(reg.get(o).unwrap().state(), ordinary);
+    assert_eq!(exposure_of(&reg, &[e, o]), lots(9));
+    enter(&mut reg, mode);
+    (reg, p, mint, rests, [e, o])
+}
+
+/// Decision 0156 item 3's wait on Exit's measure (0106 rule 7, read on 0063 rule 4's measure, not
+/// 0106 rule 6's): long 10, an emulated maker exit of 4 and an ordinary ask of 5 resting, the ask
+/// acknowledged, PendingNew or Unknown, each counted at its exposure, its whole 5. A cross of 1
+/// fits beside both (5 + 4 + 1) and is built in that pass, cancelling no emulated order. A cross
+/// of 10 is clipped to the 5 the ask leaves and would pass the position with the emulated order
+/// (5 + 4 + 5), so that order is cancelled and the cross waits; once it has ended (the consumer no
+/// longer wanting the maker exit) the cross is built at the 5, the side's exposure with it the
+/// position. Decision 0106 rule 6's measure leaves the ask out (4 is within 10 less 5) and would
+/// cross beside both. In Exit the ask is one Exit's admission refuses as it rests: cancelled from
+/// the first pass, at once if acknowledged, else once it is, and counted until it ends (decision
+/// 0168 items 1, 3 and 5); in Quoting an unsettled ask is held.
+#[test]
+fn an_unflagged_crossing_beside_an_ordinary_order_waits_for_an_emulated_one_by_exits_measure() {
+    let caps = unflagged_emulating();
+    for ordinary in [OrdState::Open, OrdState::PendingNew, OrdState::Unknown] {
+        for mode in MODES {
+            let at = format!("{ordinary:?}, {mode:?}");
+            let (mut reg, mut p, mut mint, rests, [e, o]) =
+                beside_emulated_and_ordinary(ordinary, mode);
+            let exit = !matches!(mode, Mode::Quoting);
+            // What the first pass does with the ask.
+            let ask_cancel = (Stage::Cancel, "cancel", Side::Sell, 1, false);
+            let (cancels, held, awaiting) = match (ordinary, exit) {
+                (OrdState::Open, false) => (vec![], vec![], vec![]),
+                (OrdState::Open, true) => (vec![ask_cancel], vec![], vec![]),
+                (unsettled, false) => (vec![], vec![(1, HeldReason::Unsettled(unsettled))], vec![]),
+                (_, true) => (vec![], vec![], vec![o]),
+            };
+
+            let fits = rests.clone().with_crossing(Side::Sell, cross(9_900, 1, 1));
+            let plan = plan_and_send(&mut p, &fits, &mut reg, &caps, &mut mint, LATER);
+            let mut built = cancels;
+            built.push((Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true));
+            assert_eq!(shape(&plan), built, "{at}");
+            assert_eq!(held_why(&plan), held, "{at}");
+            assert_eq!(plan.awaiting_ack, awaiting, "{at}");
+            assert!(plan.refused.is_empty(), "{at}: {:?}", plan.refused);
+            let x = plan.commands.last().unwrap();
+            assert_unflagged(placed(x), Side::Sell, 9_900, 1, Tif::Ioc);
+            let x = x.cid;
+            sent(plan);
+            assert_eq!(exposure_of(&reg, &[e, o, x]), lots(10), "{at}");
+            ack_at(&mut reg, x, "x1", AckLevel::Final, LATER);
+            ended(&mut reg, x, Side::Sell, "x1", expired(), 2);
+
+            let all = rests.with_crossing(Side::Sell, cross(9_900, 10, 2));
+            let plan = plan_and_send(&mut p, &all, &mut reg, &caps, &mut mint, LATER2);
+            assert_eq!(
+                shape(&plan),
+                vec![(Stage::Cancel, "cancel", Side::Sell, 0, false)],
+                "{at}"
+            );
+            assert_eq!((plan.commands[0].cid, plan.commands[0].removal), (e, None));
+            assert_eq!(
+                refused_crossing(&plan),
+                vec![(Side::Sell, PlanRefusal::AwaitsEmulatedCancel)],
+                "{at}"
+            );
+            sent(plan);
+
+            let requested = VenueOrderState::Canceled(CancelReason::Requested);
+            ended(&mut reg, e, Side::Sell, "e1", requested, 3);
+            let ask = book()
+                .with(Side::Sell, 1, limit(10_030, 5))
+                .with_crossing(Side::Sell, cross(9_900, 10, 2));
+            let plan = plan_and_send(&mut p, &ask, &mut reg, &caps, &mut mint, LATER3);
+            assert_eq!(
+                shape(&plan),
+                vec![(Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true)],
+                "{at}"
+            );
+            assert_unflagged(placed(&plan.commands[0]), Side::Sell, 9_900, 5, Tif::Ioc);
+            assert!(plan.refused.is_empty(), "{at}: {:?}", plan.refused);
+            let x = plan.commands[0].cid;
+            sent(plan);
+            assert!(!reg.get(o).unwrap().state().is_terminal(), "{at}");
+            assert_eq!(exposure_of(&reg, &[e, o, x]), lots(10), "{at}");
+            assert_eq!(reg.position(INST), Some(SignedLots(10)));
+        }
+    }
+}
+
+/// Decision 0156 item 3's wait is on every emulated order on the side, each counted with the
+/// cross's exposure and the others': long 10, two emulated maker exits of 3 acknowledged at
+/// levels 0 and 1. A cross of 10 is clipped by neither and would pass the position with them
+/// (3 + 3 + 10), by 6, which neither covers alone, so both are cancelled in that pass, with no
+/// removal reason, and the cross waits. Once both have ended it is one unflagged IOC of 10, and
+/// neither maker exit is placed again beside it, nothing being left to reduce.
+#[test]
+fn an_unflagged_crossing_intent_waits_for_every_emulated_order_on_its_side() {
+    let caps = unflagged_emulating();
+    for mode in MODES {
+        let mut reg = quoting_resting_on(false, 10, WIDE);
+        let mut mint = mint();
+        let mut p = planner();
+        let rests = book()
+            .with(Side::Sell, 0, maker(3))
+            .with(Side::Sell, 1, maker(3));
+        let plan = plan_and_send(&mut p, &rests, &mut reg, &caps, &mut mint, MonoNs(0));
+        let [e0, e1] = by_level(&plan)[..] else {
+            panic!("expected two places, got {:?}", shape(&plan));
+        };
+        for c in &plan.commands {
+            assert_eq!(c.downgrades, vec![Downgrade::EmulatedReduceOnly]);
+        }
+        sent(plan);
+        ack_at(&mut reg, e0, "e0", AckLevel::Final, ms(1));
+        ack_at(&mut reg, e1, "e1", AckLevel::Final, ms(1));
+        assert_eq!(exposure_of(&reg, &[e0, e1]), lots(6));
+        enter(&mut reg, mode);
+
+        let all = rests.with_crossing(Side::Sell, cross(9_900, 10, 1));
+        let plan = plan_and_send(&mut p, &all, &mut reg, &caps, &mut mint, LATER);
+        assert_eq!(
+            shape(&plan),
+            vec![
+                (Stage::Cancel, "cancel", Side::Sell, 0, false),
+                (Stage::Cancel, "cancel", Side::Sell, 1, false),
+            ],
+            "{mode:?}"
+        );
+        let cancelled: Vec<(ClientOrderId, Option<u16>)> =
+            plan.commands.iter().map(|c| (c.cid, c.removal)).collect();
+        assert_eq!(cancelled, vec![(e0, None), (e1, None)], "{mode:?}");
+        assert_eq!(
+            refused_crossing(&plan),
+            vec![(Side::Sell, PlanRefusal::AwaitsEmulatedCancel)],
+            "{mode:?}"
+        );
+        sent(plan);
+
+        let requested = VenueOrderState::Canceled(CancelReason::Requested);
+        ended(&mut reg, e0, Side::Sell, "e0", requested.clone(), 2);
+        ended(&mut reg, e1, Side::Sell, "e1", requested, 3);
+        let plan = plan_and_send(&mut p, &all, &mut reg, &caps, &mut mint, LATER2);
+        assert_eq!(
+            shape(&plan),
+            vec![(Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true)],
+            "{mode:?}"
+        );
+        assert_unflagged(placed(&plan.commands[0]), Side::Sell, 9_900, 10, Tif::Ioc);
+        let levels: Vec<(u16, PlanRefusal)> = plan
+            .refused
+            .iter()
+            .map(|r| (r.level, r.why.clone()))
+            .collect();
+        assert_eq!(
+            levels,
+            vec![
+                (0, PlanRefusal::NoRoomToReduce),
+                (1, PlanRefusal::NoRoomToReduce)
+            ],
+            "{mode:?}"
+        );
+        let x = plan.commands[0].cid;
+        sent(plan);
+        assert_eq!(exposure_of(&reg, &[e0, e1, x]), lots(10), "{mode:?}");
+    }
+}
+
+/// Decision 0156 item 3's wait counts the fills the venue reported on an ordinary order's update
+/// that the inventory does not hold yet, as Exit's admission does (decision 0063 rule 4; 0156
+/// item 8 names unaccounted fills): long 10, an emulated maker exit of 2 and an ordinary ask of
+/// 5, both acknowledged, then 2 of the ask filled on its order update with its fill event not in,
+/// so it rests 3 and is counted at its exposure, 5. A cross of 10 is clipped to the 5 the ask
+/// leaves and would pass the position with the emulated order (5 + 2 + 5), so that order is
+/// cancelled and the cross waits, though it rests no more than those fills. Once it has ended the
+/// cross is built at the 5, the side's exposure with it the position. In Exit the ask, unmarked,
+/// is cancelled in that first pass and still counts until it ends (decision 0168 items 1 and 3).
+#[test]
+fn an_unflagged_crossing_waits_for_an_emulated_order_by_an_ordinary_orders_unaccounted_fills() {
+    let caps = unflagged_emulating();
+    for mode in MODES {
+        let mut reg = quoting_resting_on(false, 10, WIDE);
+        let mut mint = mint();
+        let mut p = planner();
+        let first = book()
+            .with(Side::Sell, 0, maker(2))
+            .with(Side::Sell, 1, limit(10_030, 5));
+        let plan = plan_and_send(&mut p, &first, &mut reg, &caps, &mut mint, MonoNs(0));
+        let [e, o] = by_level(&plan)[..] else {
+            panic!("expected two places, got {:?}", shape(&plan));
+        };
+        sent(plan);
+        ack_at(&mut reg, e, "e1", AckLevel::Final, ms(1));
+        ack_at(&mut reg, o, "o1", AckLevel::Final, ms(1));
+        reg.apply_update(&open_update(o, "o1", 2), key(2));
+        let ask = reg.get(o).unwrap();
+        assert_eq!(
+            (ask.state(), ask.filled(), ask.exposure()),
+            (OrdState::PartiallyFilled, lots(2), lots(5))
+        );
+        assert_eq!(exposure_of(&reg, &[e, o]), lots(7));
+        assert_eq!(reg.position(INST), Some(SignedLots(10)));
+        enter(&mut reg, mode);
+        let exit = !matches!(mode, Mode::Quoting);
+
+        // The consumer wants the ask's 3 left resting, so Quoting leaves it as it is.
+        let rests = book()
+            .with(Side::Sell, 0, maker(2))
+            .with(Side::Sell, 1, limit(10_030, 3));
+        let all = rests.with_crossing(Side::Sell, cross(9_900, 10, 1));
+        let plan = plan_and_send(&mut p, &all, &mut reg, &caps, &mut mint, LATER);
+        let mut cancels = vec![(Stage::Cancel, "cancel", Side::Sell, 0, false)];
+        if exit {
+            cancels.insert(0, (Stage::Cancel, "cancel", Side::Sell, 1, false));
+        }
+        assert_eq!(shape(&plan), cancels, "{mode:?}");
+        let emulated = plan.commands.iter().find(|c| c.level == 0).unwrap();
+        assert_eq!((emulated.cid, emulated.removal), (e, None), "{mode:?}");
+        assert_eq!(
+            refused_crossing(&plan),
+            vec![(Side::Sell, PlanRefusal::AwaitsEmulatedCancel)],
+            "{mode:?}"
+        );
+        sent(plan);
+
+        let requested = VenueOrderState::Canceled(CancelReason::Requested);
+        ended(&mut reg, e, Side::Sell, "e1", requested, 3);
+        let ask = book()
+            .with(Side::Sell, 1, limit(10_030, 3))
+            .with_crossing(Side::Sell, cross(9_900, 10, 1));
+        let plan = plan_and_send(&mut p, &ask, &mut reg, &caps, &mut mint, LATER2);
+        assert_eq!(
+            shape(&plan),
+            vec![(Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true)],
+            "{mode:?}"
+        );
+        assert_unflagged(placed(&plan.commands[0]), Side::Sell, 9_900, 5, Tif::Ioc);
+        assert!(plan.refused.is_empty(), "{mode:?}: {:?}", plan.refused);
+        let x = plan.commands[0].cid;
+        sent(plan);
+        assert!(!reg.get(o).unwrap().state().is_terminal(), "{mode:?}");
+        assert_eq!(exposure_of(&reg, &[e, o, x]), lots(10), "{mode:?}");
+        assert_eq!(reg.position(INST), Some(SignedLots(10)));
+    }
+}
+
 /// A registry long 10 on `caps` in `mode` with a crossing IOC of 10 built and handed to a
 /// gateway at 0 ms: the registry, its planner, a mint, the intent and the order.
 fn crossed(
@@ -2358,6 +2648,272 @@ fn an_unflagged_crossing_ioc_acknowledged_with_no_fill_is_cancelled_once_its_win
             assert_eq!(
                 held_why(&plan),
                 vec![(CROSSING_LEVEL, HeldReason::Crossing)]
+            );
+        }
+    }
+}
+
+/// `desired` with the sell side's removal reason 3 and its crossing intent withdrawn, or set to
+/// quantity zero when `zero`.
+fn withdrawn(desired: &DesiredBook, zero: bool) -> DesiredBook {
+    let mut withdrawn = desired.clone().with_removal(Side::Sell, Some(3));
+    withdrawn.set_crossing(Side::Sell, zero.then(|| cross(9_900, 0, 1)));
+    withdrawn
+}
+
+/// Asserts `plan` holds the sell crossing order for `why` and builds, refuses and awaits nothing.
+fn assert_crossing_held(plan: &Plan, why: HeldReason, at: &str) {
+    assert!(plan.commands.is_empty(), "{at}: {:?}", shape(plan));
+    assert_eq!(held_why(plan), vec![(CROSSING_LEVEL, why)], "{at}");
+    assert!(
+        plan.refused.is_empty() && plan.awaiting_ack.is_empty(),
+        "{at}: {plan:?}"
+    );
+}
+
+/// Asserts `plan` is the one cancel of the sell crossing order `x` as a level no longer wanted:
+/// the side's removal reason 3 and the intent's tag 7.
+fn assert_withdrawal_cancel(plan: &Plan, x: ClientOrderId, at: &str) {
+    assert_crossing_cancel(plan, x, Some(3), at);
+}
+
+/// Asserts `plan` is the one cancel of the sell crossing order `x`, with `removal` and the
+/// intent's tag 7, and holds, refuses and awaits nothing.
+fn assert_crossing_cancel(plan: &Plan, x: ClientOrderId, removal: Option<u16>, at: &str) {
+    assert_eq!(
+        shape(plan),
+        vec![(Stage::Cancel, "cancel", Side::Sell, CROSSING_LEVEL, true)],
+        "{at}"
+    );
+    let c = &plan.commands[0];
+    assert_eq!((c.cid, c.removal, c.tag), (x, removal, Some(7)), "{at}");
+    assert!(
+        plan.held.is_empty() && plan.refused.is_empty() && plan.awaiting_ack.is_empty(),
+        "{at}: {plan:?}"
+    );
+}
+
+/// Asserts `plan` builds, holds, refuses and awaits nothing.
+fn assert_idle(plan: &Plan, at: &str) {
+    assert!(plan.commands.is_empty(), "{at}: {:?}", shape(plan));
+    assert!(
+        plan.held.is_empty() && plan.refused.is_empty() && plan.awaiting_ack.is_empty(),
+        "{at}: {plan:?}"
+    );
+}
+
+/// Decision 0110 point 5 on a venue with no reduce-only flag, as the author reads it beside
+/// decision 0156 item 5: item 7 replaces only point 5's "an IOC ends by itself", so its
+/// withdrawal sentence stands (the owner is asked to confirm this reading, since 0156's falsifier
+/// lists "an IOC cancelled before either"). The crossing IOC of an intent withdrawn, or set to
+/// quantity zero, acknowledged and inside its risk-reject window with nothing filled, is
+/// cancelled at the next pass with the side's removal reason and the intent's tag, as a level no
+/// longer wanted, in Quoting and in Exit alike; once that cancel is sent nothing more is built or
+/// held. Withdrawn before its acknowledgement, on caps that cancel only after it, its cancel
+/// awaits the acknowledgement (listed in `Plan::awaiting_ack`, nothing built or held) and the
+/// first pass after it builds that cancel with the side's reason, still inside the window. A
+/// flagged two-phase venue's IOC and a synthetic IOC, withdrawn inside the window, are cancelled
+/// so too (decisions 0110 point 5, 0106 rule 4).
+#[test]
+fn an_unflagged_crossing_ioc_withdrawn_inside_its_window_is_cancelled_with_the_sides_reason() {
+    let caps = unflagged();
+    let passed = after(ms(100), WINDOW);
+    for mode in MODES {
+        for zero in [false, true] {
+            let at = format!("{mode:?}, zero {zero}");
+            // Acknowledged at 100 ms, held while wanted, withdrawn inside its window.
+            let (mut reg, mut p, mut mint, desired, x) = crossed(&caps, mode);
+            ack_at(&mut reg, x, "x1", AckLevel::Final, ms(100));
+            let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, ms(150));
+            assert_crossing_held(&plan, HeldReason::Crossing, &at);
+            let gone = withdrawn(&desired, zero);
+            let plan = plan_and_send(&mut p, &gone, &mut reg, &caps, &mut mint, ms(200));
+            assert!(ms(200) < passed, "{at}");
+            assert_eq!(reg.get(x).unwrap().filled(), Lots::ZERO, "{at}");
+            assert_withdrawal_cancel(&plan, x, &at);
+            // Its cancel sent, nothing more is built or held.
+            let plan = plan_and_send(&mut p, &gone, &mut reg, &caps, &mut mint, ms(201));
+            assert_idle(&plan, &at);
+
+            // Withdrawn before its acknowledgement: its cancel awaits it, then is built with the
+            // side's reason by the first pass after it.
+            let (mut reg, mut p, mut mint, desired, x) = crossed(&caps, mode);
+            let gone = withdrawn(&desired, zero);
+            let plan = plan_and_send(&mut p, &gone, &mut reg, &caps, &mut mint, ms(50));
+            assert!(
+                plan.commands.is_empty() && plan.held.is_empty() && plan.refused.is_empty(),
+                "{at}: {plan:?}"
+            );
+            assert_eq!(plan.awaiting_ack, vec![x], "{at}");
+            ack_at(&mut reg, x, "x1", AckLevel::Final, ms(100));
+            let plan = plan_and_send(&mut p, &gone, &mut reg, &caps, &mut mint, ms(101));
+            assert_withdrawal_cancel(&plan, x, &at);
+            let plan = plan_and_send(&mut p, &gone, &mut reg, &caps, &mut mint, ms(102));
+            assert_idle(&plan, &at);
+        }
+    }
+    // A venue with the flag, two-phase too, and a synthetic IOC without it: withdrawn inside the
+    // window, each is cancelled at once with the side's reason.
+    let flagged = OrderCaps {
+        ack: AckModel::TwoPhase {
+            risk_reject_window: WINDOW,
+        },
+        ..ioc_venue(&[])
+    };
+    let synthetic = OrderCaps {
+        tifs: TagSet::of(&[Tif::Gtc]),
+        flag_conflicts: vec![],
+        ..unflagged()
+    };
+    for mode in MODES {
+        for zero in [false, true] {
+            let at = format!("flagged, {mode:?}, zero {zero}");
+            let (mut reg, mut p, mut ids, desired, x) = crossed(&flagged, mode);
+            ack_at(&mut reg, x, "x1", AckLevel::Final, ms(100));
+            let gone = withdrawn(&desired, zero);
+            let plan = plan_and_send(&mut p, &gone, &mut reg, &flagged, &mut ids, ms(200));
+            assert_withdrawal_cancel(&plan, x, &at);
+
+            let at = format!("synthetic, {mode:?}, zero {zero}");
+            let mut reg = quoting_unflagged(10);
+            enter(&mut reg, mode);
+            let mut ids = mint();
+            let mut p = planner();
+            let desired = book().with_crossing(Side::Sell, cross(9_900, 10, 1));
+            let plan = plan_and_send(&mut p, &desired, &mut reg, &synthetic, &mut ids, ms(0));
+            assert_eq!(
+                shape(&plan),
+                vec![(Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true)],
+                "{at}"
+            );
+            assert_eq!(
+                plan.commands[0].downgrades,
+                vec![Downgrade::NoReduceOnly, Downgrade::SynthIoc]
+            );
+            let x = plan.commands[0].cid;
+            assert_eq!(plan.awaiting_ack, vec![x], "{at}");
+            sent(plan);
+            ack_at(&mut reg, x, "x1", AckLevel::Final, ms(100));
+            let gone = withdrawn(&desired, zero);
+            let plan = plan_and_send(&mut p, &gone, &mut reg, &synthetic, &mut ids, ms(200));
+            assert_withdrawal_cancel(&plan, x, &at);
+        }
+    }
+}
+
+/// Decision 0156 item 5 with decision 0106 rule 2: an unflagged venue IOC still wanted keeps its
+/// window when a later pass fits its intent on caps that no longer take IOC, as a synthetic IOC:
+/// the order resting is an IOC, not a synthetic IOC's good-till-cancelled limit, so it never
+/// takes that mode. Acknowledged at 100 ms with nothing filled, it is held at 100 ms, 200 ms and
+/// 1 ns before its window has passed, and cancelled at the window's edge with no removal reason,
+/// the level still wanted; once that cancel is sent nothing more is built or held.
+#[test]
+fn an_unflagged_crossing_ioc_keeps_its_window_on_caps_that_no_longer_take_ioc() {
+    let caps = unflagged();
+    let no_ioc = OrderCaps {
+        tifs: TagSet::of(&[Tif::Gtc]),
+        ..unflagged()
+    };
+    assert!(no_ioc.cancel_refs.contains(RefKind::Venue));
+    let passed = after(ms(100), WINDOW);
+    for mode in MODES {
+        let (mut reg, mut p, mut mint, desired, x) = crossed(&caps, mode);
+        ack_at(&mut reg, x, "x1", AckLevel::Final, ms(100));
+        for now in [ms(100), ms(200), MonoNs(passed.0 - 1)] {
+            let plan = plan_and_send(&mut p, &desired, &mut reg, &no_ioc, &mut mint, now);
+            assert_crossing_held(&plan, HeldReason::Crossing, &format!("{mode:?}, {now:?}"));
+        }
+        let plan = plan_and_send(&mut p, &desired, &mut reg, &no_ioc, &mut mint, passed);
+        assert_eq!(
+            shape(&plan),
+            vec![(Stage::Cancel, "cancel", Side::Sell, CROSSING_LEVEL, true)],
+            "{mode:?}"
+        );
+        let c = &plan.commands[0];
+        assert_eq!((c.cid, c.removal, c.tag), (x, None, Some(7)), "{mode:?}");
+        assert!(plan.held.is_empty() && plan.refused.is_empty(), "{plan:?}");
+        let later = after(passed, Duration::from_millis(1));
+        let plan = plan_and_send(&mut p, &desired, &mut reg, &no_ioc, &mut mint, later);
+        assert_idle(&plan, &format!("{mode:?}"));
+    }
+}
+
+/// Decision 0098 beside decision 0156 item 5: the unflagged crossing IOC's remainder cancel, its
+/// intent still wanted, is a level still wanted, so it carries no removal reason though the side
+/// has one, in Quoting and in Exit alike: once its window has passed with nothing filled, and
+/// once a fill is reported on it inside its window. Only a withdrawn or zeroed intent's cancel
+/// carries the side's reason (decision 0110 point 5; the withdrawal test above).
+#[test]
+fn an_unflagged_crossing_iocs_remainder_cancel_carries_no_removal_reason_while_wanted() {
+    let caps = unflagged();
+    let passed = after(ms(100), WINDOW);
+    for mode in MODES {
+        // Its window passed with nothing filled.
+        let at = format!("{mode:?}, window");
+        let (mut reg, mut p, mut mint, desired, x) = crossed(&caps, mode);
+        let wanted = desired.with_removal(Side::Sell, Some(3));
+        ack_at(&mut reg, x, "x1", AckLevel::Final, ms(100));
+        let inside = MonoNs(passed.0 - 1);
+        let plan = plan_and_send(&mut p, &wanted, &mut reg, &caps, &mut mint, inside);
+        assert_crossing_held(&plan, HeldReason::Crossing, &at);
+        let plan = plan_and_send(&mut p, &wanted, &mut reg, &caps, &mut mint, passed);
+        assert_eq!(reg.get(x).unwrap().filled(), Lots::ZERO, "{at}");
+        assert_crossing_cancel(&plan, x, None, &at);
+
+        // A fill reported on it inside its window.
+        let at = format!("{mode:?}, fill");
+        let (mut reg, mut p, mut mint, desired, x) = crossed(&caps, mode);
+        let wanted = desired.with_removal(Side::Sell, Some(3));
+        let mut l = ledger();
+        ack_at(&mut reg, x, "x1", AckLevel::Final, ms(100));
+        fill_of(&mut reg, &mut l, x, Side::Sell, 4, "f1");
+        assert!(ms(101) < passed, "{at}");
+        let plan = plan_and_send(&mut p, &wanted, &mut reg, &caps, &mut mint, ms(101));
+        assert_crossing_cancel(&plan, x, None, &at);
+    }
+}
+
+/// Decision 0110 point 5 beside decision 0156 item 5, as the author reads them (the owner is
+/// asked to confirm this reading with the withdrawal's): a withdrawal's cancel of the unflagged
+/// crossing IOC that waits for its acknowledgement is carried through though the intent is
+/// wanted again before it comes, in Quoting and in Exit alike, as any cancel decided and waiting
+/// so is. Withdrawn at 50 ms on caps that cancel only after the acknowledgement, and wanted again
+/// at 60 ms, the cancel still awaits it, nothing built or held; acknowledged at 100 ms, the first
+/// pass after it cancels the IOC inside its window with nothing filled, with no removal reason,
+/// the level wanted again (0098). Once that cancel is sent the level waits for the order's end.
+#[test]
+fn an_unflagged_crossing_iocs_withdrawal_cancel_awaiting_its_ack_is_carried_through() {
+    let caps = unflagged();
+    let passed = after(ms(100), WINDOW);
+    for mode in MODES {
+        for zero in [false, true] {
+            let at = format!("{mode:?}, zero {zero}");
+            let (mut reg, mut p, mut mint, desired, x) = crossed(&caps, mode);
+            let gone = withdrawn(&desired, zero);
+            let wanted = desired.with_removal(Side::Sell, Some(3));
+            let plan = plan_and_send(&mut p, &gone, &mut reg, &caps, &mut mint, ms(50));
+            assert!(
+                plan.commands.is_empty() && plan.held.is_empty() && plan.refused.is_empty(),
+                "{at}: {plan:?}"
+            );
+            assert_eq!(plan.awaiting_ack, vec![x], "{at}");
+            let plan = plan_and_send(&mut p, &wanted, &mut reg, &caps, &mut mint, ms(60));
+            assert!(
+                plan.commands.is_empty() && plan.held.is_empty() && plan.refused.is_empty(),
+                "{at}: {plan:?}"
+            );
+            assert_eq!(plan.awaiting_ack, vec![x], "{at}");
+            ack_at(&mut reg, x, "x1", AckLevel::Final, ms(100));
+            assert!(ms(101) < passed, "{at}");
+            let plan = plan_and_send(&mut p, &wanted, &mut reg, &caps, &mut mint, ms(101));
+            assert_eq!(reg.get(x).unwrap().filled(), Lots::ZERO, "{at}");
+            assert_crossing_cancel(&plan, x, None, &at);
+            let plan = plan_and_send(&mut p, &wanted, &mut reg, &caps, &mut mint, ms(102));
+            assert!(plan.commands.is_empty(), "{at}: {:?}", shape(&plan));
+            assert_eq!(
+                held_why(&plan),
+                vec![(CROSSING_LEVEL, HeldReason::Replacing)],
+                "{at}"
             );
         }
     }
