@@ -272,11 +272,21 @@ holds two of them for one pull request. The rules after the three roles bind all
   in every mode, the instrument's listed shapes (0136) included, with no place-stage fence (0145,
   0148 item 4), its resync reading missed fills by `order_id` as 0164 says (below), built by this
   crate's tests while the factory keeps `exec: None` with no mode (`tests/unprobed.rs`, sharing
-  `tests/unprobed_venue/` with `tests/unprobed_resync.rs`: a test-only factory, guarded as the
+  `tests/unprobed_venue/` with `tests/unprobed_resync.rs` and `tests/unprobed_crossing.rs`: a
+  test-only factory, guarded as the
   constructor is, declaring the probe's caps, run against the conformance stub, the named suite
   included, `caps_truthful` breaching nothing; 0163 item 4 reads those sessions as 0122 item 4's
   offline synthetic proof, and its item 3 lets the codec with no mode arm and keep its epoch open,
-  items 3 and 4 excluding `production_supervised`, 0166 item 15); in either probe mode (FBC-jxau,
+  items 3 and 4 excluding `production_supervised`, 0166 item 15); and, in
+  `tests/unprobed_crossing.rs` (FBC-xf9y, 0156 item 8), fbc-oms's unflagged crossing IOC planned by
+  `ExecutionPlanner` through such a session: a limit IOC at its cap with no `reduce_only`, its
+  remainder cancelled by venue id once a `FILLED` reports a part, or, with nothing filled, once the
+  risk-reject window has passed since its `ACK` and never before, the IOC ended by that cancel's
+  `CANCELLED` or by QFEX's own after the partial `FILLED` (0164 item 2) freeing the next attempt,
+  and an `IOC_PARTIALLY_FILLED` with a remainder alone, Open as 0132 item 8 reads an `IOC_*`
+  status, in every mode alike (0163 item 2), its cancel answered `NO_SUCH_ORDER`, still holding it
+  (0151 item 8 and 0156's Consequences expected FBC-jdj7 to end it; FBC-bd9y); in either probe
+  mode (FBC-jxau,
   0143 item 4), with none (FBC-aecm, 0163) and under `production_supervised` (0166), the arm
   answered by its own echo alone
   (`src/exec/echo.rs`, `arm_echo`: an ack accepting it at Final, as FBC-291a's capture shows, an
