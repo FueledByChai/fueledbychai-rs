@@ -12,6 +12,11 @@
 //! - Missed fills are read from item 5's start time, and only rows of orders this codec placed
 //!   become replayed fills, with our side, keyed by `trade_id`: an order a live update ends
 //!   while the reads run included, and none the codec held only for a resync that has ended.
+//! - Decision 0173 (FBC-tfxk): an order whose `FILLED` came before its `fill_response`, the
+//!   connection dropping between them, is held owing under either probe mode, its send time
+//!   bounding the next trades read and its row replayed with our side; only a `fill_response`
+//!   making up its part releases it, and the first finished resync whose trades read began after
+//!   it went owing forgets it.
 //! - Nothing is pushed until the last read answers, then one bracket, the open orders before
 //!   the fills; and fbc-oms seeds no position from it.
 //! - Replaying the redacted journal gives the same events and effects, and the journal holds
@@ -1042,24 +1047,27 @@ fn the_start_time_is_the_oldest_unended_place_or_the_latest_fill_and_neither_rea
         Some("1760000001.99"),
     )])));
     assert_eq!(start(steps), from(1_760_000_001));
-    // A place that ended, cancelled or filled: none.
-    for end in [
-        order_frame(&[
-            ("client_order_id", Some(&quoted(&wire_cid(0)))),
-            ("status", Some("\"CANCELLED\"")),
-        ]),
-        order_frame(&[
-            ("client_order_id", Some(&quoted(&wire_cid(0)))),
-            ("status", Some("\"FILLED\"")),
-            ("quantity_remaining", Some("0")),
-        ]),
-    ] {
+    // A place that ended on the epoch it was placed on: cancelled, none; filled whole with no
+    // fill heard yet, as when QFEX's FILLED comes before its fill_response, owing, so its send
+    // time (decision 0173 item 3).
+    let ended = |end: String| {
         let mut steps = epoch(1);
         steps.push(Step::Encode(gtc_place(), 3));
         steps.push(Step::Frame(our_ack()));
         steps.push(Step::Frame(end));
-        assert_eq!(untimed(&start(steps)), bracket(9, vec![]));
-    }
+        start(steps)
+    };
+    let cancelled = order_frame(&[
+        ("client_order_id", Some(&quoted(&wire_cid(0)))),
+        ("status", Some("\"CANCELLED\"")),
+    ]);
+    assert_eq!(untimed(&ended(cancelled)), bracket(9, vec![]));
+    let filled = order_frame(&[
+        ("client_order_id", Some(&quoted(&wire_cid(0)))),
+        ("status", Some("\"FILLED\"")),
+        ("quantity_remaining", Some("0")),
+    ]);
+    assert_eq!(ended(filled), from(1_760_000_003));
     // Another order's end leaves ours placed.
     let mut steps = epoch(1);
     steps.push(Step::Encode(gtc_place(), 3));
@@ -1686,6 +1694,408 @@ fn an_order_ended_live_before_a_resync_ends_is_kept_until_one_ends() {
     assert_eq!(untimed(outs.last().unwrap()), bracket(20, vec![]));
     assert_eq!(codec.counts().resyncs, 2);
     assert_eq!(codec.last_resync().unwrap().start_ts, None);
+}
+
+// ----- Owing: FBC-tfxk's race (decision 0173) -----
+
+/// Our `n`th order's `order_response` under the venue id `vid`, with `changes`: its `ACK` when
+/// there are none.
+fn of_ours(n: usize, vid: &str, changes: &[(&str, Option<&str>)]) -> Step {
+    let (cid, vid) = (quoted(&wire_cid(n)), quoted(vid));
+    let mut all = vec![
+        ("client_order_id", Some(cid.as_str())),
+        ("order_id", Some(vid.as_str())),
+    ];
+    all.extend_from_slice(changes);
+    Step::Frame(order_frame(&all))
+}
+
+/// An order's `FILLED` with nothing remaining.
+const FILLED: [(&str, Option<&str>); 2] = [
+    ("status", Some("\"FILLED\"")),
+    ("quantity_remaining", Some("0")),
+];
+
+/// The positions read, the `nth` HTTP request, answered flat.
+fn flat_at(nth: usize) -> Step {
+    Step::Http {
+        nth,
+        status: 200,
+        body: flat(),
+    }
+}
+
+/// Epoch `n` opened and its resync asked at `ctx(at)`, the positions read (the `nth` HTTP
+/// request) answered flat and the orders' page empty.
+fn resynced_at(n: u64, at: u64, nth: usize) -> Vec<Step> {
+    let mut steps = epoch(n);
+    steps.extend([Step::Resync(at), flat_at(nth), Step::Frame(page(&[], &[]))]);
+    steps
+}
+
+/// Decision 0173 items 2 to 4 (FBC-tfxk): QFEX production sent each limit IOC's final
+/// `order_response`, `FILLED`, before its `fill_response`
+/// (`fixtures/qfex/exec-recorded/places-production/README.md`). Our IOC sell at the minimum,
+/// placed once epoch 1's resync had ended, is `FILLED` whole, and the connection drops before its
+/// `fill_response`. Held owing, its send time bounds epoch 2's trades read, and the row naming
+/// it, whose `side` and `aggressor_side` say buy, is replayed with our side, a sell. That read
+/// began after it went owing, so epoch 2's `ResyncEnd` forgets it and epoch 3's reads nothing.
+/// Under `preprod_probe` and under `production_probe` with the place stages, live and replayed.
+#[test]
+fn a_filled_order_dropped_before_its_fill_response_has_its_fill_replayed_with_our_side() {
+    let ioc = VenueCommand::Place(NewOrder {
+        side: Side::Sell,
+        qty: Lots::new(1).unwrap(),
+        tif: Tif::Ioc,
+        ..gtc()
+    });
+    let shape = [
+        ("side", Some("\"SELL\"")),
+        ("time_in_force", Some("\"IOC\"")),
+        ("quantity", Some("0.01")),
+    ];
+    let mut acked = shape.to_vec();
+    acked.push(("quantity_remaining", Some("0.01")));
+    let mut filled = shape.to_vec();
+    filled.extend(FILLED);
+    let row = captured_trade(1, ORDER).replace(r#""quantity":1.0"#, r#""quantity":0.01"#);
+    let ExecEvent::Fill(fill) = replayed_fill() else {
+        unreachable!()
+    };
+    let missed = ExecEvent::Fill(FillEvent {
+        side: Side::Sell,
+        qty: Lots::new(1).unwrap(),
+        ..fill
+    });
+    for cfg in [
+        preprod(SUB),
+        with(production(SUB), KEY_PRODUCTION_PLACES, PROBE_PLACE_STAGES),
+    ] {
+        let mut steps = resynced_at(1, 2, 0);
+        steps.extend([
+            Step::Encode(ioc.clone(), 3),
+            of_ours(0, ORDER, &acked),
+            of_ours(0, ORDER, &filled),
+        ]);
+        steps.extend(resynced_at(2, 9, 1));
+        let page_two = steps.len() - 1;
+        steps.push(Step::Frame(trades_response(std::slice::from_ref(&row))));
+        let read = steps.len() - 1;
+        steps.extend(resynced_at(3, 20, 2));
+        let (codec, outs, _) = run_twice(|| probe_on(&cfg), &steps);
+        assert_eq!(
+            outs[page_two],
+            Out::effects(vec![trades_ask(1_760_000_003, 1000, 0)])
+        );
+        assert_eq!(untimed(&outs[read]), bracket(9, vec![missed.clone()]));
+        assert_eq!(untimed(outs.last().unwrap()), bracket(20, vec![]));
+        assert_eq!(codec.last_resync().unwrap().start_ts, None);
+        let counts = codec.counts();
+        assert_eq!((counts.orders_owing, counts.unplaced_trades), (1, 0));
+    }
+}
+
+/// Decision 0173 item 5, the bound: within one epoch an order is owing only from its `FILLED` to
+/// its `fill_response`. Three IOCs, placed once epoch 1's resync had ended, each `FILLED` whole
+/// and then its `fill_response`, went owing and were released, and a fourth, whose
+/// `fill_response` came before its `FILLED`, never went owing. Epoch 2's resync reads from the
+/// latest fill alone, and none of the four is held to match a row of it.
+#[test]
+fn fill_responses_after_their_filled_in_one_long_epoch_leave_no_order_held() {
+    let cfg = preprod(SUB);
+    let ioc = |n: usize| {
+        VenueCommand::Place(NewOrder {
+            cid: cids()[n],
+            tif: Tif::Ioc,
+            ..gtc()
+        })
+    };
+    // Trade `n` filling our `n - 1`th order, the order `oid(n)`, whole.
+    let fill = |n: u32| {
+        Step::Frame(fill_frame(&[
+            ("order_id", Some(&quoted(&oid(n)))),
+            ("client_order_id", Some(&quoted(&wire_cid(n as usize - 1)))),
+            ("trade_id", Some(&quoted(&tid(n)))),
+            ("side", Some("\"BUY\"")),
+            ("timestamp", Some("1760000020.5")),
+        ]))
+    };
+    let mut steps = resynced_at(1, 2, 0);
+    for n in 1..=3 {
+        let (k, vid) = (n as usize - 1, oid(n));
+        steps.extend([
+            Step::Encode(ioc(k), 2 + u64::from(n)),
+            of_ours(k, &vid, &[]),
+            of_ours(k, &vid, &FILLED),
+            fill(n),
+        ]);
+    }
+    steps.extend([
+        Step::Encode(ioc(3), 6),
+        of_ours(3, &oid(4), &[]),
+        fill(4),
+        of_ours(3, &oid(4), &FILLED),
+    ]);
+    steps.extend(resynced_at(2, 30, 1));
+    let asked = steps.len() - 1;
+    steps.push(Step::Frame(trades(&[trade(9, &oid(1), None)])));
+    let (codec, outs, _) = run_twice(|| probe_on(&cfg), &steps);
+    assert_eq!(
+        outs[asked],
+        Out::effects(vec![trades_ask(1_760_000_020, 1000, 0)])
+    );
+    assert_eq!(untimed(outs.last().unwrap()), bracket(30, vec![]));
+    let counts = codec.counts();
+    assert_eq!((counts.orders_owing, counts.unplaced_trades), (3, 1));
+}
+
+/// Decision 0173 item 3: only a `fill_response` that makes up an owing order's stated part
+/// releases it. Our GTC, placed once epoch 1's resync had ended, is `FILLED` whole, and then
+/// comes a `fill_response` of half of it, or one of another order, each at a later time; the
+/// connection drops. Still owing, the order's send time bounds epoch 2's trades read, where a
+/// release would leave the later fill's time alone; the row naming it is replayed, and epoch 3's
+/// resync, the order forgotten, reads from that later time.
+#[test]
+fn a_fill_response_short_of_the_part_or_of_another_order_releases_no_owing_order() {
+    let cfg = preprod(SUB);
+    let ours_half = fill_frame(&[
+        ("client_order_id", Some(&quoted(&wire_cid(0)))),
+        ("trade_id", Some(&quoted(&tid(2)))),
+        ("quantity", Some("0.5")),
+        ("timestamp", Some("1760000020.5")),
+    ]);
+    let another = fill_frame(&[
+        ("order_id", Some(&quoted(&oid(77)))),
+        ("trade_id", Some(&quoted(&tid(3)))),
+        ("timestamp", Some("1760000020.5")),
+    ]);
+    for (case, fill) in [("half of ours", ours_half), ("another order's", another)] {
+        let mut steps = resynced_at(1, 2, 0);
+        steps.extend([
+            Step::Encode(gtc_place(), 3),
+            Step::Frame(our_ack()),
+            of_ours(0, ORDER, &FILLED),
+            Step::Frame(fill),
+        ]);
+        steps.extend(resynced_at(2, 30, 1));
+        let asked = steps.len() - 1;
+        steps.push(Step::Frame(trades(&[trade(1, ORDER, None)])));
+        let read = steps.len() - 1;
+        steps.extend(resynced_at(3, 40, 2));
+        let (codec, outs, _) = run_twice(|| probe_on(&cfg), &steps);
+        assert_eq!(
+            outs[asked],
+            Out::effects(vec![trades_ask(1_760_000_003, 1000, 0)]),
+            "{case}"
+        );
+        assert_eq!(
+            untimed(&outs[read]),
+            bracket(30, vec![replayed_fill()]),
+            "{case}"
+        );
+        // Forgotten, it bounds no read: epoch 3's starts at the later fill's time.
+        assert_eq!(
+            *outs.last().unwrap(),
+            Out::effects(vec![trades_ask(1_760_000_020, 1000, 0)]),
+            "{case}"
+        );
+        assert_eq!(codec.counts().orders_owing, 1, "{case}");
+    }
+}
+
+/// Decision 0173 items 2 to 4: an order already held ended, kept for its epoch's resync by
+/// decision 0147 item 3, that a later `FILLED` shows short of its fills heard live becomes owing.
+/// Our GTC, placed on epoch 1, is `CANCELLED` with nothing filled while epoch 2's resync runs;
+/// once that resync's trades read began, a `FILLED` states it filled whole. The read began before
+/// it went owing, so epoch 2's `ResyncEnd` keeps it, and epoch 3's resync reads from its send
+/// time again, replays its fill and then forgets it, so epoch 4's reads nothing.
+#[test]
+fn an_order_held_ended_that_a_later_filled_shows_short_becomes_owing() {
+    let cfg = preprod(SUB);
+    let mut steps = resynced_at(1, 2, 0);
+    steps.extend([Step::Encode(gtc_place(), 3), Step::Frame(our_ack())]);
+    steps.extend(epoch(2));
+    steps.extend([
+        Step::Resync(10),
+        our_cancelled(),
+        flat_at(1),
+        Step::Frame(page(&[], &[])),
+    ]);
+    let page_two = steps.len() - 1;
+    steps.extend([of_ours(0, ORDER, &FILLED), Step::Frame(trades(&[]))]);
+    let kept = steps.len() - 1;
+    steps.extend(resynced_at(3, 20, 2));
+    let page_three = steps.len() - 1;
+    steps.push(Step::Frame(trades(&[trade(1, ORDER, None)])));
+    let again = steps.len() - 1;
+    steps.extend(resynced_at(4, 30, 3));
+    let (codec, outs, _) = run_twice(|| probe_on(&cfg), &steps);
+    for asked in [page_two, page_three] {
+        assert_eq!(
+            outs[asked],
+            Out::effects(vec![trades_ask(1_760_000_003, 1000, 0)]),
+            "{asked}"
+        );
+    }
+    assert_eq!(untimed(&outs[kept]), bracket(10, vec![]));
+    assert_eq!(untimed(&outs[again]), bracket(20, vec![replayed_fill()]));
+    assert_eq!(untimed(outs.last().unwrap()), bracket(30, vec![]));
+    assert_eq!(codec.counts().orders_owing, 1);
+}
+
+/// A case of an owing order's forgetting.
+struct Owing {
+    /// Its name.
+    case: &'static str,
+    /// The probe's page size.
+    size: u16,
+    steps: Vec<Step>,
+    /// The steps whose effects ask the first page of trades from our place's send time.
+    asks: Vec<usize>,
+    /// The step whose bracket replays our missed fill, with its resync's `ctx`.
+    read: (usize, u64),
+    /// The steps whose brackets hold no fill, each with its resync's `ctx`.
+    bare: Vec<(usize, u64)>,
+}
+
+/// Decision 0173 item 4: an owing order is forgotten by the first finished resync whose trades
+/// read began after it went owing, and by no other. Our GTC, placed and acknowledged once epoch
+/// 1's resync had ended, is `FILLED` whole, no `fill_response` heard:
+/// - on epoch 1, and epoch 2's resync, its read begun, is left unfinished: epoch 3's reads it
+///   again and replays the fill, and epoch 4's reads nothing;
+/// - on epoch 2 while its resync's trades read runs, after that read began: epoch 2's bracket
+///   holds no fill and keeps it, epoch 3's replays the fill, and epoch 4's reads nothing;
+/// - the same at a page size of 1, between the read's first page asked and its second: asking
+///   the second page is no new read, so epoch 2's bracket keeps it as well;
+/// - on epoch 2 after its resync was asked and before its orders' page: the read, begun after,
+///   replays the fill, and epoch 3's reads nothing.
+#[test]
+fn an_owing_order_is_forgotten_by_the_first_finished_resync_whose_trades_read_began_after() {
+    let filled = || of_ours(0, ORDER, &FILLED);
+    let row = || Step::Frame(trades(&[trade(1, ORDER, None)]));
+    let placed = || {
+        let mut steps = resynced_at(1, 2, 0);
+        steps.extend([Step::Encode(gtc_place(), 3), Step::Frame(our_ack())]);
+        steps
+    };
+    let mut cases: Vec<Owing> = Vec::new();
+
+    let mut steps = placed();
+    steps.push(filled());
+    steps.extend(resynced_at(2, 9, 1));
+    let first = steps.len() - 1;
+    steps.extend(resynced_at(3, 20, 2));
+    let again = steps.len() - 1;
+    steps.push(row());
+    let read = steps.len() - 1;
+    steps.extend(resynced_at(4, 30, 3));
+    let bare = vec![(steps.len() - 1, 30)];
+    cases.push(Owing {
+        case: "unfinished",
+        size: 1000,
+        steps,
+        asks: vec![first, again],
+        read: (read, 20),
+        bare,
+    });
+
+    let mut steps = placed();
+    steps.extend(resynced_at(2, 9, 1));
+    let first = steps.len() - 1;
+    steps.extend([filled(), Step::Frame(trades(&[]))]);
+    let kept = steps.len() - 1;
+    steps.extend(resynced_at(3, 20, 2));
+    let again = steps.len() - 1;
+    steps.push(row());
+    let read = steps.len() - 1;
+    steps.extend(resynced_at(4, 30, 3));
+    let bare = vec![(kept, 9), (steps.len() - 1, 30)];
+    cases.push(Owing {
+        case: "during the read",
+        size: 1000,
+        steps,
+        asks: vec![first, again],
+        read: (read, 20),
+        bare,
+    });
+
+    // A full first page, a row of another order, asks the second, then an empty page ends the
+    // read: our FILLED comes after the first page was asked and before its answer.
+    let mut steps = placed();
+    steps.extend(resynced_at(2, 9, 1));
+    let first = steps.len() - 1;
+    steps.extend([
+        filled(),
+        Step::Frame(trades(&[trade(5, &oid(5), None)])),
+        Step::Frame(trades(&[])),
+    ]);
+    let kept = steps.len() - 1;
+    steps.extend(resynced_at(3, 20, 2));
+    let again = steps.len() - 1;
+    steps.extend([row(), Step::Frame(trades(&[]))]);
+    let read = steps.len() - 1;
+    steps.extend(resynced_at(4, 30, 3));
+    let bare = vec![(kept, 9), (steps.len() - 1, 30)];
+    cases.push(Owing {
+        case: "between two pages",
+        size: 1,
+        steps,
+        asks: vec![first, again],
+        read: (read, 20),
+        bare,
+    });
+
+    let mut steps = placed();
+    steps.extend(epoch(2));
+    steps.extend([
+        Step::Resync(9),
+        filled(),
+        flat_at(1),
+        Step::Frame(page(&[], &[])),
+    ]);
+    let first = steps.len() - 1;
+    steps.push(row());
+    let read = steps.len() - 1;
+    steps.extend(resynced_at(3, 20, 2));
+    let bare = vec![(steps.len() - 1, 20)];
+    cases.push(Owing {
+        case: "before the read",
+        size: 1000,
+        steps,
+        asks: vec![first],
+        read: (read, 9),
+        bare,
+    });
+
+    for Owing {
+        case,
+        size,
+        steps,
+        asks,
+        read: (read, at),
+        bare,
+    } in cases
+    {
+        let cfg = sized(preprod(SUB), size);
+        let (codec, outs, _) = run_twice(|| probe_on(&cfg), &steps);
+        for ask in asks {
+            assert_eq!(
+                outs[ask],
+                Out::effects(vec![trades_ask(1_760_000_003, size, 0)]),
+                "{case}: {ask}"
+            );
+        }
+        assert_eq!(
+            untimed(&outs[read]),
+            bracket(at, vec![replayed_fill()]),
+            "{case}"
+        );
+        for (step, at) in bare {
+            assert_eq!(untimed(&outs[step]), bracket(at, vec![]), "{case}: {step}");
+        }
+        assert_eq!(codec.last_resync().unwrap().start_ts, None, "{case}");
+        assert_eq!(codec.counts().orders_owing, 1, "{case}");
+    }
 }
 
 #[test]

@@ -3,7 +3,9 @@
 //! `ResyncBegin` ... `ResyncEnd` bracket, its watermark the resync call's wall time, built from
 //! three reads and pushed only once every read has answered. With no probe mode, and under
 //! `production_supervised`, its third read, of missed fills, and the orders it holds are decision
-//! 0164's (below); under either probe mode decision 0132 item 5 and 0147 stand as written.
+//! 0164's (below); under either probe mode decision 0132 item 5 and 0147 stand as written, but
+//! that an ended order is held owing there too, as decision 0164 item 3 holds one (decision 0173,
+//! below).
 //!
 //! - **An empty and flat start, under `production_supervised` alone** (decision 0166's fence
 //!   (b)). A `get_user_orders` page listing any row (an order, ours or not, a TWAP, a stop-kind
@@ -60,20 +62,33 @@
 //!   yet pushed its `ResyncEnd` when the order was placed on an earlier epoch: its fills while
 //!   the connection was down are read by no resync yet. Such an order is kept, with the venue id
 //!   its end names, until a resync pushes its `ResyncEnd`, across every resync whose epoch ends
-//!   first: an order a live update ends before or while the reads run
-//!   still has the fills it missed replayed. An order placed and ended on one epoch, or ended
-//!   after its epoch's resync ended, is forgotten at its end, since its stream carried its
-//!   fills. So the codec holds an ended order no longer than the first resync that ends after
-//!   its end. A replayed fill is untimed, so fbc-oms's ledger refuses it (`Admission::Untimed`):
-//!   decision 0132 item 5 gives it a matching-engine time only once captures show the trade
-//!   timestamp is one and the `trade_id` is shared. The place stages' captures show the second
-//!   (a fill heard live and the same trade replayed share their key) but not the first: the rows
-//!   QFEX production listed carried no `timestamp` and no `client_order_id`
-//!   (`fixtures/qfex/exec-recorded/drop-production/README.md`, FBC-jdj7), so no time is given.
+//!   first: an order a live update ends before or while the reads run still has the fills it
+//!   missed replayed. An order placed and ended on one epoch, or ended after its epoch's resync
+//!   ended, is forgotten at its end, since its stream carried its fills, unless it is owing
+//!   (below). So the codec holds an ended order that is not owing no longer than the first
+//!   resync that ends after its end. A replayed fill is untimed, so fbc-oms's ledger refuses it
+//!   (`Admission::Untimed`): decision 0132 item 5 gives it a matching-engine time only once
+//!   captures show the trade timestamp is one and the `trade_id` is shared. The place stages'
+//!   captures show the second (a fill heard live and the same trade replayed share their key)
+//!   but not the first: the rows QFEX production listed carried no `timestamp` and no
+//!   `client_order_id` (`fixtures/qfex/exec-recorded/drop-production/README.md`, FBC-jdj7), so
+//!   no time is given.
 //!   Any other row is not pushed: it is counted and kept as evidence. A row on a symbol the
 //!   table does not hold is read for its `trade_id` and `order_id` alone (decision 0147 item 2);
 //!   one on a held symbol not as documented, off the grid or off the step refuses the page. Rows
 //!   are deduplicated by `trade_id`.
+//!   - *Owing* (decision 0173, amending decision 0147 item 3 and 0132 item 5 for both probe
+//!     modes): QFEX production sent each limit IOC's final `order_response`, `FILLED`, before its
+//!     `fill_response` (`fixtures/qfex/exec-recorded/places-production/README.md`), so a drop
+//!     between the two would leave the fill read by no resync. As decision 0164 item 3 has it,
+//!     an order whose end a live update shows stays held, whatever its epoch, while the lots of
+//!     the live `fill_response`s naming its venue id, each `trade_id` counted once, fall short of
+//!     the largest filled part a `FILLED` or `IOC_PARTIALLY_FILLED` naming it stated (a
+//!     `CANCELLED` or `IOC_CANCELLED` is not read for it). Its send time bounds the start time,
+//!     and a row naming it is replayed as ours, with our side. A `fill_response` making up the
+//!     shortfall releases it to decision 0147 item 3's rule, judged then. Otherwise the first
+//!     finished resync whose trades read began after it went owing forgets it; a resync that
+//!     does not finish forgets nothing.
 //! - **Missed fills with no probe mode (decision 0164).** QFEX production listed an account's
 //!   earlier trades whatever `start_ts` said, its rows naming no `timestamp` and no
 //!   `client_order_id` (FBC-qc6y, FBC-9sk2), so with no probe mode the read is one held order at
@@ -180,12 +195,14 @@ const STOP_KINDS: [&str; 2] = ["TAKE_PROFIT", "STOP_LOSS"];
 const ALL_LOTS: Lots = Lots::new(i64::MAX).expect("i64::MAX is not negative");
 
 /// An order this codec placed, across its epochs, until it sees it end or, for one ended
-/// before its epoch's resync ended, until a resync ends: what a missed fill is matched to, and
-/// the start time of the trades read. With no probe mode the read list is made of it (decision
-/// 0164 item 4), and an order seen to end is kept past its end only while it is owing (item 3)
-/// or as decision 0147 item 3 keeps it, an owing one a `fill_response` releases judged by that
-/// rule then; every order still held as a resync pushes `ResyncEnd` is then kept or forgotten as
-/// item 8 says.
+/// before its epoch's resync ended or owing, until a resync ends: what a missed fill is matched
+/// to, and the start time of the trades read. In every mode that decodes, an order seen to end
+/// is kept past its end only while it is owing (decision 0164 item 3; under either probe mode
+/// decision 0173 item 3) or as decision 0147 item 3 keeps it, an owing one a `fill_response`
+/// releases judged by that rule then. With no probe mode the read list is made of it (decision
+/// 0164 item 4), and every order still held as a resync pushes `ResyncEnd` is then kept or
+/// forgotten as item 8 says; under either probe mode that `ResyncEnd` forgets every ended order
+/// except an owing one that went owing after its trades read began (decision 0173 item 4).
 pub(super) struct Placed {
     cid: ClientOrderId,
     inst: InstrumentId,
@@ -199,18 +216,23 @@ pub(super) struct Placed {
     seq: u64,
     /// Its quantity, fixed, since v1 refuses amends (decision 0164 item 2).
     qty: Lots,
-    /// The trade ids of the live `fill_response`s naming its venue id, each once (item 2).
+    /// The trade ids of the live `fill_response`s naming its venue id, each once (item 2;
+    /// decision 0173 item 2).
     credited: HashSet<FillKey>,
     /// The lots those carried, all told.
     heard_lots: Lots,
-    /// Those heard since the last resync that pushed `ResyncEnd`, each with the opening it was
-    /// heard on (item 2).
+    /// With no probe mode, those heard since the last resync that pushed `ResyncEnd`, each with
+    /// the opening it was heard on (item 2).
     heard: Vec<(FillKey, u32)>,
-    /// The largest filled part a `FILLED` or `IOC_PARTIALLY_FILLED` naming it stated (item 2).
+    /// The largest filled part a `FILLED` or `IOC_PARTIALLY_FILLED` naming it stated (item 2;
+    /// decision 0173 item 2).
     stated: Lots,
-    /// Owing: its end shown while its lots heard live fell short of `stated` (item 3).
+    /// Owing: its end shown while its lots heard live fell short of `stated` (item 3; decision
+    /// 0173 item 3).
     owing: bool,
-    /// Whether a read of it began, in the resync in flight, after it became owing (item 8).
+    /// Whether a read of it began, in the resync in flight, after it became owing (item 8): with
+    /// no probe mode its read by venue id, under either probe mode the trades read from its start
+    /// time (decision 0173 item 4).
     owing_read: bool,
 }
 
@@ -463,6 +485,17 @@ fn began(vid: &VenueOrderId, held: [&mut Vec<Placed>; 2]) {
     }
 }
 
+/// Under either probe mode, the resync's trades read from its start time began, as it asked its
+/// first page (decision 0173 item 4): each owing order `ended` holds was read after it became
+/// owing, and one not owing was not, which clears what a resync left unfinished marked. Its
+/// start time is no later than the send time of any order held (decision 0147 item 3), so the
+/// read covers them all. Asking a later page of the same read begins no new read.
+fn began_from_start(ended: &mut [Placed]) {
+    for order in ended {
+        order.owing_read = order.owing;
+    }
+}
+
 /// Binds the venue id of the order `orders` holds under our client id `cid` on `inst`, when it
 /// names one, keeps the largest filled part `stated` names (decision 0164 item 2), and takes it
 /// out when `ended`, giving back what it took; an order named by a venue id already bound to it
@@ -493,7 +526,8 @@ impl QfexExec {
     /// Whether the resync reads each held order's trades by its venue id: with no probe mode
     /// (decision 0164) and under `production_supervised` (decision 0166 item 12, its fence (a)
     /// leaving no order placed on an earlier opening to read), and never under either probe
-    /// mode, where decision 0132 item 5 and 0147 stand as written.
+    /// mode, where decision 0132 item 5's read from a start time stands, and decision 0147 item 3
+    /// as decision 0173 amends it.
     fn per_order(&self) -> bool {
         matches!(self.mode, Mode::Unprobed(_) | Mode::Supervised(_))
     }
@@ -547,9 +581,10 @@ impl QfexExec {
     /// orders a resync still reads when the epoch's resync has not ended and the order was
     /// placed on an earlier epoch, and forgetting it otherwise.
     ///
-    /// With no probe mode (decision 0164 items 2 and 3) it also keeps the filled part a `FILLED`
-    /// or `IOC_PARTIALLY_FILLED` states, of an order held ended too, and an order shown ended
-    /// whose lots heard live fall short of it is kept, owing, whatever its epoch.
+    /// In every mode that decodes (decision 0164 items 2 and 3, and under either probe mode
+    /// decision 0173) it also keeps the filled part a `FILLED` or `IOC_PARTIALLY_FILLED` states,
+    /// of an order held ended too, and an order shown ended whose lots heard live fall short of
+    /// it is kept, owing, whatever its epoch.
     pub(super) fn track_update(&mut self, update: &OrderUpdate, status: Status) {
         let ended = !matches!(
             update.state,
@@ -560,21 +595,18 @@ impl QfexExec {
             .then_some(update.cum_filled);
         let (cid, vid, inst) = (update.cid, update.vid.as_ref(), update.inst);
         let gone = track(&mut self.placed, cid, vid, inst, ended, stated);
-        let (resynced, opens, per_order) = (self.resynced, self.opens, self.per_order());
-        if per_order {
-            track(&mut self.ended, cid, vid, inst, false, stated);
-        }
+        track(&mut self.ended, cid, vid, inst, false, stated);
+        let (resynced, opens) = (self.resynced, self.opens);
         let unread = gone
             .into_iter()
-            .filter(|order| per_order && order.short() || !resynced && order.opened != opens);
+            .filter(|order| order.short() || !resynced && order.opened != opens);
         self.ended.extend(unread);
-        if per_order {
-            self.owe();
-        }
+        self.owe();
     }
 
-    /// Decision 0164 item 3: each ended order the codec holds whose lots heard live fall short
-    /// of the filled part stated becomes owing, a read of it begun before then not counting.
+    /// Decision 0164 item 3, and under either probe mode decision 0173 item 3: each ended order
+    /// the codec holds whose lots heard live fall short of the filled part stated becomes owing,
+    /// a read of it begun before then not counting.
     fn owe(&mut self) {
         for order in self.ended.iter_mut().filter(|o| !o.owing && o.short()) {
             order.owing = true;
@@ -583,22 +615,24 @@ impl QfexExec {
         }
     }
 
-    /// A live `fill_response`, with no probe mode (decision 0164 item 2): each held order whose
-    /// venue id it names counts its trade id once, with its lots and the opening it was heard
-    /// on; and an owing order whose shortfall it makes up is released to decision 0147 item 3's
-    /// rule (item 3), judged now: kept for a resync when the epoch's resync has not ended and
-    /// the order was placed on an earlier epoch, and forgotten otherwise.
+    /// A live `fill_response`, in every mode that decodes (decision 0164 item 2, and under either
+    /// probe mode decision 0173 item 2): each held order whose venue id it names counts its trade
+    /// id once, with its lots, and, with no probe mode, the opening it was heard on; and an owing
+    /// order whose shortfall it makes up is released to decision 0147 item 3's rule (decision 0164
+    /// item 3, decision 0173 item 3), judged now: kept for a resync when the epoch's resync has
+    /// not ended and the order was placed on an earlier epoch, and forgotten otherwise.
     pub(super) fn credit_fill(&mut self, fill: &FillEvent) {
-        if !self.per_order() {
-            return;
-        }
         let (key, opens, resynced) = (fill.key(), self.opens, self.resynced);
+        // Only decision 0164's read list checks the trade ids heard (its item 7).
+        let per_order = self.per_order();
         let named =
             |order: &&mut Placed| order.inst == fill.inst && names(order.vid.as_ref(), fill.vid());
         for order in self.placed.iter_mut().chain(&mut self.ended).filter(named) {
             if order.credited.insert(key.clone()) {
                 order.heard_lots = order.heard_lots.checked_add(fill.qty).unwrap_or(ALL_LOTS);
-                order.heard.push((key.clone(), opens));
+                if per_order {
+                    order.heard.push((key.clone(), opens));
+                }
             }
         }
         let released: Vec<Placed> = self
@@ -737,10 +771,14 @@ impl QfexExec {
         Some(match step {
             Ok(next) => {
                 resync.reading = next;
-                if let Some(Read::ByOrder(nth, ask)) = next
-                    && ask.offset() == 0
-                {
-                    began(&resync.list[nth].vid, [&mut self.placed, &mut self.ended]);
+                match next {
+                    Some(Read::ByOrder(nth, ask)) if ask.offset() == 0 => {
+                        began(&resync.list[nth].vid, [&mut self.placed, &mut self.ended]);
+                    }
+                    Some(Read::Trades(_, ask)) if ask.offset() == 0 => {
+                        began_from_start(&mut self.ended);
+                    }
+                    _ => {}
                 }
                 match next {
                     Some(read) => fx.push(read.frame(&resync.list)),
@@ -833,8 +871,10 @@ impl QfexExec {
 
     /// Pushes the resync's bracket once every read has answered: `ResyncBegin`, the open orders,
     /// the positions, the replayed fills and `ResyncEnd`. Under either probe mode its trades
-    /// read matched every ended order the codec kept, so it forgets them; with no probe mode it
-    /// forgets as decision 0164 item 8 says ([`QfexExec::forget`]).
+    /// read matched every ended order the codec kept, so it forgets them except an owing one that
+    /// went owing after that read began (decision 0173 item 4): a resync holding an owing order
+    /// finishes only after a trades read, since that order's send time gives it a start time.
+    /// With no probe mode it forgets as decision 0164 item 8 says ([`QfexExec::forget`]).
     fn finish(&mut self, sink: &mut dyn ExecSink) {
         let Some(resync) = self
             .resync
@@ -845,7 +885,7 @@ impl QfexExec {
         if resync.per_order {
             self.forget(&resync.orders);
         } else {
-            self.ended.clear();
+            self.ended.retain(|order| order.owing && !order.owing_read);
         }
         self.resynced = true;
         let push = |sink: &mut dyn ExecSink, event| sink.push(VenueMeta::NONE, event);

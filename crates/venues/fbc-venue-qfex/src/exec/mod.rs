@@ -81,9 +81,12 @@
 //!   filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated is held, owing (FBC-tfxk's race),
 //!   and at each `ResyncEnd` the codec forgets every order but those the pages listed open and an
 //!   owing order not yet read since it became owing. Under either probe mode decision 0132 item 5
-//!   and 0147 stand as written. Decision 0166 item 12 admits the read on production on FBC-0hkx's
-//!   capture; under `production_supervised` its fence (a) leaves no order placed on an earlier
-//!   opening, so the read is never sent.
+//!   and 0147 stand as decision 0173 amends them (`resync.rs`): an order shown ended short of its
+//!   stated part is held owing there too, its send time bounding the start time, until a
+//!   `fill_response` makes up the part or a finished resync whose trades read began after it went
+//!   owing forgets it. Decision 0166 item 12 admits the read on production on FBC-0hkx's capture;
+//!   under `production_supervised` its fence (a) leaves no order placed on an earlier opening, so
+//!   the read is never sent.
 //! - **`production_supervised`** ([`QfexExec::supervised`], decision 0166), which the factory
 //!   builds under that mode alone, its caps [`supervised_exec_caps`]: the probe's, with the
 //!   resync's snapshot trustworthy and a 6 s lag bound. It is the codec with no probe mode, every
@@ -406,9 +409,9 @@ pub struct QfexExecCounts {
     pub trades_past_bound: u64,
     /// With no probe mode, orders a resync's `ResyncEnd` forgot (decision 0164 item 8).
     pub orders_forgotten: u64,
-    /// With no probe mode, orders that became owing: their end shown while their fills' lots
-    /// fell short of the filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated (decision 0164
-    /// item 3).
+    /// In every mode that decodes, orders that became owing: their end shown while their fills'
+    /// lots fell short of the filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated (decision
+    /// 0164 item 3; under either probe mode decision 0173 item 3).
     pub orders_owing: u64,
     /// Under `production_supervised`, openings after the first: each wrote nothing and ended its
     /// epoch (decision 0166's fence (a)).
@@ -602,7 +605,8 @@ pub struct QfexExec {
     placed: Vec<resync::Placed>,
     /// The orders an order update ended on an epoch whose resync had not ended, placed on an
     /// earlier epoch, until a resync ends: the fills they missed are not read yet (`resync.rs`).
-    /// With no probe mode, also each owing order, whatever its epoch (decision 0164 item 3).
+    /// In every mode that decodes, also each owing order, whatever its epoch (decision 0164 item
+    /// 3; under either probe mode decision 0173 item 3).
     ended: Vec<resync::Placed>,
     /// Whether the current epoch's resync has pushed its `ResyncEnd`.
     resynced: bool,

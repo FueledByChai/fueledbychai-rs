@@ -615,9 +615,10 @@ const SECOND_TRADES_PAGE: usize = 46;
 /// the first epoch, by that id with no start time (items 4 and 5), while the order refused by a
 /// reject status, which no reply bound to a venue id, is counted and not read. The page that
 /// answers both, the GTC's one trade, gives each the same bracket and the same replayed fill
-/// (item 6), and the codec with no probe mode then forgets both orders (item 8). The IOC filled
-/// before its fill came went owing, and the fill released it, with no output of its own (item
-/// 3). The other cases of decision 0164's read are held in `tests/unprobed_resync.rs`.
+/// (item 6), and the codec with no probe mode then forgets both orders (item 8). In both codecs
+/// the IOC filled before its fill came went owing, and the fill released it, with no output of
+/// its own (decision 0164 item 3; under the probe, decision 0173 item 3). The other cases of
+/// decision 0164's read are held in `tests/unprobed_resync.rs`.
 #[test]
 fn the_unprobed_codec_answers_every_input_as_the_preprod_probe_codec_does() {
     for account in ["primary", probe_harness::SUB] {
@@ -635,14 +636,14 @@ fn the_unprobed_codec_answers_every_input_as_the_preprod_probe_codec_does() {
         assert_eq!(disk.frames, probe_disk.frames);
         assert_eq!(disk.requests, probe_disk.requests);
         assert_eq!(disk.bodies, probe_disk.bodies);
-        // Alike but for decision 0164's: the order with no venue id counted, it and the GTC read
-        // by its venue id forgotten at the second ResyncEnd, and the IOC owing until its fill
-        // came.
+        // Alike but for decision 0164's: the order with no venue id counted, and it and the GTC
+        // read by its venue id forgotten at the second ResyncEnd. The IOC went owing until its
+        // fill came in both (decision 0173 item 6).
         let mut want: QfexExecCounts = probe.counts();
         want.orders_unbound += 1;
         want.orders_forgotten += 2;
-        want.orders_owing += 1;
         assert_eq!(codec.counts(), want);
+        assert_eq!(probe.counts().orders_owing, 1);
         let evidence = ResyncEvidence {
             start_ts: None,
             ..probe.last_resync().unwrap().clone()

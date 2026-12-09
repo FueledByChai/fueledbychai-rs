@@ -17,8 +17,9 @@
 //!   leaves out. A row of the order not as documented still refuses the page, and an err answering
 //!   a page settles nothing, so the resync's own deadline ends the epoch.
 //! - **Owing** (item 3, FBC-tfxk's race): an order whose `FILLED` came before its `fill_response`,
-//!   the connection dropping between them, is held and read by the next resync; a `fill_response`
-//!   making up the shortfall releases it to 0147 item 3's rule.
+//!   the connection dropping between them, is held and read by the next resync; only a
+//!   `fill_response` making up the shortfall releases it to 0147 item 3's rule. The
+//!   `preprod_probe` codec holds it too, and reads it from its send time (decision 0173).
 //! - **Forgetting** (item 8): at `ResyncEnd` every order but one the orders' pages listed open and
 //!   an owing order whose read began before it became owing is forgotten; an unfinished resync
 //!   forgets nothing.
@@ -208,9 +209,21 @@ fn counted(rows: &[String]) -> Step {
 /// The frame asking the page at `offset` of `limit` trades of the order `vid`, exactly as
 /// decision 0164 item 5 writes it: Safety traffic, the rate page's 0.5 under `Query`.
 fn asked(vid: &str, limit: u16, offset: u32) -> Effect {
-    let body = format!(
+    trades_read(format!(
         r#"{{"type":"get_user_trades","params":{{"limit":{limit},"offset":{offset},"order_id":"{vid}"}}}}"#
-    );
+    ))
+}
+
+/// The frame the probe asks its first page of 1000 trades with, from `start`, as decision 0132
+/// item 5 writes it.
+fn from_start(start: u64) -> Effect {
+    trades_read(format!(
+        r#"{{"type":"get_user_trades","params":{{"start_ts":{start},"limit":1000,"offset":0}}}}"#
+    ))
+}
+
+/// A trades read asking `body`: Safety traffic, the rate page's 0.5 under `Query`.
+fn trades_read(body: String) -> Effect {
     Effect::Send {
         stream: TRADE,
         frame: WireSlice::plain(body.into_bytes()),
@@ -759,7 +772,8 @@ fn an_err_answering_a_page_settles_nothing_and_the_deadline_ends_the_epoch() {
 /// Item 3: an IOC whose `FILLED` came before its `fill_response`, the connection dropping
 /// between them, is held, and epoch 2's resync reads it by venue id and replays its fill, which
 /// the consumer's ledger refuses as untimed, the alarm; the next resync reads nothing. Under
-/// `preprod_probe` today's rule forgets it at its end, so no trades are read for it.
+/// `preprod_probe` decision 0173 holds it owing too: epoch 2's resync reads trades from its send
+/// time, replays the same fill, and then forgets it, so epoch 3's reads nothing.
 #[test]
 fn an_order_filled_before_its_fill_response_and_dropped_between_has_its_fill_replayed() {
     let mut script = Script::default();
@@ -784,9 +798,20 @@ fn an_order_filled_before_its_fill_response_and_dropped_between_has_its_fill_rep
     let counts = codec.counts();
     assert_eq!((counts.orders_owing, counts.orders_forgotten), (1, 1));
 
-    // The contrast: the probe forgot it at its end, and reads no trades.
-    let (_, probe_outs, _) = run_twice_on(&specs(), || probe_on(&probe_cfg(1000)), &script.0);
-    assert!(bracket(&probe_outs[page_two]), "{:?}", probe_outs[page_two]);
+    // Under the probe, held owing as well (decision 0173): read from its send time, at 3 s.
+    let (probe, probe_outs, _) = run_twice_on(&specs(), || probe_on(&probe_cfg(1000)), &script.0);
+    assert_eq!(
+        probe_outs[page_two].effects,
+        vec![from_start(1_760_000_003)]
+    );
+    assert!(bracket(&probe_outs[last]), "{:?}", probe_outs[last]);
+    assert_eq!(replays(&probe_outs[last]), vec![replayed(&c(), 1, 100)]);
+    assert!(
+        bracket(&probe_outs[epoch_three]),
+        "{:?}",
+        probe_outs[epoch_three]
+    );
+    assert_eq!(probe.counts().orders_owing, 1);
 }
 
 /// Item 3's other cases: a `fill_response` before the drop makes up the shortfall and the order
@@ -855,6 +880,48 @@ fn a_fill_response_releases_an_owing_order_and_a_cancel_never_makes_one() {
     ]);
     let (codec, _, _) = run_twice_on(&specs(), || unprobed_codec(&cfg(1000)), &script.0);
     assert_eq!(codec.counts().orders_owing, 1);
+}
+
+/// Item 3: only a `fill_response` that makes up an owing order's stated part releases it. An IOC
+/// `FILLED` whole, then a `fill_response` of half of it or one of another order, the connection
+/// dropping: still owing, it is read by epoch 2's resync, and the rows listed replayed.
+#[test]
+fn a_fill_response_short_of_the_part_or_of_another_order_releases_no_owing_order() {
+    let another = Step::Frame(fill_frame(&[
+        ("order_id", Some(&quoted(&oid(0x77)))),
+        ("trade_id", Some(&quoted(&tid(3)))),
+    ]));
+    let cases = [
+        (
+            "half of ours",
+            live(2, &c(), 2, "0.5"),
+            vec![row(&c(), 1, "0.5"), row(&c(), 2, "0.5")],
+            vec![replayed(&c(), 1, 50), replayed(&c(), 2, 50)],
+        ),
+        (
+            "another order's",
+            another,
+            vec![row(&c(), 1, "1.0")],
+            vec![replayed(&c(), 1, 100)],
+        ),
+    ];
+    for (case, fill, rows, fills) in cases {
+        let mut script = Script::default();
+        script.add(resynced(1, 2, 0));
+        script.add([
+            Step::Encode(place(2, 100, Tif::Ioc), 3),
+            acked(2, &c()),
+            ended(2, &c(), "FILLED", "0"),
+            fill,
+        ]);
+        let page_two = script.add(resynced(2, 10, 1));
+        let last = script.add([page(&rows)]);
+        let (codec, outs, _) = run_twice_on(&specs(), || unprobed_codec(&cfg(1000)), &script.0);
+        assert_eq!(outs[page_two].effects, vec![asked(&c(), 1000, 0)], "{case}");
+        assert!(bracket(&outs[last]), "{case}: {:?}", outs[last]);
+        assert_eq!(replays(&outs[last]), fills, "{case}");
+        assert_eq!(codec.counts().orders_owing, 1, "{case}");
+    }
 }
 
 /// Item 2 with item 3 (FBC-qudu): an order's lots heard live are credited once per trade id, so
