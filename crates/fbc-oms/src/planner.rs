@@ -57,13 +57,18 @@
 //! inventory does not hold yet counted), but the emulated reduce-only orders, counted as ended
 //! (the fills the venue reported on them that the inventory does not hold yet still counted):
 //! where it would pass the position with them resting, each is cancelled and it waits for their
-//! end ([`PlanRefusal::AwaitsEmulatedCancel`]). Its venue IOC is cancelled at each pass once a
-//! fill is reported on it or the venue's risk-reject window ([`AckModel`]) has passed since its
-//! acknowledgement ([`OrderRecord::acked_at`]; at once on a single-phase venue), never before
-//! but for Exit's cancel of a crossing order its admission refuses as it rests (decision 0168
-//! item 5), so a remainder rests no longer than the first pass past its fill or window and its
-//! cancel's round trip; it is built only where one cancel names the order by venue or client id
-//! once acknowledged, as a synthetic IOC is.
+//! end ([`PlanRefusal::AwaitsEmulatedCancel`]). Its venue IOC, its intent still wanted, is
+//! cancelled at each pass once a fill is reported on it or the venue's risk-reject window
+//! ([`AckModel`]) has passed since its acknowledgement ([`OrderRecord::acked_at`]; at once on a
+//! single-phase venue), never before either but for Exit's cancel of one its admission refuses
+//! as it rests (decision 0168 item 5) or a withdrawal's cancel (below), so a remainder rests no
+//! longer than the first pass past its fill or window and its cancel's round trip. An intent
+//! withdrawn or set to zero has its order cancelled at once with the side's removal reason, as
+//! a level no longer wanted, and such a cancel waiting for the order's acknowledgement is
+//! carried through, with no reason, though the intent is wanted again before it comes, as any
+//! cancel decided and waiting so is (decision 0110 point 5, which 0156 item 7 leaves standing;
+//! the owner is asked to confirm this reading against 0156's falsifier). It is built only where
+//! one cancel names the order by venue or client id once acknowledged, as a synthetic IOC is.
 //!
 //! Each level's quote carries the consumer's opaque tag and each side an optional removal
 //! reason: every place and amend built for a level carries its tag, every cancel of a level no
@@ -330,9 +335,15 @@ impl DesiredBook {
         self
     }
 
-    /// Sets `side`'s crossing intent (decision 0110), replacing any there; `None` withdraws
-    /// it, so a crossing order of the side still live is cancelled with the side's removal
-    /// reason, as a level no longer wanted is.
+    /// Sets `side`'s crossing intent (decision 0110), replacing any there; `None`, or a quantity
+    /// of zero, withdraws it, so a crossing order of the side still live is cancelled at once
+    /// with the side's removal reason, as a level no longer wanted is, an unflagged venue IOC
+    /// inside its window included, and such a cancel waiting for the order's acknowledgement is
+    /// carried through though the intent is set again before it comes (decision 0110 point 5,
+    /// which decision 0156 item 7 leaves standing; the owner is asked to confirm this reading).
+    /// A planner dropped, or a market no longer planned, while an unflagged IOC is live leaves
+    /// its remainder to the consumer's own cancels (for example [`Registry::cancel_everything`]
+    /// or fbc-live's sweep).
     pub fn set_crossing(&mut self, side: Side, intent: Option<CrossingIntent>) {
         self.crossing[usize::from(Level::new(side, 0).side)] = intent;
     }
@@ -547,10 +558,15 @@ pub enum HeldReason {
     /// The order is being replaced: the new one is placed once it is terminal.
     Replacing,
     /// The crossing intent's order is live: it is never amended or replaced, and the next
-    /// attempt is planned once it is terminal (decision 0110). An unflagged venue IOC is held
-    /// so until a fill is reported on it or the risk-reject window has passed since its
-    /// acknowledgement, then cancelled (decision 0156), unless Exit's admission refuses it as it
-    /// rests, which cancels it at once (decision 0168 item 5).
+    /// attempt is planned once it is terminal (decision 0110). An unflagged venue IOC, its
+    /// intent still wanted, is held so until a fill is reported on it or the risk-reject window
+    /// has passed since its acknowledgement, then cancelled (decision 0156 item 5), never before
+    /// either but where Exit's admission refuses it as it rests, which cancels it at once
+    /// (decision 0168 item 5), or where a withdrawal's cancel waits for its acknowledgement,
+    /// which is carried through though the intent is wanted again before it comes. A withdrawn
+    /// or zeroed intent's order is not held: it is cancelled at once with the side's removal
+    /// reason, as a level no longer wanted (decision 0110 point 5, which decision 0156 item 7
+    /// leaves standing; the owner is asked to confirm this reading).
     Crossing,
 }
 
@@ -911,7 +927,8 @@ struct Mode {
     emulated: bool,
     /// A crossing intent's venue IOC without the flag ([`Downgrade::NoReduceOnly`]): cancelled
     /// once a fill is reported on it or the risk-reject window has passed since its
-    /// acknowledgement (decision 0156 item 5). Set when the order is placed, never merged.
+    /// acknowledgement (decision 0156 item 5). Set when the order is placed, never merged, and
+    /// an order with it never takes `synth_ioc`.
     cancel_remainder: bool,
 }
 
@@ -1113,11 +1130,13 @@ impl ExecutionPlanner {
             // An order standing in for a quote that is now a synthetic IOC or an emulated
             // reduce-only order of the same wire shape takes that mode: cancelled at once as
             // an IOC, or protected from overshoot from now on. A mode is never dropped while
-            // the order rests. An order whose quote reduces the position (an emulated one's
+            // the order rests. An unflagged crossing IOC is an IOC on the wire, never a synthetic
+            // IOC's good-till-cancelled limit, so it never takes that mode and keeps its window
+            // (0156 item 5). An order whose quote reduces the position (an emulated one's
             // included) counts from then on as an order reducing it, though no amend records
             // the classification, so emulated orders are sized with it (0106).
             if let Some(f) = &fitted {
-                slot.mode.synth_ioc |= f.mode.synth_ioc;
+                slot.mode.synth_ioc |= f.mode.synth_ioc && !slot.mode.cancel_remainder;
                 slot.mode.emulated |= f.mode.emulated;
                 if f.quote.reduces() {
                     reg.with_record(slot.cid, OrderRecord::set_counted_reducing);
@@ -1224,7 +1243,8 @@ impl ExecutionPlanner {
             }
             // A cancel decided for the order and waiting for its acknowledgement is carried
             // through: the level is replaced once the order is terminal, never left resting at
-            // the price the cancel was decided against.
+            // the price the cancel was decided against. A withdrawn crossing intent's cancel of
+            // an unflagged IOC is carried through so, inside its window too (0110 point 5).
             if rec.cancel_awaits_ack() {
                 slot.replacing = true;
                 slot.cancels_sent = rec.cancels_sent();
@@ -1825,11 +1845,14 @@ fn cancels_by_id(caps: &OrderCaps) -> bool {
     caps.cancel_refs.contains(RefKind::Venue) || caps.cancel_refs.contains(RefKind::Client)
 }
 
-/// Whether an unflagged crossing IOC's remainder is cancelled now (decision 0156 item 5): once a
-/// fill is reported on it, or once the venue's risk-reject window has passed since its
-/// acknowledgement ([`OrderRecord::acked_at`]; at once on a single-phase venue), never before.
-/// Exit's cancel of a crossing order its admission refuses as it rests is apart (decision 0168
-/// item 5).
+/// Whether an unflagged crossing IOC's remainder is cancelled now, its intent still wanted
+/// (decision 0156 item 5): once a fill is reported on it, or once the venue's risk-reject window
+/// has passed since its acknowledgement ([`OrderRecord::acked_at`]; at once on a single-phase
+/// venue), never before either. Exit's cancel of one its admission refuses as it rests (decision
+/// 0168 item 5) and the cancel of a withdrawn or zeroed intent's order with the side's removal
+/// reason, as a level no longer wanted, carried through when it waits for the acknowledgement
+/// though the intent is wanted again before it comes (decision 0110 point 5, which 0156 item 7
+/// leaves standing; the owner is asked to confirm this reading), are apart, at once.
 fn remainder_due(rec: &OrderRecord, ack: AckModel, now: MonoNs) -> bool {
     rec.filled() > Lots::ZERO
         || rec.acked_at().is_some_and(|at| match ack {
