@@ -1,6 +1,6 @@
 # 0173 — The QFEX probe codec holds an ended order owing, amending 0132, 0147 and 0164
 
-Status: proposed
+Status: accepted
 Date: 2026-12-09
 
 ## Context
@@ -197,7 +197,7 @@ amends them". This record supersedes nothing.
 
 ## What the owner decides
 
-- Whether to approve this record's text. The pull request that adds it merges only once the
-  owner has approved it (0149).
-- The other choice is to drop FBC-tfxk (`loop:dropped`, with a reason), on the ground that the
-  probe's sessions never reconnect. 0166 item 16 still lists it for the probe codec.
+- The owner approved this record's text in the main session's chat on 2026-12-09. Asked
+  "Approve record 0173 (FBC-tfxk's probe codec owing rule)?", the owner answered "Approve 0173".
+- Not taken: dropping FBC-tfxk (`loop:dropped`, with a reason), on the ground that the probe's
+  sessions never reconnect. 0166 item 16 still lists it for the probe codec.
