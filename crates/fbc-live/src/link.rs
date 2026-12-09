@@ -192,6 +192,20 @@
 //!   placed here or by a ladder command the link recorded ([`Link::host_submitted`]), shown open by
 //!   a resync or told unprotected, and not ended in the registry, in the order the link learnt
 //!   them. They are what a cancel-all of ours covers, and what [`crate::sweep`] cancels.
+//! - **Markets a fill moved** (FBC-l0y7, decisions 0168 item 2 and 0106 rule 6).
+//!   [`Link::markets_filled`] names each market a fill moved since [`Link::take_markets_filled`]
+//!   last took them, once, in the order first moved: a fill the ledger admits that the registry
+//!   counts, on an order of ours or the inventory or as one the market's seed already holds (the
+//!   venue's own included, decision 0120); an order event raising the fill the venue reports on
+//!   the order of ours it routes to, which may come before the fill's event; and the answer to a
+//!   query of fbc-oms's Unknown ladder ([`Link::ladder`]) raising it on the order queried. A
+//!   flagged, duplicate or refused fill names none, and so do a resync's rows; a fill a resync
+//!   replays names its market as any fill does. The consumer runs fbc-oms's
+//!   `ExecutionPlanner::on_fill` on each market handed and submits what it builds: on a market
+//!   in Exit, the cancel of each order of the planner's that Exit's admission would refuse as it
+//!   rests, and, where the planner emulates reduce-only, the cancel of each emulated order resting
+//!   past what is left to reduce; nothing else. A market named when nothing there needs a cancel
+//!   costs only that call.
 //! - **Requests held** (FBC-mu68, decision 0155 items 2 and 5). The link holds the items of each
 //!   request submitted here or recorded from a shard host's ladder ([`Link::host_submitted`]), and
 //!   what each cancel cancels, so later answers route to its orders. It drops a request when the
@@ -888,6 +902,9 @@ pub struct Link {
     /// Each fill the ledger refused for its time, in order, since [`Link::take_fill_refusals`]
     /// last took them.
     fill_refusals: Vec<FillRefusal>,
+    /// The markets a fill moved since [`Link::take_markets_filled`] last took them, each once, in
+    /// the order first moved ([`Link::markets_filled`]).
+    markets_filled: Vec<InstrumentId>,
     caps: OrderCaps,
     ladder: LadderConfig,
     /// The items of each request submitted here.
@@ -963,6 +980,7 @@ impl Link {
             reg,
             ledger,
             fill_refusals: Vec::new(),
+            markets_filled: Vec::new(),
             caps,
             ladder,
             sent: HashMap::new(),
@@ -1085,6 +1103,37 @@ impl Link {
     /// replay counts still count every refusal.
     pub fn take_fill_refusals(&mut self) -> Vec<FillRefusal> {
         std::mem::take(&mut self.fill_refusals)
+    }
+
+    /// The markets a fill moved since [`Link::take_markets_filled`] last took them, each once, in
+    /// the order a fill first moved it (FBC-l0y7): the markets to run fbc-oms's
+    /// `ExecutionPlanner::on_fill` on, in Exit (decision 0168 item 2) and, where the planner
+    /// emulates reduce-only, in any state (decision 0106 rule 6). A market is named by a fill the
+    /// ledger admits that the registry counts, on an order of ours or the inventory or as one the
+    /// market's seed already holds ([`FillRouted::Ours`], `OursUntracked`, `InSnapshot`,
+    /// `Unsettled`, or the venue's own, `Venue`, decision 0120); by an order event that raises
+    /// the fill the venue reports on the order of ours it routes to, which may come before the
+    /// fill's own event; and by the answer to a query of fbc-oms's Unknown ladder
+    /// ([`Link::ladder`]) that raises it on the order queried, which fbc-oms applies as an order
+    /// update ([`Registry::on_query_answer`]). A fill the registry flags (`Foreign`,
+    /// `NotCanonical`, `Disagrees`, `Conflicting`, `Unattributed`), one the ledger holds already
+    /// or refuses, and one the registry refuses name none. A resync's rows, its orders and
+    /// positions, name none, the epoch's own resync's or an on-demand one's (decision 0171 items
+    /// 9 and 10): the consumer's next pass after its [`Note::Resynced`] judges what they showed.
+    /// A fill a resync replays names its market as any fill does. A market may be named when the
+    /// fill changed nothing `on_fill` judges (a fill the seed already held, or a fill event after
+    /// the update that reported it): `on_fill` then builds there only what a call would build
+    /// at any time.
+    pub fn markets_filled(&self) -> &[InstrumentId] {
+        &self.markets_filled
+    }
+
+    /// Takes the markets [`Link::markets_filled`] names out and hands them over, in order: the
+    /// consumer runs `ExecutionPlanner::on_fill` on each and submits what it builds. A market a
+    /// fill moves after this call is held for the next take; each is held once, so the list
+    /// never holds more than the account's markets.
+    pub fn take_markets_filled(&mut self) -> Vec<InstrumentId> {
+        std::mem::take(&mut self.markets_filled)
     }
 
     /// Everything noted so far, in order.
@@ -1450,9 +1499,11 @@ impl Link {
     /// - `Err(why)`, nothing recorded: an amend, a cancel or a cancel-many naming an order by its
     ///   venue id alone, which the registry does not map, as [`Link::submit`] refuses one before
     ///   submitting it. The host has already submitted it, so it goes out unrecorded, the
-    ///   session's own to the link: its outcomes are noted with `ours` false. A command this
-    ///   link's registry built and authorized never gets it, since its target is held while the
-    ///   authorization lives (decision 0157).
+    ///   session's own to the link: its outcomes are noted with `ours` false. No command an
+    ///   fbc-oms registry built gets it, this link's or another's: fbc-oms names an order in a
+    ///   command by our client id, with its venue id once known (`OrderRef::Client` or
+    ///   `OrderRef::Both`), and the link reads the client id first. It is kept as the same guard
+    ///   [`Link::submit`] applies.
     ///
     /// The link checks the account, not which registry built the command: a place, or a cancel
     /// or an amend by client id, that another registry of the same account built is recorded as
@@ -1466,13 +1517,28 @@ impl Link {
     /// 0100 item 5; 0167 item 3). The call runs before the ladder command's encode, so it stays
     /// short: a cancel-all's coverage reads the live orders, as [`Link::submit`]'s does.
     pub fn host_submitted(&mut self, submission: &LadderSubmission<'_>) -> Result<bool, String> {
-        if is_control(submission.command()) || self.reg.account() != Some(submission.account()) {
+        let Some(recording) = self.host_recording(submission.account(), submission.command())?
+        else {
             return Ok(false);
-        }
-        let recording = self.recording(submission.command())?;
+        };
         self.take_clock(submission.orders());
         self.record(submission.rpc(), recording);
         Ok(true)
+    }
+
+    /// What [`Link::host_submitted`] records of `cmd`, a ladder command for `account`: its
+    /// recording; `None` for what is not the link's (a control command, or another account's
+    /// than the registry's); or why it cannot record it (an amend, a cancel or a cancel-many
+    /// naming an order by a venue id the registry does not map).
+    fn host_recording(
+        &self,
+        account: AccountKey,
+        cmd: &VenueCommand,
+    ) -> Result<Option<Recording>, String> {
+        if is_control(cmd) || self.reg.account() != Some(account) {
+            return Ok(None);
+        }
+        self.recording(cmd).map(Some)
     }
 
     /// Undoes what [`Link::host_submitted`] recorded of a command the shard host took back, its
@@ -1483,10 +1549,11 @@ impl Link {
     /// holds its request ([`Link::release`]), which covers no order, and the authorization is
     /// withdrawn from the registry at once ([`Registry::withdraw`], decision 0152), so a place's
     /// orders end not sent (`StaleAuthorization`) and leave [`Link::live_on`], and an amend's
-    /// build is released. It then returns `None`, as it does for an order command of the
-    /// registry's account that `host_submitted` refused to record (`Err`): that command's
-    /// authorization is withdrawn alike, or, built by another registry, dropped, and that
-    /// registry releases what it holds at its next mutating call (0152).
+    /// build is released. It then returns `None`. An authorization another registry of the
+    /// account built, its command recorded here as `host_submitted` says, releases nothing here
+    /// and is dropped, and that registry releases what it holds at its next mutating call
+    /// (0152). An order command `host_submitted` refused to record (`Err`) would be treated
+    /// alike, but no command an fbc-oms registry built is refused so (`host_submitted`).
     ///
     /// It hands the withdrawal back whole (`Some`), changing nothing here, for what
     /// `host_submitted` left unrecorded as not the link's: a control command, or a command for
@@ -1678,14 +1745,24 @@ impl Link {
     }
 
     /// The answer to a query held here: a ladder query's applied to the registry under `key`
-    /// ([`Registry::on_query_answer`]), and noted.
+    /// ([`Registry::on_query_answer`]), which names the order's market when it raises the fill
+    /// the venue reports on the order ([`Link::markets_filled`]), and noted.
     fn on_query_result(&mut self, answer: &QueryAnswer, key: OrderKey) {
         let rpc = answer.rpc();
         let Some(Query { cid, of, .. }) = self.queries.remove(&rpc) else {
             return;
         };
         let resolution = match of {
-            Queried::Ladder => Some(self.reg.on_query_answer(&self.caps, answer, key)),
+            Queried::Ladder => {
+                let before = self.reg.get(cid).map(|r| r.cum_venue());
+                let resolution = self.reg.on_query_answer(&self.caps, answer, key);
+                if let (Some(before), Some(rec)) = (before, self.reg.get(cid))
+                    && rec.cum_venue() > before
+                {
+                    note_filled(&mut self.markets_filled, rec.placed().inst);
+                }
+                Some(resolution)
+            }
             Queried::Unprotected => None,
         };
         let read = match answer.found() {
@@ -2120,7 +2197,25 @@ impl Link {
                 let was_live = named
                     .and_then(|cid| self.reg.get(cid))
                     .is_some_and(|r| !r.state().is_terminal());
+                // The fill the venue reported on each order of ours the update may route to:
+                // the one its client id names, or the one its venue id names when the registry
+                // does not hold that client id ([`Registry::apply_update`]). The order it routes
+                // to is always one of the two; one not read here would count from nothing.
+                let by_vid = u.vid.as_ref().and_then(|v| self.reg.cid_of(v));
+                let cum_before = [named, by_vid]
+                    .map(|c| c.and_then(|c| self.reg.get(c).map(|r| (c, r.cum_venue()))));
                 let routed = self.reg.apply_update(&u, key);
+                if let Routed::Ours(cid, Applied::Advanced | Applied::Amended) = routed
+                    && let Some(rec) = self.reg.get(cid)
+                    && let before = cum_before
+                        .iter()
+                        .flatten()
+                        .find(|(c, _)| *c == cid)
+                        .map_or(Lots::ZERO, |&(_, cum)| cum)
+                    && rec.cum_venue() > before
+                {
+                    note_filled(&mut self.markets_filled, rec.placed().inst);
+                }
                 let not_ours = match routed {
                     Routed::Ours(cid, Applied::Advanced)
                         if was_live
@@ -2173,11 +2268,16 @@ impl Link {
                 });
                 let (seen, unexplained, ours) = match self.ledger.admit(&f, time, now) {
                     Admission::Apply(accepted) => match self.reg.apply_fill(accepted) {
-                        Ok(routed) => (
-                            describe_fill(&routed),
-                            !matches!(routed, FillRouted::Ours(..) | FillRouted::InSnapshot(_)),
-                            matches!(routed, FillRouted::Ours(..)),
-                        ),
+                        Ok(routed) => {
+                            if moves(&routed) {
+                                note_filled(&mut self.markets_filled, f.inst);
+                            }
+                            (
+                                describe_fill(&routed),
+                                !matches!(routed, FillRouted::Ours(..) | FillRouted::InSnapshot(_)),
+                                matches!(routed, FillRouted::Ours(..)),
+                            )
+                        }
                         Err(e) => (format!("refused by the registry: {e:?}"), true, false),
                     },
                     held @ (Admission::Duplicate | Admission::BeforeWatermark) => {
@@ -2426,7 +2526,32 @@ fn describe_fill(routed: &FillRouted) -> String {
     }
 }
 
-/// A command's kind, without its contents.
+/// Whether the registry counted a fill so routed, on an order of ours or the inventory or as one
+/// the market's seed already holds, so its market is named ([`Link::markets_filled`]): every
+/// routing but a flagged one. Every routing is named, so a new one is classed here before it
+/// compiles.
+fn moves(routed: &FillRouted) -> bool {
+    match routed {
+        FillRouted::Ours(..)
+        | FillRouted::OursUntracked(_)
+        | FillRouted::InSnapshot(_)
+        | FillRouted::Unsettled(_)
+        | FillRouted::Venue { .. } => true,
+        FillRouted::Foreign(_)
+        | FillRouted::NotCanonical
+        | FillRouted::Disagrees(_)
+        | FillRouted::Conflicting { .. }
+        | FillRouted::Unattributed => false,
+    }
+}
+
+/// Names `inst` among the markets a fill moved, unless it is named already.
+fn note_filled(filled: &mut Vec<InstrumentId>, inst: InstrumentId) {
+    if !filled.contains(&inst) {
+        filled.push(inst);
+    }
+}
+
 /// Whether `cmd` affects no order, so no fbc-oms authorization carries it: a control command,
 /// which the link does not model ([`Link::host_submitted`]). Every kind is named, so a new one
 /// is classed here before it compiles.
@@ -2445,6 +2570,8 @@ fn is_control(cmd: &VenueCommand) -> bool {
     }
 }
 
+/// A command's kind, without its contents: what the link says of a command it does not model,
+/// which no fbc-oms authorization carries.
 fn kind(cmd: &VenueCommand) -> &'static str {
     match cmd {
         VenueCommand::Place(_) => "place",
@@ -2502,8 +2629,6 @@ impl ExecHandler for LinkHandler {
     }
 }
 
-/// What the link says of a command it does not model, which no fbc-oms authorization carries:
-/// its kind alone, never its contents.
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -2632,6 +2757,78 @@ mod tests {
                 Some(format!("not modelled by this glue: {what}"))
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the host's recording makes of a command naming its order by a venue id the registry
+    /// does not map (PR #329's review): a cancel, a cancel-many or an amend so named is refused,
+    /// `Err`, by the text `Link::submit` refuses it with, never left unrecorded as not the link's;
+    /// the same by client id is recorded; another account's, and a control command, are not the
+    /// link's.
+    #[test]
+    fn host_recording_refuses_a_cancel_or_amend_by_an_unmapped_venue_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "fbc-live-link-host-recording-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), Namespace::new(1)).unwrap();
+        let cid = CidMint::new(lease, 0, 0, WallNs(1_000_000_000))
+            .mint()
+            .unwrap();
+        let toy = fbc_conformance::toy::caps();
+        let vid = dispatch_market_data(&toy, |s| s.venue_order_id("v-1")).unwrap();
+        let inst = InstrumentId::new(7);
+        let commands = |target: OrderRef| {
+            let cancel = CancelOrder {
+                target: target.clone(),
+                inst,
+                side: Side::Buy,
+                placement_nonce: None,
+            };
+            let amend = AmendOrder {
+                target,
+                inst,
+                side: Side::Buy,
+                tif: Tif::Gtc,
+                channel: Channel::Public,
+                post_only: true,
+                reduce_only: false,
+                reducing: false,
+                px: Ticks(99),
+                qty: Lots::new(1).unwrap(),
+                cum_filled: Lots::ZERO,
+            };
+            [
+                VenueCommand::Cancel(cancel.clone()),
+                VenueCommand::CancelMany(vec![cancel]),
+                VenueCommand::Amend(amend),
+            ]
+        };
+        let mut link = link();
+        link.reg().bind_account(AccountKey::new(1)).unwrap();
+        let refused: Vec<Option<String>> = commands(OrderRef::Venue(vid.clone()))
+            .iter()
+            .map(|cmd| link.host_recording(AccountKey::new(1), cmd).err())
+            .collect();
+        let cancel = Some("a cancel of no order the registry holds".to_owned());
+        let amend = Some("an amend of no order the registry holds".to_owned());
+        assert_eq!(refused, [cancel.clone(), cancel, amend]);
+        for cmd in commands(OrderRef::Client(cid)) {
+            let recorded = link.host_recording(AccountKey::new(1), &cmd);
+            assert!(matches!(recorded, Ok(Some(_))), "{}", kind(&cmd));
+        }
+        for cmd in commands(OrderRef::Venue(vid.clone())) {
+            let other = link.host_recording(AccountKey::new(2), &cmd);
+            assert!(matches!(other, Ok(None)), "{}", kind(&cmd));
+        }
+        let query = VenueCommand::Query(QueryOrder {
+            target: OrderRef::Venue(vid),
+            inst,
+            placement_nonce: None,
+        });
+        let control = link.host_recording(AccountKey::new(1), &query);
+        assert!(matches!(control, Ok(None)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

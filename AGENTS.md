@@ -925,6 +925,13 @@ holds two of them for one pull request. The rules after the three roles bind all
     through the `FillLedger`, each fill it refuses for its time kept in `Link::fill_refusals`
     until `Link::take_fill_refusals` hands it over, in order, one refused after a take held for
     the next and every one kept by a link never taken, FBC-2dr2, `tests/fill_refusals.rs`;
+    `Link::markets_filled` and `Link::take_markets_filled`, the markets a fill moved since the last
+    take, each once in the order first moved (a fill the ledger admits that the registry routes as
+    ours, untracked, in the snapshot, unsettled or the venue's own, 0120; an order update raising
+    the venue-reported fill of the order of ours it routes to before its fill event; and an Unknown
+    ladder query's answer raising it on the order queried; a resync's rows naming none, a fill a
+    resync replays naming its market), for the consumer's `ExecutionPlanner::on_fill` on those
+    markets (FBC-l0y7, 0168 item 2, 0106 rule 6);
     resyncs applied at `ResyncEnd`, the epoch's own requested at the order connection's
     authentication (the lowest connection number it holds open, whichever input carries the
     resync), an on-demand one at its ask's time (0171 item 10), the account's private stream
@@ -1024,7 +1031,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     the same, and a session's answer read by `resync_reading` against the inventory and read again
     at the watch's time, and on built envelopes a snapshot no ask explains, a failed read, an
     unwritten one and a lapsed one; 0171 item 10), `tests/paths.rs` (the paths no sample walks,
-    through a toy `ExecSession`'s `ExecOrders` it never runs), a unit test of the kinds it names,
+    through a toy `ExecSession`'s `ExecOrders` it never runs), unit tests of the kinds it names
+    and of the host's recording, which refuses a cancel or amend by a venue id the registry does
+    not map (PR #329's review),
     `tests/manifest.rs`, which holds its normal dependencies to those three (0155 item 1),
     `tests/link_clock.rs` (sends timed on the session's stamps on a paused runtime against the
     conformance stub, and a second clock noted), `tests/shard_ladder.rs` (on a paused runtime
@@ -1046,6 +1055,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     `tests/clock_lint.rs` (the lint's five paths and reasons, and no std clock read in its source),
     `tests/fill_refusals.rs` (`Link::take_fill_refusals` in order, a refusal after a take held
     for the next, a link never taken keeping all; FBC-2dr2),
+    `tests/fill_markets.rs` (an order's, a venue-initiated, an untracked, an unsettled and an
+    in-snapshot fill each naming its market, as an order update, an amended one included, and a
+    ladder query's answer reporting a fill before its event name the order's, flagged, duplicate
+    and refused fills and an update or answer raising no fill naming none, each market once until
+    taken, and a consumer running `on_fill` in Exit on the markets handed getting 0168's one cancel
+    and none on the other market; FBC-l0y7),
     `tests/ladder.rs` (on a paused runtime against the conformance stub's serving script, an
     unprotected order a lagging resync shows after our cancel ended it, and one the registry never
     held, queried by its venue id and its market released by an answer showing it ended, held on
