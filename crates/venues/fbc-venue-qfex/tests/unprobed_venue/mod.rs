@@ -1,7 +1,8 @@
-//! What `tests/unprobed.rs` (FBC-aecm) and `tests/unprobed_resync.rs` (FBC-evge) share: the
-//! configurations with no probe mode, the codec `QfexExec::unprobed` builds from one, the test's
-//! factory that runs it in an `ExecSession` against a loopback stub (decision 0163 item 4), the
-//! session's configuration, and the registry its places are authorized through.
+//! What `tests/unprobed.rs` (FBC-aecm), `tests/unprobed_resync.rs` (FBC-evge) and
+//! `tests/unprobed_crossing.rs` (FBC-xf9y) share: the configurations with no probe mode, the codec
+//! `QfexExec::unprobed` builds from one, the test's factory that runs it in an `ExecSession`
+//! against a loopback stub (decision 0163 item 4), the session's configuration, and the registry
+//! its places are authorized through.
 //!
 //! Every key, account, id and frame here is synthetic, built from the shapes QFEX's pages show.
 
@@ -224,6 +225,16 @@ impl Drop for Dir {
 /// test's own (decision 0087: QFEX's resync is untrustworthy and seeds nothing, 0132 item 5) and
 /// Started under its market and account leases in `dir`.
 pub fn registry(order: &OrderCaps, acct: AccountKey, dir: &std::path::Path) -> Registry {
+    registry_at(order, acct, dir, SignedLots(0))
+}
+
+/// [`registry`], but seeded at `position` on `XMPL-USD` rather than flat.
+pub fn registry_at(
+    order: &OrderCaps,
+    acct: AccountKey,
+    dir: &std::path::Path,
+    position: SignedLots,
+) -> Registry {
     let symbol = setup::spec().venue_symbol;
     let keys = LeaseKeys::new(Qfex.id(), "aecm", order).with_market(setup::XMPL, symbol.clone());
     let cap = Some(Lots::new(1_000).unwrap());
@@ -240,7 +251,7 @@ pub fn registry(order: &OrderCaps, acct: AccountKey, dir: &std::path::Path) -> R
         watermark: WallNs(1_000),
         requested_at: MonoNs(1_000),
         orders: Vec::new(),
-        positions: vec![(setup::XMPL, SignedLots(0))],
+        positions: vec![(setup::XMPL, position)],
     };
     let trusted = OrderCaps {
         snapshot_source: SnapshotSource::Trustworthy,
