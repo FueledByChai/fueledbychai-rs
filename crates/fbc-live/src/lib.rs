@@ -18,7 +18,11 @@
 //!   tombstone cancel due, and it queries an unprotected order the registry holds ended or not at
 //!   all, so the session releases its market once the answer shows it ended. It runs fbc-oms's
 //!   retention pass under the consumer's bounds ([`Link::retain_ended`](link::Link::retain_ended),
-//!   decision 0157), which forgets the terminal orders nothing can still read or answer.
+//!   decision 0157), which forgets the terminal orders nothing can still read or answer. It hands
+//!   over the markets a fill moved since the last take
+//!   ([`Link::take_markets_filled`](link::Link::take_markets_filled)), so the consumer runs
+//!   fbc-oms's `ExecutionPlanner::on_fill` on those markets alone (decisions 0168 item 2 and 0106
+//!   rule 6).
 //! - [`not_ours`]: FBC-aoh5's classifier of cancels not ours, one per market. Its
 //!   [`CancelsNotOurs`](not_ours::CancelsNotOurs), under the consumer's span and window
 //!   ([`NotOursConfig`](not_ours::NotOursConfig)), tells a cancel of the same event as the one
