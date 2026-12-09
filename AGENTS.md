@@ -312,12 +312,15 @@ holds two of them for one pull request. The rules after the three roles bind all
   its `order_id` with no start time, `account_reads::user_trades_by_order_body`, every fill its rows
   list replayed; a row of another order or of the order on another symbol, rows past its quantity, a
   full page adding no new trade, a page past `floor(q / L) + 1` or a trade heard live on an earlier
-  opening that the read leaves out each ending the epoch, counted; an order shown ended while its
-  fills heard live fall short of the filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated held,
-  owing; and, at each `ResyncEnd`, every order but those the pages listed open and an owing one not
-  read since it became owing forgotten; `tests/unprobed_resync.rs`), one bracket that seeds no
-  position; FBC-zeb0's rule that a private state frame ends the epoch holding only for the
-  recording-only codec (`tests/probe_settle.rs`, `tests/probe_resync.rs`, sharing
+  opening that the read leaves out each ending the epoch, counted; and, at each `ResyncEnd`, every
+  order but those the pages listed open and an owing one not read since it became owing forgotten;
+  `tests/unprobed_resync.rs`), an order shown ended while its fills heard live fall short of the
+  filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated held, owing, in every mode that decodes
+  (0164 item 3; under either probe mode 0173: its send time bounding the start time, forgotten at
+  the first finished resync whose trades read began after it went owing, the other ended orders as
+  0147 item 3 says; `tests/probe_resync.rs`), one bracket that seeds no position; FBC-zeb0's rule
+  that a private state frame ends the epoch holding only for the recording-only codec
+  (`tests/probe_settle.rs`, `tests/probe_resync.rs`, sharing
   `tests/probe_harness/`, with fbc-oms a dev-dependency); its REST
   reads' headers from `src/auth`, `TradeAuth::rest_headers`) and the probe's own account reads
   (`src/account_reads.rs`: `GET /user/positions` and a `get_user_orders` page after that account's
