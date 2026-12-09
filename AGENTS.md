@@ -775,9 +775,16 @@ holds two of them for one pull request. The rules after the three roles bind all
     order kept within what is left to reduce and cancelled on overshoot at each pass and by
     `ExecutionPlanner::on_fill`, and, in Exit on a market armed under lease names declaring the
     flag, refused `Unflagged` and cancelled as it rests (0106, 0170; `tests/fallbacks.rs`), each
-    side's price-capped `CrossingIntent` planned as one reduce-only order at its cap (IOC where the
-    caps take it, else a synthetic IOC), sized so the position never crosses zero, through every
-    state and cap, once per consumer attempt (0110; `tests/crossing.rs`), and each pass
+    side's price-capped `CrossingIntent` planned as one order at its cap (IOC where the caps take
+    it, else a synthetic IOC), sized so the position never crosses zero, through every state and
+    cap, once per consumer attempt: reduce-only with the venue's flag (0110), and without it
+    (0156) unflagged, classified reducing, reported `Downgrade::NoReduceOnly`, sized against
+    every other order of ours on its side at its exposure, emulated orders cancelled and waited
+    for, with no inventory-cap exemption, its venue IOC cancelled at each pass once a fill is
+    reported on it or the risk-reject window has passed since its acknowledgement
+    (`OrderRecord::acked_at`, from an accepted outcome or `Registry::apply_update_at`, else the
+    first pass that sees it acknowledged with nothing filled), either IOC built only where one
+    cancel names it by venue or client id (`tests/crossing.rs`), and each pass
     taking the consumer's `PlanVenue` (the caps, account and market venue modes, trading
     status, a `RateView` of each rate scope's room and floor, and a `Batching` choice): no
     place or amend a status or mode refuses, cancels in every mode, normal commands withheld at
@@ -921,7 +928,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     tests on the conformance toy, and its replay test on the runtime's toy venue by path), branching
     on no venue's name (0003), `publish = false`. So far `src/link.rs` (FBC-umqi), moved from
     fbc-examples whole with its behaviour: `Link`, the glue between one account's order-entry
-    session and its fbc-oms `Registry` (outcomes and order events routed by request and item, fills
+    session and its fbc-oms `Registry` (outcomes and order events routed by request and item,
+    each order event applied at its envelope's receive time (`Registry::apply_update_at`, so
+    fbc-oms records when a place's acknowledgement arrived, 0156, `tests/paths.rs`), fills
     through the `FillLedger`, each fill it refuses for its time kept in `Link::fill_refusals`
     until `Link::take_fill_refusals` hands it over, in order, one refused after a take held for
     the next and every one kept by a link never taken, FBC-2dr2, `tests/fill_refusals.rs`;

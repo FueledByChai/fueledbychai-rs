@@ -292,6 +292,9 @@ pub struct OrderRecord {
     /// When the placement was sent, on the shard's monotonic clock and on the wall clock a
     /// snapshot's watermark is aligned to.
     sent: Option<(MonoNs, WallNs)>,
+    /// When the placement's acknowledgement arrived, on the shard's monotonic clock
+    /// ([`Self::acked_at`]; decision 0156 item 5).
+    acked_at: Option<MonoNs>,
     /// The ladder step, while [`Self::unknown_since`] is set.
     ladder: LadderStep,
     /// How many trustworthy snapshots in a row, past its sent time and the settle time, did not
@@ -393,6 +396,7 @@ impl OrderRecord {
             cancels_sent: 0,
             vid_retired: false,
             sent: None,
+            acked_at: None,
             ladder: LadderStep::Query,
             absent: 0,
             tombstone_at: None,
@@ -916,6 +920,24 @@ impl OrderRecord {
         self.sent
     }
 
+    /// When the placement's acknowledgement arrived, on the shard's monotonic clock, once
+    /// recorded: the first accepted outcome of the place ([`Self::on_outcome`]), or the first
+    /// order event of ours the registry applied at its receive time
+    /// ([`Registry::apply_update_at`](crate::Registry::apply_update_at)), whichever came first.
+    /// For a crossing intent's venue IOC on a venue with no reduce-only flag, the execution
+    /// planner records the pass's time in its place when it sees the order acknowledged with
+    /// nothing filled and none recorded (an event applied with no time), and measures the
+    /// venue's risk-reject window from it (decision 0156 item 5).
+    pub fn acked_at(&self) -> Option<MonoNs> {
+        self.acked_at
+    }
+
+    /// Records `now` as when the placement's acknowledgement arrived, unless a time is already
+    /// recorded ([`Self::acked_at`]).
+    pub(crate) fn note_acked(&mut self, now: MonoNs) {
+        self.acked_at.get_or_insert(now);
+    }
+
     /// The nonce the placement was sent with, once recorded
     /// ([`Registry::placement_nonce_used`](crate::Registry::placement_nonce_used)).
     pub fn placement_nonce(&self) -> Option<u64> {
@@ -1258,11 +1280,12 @@ impl OrderRecord {
     ///
     /// A terminal order is unchanged. A placement not sent ends the order
     /// ([`TerminalKind::NotSent`]); accepted, it opens a PendingNew or Unknown order under the
-    /// item's venue id; refused, it ends it ([`TerminalKind::Rejected`]), unless the venue
-    /// says it does not know the order (`NotFound`), which, like no answer, moves a PendingNew
-    /// order to Unknown. An amend or cancel not sent or refused leaves the order as it was
-    /// with nothing in flight, except a cancel refused because the order already ended, which
-    /// waits for the order's terminal event (on an order registered from a snapshot, whose
+    /// item's venue id, and `now` is recorded as when its acknowledgement arrived unless a time
+    /// is already ([`Self::acked_at`]); refused, it ends it ([`TerminalKind::Rejected`]), unless
+    /// the venue says it does not know the order (`NotFound`), which, like no answer, moves a
+    /// PendingNew order to Unknown. An amend or cancel not sent or refused leaves the order as
+    /// it was with nothing in flight, except a cancel refused because the order already ended,
+    /// which waits for the order's terminal event (on an order registered from a snapshot, whose
     /// terminal event may have come before it was, it goes on the Unknown ladder instead), and an outcome naming another request than the
     /// command in flight's, which leaves that command in flight; unanswered or not known to the venue, it is left
     /// to the Unknown ladder, its fate awaited ([`Self::fate_unanswered`]). The ladder's
@@ -1336,6 +1359,7 @@ impl OrderRecord {
                 OutcomeApplied::Ended
             }
             (OrderOp::Place, SubmitOutcome::Accepted { .. }) => {
+                self.note_acked(now);
                 if let (None, Some(v)) = (&self.vid, vid) {
                     self.vid = Some(self.follow(v));
                 }

@@ -11,7 +11,8 @@
 //! or answered provisionally or `Unknown` while its order lives (FBC-mu68, decision 0155 items 2
 //! and 5), and the placement nonces a receipt names that the link records for a place's or a
 //! batch place item's order, none for a place not sent, an amend or a cancel, and a refusal noted
-//! (FBC-o0f0, decisions 0057 and 0155).
+//! (FBC-o0f0, decisions 0057 and 0155), and the receive time of the first event, an order event or
+//! an outcome, that shows a place acknowledged, which the link has fbc-oms record (decision 0156).
 //! Every command goes through an fbc-oms authorization and a real `ExecSession`'s `ExecOrders`,
 //! on the conformance toy, the session never run: its submissions are queued, and the test hands
 //! the link what the session would report.
@@ -968,6 +969,39 @@ fn a_place_accepted_provisionally_is_kept_until_its_final_acceptance_routes_as_o
     ));
     assert_eq!(rig.link.outcome_of(place), None);
     assert_eq!(rig.link.requests_held(), 0);
+    assert_eq!(problems(&rig.link), Vec::<String>::new());
+}
+
+#[test]
+fn an_order_event_records_its_receive_time_as_its_places_acknowledgement() {
+    // fbc-oms measures a two-phase venue's risk-reject window from when a place's
+    // acknowledgement arrived (decision 0156 item 5): the link applies each order event at its
+    // envelope's receive time, so an order event that shows a place open before any outcome
+    // records that time, and a later answer does not move it; an outcome that came first keeps
+    // its own.
+    let mut rig = Rig::started(order_caps());
+    let (a, place) = rig.place();
+    rig.link.on_submitted(sent(place));
+    assert_eq!(rig.link.registry().get(a).unwrap().acked_at(), None);
+    rig.link.on_exec(env(11, 2_011, open(a, "v-a")));
+    assert_eq!(
+        rig.link.registry().get(a).unwrap().acked_at(),
+        Some(MonoNs(2_011))
+    );
+    answer_item(&mut rig.link, 12, place, 0, a, provisional());
+    assert_eq!(
+        rig.link.registry().get(a).unwrap().acked_at(),
+        Some(MonoNs(2_011))
+    );
+
+    let (b, other) = rig.place();
+    rig.link.on_submitted(sent(other));
+    answer_item(&mut rig.link, 13, other, 0, b, provisional());
+    rig.link.on_exec(env(14, 2_014, open(b, "v-b")));
+    assert_eq!(
+        rig.link.registry().get(b).unwrap().acked_at(),
+        Some(MonoNs(2_013))
+    );
     assert_eq!(problems(&rig.link), Vec::<String>::new());
 }
 
