@@ -36,7 +36,8 @@
 //!   ([`Registry::on_outcome`]); an outcome naming a request not submitted here is the session's
 //!   own (its cancel-on-disconnect arm, or a shard host's ladder command the link left unrecorded)
 //!   and is only noted. An order event is applied under the venue's sequence with the ingest order
-//!   as tiebreak ([`Registry::apply_update`]); a fill goes through the [`FillLedger`] and,
+//!   as tiebreak, at its envelope's receive time ([`Registry::apply_update_at`], decision 0156,
+//!   so fbc-oms records when a place was acknowledged); a fill goes through the [`FillLedger`] and,
 //!   accepted, to [`Registry::apply_fill`], and one the ledger refuses for its time
 //!   (`BeyondHorizon` or `Untimed`: it may have applied the fill and forgotten it, or nothing shows
 //!   the fill newer than its watermark) is also kept in [`Link::fill_refusals`], for a consumer
@@ -2204,7 +2205,7 @@ impl Link {
                 let by_vid = u.vid.as_ref().and_then(|v| self.reg.cid_of(v));
                 let cum_before = [named, by_vid]
                     .map(|c| c.and_then(|c| self.reg.get(c).map(|r| (c, r.cum_venue()))));
-                let routed = self.reg.apply_update(&u, key);
+                let routed = self.reg.apply_update_at(&u, key, now);
                 if let Routed::Ours(cid, Applied::Advanced | Applied::Amended) = routed
                     && let Some(rec) = self.reg.get(cid)
                     && let before = cum_before

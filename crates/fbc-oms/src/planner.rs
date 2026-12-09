@@ -33,8 +33,9 @@
 //!   item 6), or its side past the position) is cancelled, wanted or not, at each pass and by
 //!   [`ExecutionPlanner::on_fill`], and never amended (0063, 0168).
 //!
-//! Each side may also carry a [`CrossingIntent`], a reduce-only exit that crosses at a price
-//! cap (a disaster stop, a news flatten window, the operator's Flatten), at no level: it is
+//! Each side may also carry a [`CrossingIntent`], an exit that crosses at a price cap (a
+//! disaster stop, a news flatten window, the operator's Flatten), at no level, reduce-only where
+//! the venue has the flag (decision 0110; without it, decision 0156, below): there it is
 //! planned as one reduce-only order priced at its cap, immediate-or-cancel where the venue's
 //! [`OrderCaps`] take IOC with reduce-only and otherwise a good-till-cancelled limit at the cap
 //! and its cancel (the synthetic IOC below); sized at most the position less the other orders
@@ -46,6 +47,23 @@
 //! consumer names a later attempt (decision 0110). A synthetic IOC, a crossing's or a level
 //! quote's, is built only where the venue takes good-till-cancelled limits and can cancel the
 //! order by venue or client id once acknowledged ([`PlanRefusal::NoSyntheticIoc`]).
+//!
+//! On a venue whose [`OrderCaps::reduce_only`] is false the crossing intent is the same one
+//! limit at its cap without the flag (decision 0156): classified reducing, never post-only,
+//! reported [`Downgrade::NoReduceOnly`], judged by the state, Exit's admission and both caps
+//! with no inventory-cap exemption. It is sized at most the position less the exposure of every
+//! other order of ours on its side, reducing or not, held by the planner or not (Exit's
+//! admission's measure: PendingNew and Unknown orders and the fills the venue reported that the
+//! inventory does not hold yet counted), but the emulated reduce-only orders, counted as ended
+//! (the fills the venue reported on them that the inventory does not hold yet still counted):
+//! where it would pass the position with them resting, each is cancelled and it waits for their
+//! end ([`PlanRefusal::AwaitsEmulatedCancel`]). Its venue IOC is cancelled at each pass once a
+//! fill is reported on it or the venue's risk-reject window ([`AckModel`]) has passed since its
+//! acknowledgement ([`OrderRecord::acked_at`]; at once on a single-phase venue), never before
+//! but for Exit's cancel of a crossing order its admission refuses as it rests (decision 0168
+//! item 5), so a remainder rests no longer than the first pass past its fill or window and its
+//! cancel's round trip; it is built only where one cancel names the order by venue or client id
+//! once acknowledged, as a synthetic IOC is.
 //!
 //! Each level's quote carries the consumer's opaque tag and each side an optional removal
 //! reason: every place and amend built for a level carries its tag, every cancel of a level no
@@ -116,9 +134,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fbc_core::{
-    AccountKey, Bps, CancelBatch, CancelOrder, Channel, CidMint, ClientOrderId, Feature, IdError,
-    InstrumentId, Lots, MonoNs, NewOrder, OpKind, OrderCaps, OrderKind, RefKind, Side, Ticks, Tif,
-    TradingStatus, VenueCommand, VenueMode,
+    AccountKey, AckModel, Bps, CancelBatch, CancelOrder, Channel, CidMint, ClientOrderId, Feature,
+    IdError, InstrumentId, Lots, MonoNs, NewOrder, OpKind, OrderCaps, OrderKind, RefKind, Side,
+    Ticks, Tif, TradingStatus, VenueCommand, VenueMode,
 };
 
 use crate::gates::{Batching, PlanVenue, RateView, venue_refusal};
@@ -131,12 +149,17 @@ use crate::registry::{Instance, OmsError, Registry};
 /// order, which is at no level of the book ([`Planned::crossing`]).
 pub const CROSSING_LEVEL: u16 = u16::MAX;
 
-/// A side's price-capped reduce-only crossing exit (decision 0110): a disaster stop, a news
-/// flatten window or the operator's Flatten. The side is the order's: a sell crossing reduces a
-/// long. Planned as one reduce-only order priced at `cap`, immediate-or-cancel where the venue
+/// A side's price-capped crossing exit, reduce-only where the venue has the flag (decision
+/// 0110; without it, decision 0156): a disaster stop, a news flatten window or the operator's
+/// Flatten. The side is the order's: a sell crossing reduces a long. With the flag, planned as
+/// one reduce-only order priced at `cap`, immediate-or-cancel where the venue
 /// takes IOC with reduce-only and otherwise a good-till-cancelled limit at `cap` followed by its
 /// cancel ([`Downgrade::SynthIoc`]), sized at most `qty` and at most the position less the other
-/// orders reducing it on the side, so the position never crosses zero.
+/// orders reducing it on the side, so the position never crosses zero. On a venue with no
+/// reduce-only flag it is the same order without the flag, classified reducing
+/// ([`Downgrade::NoReduceOnly`]), sized at most the position less every other order of ours on
+/// the side, and its venue IOC's remainder cancelled once a fill is reported on it or the
+/// risk-reject window has passed since its acknowledgement (decision 0156).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct CrossingIntent {
     /// The worst price the order may trade at: a sell's lowest, a buy's highest. The order's
@@ -147,8 +170,9 @@ pub struct CrossingIntent {
     /// The consumer's opaque tag, as [`DesiredQuote::tag`].
     pub tag: u16,
     /// The consumer's attempt, counted up: at most one order is planned per attempt, so an
-    /// order that ended (filled, its unfilled rest expired, refused by the venue, or cancelled
-    /// in Exit once Exit's admission refused it as it rests, decision 0168 item 5) is not
+    /// order that ended (filled, its unfilled rest expired, refused by the venue, its remainder
+    /// cancelled on a venue with no reduce-only flag, decision 0156 item 5, or cancelled in
+    /// Exit once Exit's admission refused it as it rests, decision 0168 item 5) is not
     /// crossed again until the consumer names a later attempt, which is planned once the
     /// previous order is terminal; an attempt older than the last one built is never planned
     /// ([`PlanRefusal::StaleAttempt`]). An attempt refused before anything was built (by the
@@ -214,8 +238,8 @@ pub enum Downgrade {
     /// reduce-only.
     RpiReduceOnly,
     /// The venue refuses IOC with reduce-only, or, for a crossing intent ([`CrossingIntent`]),
-    /// takes no IOC: a good-till-cancelled reduce-only limit at the quote's price (its cap),
-    /// cancelled at once.
+    /// takes no IOC: a good-till-cancelled limit at the quote's price (its cap), reduce-only
+    /// where the venue has the flag, cancelled at once.
     SynthIoc,
     /// The venue refuses post-only with reduce-only and the quote asked to emulate it
     /// ([`ReduceFallback::EmulateReduceOnly`]).
@@ -223,6 +247,12 @@ pub enum Downgrade {
     /// The venue refuses post-only with reduce-only and the quote asked to keep reduce-only
     /// ([`ReduceFallback::KeepReduceOnly`]).
     DroppedPostOnly,
+    /// The venue takes no reduce-only order ([`OrderCaps::reduce_only`]): a crossing intent's
+    /// order goes without the flag, classified reducing, sized against every other order of
+    /// ours on its side and, as a venue IOC, its remainder cancelled once a fill is reported on
+    /// it or the risk-reject window has passed since its acknowledgement (decision 0156).
+    /// Reported before [`Downgrade::SynthIoc`] where both apply.
+    NoReduceOnly,
 }
 
 impl DesiredQuote {
@@ -517,7 +547,10 @@ pub enum HeldReason {
     /// The order is being replaced: the new one is placed once it is terminal.
     Replacing,
     /// The crossing intent's order is live: it is never amended or replaced, and the next
-    /// attempt is planned once it is terminal (decision 0110).
+    /// attempt is planned once it is terminal (decision 0110). An unflagged venue IOC is held
+    /// so until a fill is reported on it or the risk-reject window has passed since its
+    /// acknowledgement, then cancelled (decision 0156), unless Exit's admission refuses it as it
+    /// rests, which cancels it at once (decision 0168 item 5).
     Crossing,
 }
 
@@ -546,14 +579,15 @@ pub enum PlanRefusal {
     Mint(IdError),
     /// An emulated reduce-only quote ([`ReduceFallback::EmulateReduceOnly`]) or a crossing
     /// intent ([`CrossingIntent`]) has nothing to reduce: the position is flat, unknown or on
-    /// its side, or the other orders reducing it on that side already cover it.
+    /// its side, or the other orders reducing it on that side already cover it (on a venue with
+    /// no reduce-only flag, a crossing intent's: every other order of ours on that side, at its
+    /// exposure; decision 0156).
     NoRoomToReduce,
-    /// The venue takes no reduce-only order ([`OrderCaps::reduce_only`]): a crossing intent is
-    /// never sent without the flag (decision 0110).
-    ReduceOnlyUnsupported,
     /// The venue takes no reduce-only IOC and cannot emulate one: it has no good-till-cancelled
     /// limit, or no single cancel that can name the order once acknowledged (by venue id or
-    /// client id), so the synthetic IOC's limit could rest and fill later (decision 0110).
+    /// client id), so the synthetic IOC's limit could rest and fill later (decision 0110). On a
+    /// venue with no reduce-only flag, a crossing intent's IOC needs that cancel too, for its
+    /// remainder (decision 0156).
     NoSyntheticIoc,
     /// A crossing attempt older than the last one built for the side
     /// ([`CrossingIntent::attempt`]): attempts only increase, so a stale one is never planned
@@ -567,7 +601,9 @@ pub enum PlanRefusal {
     /// position past zero: the emulated order is cancelled, and the command is built by the
     /// first pass after that order is terminal (decision 0106). Only a command the market's
     /// state and both caps would admit with that order ended waits so; one refused anyway is
-    /// refused for its own reason, and the emulated order rests.
+    /// refused for its own reason, and the emulated order rests. On a venue with no reduce-only
+    /// flag, a crossing intent that would pass the position with the emulated orders on its
+    /// side, each at its exposure, cancels every one of them and waits so (decision 0156).
     AwaitsEmulatedCancel,
     /// The market's trading status refuses the place or amend ([`PlanVenue::status`]): never
     /// built (decision 0111).
@@ -873,6 +909,10 @@ struct Mode {
     /// An emulated reduce-only order ([`Downgrade::EmulatedReduceOnly`]): it never rests more
     /// than is left to reduce, and is cancelled when it would.
     emulated: bool,
+    /// A crossing intent's venue IOC without the flag ([`Downgrade::NoReduceOnly`]): cancelled
+    /// once a fill is reported on it or the risk-reject window has passed since its
+    /// acknowledgement (decision 0156 item 5). Set when the order is placed, never merged.
+    cancel_remainder: bool,
 }
 
 /// A quote as the venue's caps take it: the quote changed by each fallback, how its order
@@ -1083,6 +1123,16 @@ impl ExecutionPlanner {
                     reg.with_record(slot.cid, OrderRecord::set_counted_reducing);
                 }
             }
+            // An unflagged crossing IOC seen acknowledged with nothing filled and no time
+            // recorded for its acknowledgement (an order event applied with none) takes this
+            // pass's, so its window runs from no earlier than it was seen (0156 item 5).
+            if slot.mode.cancel_remainder {
+                reg.with_record(slot.cid, |rec| {
+                    if rec.acknowledged() && rec.filled() == Lots::ZERO {
+                        rec.note_acked(now);
+                    }
+                });
+            }
             let rec = reg
                 .get(slot.cid)
                 .expect("terminal and unknown orders were freed");
@@ -1117,9 +1167,17 @@ impl ExecutionPlanner {
                 .emulated
                 .then(|| reduce_room(reg, market, at.side(), Some(slot.cid)));
             let overshoots = room.is_some_and(|room| rec.resting() > room);
-            // A synthetic IOC is cancelled at once, whatever the book wants (FBC-01w).
+            // An unflagged crossing IOC is cancelled once a fill is reported on it or the
+            // venue's risk-reject window has passed since its acknowledgement (0156 item 5).
+            let remainder = slot.mode.cancel_remainder && remainder_due(rec, caps.ack, now);
+            // A synthetic IOC is cancelled at once, whatever the book wants (FBC-01w), and an
+            // unflagged crossing IOC's remainder once due.
             let Some(f) = fitted.as_ref().filter(|_| {
-                !slot.replacing && !exit_refused && !slot.mode.synth_ioc && !overshoots
+                !slot.replacing
+                    && !exit_refused
+                    && !slot.mode.synth_ioc
+                    && !overshoots
+                    && !remainder
             }) else {
                 if overshoots && fitted.is_some() {
                     slot.replacing = true;
@@ -1131,8 +1189,8 @@ impl ExecutionPlanner {
                 } else {
                     slot.cancels_sent = rec.cancels_sent();
                     // The book no longer wants the level: the side's reason goes with the
-                    // cancel; a level still wanted (a replace, Exit's, an overshoot or a
-                    // synthetic IOC's) has none (0098).
+                    // cancel; a level still wanted (a replace, Exit's, an overshoot, a
+                    // synthetic IOC's or a crossing IOC's remainder) has none (0098).
                     let removal = fitted.as_ref().map_or(desired.removal(at.side()), |_| None);
                     let cancel = Action::Cancel {
                         cid: slot.cid,
@@ -1182,8 +1240,8 @@ impl ExecutionPlanner {
                 continue;
             }
             // A live crossing order ends by itself (an IOC) or by its cancel (a synthetic
-            // one, or one Exit's admission refuses as it rests, above): never amended or
-            // replaced (0110, 0168 item 5).
+            // one, an unflagged IOC's remainder, or one Exit's admission refuses as it rests,
+            // above): never amended or replaced (0110, 0156, 0168 item 5).
             if at.crossing {
                 out.plan.held.push(hold(HeldReason::Crossing));
                 continue;
@@ -1431,21 +1489,19 @@ impl ExecutionPlanner {
                     }
                     // A synthetic IOC needs a good-till-cancelled limit and a cancel that can
                     // name the order once acknowledged; without either its limit could rest
-                    // and fill later (Codex r4317142581).
-                    if mode.synth_ioc && !synthesizes_ioc(caps) {
+                    // and fill later (Codex r4317142581). An unflagged crossing IOC needs that
+                    // cancel too, for its remainder (0156 item 5).
+                    if (mode.synth_ioc && !synthesizes_ioc(caps))
+                        || (mode.cancel_remainder && !cancels_by_id(caps))
+                    {
                         out.plan.refused.push(refuse(PlanRefusal::NoSyntheticIoc));
                         continue;
                     }
-                    // A crossing intent is sent only with the venue's reduce-only flag, and is
-                    // sized to what is left to reduce, the commands before it counted (0110).
+                    // A crossing intent is sized to what is left to reduce, the commands before
+                    // it counted (0110); on a venue with no reduce-only flag, against every
+                    // order of ours on its side at its exposure (0156 item 3).
                     if attempt.is_some() {
-                        if !caps.reduce_only {
-                            out.plan
-                                .refused
-                                .push(refuse(PlanRefusal::ReduceOnlyUnsupported));
-                            continue;
-                        }
-                        quote.qty = quote.qty.min(crossing_room(slots, reg, market, side));
+                        quote.qty = quote.qty.min(crossing_room(slots, reg, caps, market, side));
                         if quote.qty == Lots::ZERO {
                             out.plan.refused.push(refuse(PlanRefusal::NoRoomToReduce));
                             continue;
@@ -1453,8 +1509,12 @@ impl ExecutionPlanner {
                     }
                     // A reducer waits for the cancel of each emulated order it would leave
                     // overshooting, once judged admitted with those orders ended: one refused
-                    // anyway reports its own refusal and cancels nothing.
-                    let overshot = if !mode.emulated && quote.reduces() {
+                    // anyway reports its own refusal and cancels nothing. An unflagged crossing
+                    // order waits so for every emulated order on its side when it would pass
+                    // the position with them (0156 item 3).
+                    let overshot = if attempt.is_some() && !caps.reduce_only {
+                        crossing_overshot(slots, reg, (market, side), quote.qty)
+                    } else if !mode.emulated && quote.reduces() {
                         overshot_by(slots, reg, (market, side), quote.qty)
                     } else {
                         Vec::new()
@@ -1723,7 +1783,9 @@ fn fit(q: &DesiredQuote, caps: &OrderCaps) -> Fitted {
 /// reduce-only limit at the cap on the public book, never post-only, classified reducing;
 /// immediate-or-cancel where the venue takes IOC, falling back as any reduce-only IOC quote
 /// does where the venue refuses the two together, and otherwise a good-till-cancelled limit
-/// cancelled at once ([`Downgrade::SynthIoc`]).
+/// cancelled at once ([`Downgrade::SynthIoc`]). On a venue with no reduce-only flag the same
+/// limit without it ([`Downgrade::NoReduceOnly`], before any [`Downgrade::SynthIoc`]), a venue
+/// IOC's remainder cancelled once due (decision 0156).
 fn fit_crossing(c: &CrossingIntent, caps: &OrderCaps) -> Fitted {
     let ioc = caps.tifs.contains(Tif::Ioc);
     let quote = DesiredQuote {
@@ -1732,12 +1794,16 @@ fn fit_crossing(c: &CrossingIntent, caps: &OrderCaps) -> Fitted {
         tif: if ioc { Tif::Ioc } else { Tif::Gtc },
         channel: Channel::Public,
         post_only: false,
-        reduce_only: true,
+        reduce_only: caps.reduce_only,
         reducing: true,
         tag: c.tag,
         reduce_fallback: ReduceFallback::KeepReduceOnly,
     };
     let mut fitted = fit(&quote, caps);
+    if !caps.reduce_only {
+        fitted.mode.cancel_remainder = ioc;
+        fitted.downgrades.push(Downgrade::NoReduceOnly);
+    }
     if !ioc {
         fitted.mode.synth_ioc = true;
         fitted.downgrades.push(Downgrade::SynthIoc);
@@ -1747,29 +1813,97 @@ fn fit_crossing(c: &CrossingIntent, caps: &OrderCaps) -> Fitted {
 }
 
 /// Whether the venue can stand in for an IOC with a good-till-cancelled limit cancelled at once:
-/// it takes GTC limits, and its single cancel can name the order once acknowledged, by venue
-/// id or client id (a placement nonce alone is not counted on).
+/// it takes GTC limits, and its single cancel can name the order once acknowledged
+/// ([`cancels_by_id`]).
 fn synthesizes_ioc(caps: &OrderCaps) -> bool {
-    caps.tifs.contains(Tif::Gtc)
-        && (caps.cancel_refs.contains(RefKind::Venue) || caps.cancel_refs.contains(RefKind::Client))
+    caps.tifs.contains(Tif::Gtc) && cancels_by_id(caps)
 }
 
-/// What is left for a crossing intent on `side` of `market` to reduce (decision 0110): as
-/// [`reduce_room`] with no order excepted, but for the emulated reduce-only orders in `slots`,
-/// which a crossing order is never clipped by: it waits for their cancel instead, as any
-/// reducer that would leave one overshooting does (0106 rule 7).
+/// Whether the venue's single cancel can name an order once acknowledged, by venue id or client
+/// id (a placement nonce alone is not counted on).
+fn cancels_by_id(caps: &OrderCaps) -> bool {
+    caps.cancel_refs.contains(RefKind::Venue) || caps.cancel_refs.contains(RefKind::Client)
+}
+
+/// Whether an unflagged crossing IOC's remainder is cancelled now (decision 0156 item 5): once a
+/// fill is reported on it, or once the venue's risk-reject window has passed since its
+/// acknowledgement ([`OrderRecord::acked_at`]; at once on a single-phase venue), never before.
+/// Exit's cancel of a crossing order its admission refuses as it rests is apart (decision 0168
+/// item 5).
+fn remainder_due(rec: &OrderRecord, ack: AckModel, now: MonoNs) -> bool {
+    rec.filled() > Lots::ZERO
+        || rec.acked_at().is_some_and(|at| match ack {
+            AckModel::SinglePhase => true,
+            AckModel::TwoPhase { risk_reject_window } => {
+                u128::from(now.0.saturating_sub(at.0)) >= risk_reject_window.as_nanos()
+            }
+        })
+}
+
+/// The emulated reduce-only orders in `slots` on `side`, by level.
+fn emulated_on(slots: &BTreeMap<Level, Slot>, side: Side) -> Vec<(Level, ClientOrderId)> {
+    slots
+        .iter()
+        .filter(|(at, slot)| slot.mode.emulated && at.side() == side)
+        .map(|(&at, slot)| (at, slot.cid))
+        .collect()
+}
+
+/// What is left for a crossing intent on `side` of `market` to reduce, but for the emulated
+/// reduce-only orders in `slots`, which a crossing order is never clipped by: it waits for
+/// their cancel instead, as any reducer that would leave one overshooting does (0106 rule 7).
+/// With the venue's flag, as [`reduce_room`] with no other order excepted (decision 0110);
+/// without it, as [`exit_room`], the emulated orders counted as ended (decision 0156 item 3).
 fn crossing_room(
     slots: &BTreeMap<Level, Slot>,
     reg: &Registry,
+    caps: &OrderCaps,
     market: InstrumentId,
     side: Side,
 ) -> Lots {
-    let emulated: Vec<ClientOrderId> = slots
-        .iter()
-        .filter(|(at, slot)| slot.mode.emulated && at.side() == side)
-        .map(|(_, slot)| slot.cid)
+    let emulated: Vec<ClientOrderId> = emulated_on(slots, side)
+        .into_iter()
+        .map(|(_, cid)| cid)
         .collect();
-    room_except(reg, market, side, &emulated)
+    if caps.reduce_only {
+        room_except(reg, market, side, &emulated)
+    } else {
+        exit_room(reg, market, side, &emulated)
+    }
+}
+
+/// What is left for an unflagged crossing order on `side` of `market` to reduce (decision 0156
+/// item 3): the position's size when `side` reduces it, less the exposure of every order of
+/// ours on `side`, reducing or not, Exit's admission's measure (PendingNew and Unknown orders
+/// and the fills the venue reported that the inventory does not hold yet counted), each order
+/// in `ending` counted as it will be once terminal with no further fill; zero while the
+/// position is flat, unknown or on `side`, when they cover it, or when a sum does not fit a lot
+/// count.
+fn exit_room(reg: &Registry, market: InstrumentId, side: Side, ending: &[ClientOrderId]) -> Lots {
+    reducible(reg, market, side)
+        .zip(reg.exposure_on(market, side, ending))
+        .and_then(|(size, others)| size.checked_sub(others))
+        .unwrap_or(Lots::ZERO)
+}
+
+/// The emulated reduce-only orders in `slots` on `side`, not yet terminal, that an unflagged
+/// crossing order of `qty` on `side` of `market` would pass the position with: every one of
+/// them, when `qty` is more than [`exit_room`] leaves with them resting (decision 0156 item 3,
+/// 0106 rule 7). The crossing order waits for their cancel ([`cancel_overshot`]) when it is
+/// admitted with them ended.
+fn crossing_overshot(
+    slots: &BTreeMap<Level, Slot>,
+    reg: &Registry,
+    (market, side): (InstrumentId, Side),
+    qty: Lots,
+) -> Vec<(Level, ClientOrderId)> {
+    if exit_room(reg, market, side, &[]) >= qty {
+        return Vec::new();
+    }
+    emulated_on(slots, side)
+        .into_iter()
+        .filter(|&(_, cid)| reg.get(cid).is_some_and(|rec| !rec.state().is_terminal()))
+        .collect()
 }
 
 /// What is left for an emulated reduce-only order on `side` of `market` to reduce: the
@@ -1786,16 +1920,21 @@ fn reduce_room(
     room_except(reg, market, side, except.as_slice())
 }
 
-/// [`reduce_room`] but for every order in `except`.
-fn room_except(reg: &Registry, market: InstrumentId, side: Side, except: &[ClientOrderId]) -> Lots {
-    let reducible = reg.position(market).and_then(|pos| {
+/// The position's size on `market` when `side` reduces it: `None` while it is flat, unknown or
+/// on `side`.
+fn reducible(reg: &Registry, market: InstrumentId, side: Side) -> Option<Lots> {
+    reg.position(market).and_then(|pos| {
         let reduces = match side {
             Side::Sell => pos.0 > 0,
             Side::Buy => pos.0 < 0,
         };
         reduces.then(|| pos.abs_lots()).flatten()
-    });
-    reducible
+    })
+}
+
+/// [`reduce_room`] but for every order in `except`.
+fn room_except(reg: &Registry, market: InstrumentId, side: Side, except: &[ClientOrderId]) -> Lots {
+    reducible(reg, market, side)
         .zip(reg.unaccounted_fills_on(market, side))
         .and_then(|(size, unaccounted)| size.checked_sub(unaccounted))
         .zip(reg.reducers_resting_on(market, side, except))

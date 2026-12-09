@@ -283,6 +283,11 @@
 //! ([`PlanRefusal`]). In Exit it cancels each order it holds that Exit's admission would refuse
 //! as it rests, at each pass and in [`ExecutionPlanner::on_fill`] (decision 0168; on a market
 //! armed under names declaring the venue's flag, every one placed without it, decision 0170).
+//! Each side's [`CrossingIntent`] is one order at its cap, reduce-only where the venue has the
+//! flag (decision 0110) and otherwise unflagged, classified reducing and sized against every
+//! other order of ours on its side, its venue IOC's remainder cancelled once a fill is reported
+//! on it or the risk-reject window has passed since its acknowledgement
+//! ([`OrderRecord::acked_at`]; decision 0156; `tests/crossing.rs`).
 //! Each level carries the consumer's opaque tag ([`DesiredQuote::tag`]) and each side an
 //! optional removal reason ([`DesiredBook::removal`]): every place and amend built for a level
 //! carries its tag, every cancel of a level the book no longer wants its side's reason

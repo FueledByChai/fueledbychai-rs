@@ -442,6 +442,20 @@ impl Registry {
         }
     }
 
+    /// The sum of the exposures of our orders on `inst` and `side`, Exit's admission's measure
+    /// (decision 0063 rule 4), with each order in `ending` counted as it will be once terminal
+    /// with no further fill ([`OrderRecord::exposure_once_ended`]); `None` when it does not fit a
+    /// lot count. The execution planner sizes an unflagged crossing order with it (decision 0156
+    /// item 3).
+    pub(crate) fn exposure_on(
+        &self,
+        inst: InstrumentId,
+        side: Side,
+        ending: &[ClientOrderId],
+    ) -> Option<Lots> {
+        self.exposure_ending(inst, side, &[], ending).others
+    }
+
     /// Whether the market's state and the pre-trade caps would admit the place of `qty` on
     /// `side` of `inst` (reduce-only or classified reducing when `marked`; carrying the venue's
     /// reduce-only flag when `reduce_only`) once each of our
@@ -865,7 +879,9 @@ impl Registry {
     /// [`Registry::set_audit_sink`]): it reaches the sink before any of it is applied, and the
     /// verdict this returns follows it there, whatever it is (ignored late, stale or for a
     /// superseded venue id, or routed to no order of ours). The consumer calls this in the
-    /// order it receives the events, so the sink holds them in receive order.
+    /// order it receives the events, so the sink holds them in receive order; one that has the
+    /// event's receive time calls [`Self::apply_update_at`], which records it as the order's
+    /// acknowledgement time.
     pub fn apply_update(&mut self, u: &OrderUpdate, key: OrderKey) -> Routed {
         let seq = self.audit.received(u, key);
         let routed = self.route_update(u, key);
@@ -880,6 +896,21 @@ impl Registry {
             rec.and_then(OrderRecord::removal),
         );
         self.audit.verdict(seq, &routed, tag, removal);
+        routed
+    }
+
+    /// [`Self::apply_update`] of an event received at `now`, on the shard's monotonic clock:
+    /// applied to our order (not ignored), it records `now` as when the order's placement was
+    /// acknowledged unless a time is already ([`OrderRecord::acked_at`]), which the execution
+    /// planner measures a venue's risk-reject window from (decision 0156 item 5). A consumer
+    /// with the event's receive time applies it this way.
+    pub fn apply_update_at(&mut self, u: &OrderUpdate, key: OrderKey, now: MonoNs) -> Routed {
+        let routed = self.apply_update(u, key);
+        if let Routed::Ours(cid, Applied::Advanced | Applied::Amended) = &routed
+            && let Some(rec) = self.orders.get_mut(cid)
+        {
+            rec.note_acked(now);
+        }
         routed
     }
 
