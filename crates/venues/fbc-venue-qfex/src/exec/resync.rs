@@ -163,21 +163,25 @@
 //! then not the connection's only request in flight), so an echo of another request then is kept
 //! as decision 0134 keeps every echo; the arm's own echo is kept as its own all the same.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use fbc_core::{
-    CidMatch, ClientOrderId, DecodeError, DecodeScope, Effect, Effects, EncodeCtx, ExecEvent,
-    ExecSink, FillEvent, FillId, FillIdent, FillKey, FillOrigin, HttpFailure, HttpResponse,
-    HttpTag, InstrumentId, Liquidity3, Lots, OpKind, OrderUpdate, RateCharge, Side, SignedLots,
-    SpecTable, TimerTag, TrafficClass, VenueCommand, VenueMeta, VenueOrderId, VenueOrderSnapshot,
-    VenueOrderState, WallNs, WireSlice,
+    CancelReason, CidMatch, ClientOrderId, DecodeError, DecodeScope, Effect, Effects, EncodeCtx,
+    ExecEvent, ExecSink, FillEvent, FillId, FillIdent, FillKey, FillOrigin, HttpFailure,
+    HttpResponse, HttpTag, InstrumentId, Liquidity3, Lots, MonoNs, OpKind, OrderUpdate, RateCharge,
+    Side, SignedLots, SpecTable, TimerTag, TrafficClass, VenueCommand, VenueMeta, VenueOrderId,
+    VenueOrderSnapshot, VenueOrderState, WallNs, WireSlice,
 };
 
 use super::json::{self, Member, Node};
 use super::private::{Status, TradeAt};
 use super::{Mode, Phase, QfexExec, QfexExecCounts, Sent, TRADE, private};
-use crate::account_reads::{self, AnswerError, PAGE_WEIGHT, PageAsk, PositionRow};
+use crate::account_reads::{
+    self, AnswerError, HistoricAsk, MAX_PAGE, PAGE_WEIGHT, PageAsk, PositionRow,
+};
+use crate::probe::{HistoryKeys, Settings};
 
 /// The resync's deadline's tag is this, plus the number of the opening it belongs to.
 pub(super) const RESYNC_TIMER: u64 = 2 << 32;
@@ -205,6 +209,8 @@ const ALL_LOTS: Lots = Lots::new(i64::MAX).expect("i64::MAX is not negative");
 /// except an owing one that went owing after its trades read began (decision 0173 item 4).
 pub(super) struct Placed {
     cid: ClientOrderId,
+    /// `client_order_id` exactly as `add_order` wrote it (decision 0174 item 3).
+    wire: String,
     inst: InstrumentId,
     side: Side,
     sent: WallNs,
@@ -269,23 +275,34 @@ impl Read {
                 ),
                 TRADES_WEIGHT,
             ),
-            Read::ByOrder(nth, ask) => (
-                account_reads::user_trades_by_order_body(&list[nth].vid, ask),
-                TRADES_WEIGHT,
-            ),
+            Read::ByOrder(nth, ask) => {
+                return by_order_frame(&list[nth].vid, ask, TrafficClass::Safety);
+            }
         };
-        Effect::Send {
-            stream: TRADE,
-            frame: WireSlice::plain(body.into_bytes()),
-            rpc: None,
-            class: TrafficClass::Safety,
-            charge: RateCharge {
-                op: OpKind::Query,
-                inst: None,
-                weight,
-            },
-        }
+        query_frame(body, weight, TrafficClass::Safety)
     }
+}
+
+/// A frame asking `body` on the trade socket, charged `weight` under `Query` and sent as `class`.
+fn query_frame(body: String, weight: NonZeroU32, class: TrafficClass) -> Effect {
+    Effect::Send {
+        stream: TRADE,
+        frame: WireSlice::plain(body.into_bytes()),
+        rpc: None,
+        class,
+        charge: RateCharge {
+            op: OpKind::Query,
+            inst: None,
+            weight,
+        },
+    }
+}
+
+/// The frame asking `ask` of the trades of the order `vid` (decision 0164 item 5), sent as
+/// `class`: Safety traffic in the resync, Normal in the history's reads (decision 0174 item 5).
+fn by_order_frame(vid: &VenueOrderId, ask: PageAsk, class: TrafficClass) -> Effect {
+    let body = account_reads::user_trades_by_order_body(vid, ask);
+    query_frame(body, TRADES_WEIGHT, class)
 }
 
 /// What a resync showed the probe, finished or not (decision 0132 item 5).
@@ -552,12 +569,13 @@ impl QfexExec {
         }
     }
 
-    /// Records a place the codec sent: an order it placed until it sees it end.
-    pub(super) fn record_place(&mut self, cmd: &VenueCommand, ctx: &EncodeCtx) {
-        if let VenueCommand::Place(order) = cmd {
+    /// Records a place the codec sent as `sent`: an order it placed until it sees it end.
+    pub(super) fn record_place(&mut self, cmd: &VenueCommand, sent: &Sent, ctx: &EncodeCtx) {
+        if let (VenueCommand::Place(order), Sent::Place(key)) = (cmd, sent) {
             self.places += 1;
             self.placed.push(Placed {
                 cid: order.cid,
+                wire: key.wire.clone(),
                 inst: order.inst,
                 side: order.side,
                 sent: ctx.wall,
@@ -782,7 +800,7 @@ impl QfexExec {
                 }
                 match next {
                     Some(read) => fx.push(read.frame(&resync.list)),
-                    None => self.finish(sink),
+                    None => self.finish(sink, fx),
                 }
                 Ok(())
             }
@@ -865,7 +883,7 @@ impl QfexExec {
             resync.positions = Some(held);
             resync.evidence.positions = rows;
         }
-        self.finish(sink);
+        self.finish(sink, fx);
         Ok(())
     }
 
@@ -874,14 +892,23 @@ impl QfexExec {
     /// read matched every ended order the codec kept, so it forgets them except an owing one that
     /// went owing after that read began (decision 0173 item 4): a resync holding an owing order
     /// finishes only after a trades read, since that order's send time gives it a start time.
-    /// With no probe mode it forgets as decision 0164 item 8 says ([`QfexExec::forget`]).
-    fn finish(&mut self, sink: &mut dyn ExecSink) {
+    /// With no probe mode it forgets as decision 0164 item 8 says ([`QfexExec::forget`]), and,
+    /// with both history keys set, the epoch's own resync first watches the orders it left
+    /// unseen and, once its `ResyncEnd` is pushed, arms the history timer at once while anything
+    /// is watched (decision 0174 items 3 and 4).
+    fn finish(&mut self, sink: &mut dyn ExecSink, fx: &mut Effects) {
         let Some(resync) = self
             .resync
             .take_if(|r| r.positions.is_some() && r.reading.is_none())
         else {
             return;
         };
+        // Decision 0174 item 3: the epoch's own resync (an on-demand one is unsupported, 0171
+        // item 2), before decision 0164 item 8 forgets anything.
+        let watching = resync.per_order && !self.resynced;
+        if let Some(history) = self.history.as_mut().filter(|_| watching) {
+            history.watch_unlisted(&resync, &self.placed);
+        }
         if resync.per_order {
             self.forget(&resync.orders);
         } else {
@@ -917,6 +944,510 @@ impl QfexExec {
             finished: true,
             ..resync.evidence
         });
+        // Decision 0174 item 4: after the bracket, at once.
+        if let Some(history) = self.history.as_mut().filter(|_| watching) {
+            history.arm(self.opens, Duration::ZERO, fx);
+        }
+    }
+}
+
+// ----- Decision 0174: the history read after ResyncEnd -----
+
+/// The history timer's tag (decision 0174 item 4) is this, plus the number of the opening it
+/// belongs to (item 9).
+pub(super) const HISTORY_TIMER: u64 = 4 << 32;
+
+/// The history read's HTTP tag (item 4) is this, plus the number of the opening it belongs to
+/// (item 9).
+pub(super) const HISTORY_READ: u64 = 5 << 32;
+
+/// A history trades page's deadline (item 5) is this, plus the opening's number and, in bits 40
+/// to 63, the page's number on that opening, so that a deadline names its own page alone.
+const HISTORY_DEADLINE: u64 = 6 << 32;
+
+/// The bits of a tag that say its kind: [`RESYNC_TIMER`], [`POSITIONS_READ`] or decision 0174's.
+const KIND: u64 = 0xff << 32;
+
+/// Item 4's margin for QFEX's clock and ours to disagree, in seconds: the probe's (FBC-qc6y).
+const HISTORY_MARGIN_SECS: i64 = 600;
+
+/// An order of ours the history read watches (decision 0174 item 3).
+struct Watched {
+    cid: ClientOrderId,
+    /// `client_order_id` exactly as `add_order` wrote it, which a row names byte for byte (item
+    /// 5).
+    wire: String,
+    vid: VenueOrderId,
+    inst: InstrumentId,
+    side: Side,
+    qty: Lots,
+    sent: WallNs,
+    /// Its place among the codec's places, which keeps the watch in the order sent.
+    seq: u64,
+    /// The larger of the lots its live `fill_response`s carried and the lots its rows in the
+    /// resync's trades read listed (decision 0164 items 2 and 6).
+    part: Lots,
+    /// The `ctx.mono` of the first firing that asked a read while it was watched (item 7).
+    first_read: Option<MonoNs>,
+    /// The trade ids heard live on an earlier opening that the resync's read of it held: its
+    /// trades read again must list them (decision 0164 item 7, as item 5 reads it).
+    earlier: Vec<FillKey>,
+}
+
+impl Watched {
+    /// It, listed `CANCELLED` by a whole read, before its trades are read again (item 5).
+    fn listed(&self) -> Listed {
+        Listed {
+            cid: self.cid,
+            part: self.part,
+            read: OrderRead {
+                vid: self.vid.clone(),
+                inst: self.inst,
+                side: self.side,
+                qty: self.qty,
+                earlier: self.earlier.clone(),
+                rows: HashSet::new(),
+                lots: Lots::ZERO,
+            },
+        }
+    }
+}
+
+/// A watched order a whole read listed `CANCELLED`, and its trades read again (item 5).
+struct Listed {
+    cid: ClientOrderId,
+    part: Lots,
+    read: OrderRead,
+}
+
+impl Listed {
+    /// Its end, once its trades read ended at a short page (item 5): ours by client id, with its
+    /// venue id, instrument and side, `Canceled(Venue)` as a live `CANCELLED` maps, the larger of
+    /// its filled part and the lots its trades read listed, its quantity, no price and no flags.
+    fn end(self) -> OrderUpdate {
+        OrderUpdate {
+            cid: Some(CidMatch::Ours(self.cid)),
+            vid: Some(self.read.vid),
+            inst: self.read.inst,
+            side: self.read.side,
+            state: VenueOrderState::Canceled(CancelReason::Venue),
+            cum_filled: self.part.max(self.read.lots),
+            px: None,
+            qty: Some(self.read.qty),
+            post_only: None,
+            reduce_only: None,
+        }
+    }
+}
+
+/// Where the history read stands on the current opening (decision 0174 items 4, 5 and 9).
+enum HistoryStep {
+    /// No timer pending and no read in flight.
+    Idle,
+    /// The history timer is pending.
+    Armed,
+    /// The `GET /user/historic-orders` read is in flight.
+    Asked,
+    /// A page `ask` of `order`'s trades is in flight with its `deadline`; `rest` the orders the
+    /// read listed after it, in the order sent.
+    Trades {
+        order: Listed,
+        rest: VecDeque<Listed>,
+        ask: PageAsk,
+        deadline: TimerTag,
+    },
+    /// A trades page passed its deadline unanswered. A page names no request, so it is still in
+    /// flight until it comes, and nothing more is read on this opening before then (item 4's
+    /// one read in flight).
+    Late,
+}
+
+/// Decision 0174: with no probe mode and both history keys set, the orders of ours a finished
+/// resync left resting unseen, and the reads that may end them.
+pub(super) struct History {
+    keys: HistoryKeys,
+    /// An order's first trades page: `qfex.exec.page_size` from offset 0 (decision 0164 item 5).
+    page: PageAsk,
+    /// `qfex.exec.resync_timeout`: the read's timeout and each trades page's (items 4 and 5).
+    timeout: Duration,
+    /// In the order sent. An order leaves it only as items 3, 5 and 7 say: a live frame ending
+    /// it does not, so a history end may follow that end, and fbc-oms ignores the second as
+    /// late, since a terminal state absorbs every later update (`Applied::IgnoredLate`).
+    watch: Vec<Watched>,
+    step: HistoryStep,
+    /// The trades pages asked on the current opening.
+    pages: u32,
+}
+
+impl History {
+    pub(super) fn new(keys: HistoryKeys, settings: Settings) -> History {
+        let page = PageAsk::new(settings.page_size(), 0).expect("a page size from 1 to 1000");
+        History {
+            keys,
+            page,
+            timeout: settings.resync_timeout(),
+            watch: Vec::new(),
+            step: HistoryStep::Idle,
+            pages: 0,
+        }
+    }
+
+    pub(super) fn keys(&self) -> HistoryKeys {
+        self.keys
+    }
+
+    pub(super) fn watched(&self) -> usize {
+        self.watch.len()
+    }
+
+    /// Whether a trades page of its own is in flight, asked or past its deadline.
+    fn reading(&self) -> bool {
+        matches!(self.step, HistoryStep::Trades { .. } | HistoryStep::Late)
+    }
+
+    /// Item 3, as the epoch's own resync pushes `ResyncEnd` and before decision 0164 item 8
+    /// forgets anything: takes off the watch each order `resync`'s pages listed open, by its
+    /// venue id or by its client id, and takes on each order `placed` holds (placed and not seen
+    /// end) with a venue id that they did not list and that it does not watch yet.
+    fn watch_unlisted(&mut self, resync: &Resync, placed: &[Placed]) {
+        let open = |cid: ClientOrderId, vid: &VenueOrderId| {
+            (resync.orders.iter()).any(|o| o.vid == *vid || o.cid == Some(CidMatch::Ours(cid)))
+        };
+        self.watch
+            .retain(|watched| !open(watched.cid, &watched.vid));
+        for order in placed {
+            let Some(vid) = (order.vid.clone())
+                .filter(|vid| !open(order.cid, vid) && self.watch.iter().all(|w| w.vid != *vid))
+            else {
+                continue;
+            };
+            let read = resync.list.iter().find(|read| read.vid == vid);
+            let listed = read.map_or(Lots::ZERO, |read| read.lots);
+            self.watch.push(Watched {
+                cid: order.cid,
+                wire: order.wire.clone(),
+                vid,
+                inst: order.inst,
+                side: order.side,
+                qty: order.qty,
+                sent: order.sent,
+                seq: order.seq,
+                part: order.heard_lots.max(listed),
+                first_read: None,
+                earlier: read.map(|read| read.earlier.clone()).unwrap_or_default(),
+            });
+        }
+        self.watch.sort_by_key(|watched| watched.seq);
+    }
+
+    /// Arms the history timer of opening `opens` to fire `after` while anything is watched, and
+    /// is idle otherwise (item 4).
+    fn arm(&mut self, opens: u32, after: Duration, fx: &mut Effects) {
+        if self.watch.is_empty() {
+            self.step = HistoryStep::Idle;
+            return;
+        }
+        self.step = HistoryStep::Armed;
+        fx.push(Effect::Timer {
+            tag: TimerTag(HISTORY_TIMER | u64::from(opens)),
+            after,
+        });
+    }
+
+    /// Asks the page `ask` of `order`'s trades on opening `opens`, with its deadline (item 5).
+    fn ask(
+        &mut self,
+        order: Listed,
+        rest: VecDeque<Listed>,
+        ask: PageAsk,
+        opens: u32,
+        fx: &mut Effects,
+    ) {
+        self.pages = self.pages.wrapping_add(1);
+        let page = u64::from(self.pages & 0x00ff_ffff) << 40;
+        let deadline = TimerTag(HISTORY_DEADLINE | page | u64::from(opens));
+        fx.push(by_order_frame(&order.read.vid, ask, TrafficClass::Normal));
+        fx.push(Effect::Timer {
+            tag: deadline,
+            after: self.timeout,
+        });
+        self.step = HistoryStep::Trades {
+            order,
+            rest,
+            ask,
+            deadline,
+        };
+    }
+
+    /// Reads the trades of the next order `rest` holds, or, once none is left, arms the timer
+    /// again (item 4).
+    fn next(&mut self, mut rest: VecDeque<Listed>, opens: u32, fx: &mut Effects) {
+        match rest.pop_front() {
+            Some(order) => self.ask(order, rest, self.page, opens, fx),
+            None => self.arm(opens, self.keys.reread(), fx),
+        }
+    }
+}
+
+/// The one trades page among a frame's top-level members, when they name exactly one private
+/// envelope and it is a trades page: its name and body.
+fn trades_envelope<'n, 'a>(top: &'n [Member<'a>]) -> Option<(&'n str, &'n Node<'a>)> {
+    let mut found = top
+        .iter()
+        .filter(|(name, _)| private::ENVELOPES.contains(&name.as_ref()));
+    let (name, body) = found.next().filter(|_| found.next().is_none())?;
+    let page = matches!(name.as_ref(), "user_trades" | "user_trades_response");
+    page.then_some((name.as_ref(), body))
+}
+
+/// One row of a history answer `decode_historic` accepted, read again from its bytes (decision
+/// 0174 item 5).
+struct HistoryRow {
+    /// Its `client_order_id` as decoded, its escapes read: the row names the watched order whose
+    /// client id this is.
+    cid: Option<String>,
+    /// Whether that `client_order_id` is written with no escape, so its bytes are the decoded
+    /// text: only such a row lists the order it names.
+    plain: bool,
+    /// Its `terminal_status`.
+    status: String,
+}
+
+/// Each row of a history answer `decode_historic` accepted, read again from its bytes.
+fn raw_rows(body: &[u8]) -> Vec<HistoryRow> {
+    let root = core::str::from_utf8(body).ok().and_then(json::parse);
+    let top = root.as_ref().and_then(Node::members).unwrap_or_default();
+    let data = json::get(top, "data")
+        .and_then(Node::items)
+        .unwrap_or_default();
+    (data.iter().filter_map(Node::members))
+        .map(|row| {
+            let cid = json::get(row, "client_order_id");
+            let status = json::get(row, "terminal_status").and_then(Node::str);
+            HistoryRow {
+                cid: cid.and_then(Node::str).map(str::to_owned),
+                plain: cid.and_then(Node::plain_str).is_some(),
+                status: status.unwrap_or_default().to_owned(),
+            }
+        })
+        .collect()
+}
+
+impl QfexExec {
+    /// Whether `tag` is the current opening's history timer, pending: the one firing that asks
+    /// two nonces, to sign its read (decision 0174 item 4).
+    pub(super) fn history_firing(&self, tag: TimerTag) -> bool {
+        let armed = (self.history.as_ref()).is_some_and(|h| matches!(h.step, HistoryStep::Armed));
+        armed && tag == TimerTag(HISTORY_TIMER | u64::from(self.opens))
+    }
+
+    /// Whether a trades page of the history's is in flight, asked or past its deadline: the
+    /// arm is then not the connection's only request in flight (decision 0132 item 3).
+    pub(super) fn history_reading(&self) -> bool {
+        self.history.as_ref().is_some_and(History::reading)
+    }
+
+    /// The next opening (decision 0174 item 9): the read in flight, its trades reads, the orders
+    /// it listed and the pending timer belonged to the epoch that asked; the watch, with each
+    /// order's first read's time, carries over.
+    pub(super) fn history_open(&mut self) {
+        if let Some(history) = self.history.as_mut() {
+            history.step = HistoryStep::Idle;
+            history.pages = 0;
+        }
+    }
+
+    /// Whether an HTTP answer's `tag` is of the history read's kind with both keys set: the
+    /// answer is then judged as the history's ([`QfexExec::on_history_answer`]), and otherwise as
+    /// the positions read's.
+    pub(super) fn history_answer(&self, tag: HttpTag) -> bool {
+        self.history.is_some() && tag.0 & KIND == HISTORY_READ
+    }
+
+    /// Decision 0174's timers with both keys set, and whether `tag` is one of them.
+    ///
+    /// The history timer of the current opening, while it is pending, first lets each order
+    /// leave the watch that is still watched `qfex.exec.history_wait` or more past its first
+    /// read by `ctx.mono` (item 7), then, while anything is watched, writes item 4's read from
+    /// the oldest watched send time in whole seconds less 600 s, signed with the two nonces
+    /// `ctx` holds, Normal traffic. A trades page's deadline, while that page is in flight, ends
+    /// its order's read with nothing ended (item 5), and holds the opening's reads until the page
+    /// comes (item 4). Any other firing of either writes nothing: none comes live, but decoder
+    /// replay can give one whose context the journal lost (item 9).
+    pub(super) fn on_history_timer(
+        &mut self,
+        tag: TimerTag,
+        ctx: &EncodeCtx,
+        fx: &mut Effects,
+    ) -> bool {
+        let (kind, opens) = (tag.0 & KIND, self.opens);
+        let ours = kind == HISTORY_TIMER || kind == HISTORY_DEADLINE;
+        let Some(history) = self.history.as_mut().filter(|_| ours) else {
+            return false;
+        };
+        if kind == HISTORY_DEADLINE {
+            if matches!(&history.step, HistoryStep::Trades { deadline, .. } if *deadline == tag) {
+                history.step = HistoryStep::Late;
+                self.counts.history_trades_failed += 1;
+            }
+            return true;
+        }
+        let current = tag == TimerTag(HISTORY_TIMER | u64::from(opens));
+        if !current || !matches!(history.step, HistoryStep::Armed) {
+            return true;
+        }
+        history.step = HistoryStep::Idle;
+        // Item 7: the bound, before the codec decides whether to read.
+        let wait = u64::try_from(history.keys.wait().as_nanos()).unwrap_or(u64::MAX);
+        let held = history.watch.len();
+        let kept = |first: MonoNs| ctx.mono.0 < first.0.saturating_add(wait);
+        history.watch.retain(|w| w.first_read.is_none_or(kept));
+        let left = held - history.watch.len();
+        self.counts.history_expired += u64::try_from(left).unwrap_or(u64::MAX);
+        let secs = |w: &Watched| w.sent.0.div_euclid(1_000_000_000);
+        let Some(oldest) = history.watch.iter().map(secs).min() else {
+            return true;
+        };
+        let start = u64::try_from(oldest - HISTORY_MARGIN_SECS).ok();
+        let ask = start.and_then(|t| HistoricAsk::new(MAX_PAGE, 0).and_then(|a| a.since(t)).ok());
+        let (Some(ask), Ok(headers)) = (ask, self.auth.rest_headers(ctx)) else {
+            return true;
+        };
+        let read = account_reads::historic_orders_request(&self.rest, &ask, headers);
+        fx.push(Effect::Http {
+            tag: HttpTag(HISTORY_READ | u64::from(opens)),
+            req: read.req,
+            rpc: None,
+            timeout: history.timeout,
+            // Normal, never the safety reserve, which the epoch's own resync alone may use
+            // (item 4; decision 0073 item 2): stated here, not taken from the probe's read.
+            class: TrafficClass::Normal,
+            charge: read.charge,
+        });
+        self.counts.history_reads += 1;
+        for watched in &mut history.watch {
+            watched.first_read.get_or_insert(ctx.mono);
+        }
+        history.step = HistoryStep::Asked;
+        true
+    }
+
+    /// The answer to decision 0174's history read, with both keys set; it returns `Ok(())`
+    /// whatever it holds (item 6). An answer when no read of the codec's own is in flight on its
+    /// epoch is counted unasked, and nothing more. Otherwise a read that is not whole (an
+    /// `HttpFailure`, a status outside 2xx, an answer `decode_historic` refuses, or 1000 rows)
+    /// is counted and ends nothing; a whole one lists each watched order one row alone names,
+    /// written byte for byte as `add_order` wrote its client id, `CANCELLED`, counting each one
+    /// row names under another status and each two or more rows name, a row naming it with an
+    /// escape among them (item 5's match on the safe side). The listed orders' trades are
+    /// then read again one at a time, in the order sent (item 5), and once they end, or when
+    /// none is listed, the timer is armed again.
+    pub(super) fn on_history_answer(
+        &mut self,
+        tag: HttpTag,
+        resp: Result<HttpResponse<'_>, HttpFailure>,
+        fx: &mut Effects,
+    ) -> Result<(), DecodeError> {
+        let opens = self.opens;
+        let asked = tag == HttpTag(HISTORY_READ | u64::from(opens));
+        let history = (self.history.as_mut())
+            .filter(|history| asked && matches!(history.step, HistoryStep::Asked));
+        let Some(history) = history else {
+            self.counts.history_unasked += 1;
+            return Ok(());
+        };
+        let reread = history.keys.reread();
+        let decoded = resp
+            .ok()
+            .map(|resp| (account_reads::decode_historic(&resp), resp.body));
+        let body = match decoded {
+            Some((Ok(answer), body)) if answer.rows().len() < usize::from(MAX_PAGE) => body,
+            Some((Ok(_), _)) => {
+                self.counts.history_full += 1;
+                history.arm(opens, reread, fx);
+                return Ok(());
+            }
+            _ => {
+                self.counts.history_failed += 1;
+                history.arm(opens, reread, fx);
+                return Ok(());
+            }
+        };
+        let rows = raw_rows(body);
+        let mut listed = VecDeque::new();
+        for watched in &history.watch {
+            // Item 5's match, read on the safe side of both readings of "byte for byte": a row
+            // names the order when its decoded client id is the order's, and lists it only when
+            // it is the one row naming it, written as `add_order` wrote it and `CANCELLED`. A row
+            // written with an escape lists nothing, and beside another row naming the order it
+            // makes two (item 6).
+            let wire = Some(watched.wire.as_str());
+            let mut named = rows.iter().filter(|row| row.cid.as_deref() == wire);
+            match (named.next(), named.next()) {
+                (Some(row), None) if row.status == "CANCELLED" => {
+                    if row.plain {
+                        listed.push_back(watched.listed());
+                    }
+                }
+                (Some(_), None) => self.counts.history_other_status += 1,
+                (Some(_), Some(_)) => self.counts.history_repeated += 1,
+                (None, _) => {}
+            }
+        }
+        history.next(listed, opens, fx);
+        Ok(())
+    }
+
+    /// A trades page while one of the history's is in flight (decision 0174 item 5), `top` a
+    /// frame's top-level members naming one trades envelope: `None` otherwise. A page past its
+    /// deadline is read for no order, as an unasked page is, and the timer is armed again. A
+    /// page of the order being read is read as decision 0164 items 6 and 7 read one, pushing no
+    /// fill: a full one asks the next; a short one ends the order with one update and leaves the
+    /// watch; one those items would refuse, or that ends the epoch there, ends nothing. Either
+    /// way the next listed order is read, and once none is left the timer is armed again.
+    pub(super) fn on_history_page(
+        &mut self,
+        top: &[Member<'_>],
+        scope: &DecodeScope<'_>,
+        specs: &SpecTable,
+        sink: &mut dyn ExecSink,
+        fx: &mut Effects,
+    ) -> Option<Result<(), DecodeError>> {
+        let history = self.history.as_mut().filter(|history| history.reading())?;
+        let (name, body) = trades_envelope(top)?;
+        let opens = self.opens;
+        let HistoryStep::Trades {
+            mut order,
+            rest,
+            ask,
+            ..
+        } = std::mem::replace(&mut history.step, HistoryStep::Idle)
+        else {
+            // Late: its answer came, so its read has ended (item 4), and it is read for no
+            // order, as decision 0132 item 5 reads an unasked page.
+            history.arm(opens, history.keys.reread(), fx);
+            return None;
+        };
+        self.counts.private_state += 1;
+        let read = order
+            .read
+            .page((name, body, top), ask, scope, specs, None, &mut 0);
+        match read {
+            Ok(Some(next)) => history.ask(order, rest, next, opens, fx),
+            Ok(None) => {
+                history
+                    .watch
+                    .retain(|watched| watched.vid != order.read.vid);
+                self.counts.history_ended += 1;
+                sink.push(VenueMeta::NONE, ExecEvent::Order(order.end()));
+                history.next(rest, opens, fx);
+            }
+            Err(_) => {
+                self.counts.history_trades_failed += 1;
+                history.next(rest, opens, fx);
+            }
+        }
+        Some(Ok(()))
     }
 }
 
@@ -1113,48 +1644,75 @@ impl Resync {
         specs: &SpecTable,
         counts: &mut super::QfexExecCounts,
     ) -> Result<Option<Read>, Stop> {
+        let replays = Some((&mut self.trades, &mut self.fills));
+        let repeated = &mut counts.duplicate_rows;
+        match self.list[nth].page(page, ask, scope, specs, replays, repeated)? {
+            Some(next) => Ok(Some(Read::ByOrder(nth, next))),
+            None => {
+                let more = nth + 1 < self.list.len();
+                Ok(more.then(|| Read::ByOrder(nth + 1, ask.first())))
+            }
+        }
+    }
+}
+
+impl OrderRead {
+    /// One page of its trades answering `ask` (decision 0164 items 6 and 7), `page` its
+    /// envelope's name and body among the frame's top-level members: its next page, `None` once
+    /// its read ended at a short page; a fence when a row or the paging shows QFEX did not honour
+    /// the read. Each row it lists again is counted in `repeated`; each new one is pushed into
+    /// `replays` as a replayed fill, a trade the bracket already holds once, when the resync
+    /// reads it, and nowhere when the history reads it again (decision 0174 item 5).
+    fn page(
+        &mut self,
+        page: (&str, &Node<'_>, &[Member<'_>]),
+        ask: PageAsk,
+        scope: &DecodeScope<'_>,
+        specs: &SpecTable,
+        mut replays: Option<(&mut HashSet<FillId>, &mut Vec<FillEvent>)>,
+        repeated: &mut u64,
+    ) -> Result<Option<PageAsk>, Stop> {
         let (name, body, top) = page;
         let rows = private::trade_rows(name, body, top)?;
-        let order = &mut self.list[nth];
         let mut new = false;
         for row in rows {
             // Item 6: its order_id first; nothing else of a row of another order is decoded.
             let named = (row.members())
                 .and_then(|row| json::get(row, "order_id"))
                 .and_then(Node::str);
-            if named != Some(order.vid.as_str()) {
+            if named != Some(self.vid.as_str()) {
                 return Err(Stop::Fence(Fence::OtherOrder));
             }
             let trade = private::trade(row, scope, specs)?;
-            let Some(at) = trade.at.filter(|at| at.inst == order.inst) else {
+            let Some(at) = trade.at.filter(|at| at.inst == self.inst) else {
                 return Err(Stop::Fence(Fence::OtherSymbol));
             };
-            if !order.rows.insert(FillKey::Venue(trade.fill.clone())) {
-                counts.duplicate_rows += 1;
+            if !self.rows.insert(FillKey::Venue(trade.fill.clone())) {
+                *repeated += 1;
                 continue;
             }
             new = true;
-            order.lots = (order.lots.checked_add(at.qty))
-                .filter(|lots| *lots <= order.qty)
+            self.lots = (self.lots.checked_add(at.qty))
+                .filter(|lots| *lots <= self.qty)
                 .ok_or(Stop::Fence(Fence::Overfilled))?;
             // One trade is pushed once in a bracket, whichever orders' rows list it.
-            if self.trades.insert(trade.fill.clone()) {
-                let fill = replayed(trade.fill, trade.vid, trade.cid, at, order.side);
-                self.fills.push(fill);
+            if let Some((trades, fills)) = replays.as_mut()
+                && trades.insert(trade.fill.clone())
+            {
+                fills.push(replayed(trade.fill, trade.vid, trade.cid, at, self.side));
             }
         }
         if rows.len() < usize::from(ask.limit()) {
             // Item 7: every trade heard live on an earlier opening is among its rows.
-            if !order.earlier.iter().all(|key| order.rows.contains(key)) {
+            if !self.earlier.iter().all(|key| self.rows.contains(key)) {
                 return Err(Stop::Fence(Fence::HeardUnlisted));
             }
-            let more = nth + 1 < self.list.len();
-            return Ok(more.then(|| Read::ByOrder(nth + 1, ask.first())));
+            return Ok(None);
         }
         if !new {
             return Err(Stop::Fence(Fence::Repeated));
         }
-        Ok(Some(Read::ByOrder(nth, next_within(ask, order.qty)?)))
+        Ok(Some(next_within(ask, self.qty)?))
     }
 }
 

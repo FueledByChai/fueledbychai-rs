@@ -87,6 +87,24 @@
 //!   owing forgets it. Decision 0166 item 12 admits the read on production on FBC-0hkx's capture;
 //!   under `production_supervised` its fence (a) leaves no order placed on an earlier opening, so
 //!   the read is never sent.
+//!
+//!   With both of the consumer's history keys set (`qfex.exec.history_reread` and
+//!   `qfex.exec.history_wait`, decision 0174 items 1 and 2, read by [`crate::probe::unprobed`] and
+//!   refused under every mode), the epoch's own resync, as it pushes `ResyncEnd` and before it
+//!   forgets anything, watches each order it holds with a venue id, not seen ended, that its
+//!   pages did not list open, and arms a timer of its own at once (`resync.rs`; item 3). Each
+//!   firing lets an order go once `history_wait` has passed since its first read, then, while
+//!   anything is watched, writes a signed `GET /user/historic-orders` read, Normal traffic, from
+//!   the oldest watched send time in whole seconds less 600 s (item 4). A whole answer (2xx,
+//!   decoded, fewer than 1000 rows) lists an order when exactly one row names it, written as
+//!   `add_order` wrote its client id, and says `CANCELLED` (item 5; a row naming it with an
+//!   escape lists nothing and counts as a row naming it); each listed order's trades are read
+//!   again by its venue id as decision 0164 reads
+//!   them, pushing no fill, and their short last page ends it with one `Canceled(Venue)` update
+//!   carrying the larger of its filled part and the lots its trades show. Every other answer
+//!   ends nothing and is counted, and the timer fires again `history_reread` after the reads
+//!   end. Nothing is cancelled or placed. A new opening clears the read in flight, its trades
+//!   reads and the pending timer, keeping the watch; with neither key, none of this runs.
 //! - **`production_supervised`** ([`QfexExec::supervised`], decision 0166), which the factory
 //!   builds under that mode alone, its caps [`supervised_exec_caps`]: the probe's, with the
 //!   resync's snapshot trustworthy and a 6 s lag bound. It is the codec with no probe mode, every
@@ -282,7 +300,7 @@ use self::order::PlaceKey;
 use self::private::{Decoded, Echo, Misread, Status};
 use crate::account_reads;
 use crate::auth::TradeAuth;
-use crate::probe::{Environment, ExecMode, KEY_EXEC_MODE, Probe, Settings};
+use crate::probe::{Environment, ExecMode, HistoryKeys, KEY_EXEC_MODE, Probe, Settings};
 use crate::rate;
 
 pub use self::caps::{
@@ -342,7 +360,8 @@ pub struct QfexExecCounts {
     /// table does not hold: each pushed nothing (decision 0147 item 2).
     pub unheld: u64,
     /// Pages of open orders and of trades, in a probe mode or with none, that no read of the
-    /// codec asked for: each was inspected and pushed nothing.
+    /// codec asked for, and with no mode a trades page of the history's that came after its
+    /// deadline (decision 0174 item 4): each was inspected and pushed nothing.
     pub pages_unasked: u64,
     /// Cancels accepted, each by a `CANCELLED` `order_response` naming its order (decision
     /// 0132 item 8).
@@ -423,6 +442,33 @@ pub struct QfexExecCounts {
     /// or stated a position on any symbol: each ended its epoch before `ResyncEnd` (decision
     /// 0166's fence (b)).
     pub start_not_flat: u64,
+    /// With no mode and both history keys, `GET /user/historic-orders` reads written (decision
+    /// 0174 item 7).
+    pub history_reads: u64,
+    /// History reads that came back an `HttpFailure`, a status outside 2xx, or an answer
+    /// `decode_historic` refuses: each ended nothing (decision 0174 items 6 and 7).
+    pub history_failed: u64,
+    /// History reads whose page held 1000 rows or more: each ended nothing (decision 0174
+    /// items 6 and 7).
+    pub history_full: u64,
+    /// History answers that came when no history read of the codec's own was in flight on its
+    /// epoch: each was refused and ended nothing (decision 0174 items 6 and 7).
+    pub history_unasked: u64,
+    /// Watched orders a whole history read named in one row under a `terminal_status` other than
+    /// `CANCELLED`: each was not listed (decision 0174 items 6 and 7).
+    pub history_other_status: u64,
+    /// Watched orders two or more rows of a whole history read named: each was not listed
+    /// (decision 0174 items 6 and 7).
+    pub history_repeated: u64,
+    /// Trades reads of listed orders that ended nothing: a page 0164 items 6 and 7 would refuse,
+    /// or one past its deadline; each order stayed watched (decision 0174 items 5 and 7).
+    pub history_trades_failed: u64,
+    /// Watched orders the history ended, each by one `Canceled(Venue)` update (decision 0174
+    /// item 5).
+    pub history_ended: u64,
+    /// Watched orders that left the watch at the bound, `qfex.exec.history_wait` past their
+    /// first read (decision 0174 item 7).
+    pub history_expired: u64,
 }
 
 impl QfexExecCounts {
@@ -619,6 +665,9 @@ pub struct QfexExec {
     resync: Option<resync::Resync>,
     /// What the last resync showed, finished or not.
     last_resync: Option<ResyncEvidence>,
+    /// With no probe mode and both of decision 0174's keys set, the orders it watches and the
+    /// reads that may end them (`resync.rs`); `None` otherwise.
+    history: Option<resync::History>,
 }
 
 impl QfexExec {
@@ -667,12 +716,14 @@ impl QfexExec {
     /// for `qfex.exec.rpc_timeout`, and its resync reads positions from the REST origin
     /// [`crate::probe::unprobed`] admits: a loopback address alone, as its trade origin must be
     /// (decision 0163 item 1). The rule assumes a direct connector, which the caller ensures (the
-    /// module documentation). The factory declares `exec: None` and builds no codec for a
-    /// configuration with no mode (decisions 0117 and 0122 item 4, 0143 item 2), so the factory
-    /// never builds this one; this crate's tests do, as decision 0163 allows them (the module
-    /// documentation). Decision 0166 admits QFEX order entry on production under
-    /// `production_supervised` alone, through [`QfexExec::supervised`], and leaves this rule
-    /// standing (its items 2 and 15).
+    /// module documentation). With both of decision 0174's history keys set, it also reads
+    /// `GET /user/historic-orders` after its epoch's own `ResyncEnd` and ends each order of ours
+    /// the read lists `CANCELLED` (the module documentation). The factory declares `exec: None`
+    /// and builds no codec for a configuration with no mode (decisions 0117 and 0122 item 4, 0143
+    /// item 2), so the factory never builds this one; this crate's tests do, as decision 0163
+    /// allows them (the module documentation). Decision 0166 admits QFEX order entry on
+    /// production under `production_supervised` alone, through [`QfexExec::supervised`], and
+    /// leaves this rule standing (its items 2 and 15).
     /// Refused, naming the key and never a value, for everything `probe::unprobed` refuses, a
     /// probe mode and `production_supervised` among it, and when `auth` was built for another
     /// account key than `cfg` binds, or for the primary account where `cfg` selects a subaccount
@@ -683,7 +734,11 @@ impl QfexExec {
         let settings = unprobed.settings;
         let rest = unprobed.rest.to_owned();
         let mode = Mode::Unprobed(settings);
-        Ok(QfexExec::with(auth, settings.rpc_timeout(), mode, rest))
+        let history = unprobed
+            .history
+            .map(|keys| resync::History::new(keys, settings));
+        let codec = QfexExec::with(auth, settings.rpc_timeout(), mode, rest);
+        Ok(QfexExec { history, ..codec })
     }
 
     /// The codec under `production_supervised` (decision 0166 items 2 to 4), for the account
@@ -746,6 +801,7 @@ impl QfexExec {
             places: 0,
             resync: None,
             last_resync: None,
+            history: None,
         }
     }
 
@@ -762,6 +818,16 @@ impl QfexExec {
     /// none; `None` for the recording-only codec.
     pub fn settings(&self) -> Option<Settings> {
         self.mode.settings()
+    }
+
+    /// Decision 0174's keys it read (items 1 and 2): with no probe mode, when both are set.
+    pub fn history_keys(&self) -> Option<HistoryKeys> {
+        self.history.as_ref().map(resync::History::keys)
+    }
+
+    /// How many orders it watches for decision 0174's history read (item 3).
+    pub fn watched(&self) -> usize {
+        self.history.as_ref().map_or(0, resync::History::watched)
     }
 
     /// What it counted so far.
@@ -795,7 +861,8 @@ impl QfexExec {
         match (self.armed, frame) {
             (Some(arm), RawFrame::Text(text)) if rate::can_echo(frame.bytes()) => {
                 let only = matches!(self.in_flight.as_slice(), [(rpc, Sent::Arm)] if *rpc == arm)
-                    && !self.resync_reading();
+                    && !self.resync_reading()
+                    && !self.history_reading();
                 echo::armed_spans(text, account.body(), only)
             }
             _ => frame_spans(account.body(), frame),
@@ -1202,6 +1269,9 @@ impl QfexExec {
             if let Some(read) = self.on_resync_page(top, scope, specs, sink, fx) {
                 return read;
             }
+            if let Some(read) = self.on_history_page(top, scope, specs, sink, fx) {
+                return read;
+            }
             return self.on_decoded(top, scope, specs, sink, fx);
         }
         let Some(read) = private::inspect(top, scope) else {
@@ -1428,6 +1498,8 @@ impl ExecCodec for QfexExec {
             CtxCall::Open(TRADE) if self.opened && matches!(self.mode, Mode::Supervised(_)) => 0,
             CtxCall::Open(TRADE) => TradeAuth::NONCES,
             CtxCall::Resync if self.mode.settings().is_some() => TradeAuth::REST_NONCES,
+            // Decision 0174 item 4: the pending history timer's firing signs its read.
+            CtxCall::Timer(tag) if self.history_firing(tag) => TradeAuth::REST_NONCES,
             _ => 0,
         }
     }
@@ -1436,13 +1508,15 @@ impl ExecCodec for QfexExec {
         self.opens = self.opens.wrapping_add(1);
         self.phase = Phase::Closed;
         // A new connection: nothing sent on it, no arm (QFEX's flag is per connection), and no
-        // resync; the orders placed, those kept ended and the latest fill time span epochs.
+        // resync; the orders placed, those kept ended and the latest fill time span epochs, as
+        // the history's watch does, its reads and pending timer cleared (decision 0174 item 9).
         self.drop_resync();
         self.resynced = false;
         self.armed = None;
         self.arm_rate_refused = false;
         self.in_flight.clear();
         self.awaiting.clear();
+        self.history_open();
         if stream != TRADE {
             return;
         }
@@ -1509,7 +1583,7 @@ impl ExecCodec for QfexExec {
         if matches!(cmd, VenueCommand::Query(_)) && self.orders_paging() {
             return Err(NotSentReason::Backpressure);
         }
-        self.record_place(cmd, ctx);
+        self.record_place(cmd, &request.sent, ctx);
         match &request.sent {
             Sent::Arm => self.armed = Some(rpc),
             Sent::Cancel(vid) => {
@@ -1589,7 +1663,8 @@ impl ExecCodec for QfexExec {
         }
     }
 
-    /// The resync's positions read (`resync.rs`); every other answer is refused.
+    /// The resync's positions read (`resync.rs`), and with both history keys set decision 0174's
+    /// history read, judged by its tag's kind; every other answer is refused.
     fn on_http(
         &mut self,
         tag: HttpTag,
@@ -1599,13 +1674,20 @@ impl ExecCodec for QfexExec {
         sink: &mut dyn ExecSink,
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
+        if self.history_answer(tag) {
+            return self.on_history_answer(tag, resp, fx);
+        }
         self.on_positions(tag, resp, scope, specs, sink, fx)
     }
 
     /// QFEX's authentication deadline, which runs from the opening until the last subscription
-    /// is confirmed, and the resync's own: past either, the epoch ends.
-    fn on_timer(&mut self, tag: TimerTag, _ctx: &EncodeCtx, fx: &mut Effects) {
-        if self.on_resync_timer(tag, fx) || tag != self.deadline() {
+    /// is confirmed, and the resync's own: past either, the epoch ends. With both history keys
+    /// set, decision 0174's history timer and trades pages' deadlines (`resync.rs`).
+    fn on_timer(&mut self, tag: TimerTag, ctx: &EncodeCtx, fx: &mut Effects) {
+        if self.on_resync_timer(tag, fx)
+            || self.on_history_timer(tag, ctx, fx)
+            || tag != self.deadline()
+        {
             return;
         }
         match self.phase {
