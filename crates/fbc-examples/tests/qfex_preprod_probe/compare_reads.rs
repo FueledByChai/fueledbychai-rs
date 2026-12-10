@@ -175,8 +175,10 @@ fn cids(n: usize) -> Vec<ClientOrderId> {
 const ID_1: &str = "11111111-1111-4111-8111-0000000000a1";
 const ID_2: &str = "11111111-1111-4111-8111-0000000000a2";
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn every_frame_and_request_of_a_read_is_charged_first_and_one_without_room_skips_it() {
+    // The clock moves by nothing (FBC-ydat), so a read that waits for anything shows it.
+    let _frozen = freeze();
     let bench = Bench::start(QfexModel::default()).await;
     // Room for one authentication, one page and one REST read an hour.
     let page = PAGE_WEIGHT.get();
@@ -199,7 +201,7 @@ async fn every_frame_and_request_of_a_read_is_charged_first_and_one_without_room
     // The second read's page has no room: not sent, so not answered, and not waited for.
     let began = tokio::time::Instant::now();
     assert_eq!(socket.read().await, Attempt::Skipped);
-    assert!(began.elapsed() < Duration::from_secs(1));
+    assert_eq!(began.elapsed(), Duration::ZERO);
     assert_eq!(limiter.counts().refused.ip, 1);
     let sent = bench.received(0);
     let kinds: Vec<String> = sent.iter().map(|f| json(f)["type"].to_string()).collect();
@@ -388,8 +390,11 @@ async fn a_socket_that_fails_is_dropped_and_the_next_read_opens_another() {
     bench.venue.assert_served();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_comparison_against_the_model_times_its_first_agreeing_read_past_the_lag() {
+    // The clock moves only by the test's own advance (FBC-ydat): each read is answered before it
+    // moves one interval on to the next.
+    let frozen = freeze();
     let bench = Bench::start(QfexModel {
         rest_lag: 2,
         ..QfexModel::default()
@@ -430,12 +435,21 @@ async fn a_comparison_against_the_model_times_its_first_agreeing_read_past_the_l
         cap: 10,
     };
     let since = tokio::time::Instant::now();
-    let compared = compare::compare("place X", &mut socket, streams, cadence, since).await;
+    let compared = compare::compare("place X", &mut socket, streams, cadence, since);
+    let driven = async {
+        for n in 1..=2 {
+            until("a read", || bench.positions_read() >= n).await;
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+    };
+    let (compared, ()) = tokio::join!(compared, driven);
+    tokio::time::resume();
+    drop(frozen);
     socket.close().await;
     let took: Vec<Took> = compared.reads.iter().map(|(_, t)| *t).collect();
     assert_eq!(took, [Took::Lagged, Took::Lagged, Took::Agreed]);
     assert_eq!(compared.ended, Ended::Agreed);
-    assert!(compared.first_agreed.unwrap() >= Duration::from_millis(400));
+    assert_eq!(compared.first_agreed, Some(Duration::from_millis(400)));
     assert_eq!(compared.stop, None);
     bench.venue.assert_served();
 }
@@ -919,10 +933,43 @@ fn the_models_rate_limits_answer_a_place_or_a_cancel_once() {
     );
 }
 
+#[test]
+fn the_ordering_switch_reads_its_two_variables() {
+    // FBC-ydat: unset, the model orders with no lateness; the lateness in milliseconds above
+    // zero, and 1 to turn every ordering off. Any other value is refused naming its variable
+    // and never the value.
+    use model::{LATE_VAR, Ordering, UNORDERED_VAR};
+    let parse = Ordering::parse;
+    let ordered = Ordering {
+        ordered: true,
+        late: None,
+    };
+    assert_eq!(parse(None, None), Ok(ordered));
+    assert_eq!(Ordering::default(), ordered);
+    let late = Some(Duration::from_millis(50));
+    assert_eq!(parse(Some("50"), None), Ok(Ordering { late, ..ordered }));
+    let off = Ordering {
+        ordered: false,
+        ..ordered
+    };
+    assert_eq!(parse(None, Some("1")), Ok(off));
+    assert_eq!(parse(Some("50"), Some("1")), Ok(Ordering { late, ..off }));
+    for value in ["0", "x", "-1", "", "5.5"] {
+        let refused = parse(Some(value), None).unwrap_err();
+        assert!(refused.starts_with(LATE_VAR), "{refused}");
+        assert!(value.is_empty() || !refused.contains(value), "{refused}");
+    }
+    for value in ["2", "0", "yes", ""] {
+        let refused = parse(None, Some(value)).unwrap_err();
+        assert!(refused.starts_with(UNORDERED_VAR), "{refused}");
+        assert!(value.is_empty() || !refused.contains(value), "{refused}");
+    }
+}
+
 /// A WebSocket on the model's trade origin, as a session's would be.
 async fn session_socket(venue: &Venue) -> fbc_runtime::ws::WebSocket {
     let connector = fbc_runtime::Connector::new(ProxyConfig::Direct);
-    let url = fbc_core::WireUrl::plain(venue.trade.ws_url(""));
+    let url = fbc_core::WireUrl::plain(venue.trade_url());
     auth_qfex::open(&connector, &url, Duration::from_secs(5))
         .await
         .unwrap()
@@ -954,29 +1001,32 @@ async fn armed_with_an_order(venue: &Venue) -> fbc_runtime::ws::WebSocket {
     ws
 }
 
-/// Waits until the model's next answer has seen trade connection `conn` end: its log names it.
+/// Waits until the stub's record shows trade connection `conn` end (FBC-ydat), then has the
+/// model answer once, which sees that end: what its log then names of it. Unordered, it waits
+/// for nothing, so with a lateness the model can answer before that end is in the record.
 async fn settled(venue: &Venue, conn: usize) -> String {
-    let prefix = format!("cod {conn} ");
-    for _ in 0..500 {
-        let logged = {
-            let mut model = venue.model.lock().unwrap();
-            model.rest(&fbc_conformance::HttpRequest {
-                method: Method::GET,
-                path: "/user/historic-orders".to_owned(),
-                query: None,
-                headers: Vec::new(),
-                body: Vec::new(),
-                params: Vec::new(),
-            });
-            let log = model.log.iter().map(|e| e.what.clone());
-            log.into_iter().find(|w| w.starts_with(&prefix))
-        };
-        if let Some(what) = logged {
-            return what;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let ended = || {
+        let records = venue.trade.connections();
+        records
+            .get(conn)
+            .is_some_and(|c| c.client_closed || !c.open)
+    };
+    if venue.ordering().ordered {
+        until("the connection's end in the stub's record", ended).await;
     }
-    panic!("the model never saw connection {conn} end");
+    let prefix = format!("cod {conn} ");
+    let mut model = venue.model.lock().unwrap();
+    model.rest(&fbc_conformance::HttpRequest {
+        method: Method::GET,
+        path: "/user/historic-orders".to_owned(),
+        query: None,
+        headers: Vec::new(),
+        body: Vec::new(),
+        params: Vec::new(),
+    });
+    let log = model.log.iter().map(|e| e.what.clone());
+    let what = log.into_iter().find(|w| w.starts_with(&prefix));
+    what.unwrap_or_else(|| panic!("the model never saw connection {conn} end"))
 }
 
 #[tokio::test]
@@ -1136,6 +1186,21 @@ async fn a_page_refused_in_a_frame_kept_whole_refuses_on_the_read_socket() {
 }
 
 /// Whether the client of trade connection `conn` sent a close frame, once the stub saw it end.
+/// A millisecond, past an instant of the paused clock.
+const MS: Duration = Duration::from_millis(1);
+
+/// Once the model holds the read's page ([`QfexModel::hold_page`]), asked as the clock stands
+/// still at the start of `cadence`'s wait, moves the clock past the wait's end, then lets the
+/// page go, so it is answered after that end (FBC-ydat). Unordered, it lets the page go at once,
+/// inside the wait.
+async fn past_the_wait(bench: &Bench, cadence: Cadence) {
+    until("the read's page held", || bench.venue.holding()).await;
+    if bench.venue.ordering().ordered {
+        tokio::time::advance(cadence.wait + MS).await;
+    }
+    bench.venue.release_held().await;
+}
+
 async fn closed_by_client(bench: &Bench, conn: usize) -> bool {
     let ended = || (bench.venue.trade.connections().get(conn)).is_some_and(|c| !c.open);
     until("the read socket's end", ended).await;
@@ -1232,15 +1297,16 @@ async fn a_ping_on_a_read_socket_records_its_pong_on_the_shared_limiter() {
     assert!(left.is_err(), "the pong was not recorded");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refusal_answering_a_page_past_the_end_of_the_wait_stops_the_comparison() {
     // The second review of PR #272's thread 4606842288. The read's page is asked inside the
     // wait and answered past its end, a RateLimited err: the answer is still read, so its hold
     // goes on the shared budget, the comparison stops RateRefused, and the socket's close, with
     // no room under the hold, is not sent (decisions 0126, 0148 item 8).
+    let frozen = freeze();
     let bench = Bench::start(QfexModel {
         rate_limit: Some(Limited::ReadSocket(0)),
-        page_delay: Some(Duration::from_millis(400)),
+        hold_page: true,
         ..QfexModel::default()
     })
     .await;
@@ -1260,11 +1326,10 @@ async fn a_refusal_answering_a_page_past_the_end_of_the_wait_stops_the_compariso
         cap: 10,
     };
     let start = tokio::time::Instant::now();
-    let compared = compare::compare("place X", &mut socket, Streams::default, cadence, start).await;
-    assert!(
-        start.elapsed() >= Duration::from_millis(400),
-        "{compared:?}"
-    );
+    let read = compare::compare("place X", &mut socket, Streams::default, cadence, start);
+    let (compared, ()) = tokio::join!(read, past_the_wait(&bench, cadence));
+    drop(frozen);
+    assert_eq!(start.elapsed(), cadence.wait + MS, "{compared:?}");
     let took: Vec<Took> = compared.reads.iter().map(|(_, t)| *t).collect();
     assert_eq!(took, [Took::Refused], "{compared:?}");
     assert_eq!(compared.ended, Ended::Refused);
@@ -1285,13 +1350,14 @@ async fn a_refusal_answering_a_page_past_the_end_of_the_wait_stops_the_compariso
     bench.venue.assert_served();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_read_the_wait_ends_during_sends_nothing_more_and_is_not_judged() {
     // A sibling of PR #272's thread 4606842288: two orders on pages of one, the first page
     // answered past the end of the wait. The read reads that answer and then sends nothing more,
     // neither the second page nor the REST read, and is not judged (0109, 0151 item 4).
+    let frozen = freeze();
     let bench = Bench::start(QfexModel {
-        page_delay: Some(Duration::from_millis(300)),
+        hold_page: true,
         ..QfexModel::default()
     })
     .await;
@@ -1307,11 +1373,10 @@ async fn a_read_the_wait_ends_during_sends_nothing_more_and_is_not_judged() {
         cap: 10,
     };
     let start = tokio::time::Instant::now();
-    let compared = compare::compare("place X", &mut socket, Streams::default, cadence, start).await;
-    assert!(
-        start.elapsed() >= Duration::from_millis(300),
-        "{compared:?}"
-    );
+    let read = compare::compare("place X", &mut socket, Streams::default, cadence, start);
+    let (compared, ()) = tokio::join!(read, past_the_wait(&bench, cadence));
+    drop(frozen);
+    assert_eq!(start.elapsed(), cadence.wait + MS, "{compared:?}");
     let took: Vec<Took> = compared.reads.iter().map(|(_, t)| *t).collect();
     assert_eq!(took, [Took::Unfinished], "{compared:?}");
     assert_eq!((compared.ended, compared.stop), (Ended::Unread, None));
@@ -1329,8 +1394,10 @@ async fn a_read_the_wait_ends_during_sends_nothing_more_and_is_not_judged() {
 
 // ----- Stage three's pager (FBC-4plj; decision 0132 item 7, 0148 item 8) -----
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_pager_asks_one_page_at_a_time_at_its_offset_every_frame_charged_first() {
+    // The clock moves by nothing (FBC-ydat), so a page that waits for anything shows it.
+    let _frozen = freeze();
     let bench = Bench::start(QfexModel::default()).await;
     let ours = cids(2);
     {
@@ -1373,7 +1440,7 @@ async fn a_pager_asks_one_page_at_a_time_at_its_offset_every_frame_charged_first
     // A third page has no room in the shared limiter: not sent, and not waited for.
     let began = tokio::time::Instant::now();
     assert_eq!(pager.page(0).await, compare::PageAttempt::Skipped);
-    assert!(began.elapsed() < Duration::from_secs(1));
+    assert_eq!(began.elapsed(), Duration::ZERO);
     assert_eq!(limiter.counts().refused.ip, 1);
     let heard = pager.close().await;
     assert_eq!(heard, Refusals::default());

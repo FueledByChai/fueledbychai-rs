@@ -323,7 +323,7 @@ pub(super) fn argv_on(dir: &Path, trade: &str, rest: &str, mds: &str) -> Argv {
 /// touch once, as the MDS connection subscribes, and every named account's drop test prices from
 /// it (FBC-77r8).
 pub(super) fn argv(dir: &Path, venue: &Venue) -> Argv {
-    let (trade, rest) = (venue.trade.ws_url(""), venue.rest_url());
+    let (trade, rest) = (venue.trade_url(), venue.rest_url());
     let argv = argv_on(dir, &trade, &rest, &venue.mds_url());
     set(argv, "--touch-max-age-ms", "60000")
 }
@@ -400,6 +400,7 @@ async fn place_run(
     let lookup = |var: &str| env.get(var).cloned();
     let out: stage::Out = Rc::new(RefCell::new(printed.clone()));
     let ran = stage::run_places(&opts, &places, &lookup, out).await;
+    venue.records_settled().await;
     (ran, printed.text())
 }
 
@@ -1048,12 +1049,51 @@ async fn the_place_stage_span_floor_counts_both_drop_sessions_and_the_reads_betw
 
 // ----- The CAPS line and the hold -----
 
-#[tokio::test]
+/// Where the model orders (FBC-ydat), a freeze of a clock paused from the test's start, so it
+/// moves only by [`past_the_hold`]'s advance. Unordered, none: the paused clock runs ahead
+/// whenever the runtime idles.
+fn hold_frozen(venue: &Venue) -> Option<std::sync::mpsc::Sender<()>> {
+    venue.ordering().ordered.then(freeze)
+}
+
+/// The trade connection the hold subscribed on, once the model read its three subscriptions,
+/// and, where the model orders, once the hold read their confirmations
+/// ([`Venue::barrier_trade`]): the hold has then done what decision 0146 asks (FBC-ydat).
+async fn hold_confirmed(venue: &Venue) -> usize {
+    let subscribes = || {
+        let log = venue.log();
+        let is = |e: &&model::Event| e.what.starts_with("trade ") && e.what.ends_with(" subscribe");
+        let conns: Vec<String> = log.iter().filter(is).map(|e| e.what.clone()).collect();
+        conns
+    };
+    until("the hold's subscriptions", || subscribes().len() >= 3).await;
+    let first = subscribes()[0].clone();
+    let conn: usize = first.split(' ').nth(1).unwrap().parse().unwrap();
+    assert!(
+        venue.barrier_trade(conn).await,
+        "the hold's connection ended first"
+    );
+    conn
+}
+
+/// Moves the clock past a hold of `secs` seconds once its confirmations were read
+/// ([`hold_confirmed`]), then lets it run on the wall clock.
+async fn past_the_hold(venue: &Venue, frozen: Option<std::sync::mpsc::Sender<()>>, secs: u64) {
+    hold_confirmed(venue).await;
+    tokio::time::advance(Duration::from_millis(secs * 1_000 + 1)).await;
+    tokio::time::resume();
+    drop(frozen);
+}
+
+#[tokio::test(start_paused = true)]
 async fn caps_are_printed_before_the_first_request_and_before_the_hold() {
     let (dir, _removed) = temp_dir("place-caps-first");
     let venue = Venue::start(QfexModel::default()).await;
+    let frozen = hold_frozen(&venue);
     let argv = set(argv(&dir, &venue), "--hold-secs", "1");
-    let (ran, printed) = place_run(&venue, &argv, &environment()).await;
+    let env = environment();
+    let ran = place_run(&venue, &argv, &env);
+    let ((ran, printed), ()) = tokio::join!(ran, past_the_hold(&venue, frozen, 1));
     let ev = stopped(ran, &printed);
     assert_eq!(ev.stopped.as_deref(), None, "{printed}");
     // The first line, before every other, is the CAPS line, with the environment and both caps.
@@ -1122,12 +1162,15 @@ async fn the_cap_values_reach_stdout_alone() {
     assert_no_secret(&dir.join("evidence"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_hold_runs_before_the_preflight_with_nothing_else_open() {
     let (dir, _removed) = temp_dir("place-hold-first");
     let venue = Venue::start(QfexModel::default()).await;
+    let frozen = hold_frozen(&venue);
     let argv = set(argv(&dir, &venue), "--hold-secs", "1");
-    let (ran, printed) = place_run(&venue, &argv, &environment()).await;
+    let env = environment();
+    let ran = place_run(&venue, &argv, &env);
+    let ((ran, printed), ()) = tokio::join!(ran, past_the_hold(&venue, frozen, 1));
     let ev = stopped(ran, &printed);
     // The hold did what decision 0146 asks, and the preflight ran after it to its end.
     let held = ev.hold.as_ref().unwrap();
@@ -1196,10 +1239,11 @@ async fn a_hold_runs_before_the_preflight_with_nothing_else_open() {
     venue.assert_served();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_owners_interrupt_on_the_hold_stops_a_place_run_before_its_preflight() {
     let (dir, _removed) = temp_dir("place-interrupt");
     let venue = Venue::start(QfexModel::default()).await;
+    let frozen = hold_frozen(&venue);
     let argv = set(argv(&dir, &venue), "--hold-secs", "3600");
     let (mut opts, places) = parsed(&argv).unwrap();
     opts.rate_user = user();
@@ -1211,17 +1255,13 @@ async fn the_owners_interrupt_on_the_hold_stops_a_place_run_before_its_preflight
     let interrupt: stage::Interrupt = Box::pin(async move {
         let _ = pressed.await;
     });
-    // Pressed once the hold's three subscriptions are in and their confirmations have had a
-    // second to arrive, so the hold did what decision 0146 asks before the interrupt ended it.
-    let subscribed = || {
-        let log = venue.log();
-        let is = |e: &&model::Event| e.what.starts_with("trade ") && e.what.ends_with(" subscribe");
-        log.iter().filter(is).count() >= 3
-    };
+    // Pressed once the hold's three subscriptions are in and their confirmations were read, so
+    // the hold did what decision 0146 asks before the interrupt ended it (FBC-ydat).
     let drive = async {
-        until("the hold's subscriptions", subscribed).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        hold_confirmed(&venue).await;
         press.send(()).unwrap();
+        tokio::time::resume();
+        drop(frozen);
     };
     let presses = interrupt::Presses::none();
     let ran = stage::run_places_until(&opts, &places, &lookup, out, interrupt, presses);
@@ -1256,7 +1296,17 @@ async fn the_owners_interrupt_on_the_hold_stops_a_place_run_before_its_preflight
 /// model's log.
 async fn wired_run(
     venue: &Venue,
+    parsed: (Options, Places),
+    when: impl Fn(&[model::Event]) -> bool,
+) -> (Result<stage::Outcome, String>, String) {
+    wired_run_after(venue, parsed, async {}, when).await
+}
+
+/// As [`wired_run`], `first` run beside the run before `when` is waited for.
+async fn wired_run_after(
+    venue: &Venue,
     (mut opts, places): (Options, Places),
+    first: impl std::future::Future<Output = ()>,
     when: impl Fn(&[model::Event]) -> bool,
 ) -> (Result<stage::Outcome, String>, String) {
     opts.rate_user = user();
@@ -1269,6 +1319,7 @@ async fn wired_run(
     let (task, hold) = interrupt::wire(stream, outside);
     tokio::spawn(task);
     let drive = async {
+        first.await;
         until("the moment to press", || when(&venue.log())).await;
         press.send(()).unwrap();
     };
@@ -1315,15 +1366,17 @@ async fn ctrl_c_during_the_holds_reads_keeps_its_connection_from_opening() {
     assert_no_preflight_and_no_marker(&dir, &venue, &ev);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ctrl_c_during_the_reads_after_the_hold_starts_no_preflight() {
     let (dir, _removed) = temp_dir("place-hold-after-ctrl-c");
     let venue = Venue::start(QfexModel::default()).await;
+    let frozen = hold_frozen(&venue);
     let argv = set(argv(&dir, &venue), "--hold-secs", "1");
     // Trade sockets 0 and 1 are the reads before the hold and 2 is the hold's: the press comes
     // as the first read after it authenticates, once the hold's connection no longer listens.
     let pressed = |log: &[model::Event]| logged(log, "trade 3 auth");
-    let (ran, printed) = wired_run(&venue, parsed(&argv).unwrap(), pressed).await;
+    let held = past_the_hold(&venue, frozen, 1);
+    let (ran, printed) = wired_run_after(&venue, parsed(&argv).unwrap(), held, pressed).await;
     let ev = stopped(ran, &printed);
     let held = ev.hold.as_ref().unwrap();
     assert!(held.ok(), "{held:#?}");
@@ -4245,6 +4298,11 @@ async fn stop_on_a_fill_without_our_client_id() {
     let d = dropped(model, "drop-no-cid-fill").await;
     assert_stopped(&d, places::Stop::NotOurCid);
     let run = d.drop_run();
+    // The reads show X filled from its ACK on, so the comparison after X's place cannot agree
+    // before the session read the fill, which goes behind a read gate (FBC-ydat): its stop ends
+    // that comparison whatever the order, and the stop's cancels' alone is kept.
+    let steps: Vec<&str> = run.compared.iter().map(|c| c.step).collect();
+    assert_eq!(steps, ["the stop's cancels"]);
     // Counted on X by its venue id, it is a fill of ours the session flattens while open (0151
     // item 9), the run's stop still the first raised.
     assert_flattened(run.flatten.as_ref().expect("a flatten"), 0);
@@ -4553,25 +4611,62 @@ fn short_wait(argv: Argv) -> Argv {
     set(argv, "--agree-wait-ms", "2500")
 }
 
-#[tokio::test]
+/// Asserts drop session one's one comparison, after X's place, agreed on its first read: QFEX's
+/// own `CANCELLED` of X after its `ACK` goes behind a read gate (FBC-ydat), so the reads show X
+/// ended only once the session has read that frame. Unordered, the frame comes late and the
+/// first read disagrees.
+fn assert_x_cancel_read_first(run: &places::DropRun) {
+    let compared: Vec<_> = (run.compared.iter())
+        .map(|c| (c.step, c.reads.len(), c.first_agreed.is_some()))
+        .collect();
+    assert_eq!(compared, [("X's place", 1, true)], "{:?}", run.compared);
+}
+
+#[tokio::test(start_paused = true)]
 async fn stop_on_a_read_listing_an_order_the_streams_never_showed() {
-    // With X, the account holds an open order no frame named: every read lists it.
+    // With X, the account holds an open order no frame named: every read lists it. On a clock
+    // that moves only by the test's own advance (FBC-ydat), each read is answered before the
+    // clock moves on, and the third, at 2 s of a 2.5 s wait, is judged before it moves again:
+    // the next would begin past the wait, so the comparison ends there, and the clock is held
+    // until the read of the accounts after the session asks REST.
+    let frozen = freeze();
     let model = QfexModel {
         foreign_order: true,
         ..QfexModel::default()
     };
-    let d = dropped_with(model, "drop-read-order", short_wait).await;
+    let script = async |d: &Drive<'_>, _: &mut dyn FnMut()| {
+        for (n, ms) in [(1, 1000), (2, 1000)] {
+            d.until("a read after X's place", || {
+                positions_after_place(d.venue) >= n
+            })
+            .await;
+            d.advance(ms).await;
+        }
+        d.until("the accounts read after the session", || {
+            positions_after_place(d.venue) >= 4
+        })
+        .await;
+    };
+    let d = driven_run(
+        model,
+        "drop-read-order",
+        user(),
+        short_wait,
+        Ok(frozen),
+        script,
+    )
+    .await;
     assert_stopped(&d, places::Stop::ReadDisagrees);
     let compared = &d.drop_run().compared[0];
     assert_eq!(compared.ended, compare::Ended::Disagreed);
-    // Each read the wait allowed disagreed: three, or two on a machine so loaded that a read
-    // took longer than half a second.
-    assert!((2..=3).contains(&compared.reads.len()), "{compared:?}");
+    // Each read the wait allowed disagreed: at once, then one each second, none at its end.
+    assert_eq!(compared.reads.len(), 3, "{compared:?}");
     assert!(
         compared
             .reads
             .iter()
-            .all(|(_, t)| *t == compare::Took::Disagreed)
+            .all(|(_, t)| *t == compare::Took::Disagreed),
+        "{compared:?}"
     );
     assert_no_cancel_and_x_resting(&d);
 }
@@ -4591,48 +4686,69 @@ async fn stop_on_a_read_showing_a_position_the_streams_did_not() {
     assert_no_cancel_and_x_resting(&d);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reads_keep_the_read_interval() {
+    // On a clock that moves only by the test's own advance (FBC-ydat), each read after X's place
+    // is answered before the clock moves on to the next: the comparison's reads begin at once,
+    // then --read-interval-ms after the one before, and none at --agree-wait-ms.
+    let frozen = freeze();
     let model = QfexModel {
         foreign_order: true,
         ..QfexModel::default()
     };
-    let d = dropped_with(model, "drop-interval", short_wait).await;
+    let script = async |d: &Drive<'_>, _: &mut dyn FnMut()| {
+        for (n, ms) in [(1, 1000), (2, 1000), (3, 500)] {
+            d.until("a read after X's place", || {
+                positions_after_place(d.venue) >= n
+            })
+            .await;
+            d.advance(ms).await;
+        }
+    };
+    let d = driven_run(
+        model,
+        "drop-interval",
+        user(),
+        short_wait,
+        Ok(frozen),
+        script,
+    )
+    .await;
     let began: Vec<Duration> = d.drop_run().compared[0]
         .reads
         .iter()
         .map(|(at, _)| *at)
         .collect();
-    assert!((2..=3).contains(&began.len()), "{began:?}");
-    // Each read begins at least --read-interval-ms after the one before, and none after
-    // --agree-wait-ms.
-    for pair in began.windows(2) {
-        assert!(
-            pair[1] - pair[0] >= Duration::from_millis(1_000),
-            "{began:?}"
-        );
-    }
-    assert!(
-        began.iter().all(|at| *at <= Duration::from_millis(2_500)),
-        "{began:?}"
-    );
+    let ms = Duration::from_millis;
+    assert_eq!(began, [ms(0), ms(1_000), ms(2_000)]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn each_step_is_compared_and_the_first_agreeing_read_is_timed() {
-    // The reads lag the streams by one read after X: the first misses X, the second agrees.
+    // The reads lag the streams by one read after X: the first misses X, the second agrees. On a
+    // clock that moves only by the test's own advance until then (FBC-ydat), the first read is
+    // answered before the clock moves one --read-interval-ms on.
+    let frozen = freeze();
     let model = QfexModel {
         rest_lag: 1,
         ..QfexModel::default()
     };
-    let d = dropped(model, "drop-lag").await;
+    let script = async |d: &Drive<'_>, _: &mut dyn FnMut()| {
+        d.until("the first read after X's place", || {
+            positions_after_place(d.venue) >= 1
+        })
+        .await;
+        d.advance(1000).await;
+        d.printed("COMPARE after X's place").await;
+    };
+    let d = driven_run(model, "drop-lag", user(), |a| a, Ok(frozen), script).await;
     let compared = &d.drop_run().compared;
     assert_eq!(compared.len(), 1);
     assert_eq!(compared[0].step, "X's place");
     let took: Vec<compare::Took> = compared[0].reads.iter().map(|(_, t)| *t).collect();
     assert_eq!(took, [compare::Took::Lagged, compare::Took::Agreed]);
     let first = compared[0].first_agreed.unwrap();
-    assert!(first >= Duration::from_millis(1_000), "{first:?}");
+    assert_eq!(first, Duration::from_millis(1_000));
     let (report, json) = d.outputs();
     assert!(report.contains("| X's place | 2 |"), "{report}");
     assert_eq!(
@@ -4803,13 +4919,20 @@ async fn a_second_ctrl_c_during_the_stops_cancels_is_recorded() {
         ..QfexModel::default()
     };
     let rpc = |argv| set(argv, "--rpc-timeout-ms", "5000");
-    let d = pressed_drop(
-        model,
-        "drop-ctrl-c-twice",
-        rpc,
-        &[" add_order", " cancel_order"],
-    )
-    .await;
+    // The clock stands still from X's send (FBC-ydat): both presses come before it moves to the
+    // cancel's answer, which is read before it moves past the wait's end.
+    let script = async |d: &Drive<'_>, press: &mut dyn FnMut()| {
+        d.logged_n(" add_order", 1).await;
+        press();
+        d.logged_n(" cancel_order", 1).await;
+        press();
+        d.scheduled(1).await;
+        d.advance(2000).await;
+        d.read(1).await;
+        d.advance(3000).await;
+    };
+    let at = Err("PLACE X on primary");
+    let d = driven_run(model, "drop-ctrl-c-twice", user(), rpc, at, script).await;
     assert_stopped(&d, places::Stop::Interrupted);
     let cancels = d.drop_run().cancels.as_ref().unwrap();
     assert_eq!(cancels.presses, 1);
@@ -4969,6 +5092,9 @@ async fn a_maker_fill_of_x_in_drop_session_one_is_flattened_then_stops() {
     // X filled is named by a trade since its send and ended FILLED on historic orders.
     let x = run.after.as_ref().unwrap();
     assert_eq!(x.terminal_status.as_deref(), Some("FILLED"));
+    // The reads show X filled from its ACK on, so the comparison after X's place cannot agree
+    // before the session read the fill, which goes behind a read gate (FBC-ydat): the flatten
+    // the fill raises ends that comparison whatever the order.
     let steps: Vec<&str> = run.compared.iter().map(|c| c.step).collect();
     assert_eq!(steps, ["the stop's cancels"]);
     let (report, json) = d.outputs();
@@ -5080,11 +5206,15 @@ async fn a_stop_in_a_drop_session_sends_no_cancel_and_reports_x_resting() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn every_read_and_page_is_charged_to_the_shared_limiter() {
     // As QFEX reads X, the run's shared provider-user budget is held for 5 s: each read of the
     // comparison after X is charged to it first, so those made meanwhile are skipped, nothing
-    // of them sent, and not waited for; the first one after the hold reads and agrees.
+    // of them sent, and not waited for; the first one after the hold reads and agrees. On the
+    // paused clock, frozen, which moves one read interval only once the limiter has counted the
+    // last read's refusal (FBC-ydat): so the reads fall each at its interval in the hold, and
+    // their count is the hold's in read intervals, whatever the run's pace.
+    let frozen = freeze();
     let rate_user = user();
     let limiter = shared_limiter(rate_user);
     let model = QfexModel {
@@ -5100,7 +5230,38 @@ async fn every_read_and_page_is_charged_to_the_shared_limiter() {
     let printed = venue.printed();
     let lookup = |var: &str| env.get(var).cloned();
     let out: stage::Out = Rc::new(RefCell::new(printed.clone()));
-    let ran = stage::run_places(&opts, &places, &lookup, out).await;
+    let interval = places.read_interval;
+    let ended = std::cell::Cell::new(false);
+    let drive = async {
+        let placed = |log: &[model::Event]| log.iter().any(|e| e.what.ends_with(" add_order"));
+        until("X's place", || placed(&venue.log())).await;
+        // A read made authenticates a comparison socket after the place.
+        let made = || {
+            let log = venue.log();
+            let at = log.iter().position(|e| e.what.ends_with(" add_order"));
+            at.is_some_and(|at| log[at..].iter().any(|e| e.what.ends_with(" auth")))
+        };
+        let refused = || limiter.counts().refused.user;
+        let mut seen = refused();
+        loop {
+            until("a read skipped or made", || refused() > seen || made()).await;
+            if made() {
+                break;
+            }
+            seen = refused();
+            tokio::time::advance(interval).await;
+        }
+        // The rest of the run needs no time once the hold is over, so it ends with the clock
+        // still frozen; a run that would wait for it fails within a minute, never hangs.
+        until("the run's end, its clock frozen", || ended.get()).await;
+    };
+    let ran = async {
+        let ran = stage::run_places(&opts, &places, &lookup, out).await;
+        ended.set(true);
+        ran
+    };
+    let (ran, ()) = tokio::join!(ran, drive);
+    drop(frozen);
     let printed = printed.text();
     let ev = stopped(ran, &printed);
     let d = Dropped {
@@ -5115,12 +5276,17 @@ async fn every_read_and_page_is_charged_to_the_shared_limiter() {
         .iter()
         .map(|(_, t)| *t)
         .collect();
+    // Five reads skipped in the 5 s hold, one each second, and the sixth, at its end, agreed.
+    let compared = &d.drop_run().compared[0];
+    let at: Vec<Duration> = compared.reads.iter().map(|(at, _)| *at).collect();
+    let secs = |n: u64| Duration::from_secs(n);
+    assert_eq!(at, (0..6).map(secs).collect::<Vec<_>>(), "{compared:?}");
+    let skipped = compare::Took::Skipped;
     assert_eq!(
-        took[..2],
-        [compare::Took::Skipped, compare::Took::Skipped],
-        "{took:?}"
+        took,
+        [[skipped; 5].as_slice(), &[compare::Took::Agreed]].concat()
     );
-    assert_eq!(took.last(), Some(&compare::Took::Agreed), "{took:?}");
+    assert_eq!(compared.first_agreed, Some(secs(5)), "{compared:?}");
     // The skipped reads wrote nothing: only the one made authenticated a comparison socket.
     let what = d.what();
     let place = what.iter().position(|w| w.ends_with(" add_order")).unwrap();
@@ -5130,8 +5296,9 @@ async fn every_read_and_page_is_charged_to_the_shared_limiter() {
         .filter(|w| w.ends_with(" auth"))
         .count();
     assert_eq!(auths, 1, "{what:?}");
-    // The run's refusals, counted on the shared budget the run and the model share.
-    assert!(limiter.counts().refused.user >= 2);
+    // The run's refusals, counted on the shared budget the run and the model share: one for each
+    // read skipped.
+    assert_eq!(limiter.counts().refused.user, 5);
     // The reads after the session, which must be made, waited the hold out and were made; the
     // drop tests then ran to the run's end (FBC-77r8).
     assert_after_reads(&d);
@@ -5441,7 +5608,8 @@ async fn a_rate_refusal_in_the_reads_after_the_session_stops_the_run() {
 async fn a_stop_raised_while_the_close_waits_for_room_is_the_runs() {
     // As QFEX reads X, the shared budget is held for 5 s, so the comparison reads nothing within
     // its one second and the close waits for room; at 2.5 s, while it waits, QFEX sends an
-    // order_response naming no order of ours (0151 item 13): the run's stop, marked.
+    // order_response naming no order of ours (0151 item 13), read before the hold ends: the
+    // run's stop, marked.
     let rate_user = user();
     let limiter = shared_limiter(rate_user);
     let model = QfexModel {
@@ -5458,7 +5626,15 @@ async fn a_stop_raised_while_the_close_waits_for_room_is_the_runs() {
     let printed = venue.printed();
     let lookup = |var: &str| env.get(var).cloned();
     let out: stage::Out = Rc::new(RefCell::new(printed.clone()));
-    let ran = stage::run_places(&opts, &places, &lookup, out).await;
+    // The clock stands still from the comparison's end, while the close waits: it moves to the
+    // stray's instant, the stray is read, then it moves past the hold (FBC-ydat).
+    let ran = stage::run_places(&opts, &places, &lookup, out);
+    let ran = driven(ran, &venue, "COMPARE after X's place", async |d| {
+        d.advance(2500).await;
+        d.read(1).await;
+        d.advance(2500).await;
+    })
+    .await;
     let printed = printed.text();
     let ev = stopped(ran, &printed);
     let d = Dropped {
@@ -5588,6 +5764,7 @@ async fn an_x_that_ended_without_resting_is_not_counted_cancelled_by_the_close()
     let d = dropped(model, "drop-x-venue-cancel").await;
     let run = d.drop_run();
     assert!(run.x.acked && !run.x.rested_at_close, "{run:?}");
+    assert_x_cancel_read_first(run);
     assert_eq!(run.ended_by, Some(stage::GRACEFUL));
     assert_eq!(run.close_cancelled_x, None);
     assert!(!run.x_resting);
@@ -5713,6 +5890,7 @@ async fn pressed_at_as(
     }));
     let hold: stage::Interrupt = Box::pin(std::future::pending());
     let ran = stage::run_places_until(&opts, &places, &lookup, out, hold, presses).await;
+    venue.records_settled().await;
     let printed = printed.text();
     let ev = stopped(ran, &printed);
     Dropped {
@@ -5770,13 +5948,206 @@ async fn a_press_while_the_close_waits_for_room_cancels_x_before_the_close() {
     assert!(cancel < close, "{:?}", model.log);
 }
 
-/// A place-stage run of `argv` against `model`, under the provider user `rate_user`, that
-/// reached drop session one.
-async fn held_drop(
+/// What a test's script sees and does while [`driven`] runs it beside the probe (FBC-ydat): the
+/// clock stands still but for its own [`Drive::advance`], until [`Drive::thaw_until`] lets it
+/// run for a while.
+struct Drive<'a> {
+    venue: &'a Venue,
+    ended: &'a std::cell::Cell<bool>,
+    expired: Arc<std::sync::atomic::AtomicBool>,
+    ordered: bool,
+    /// What each move adds: a millisecond on a clock paused mid-run, none on one paused from
+    /// the start ([`Drive::advance`]).
+    slack: u64,
+    /// The freeze held while the clock stands still.
+    frozen: RefCell<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl Drive<'_> {
+    /// Lets every task run, the clock still, until `done` or the run's end: false once the run
+    /// ended. Panics past [`driven`]'s watchdog.
+    async fn until(&self, what: &str, done: impl Fn() -> bool) -> bool {
+        while !(self.ended.get() || done()) {
+            assert!(
+                !self.expired.load(Ordering::SeqCst),
+                "{what}: not within 180 s: {:?}\n{}",
+                self.venue.log(),
+                self.venue.printed().text()
+            );
+            tokio::task::yield_now().await;
+        }
+        !self.ended.get()
+    }
+
+    /// Until the probe printed a line holding `line` `n` times.
+    async fn printed_n(&self, line: &str, n: usize) -> bool {
+        let printed = self.venue.printed();
+        let done = || printed.text().matches(line).count() >= n;
+        self.until(line, done).await
+    }
+
+    /// Until the probe printed a line holding `line`.
+    async fn printed(&self, line: &str) -> bool {
+        self.printed_n(line, 1).await
+    }
+
+    /// Until the model's log holds `n` events ending with `what`.
+    async fn logged_n(&self, what: &str, n: usize) -> bool {
+        let seen = || {
+            let log = self.venue.log();
+            log.iter().filter(|e| e.what.ends_with(what)).count() >= n
+        };
+        self.until(what, seen).await
+    }
+
+    /// [`Drive::logged_n`], and, where the model orders, until the stub wrote every answer the
+    /// model computed by then ([`Venue::answers_written`]) and the client of the trade connection
+    /// the `n`th event names read them ([`Venue::barrier_trade`]): what QFEX answered that frame
+    /// reaches the probe before the clock moves on; unordered, once logged.
+    async fn answered_n(&self, what: &str, n: usize) -> bool {
+        if !self.logged_n(what, n).await || !self.ordered {
+            return !self.ended.get();
+        }
+        let log = self.venue.log();
+        let mut named = log.iter().filter(|e| e.what.ends_with(what));
+        let event = named.nth(n - 1).expect("logged");
+        let conn: usize = event.what.split(' ').nth(1).unwrap().parse().unwrap();
+        let written = || self.venue.answers_written();
+        if !self.until("the model's answers, written", written).await {
+            return false;
+        }
+        let read = std::cell::Cell::new(false);
+        let barrier = async {
+            self.venue.barrier_trade(conn).await;
+            read.set(true);
+        };
+        let waited = self.until("the answers, read", || read.get());
+        let ((), at) = tokio::join!(barrier, waited);
+        at
+    }
+
+    /// Moves the clock by `ms` milliseconds, and, paused mid-run, one more, unless the run ended:
+    /// such a clock stands at an instant no millisecond of the timer wheel begins, which rounds
+    /// each deadline up to the next one, so a timer `ms` away fires only a millisecond past it.
+    /// Every timer the probe or the model set `ms` or less before fires; one set by this move's
+    /// end does not.
+    async fn advance(&self, ms: u64) {
+        if !self.ended.get() {
+            tokio::time::advance(Duration::from_millis(ms + self.slack)).await;
+        }
+    }
+
+    /// Where the model orders, until `n` of its timed pushes have been read by their client
+    /// ([`Venue::timed_read`]); unordered, at once.
+    async fn read(&self, n: usize) -> bool {
+        let ordered = self.ordered;
+        let read = || !ordered || self.venue.timed_read() >= n;
+        self.until("the model's timed pushes, read", read).await
+    }
+
+    /// Until the model has set `n` timed pushes ([`Venue::timed_set`]), so a move of the clock
+    /// from then on counts from each one's start; ordered or not.
+    async fn scheduled(&self, n: usize) -> bool {
+        self.until("the model's timed pushes, set", || {
+            self.venue.timed_set() >= n
+        })
+        .await
+    }
+
+    /// Where the model orders, until `done`: the probe's own record of what a timed push led to,
+    /// read before the clock moves on; unordered, at once.
+    async fn ordered_until(&self, what: &str, done: impl Fn() -> bool) -> bool {
+        let ordered = self.ordered;
+        self.until(what, || !ordered || done()).await
+    }
+
+    /// Lets the clock run until the probe printed a line holding `line` `n` times, then stands
+    /// it still again, paused there.
+    async fn thaw_until(&self, line: &str, n: usize) -> bool {
+        tokio::time::resume();
+        drop(self.frozen.take());
+        let at = self.printed_n(line, n).await;
+        self.frozen.replace(Some(freeze()));
+        tokio::time::pause();
+        at
+    }
+}
+
+/// Runs `ran` while `script` moves the clock through waits the probe times (FBC-ydat): once the
+/// probe prints a line holding `at` (at once for an empty `at`), the clock is paused and frozen,
+/// so it moves by nothing but the script's own [`Drive::advance`], each timed push of the model
+/// read before the next move where the script asks ([`Drive::read`]), so what the model pushes
+/// at an instant reaches the probe before anything the probe times after it; then the clock
+/// runs again. A run that ends before printing `at` moves nothing. Panics after three minutes of
+/// wall-clock time, so a regression fails instead of hanging, even under the full check's load.
+async fn driven<T>(
+    ran: impl std::future::Future<Output = T>,
+    venue: &Venue,
+    at: &str,
+    script: impl AsyncFnOnce(&Drive<'_>),
+) -> T {
+    driving(ran, venue, Err(at), script).await
+}
+
+/// [`driven`], or, for `from` the freeze of a clock paused from the test's start
+/// (`start_paused`) before anything ran, the script started at once, its moves adding nothing,
+/// every instant on that clock beginning a millisecond; else `from` is the line to pause at.
+async fn driving<T>(
+    ran: impl std::future::Future<Output = T>,
+    venue: &Venue,
+    from: Result<std::sync::mpsc::Sender<()>, &str>,
+    script: impl AsyncFnOnce(&Drive<'_>),
+) -> T {
+    let ended = std::cell::Cell::new(false);
+    let ran = async {
+        let ran = ran.await;
+        ended.set(true);
+        ran
+    };
+    let drive = async {
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = expired.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(180));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let d = Drive {
+            venue,
+            ended: &ended,
+            expired,
+            ordered: venue.ordering().ordered,
+            slack: u64::from(from.is_err()),
+            frozen: RefCell::new(None),
+        };
+        match from {
+            Ok(frozen) => drop(d.frozen.replace(Some(frozen))),
+            Err(at) => {
+                if !d.printed(at).await {
+                    return;
+                }
+                d.frozen.replace(Some(freeze()));
+                tokio::time::pause();
+            }
+        }
+        script(&d).await;
+        tokio::time::resume();
+        drop(d.frozen.take());
+    };
+    let (ran, ()) = tokio::join!(ran, drive);
+    ran
+}
+
+/// A place-stage run of `argv` against `model` on both named accounts, under the provider user
+/// `rate_user`, whose clock `script` drives from `from` ([`driving`]: the freeze of a clock
+/// paused from the test's start, or the line to pause it at), the owner's Ctrl-C handed to the
+/// script to press.
+async fn driven_run(
     model: QfexModel,
     what: &str,
     rate_user: RateUserKey,
     argv: impl Fn(Argv) -> Argv,
+    from: Result<std::sync::mpsc::Sender<()>, &str>,
+    script: impl AsyncFnOnce(&Drive<'_>, &mut dyn FnMut()),
 ) -> Dropped {
     let (dir, removed) = temp_dir(what);
     let venue = Venue::start(model).await;
@@ -5786,10 +6157,130 @@ async fn held_drop(
     let printed = venue.printed();
     let lookup = |var: &str| env.get(var).cloned();
     let out: stage::Out = Rc::new(RefCell::new(printed.clone()));
-    let ran = stage::run_places(&opts, &places, &lookup, out).await;
+    let (mut press, presses) = interrupt::Presses::channel();
+    let hold: stage::Interrupt = Box::pin(std::future::pending());
+    let ran = stage::run_places_until(&opts, &places, &lookup, out, hold, presses);
+    let script = async |d: &Drive<'_>| script(d, &mut press).await;
+    let ran = driving(ran, &venue, from, script).await;
+    venue.records_settled().await;
     let printed = printed.text();
     let ev = stopped(ran, &printed);
     assert!(!ev.drops.is_empty(), "{printed}");
+    Dropped {
+        dir,
+        _removed: removed,
+        venue,
+        ev,
+        printed,
+    }
+}
+
+/// How many `GET /user/positions` the model answered after its first `add_order`: a
+/// comparison's reads after X's place each end with one.
+fn positions_after_place(venue: &Venue) -> usize {
+    let log = venue.log();
+    let placed = log.iter().position(|e| e.what.ends_with(" add_order"));
+    let after = placed.map_or(&[][..], |n| &log[n..]);
+    let positions = |e: &&model::Event| e.what.starts_with("GET /user/positions");
+    after.iter().filter(positions).count()
+}
+
+/// A place-stage run of `argv` against `model`, under the provider user `rate_user`, that
+/// reached drop session one, the clock driven by `script` from the first line holding `at`
+/// ([`driven`]).
+async fn held_drop_driven(
+    model: QfexModel,
+    what: &str,
+    rate_user: RateUserKey,
+    argv: impl Fn(Argv) -> Argv,
+    (at, script): (&str, impl AsyncFnOnce(&Drive<'_>)),
+) -> Dropped {
+    let (dir, removed) = temp_dir(what);
+    let venue = Venue::start(model).await;
+    let (mut opts, places) = parsed(&argv(drop_argv(&dir, &venue))).unwrap();
+    opts.rate_user = rate_user;
+    let env = environment();
+    let printed = venue.printed();
+    let lookup = |var: &str| env.get(var).cloned();
+    let out: stage::Out = Rc::new(RefCell::new(printed.clone()));
+    let ran = stage::run_places(&opts, &places, &lookup, out);
+    let ran = driven(ran, &venue, at, script).await;
+    venue.records_settled().await;
+    let printed = printed.text();
+    let ev = stopped(ran, &printed);
+    assert!(!ev.drops.is_empty(), "{printed}");
+    Dropped {
+        dir,
+        _removed: removed,
+        venue,
+        ev,
+        printed,
+    }
+}
+
+/// [`held_drop_driven`] on a clock paused from the test's start (`start_paused`) and frozen
+/// there by `frozen` ([`freeze`]) before anything ran, `script` started at once ([`driving`]):
+/// every wait of the run before the script's moves, the drop tests' comparisons and their reads
+/// after each drop among them, ends by what it awaits, which the model orders, and never by the
+/// time a loaded machine takes to make a read (FBC-ydat).
+async fn held_drop_frozen(
+    model: QfexModel,
+    what: &str,
+    rate_user: RateUserKey,
+    argv: impl Fn(Argv) -> Argv,
+    frozen: std::sync::mpsc::Sender<()>,
+    script: impl AsyncFnOnce(&Drive<'_>),
+) -> Dropped {
+    let (dir, removed) = temp_dir(what);
+    let venue = Venue::start(model).await;
+    let (mut opts, places) = parsed(&argv(drop_argv(&dir, &venue))).unwrap();
+    opts.rate_user = rate_user;
+    let env = environment();
+    let printed = venue.printed();
+    let lookup = |var: &str| env.get(var).cloned();
+    let out: stage::Out = Rc::new(RefCell::new(printed.clone()));
+    let ran = stage::run_places(&opts, &places, &lookup, out);
+    let ran = driving(ran, &venue, Ok(frozen), script).await;
+    venue.records_settled().await;
+    let printed = printed.text();
+    let ev = stopped(ran, &printed);
+    assert!(!ev.drops.is_empty(), "{printed}");
+    Dropped {
+        dir,
+        _removed: removed,
+        venue,
+        ev,
+        printed,
+    }
+}
+
+/// As [`pressed_at_as`], the clock driven by `script` from the same line ([`driven`]).
+async fn pressed_at_driven(
+    model: QfexModel,
+    what: &str,
+    rate_user: RateUserKey,
+    argv: impl Fn(Argv) -> Argv,
+    (at, script): (&'static str, impl AsyncFnOnce(&Drive<'_>)),
+) -> Dropped {
+    let (dir, removed) = temp_dir(what);
+    let venue = Venue::start(model).await;
+    let (mut opts, places) = parsed(&argv(drop_argv(&dir, &venue))).unwrap();
+    opts.rate_user = rate_user;
+    let env = environment();
+    let printed = venue.printed();
+    let lookup = |var: &str| env.get(var).cloned();
+    let (press, presses) = interrupt::Presses::channel();
+    let out: stage::Out = Rc::new(RefCell::new(PressAt {
+        printed: printed.clone(),
+        at,
+        press: Some(Box::new(press)),
+    }));
+    let hold: stage::Interrupt = Box::pin(std::future::pending());
+    let ran = stage::run_places_until(&opts, &places, &lookup, out, hold, presses);
+    let ran = driven(ran, &venue, at, script).await;
+    venue.records_settled().await;
+    let printed = printed.text();
+    let ev = stopped(ran, &printed);
     Dropped {
         dir,
         _removed: removed,
@@ -5821,7 +6312,15 @@ async fn a_fill_of_ours_while_the_close_waits_for_room_cancels_x_before_the_clos
         ..QfexModel::default()
     };
     let wait = |argv| set(argv, "--agree-wait-ms", "1000");
-    let d = held_drop(model, "drop-fill-at-close", rate_user, wait).await;
+    // The clock stands still from the comparison's end: it moves to the fill's instant, the fill
+    // is read while the close waits, then the clock moves past the hold (FBC-ydat).
+    let script = async |d: &Drive<'_>| {
+        d.advance(2500).await;
+        d.read(1).await;
+        d.advance(2500).await;
+    };
+    let at = ("COMPARE after X's place", script);
+    let d = held_drop_driven(model, "drop-fill-at-close", rate_user, wait, at).await;
     assert_eq!(d.drop_run().compared[0].ended, compare::Ended::Unread);
     let below = places::Stop::Flatten(places::Flattening::BelowMinimum);
     assert_stopped(&d, below);
@@ -5881,7 +6380,17 @@ async fn a_late_flatten_ages_a_touch_heard_while_the_close_waited_from_its_arriv
         let argv = set(argv, "--agree-wait-ms", "1000");
         set(argv, "--touch-max-age-ms", "2500")
     };
-    let d = held_drop(model, "drop-touch-at-close", rate_user, argv).await;
+    // The clock stands still from the comparison's end: it moves to the touch's instant, the
+    // touch is read, then to the fill's, the fill is read, then past the hold (FBC-ydat).
+    let script = async |d: &Drive<'_>| {
+        d.advance(2000).await;
+        d.read(1).await;
+        d.advance(500).await;
+        d.read(2).await;
+        d.advance(2500).await;
+    };
+    let at = ("COMPARE after X's place", script);
+    let d = held_drop_driven(model, "drop-touch-at-close", rate_user, argv, at).await;
     let stop = places::Stop::Flatten(places::Flattening::NoTouch);
     let flatten = assert_flatten_stopped(&d, stop, 0);
     assert_eq!(flatten.after, flatten::AFTER_LATE_FILL);
@@ -5897,8 +6406,8 @@ async fn a_late_flatten_ages_a_touch_heard_while_the_close_waited_from_its_arriv
 async fn a_press_while_the_close_waits_is_the_stop_when_the_connection_ends_in_that_wait() {
     // As the twin above, the owner presses Ctrl-C as the comparison after X ends, while the
     // close waits for room; at 2.5 s, before the hold lifts, the server closes the session's
-    // connection: nothing is left to cancel on, but the press is still the run's stop, marked,
-    // not the connection's end that followed it.
+    // connection, its end recorded before the hold lifts: nothing is left to cancel on, but the
+    // press is still the run's stop, marked, not the connection's end that followed it.
     let rate_user = user();
     let model = QfexModel {
         hold_on_place: Some((shared_limiter(rate_user), Duration::from_secs(5))),
@@ -5906,14 +6415,19 @@ async fn a_press_while_the_close_waits_is_the_stop_when_the_connection_ends_in_t
         ..QfexModel::default()
     };
     let wait = |argv| set(argv, "--agree-wait-ms", "1000");
-    let d = pressed_at_as(
-        model,
-        "drop-press-then-end",
-        rate_user,
-        wait,
-        "COMPARE after X's place",
-    )
-    .await;
+    // The clock stands still from the press: it moves to the close's instant, the stub records
+    // the connection's end and the probe prints the session's, then the clock moves past the
+    // hold (FBC-ydat).
+    let script = async |d: &Drive<'_>| {
+        d.advance(2500).await;
+        d.read(1).await;
+        let printed = d.venue.printed();
+        let ended = || printed.text().contains("ended by the connection's end");
+        d.ordered_until("the session's end", ended).await;
+        d.advance(2500).await;
+    };
+    let at = ("COMPARE after X's place", script);
+    let d = pressed_at_driven(model, "drop-press-then-end", rate_user, wait, at).await;
     assert_eq!(d.drop_run().compared[0].ended, compare::Ended::Unread);
     assert_stopped(&d, places::Stop::Interrupted);
     let run = d.drop_run();
@@ -6635,16 +7149,12 @@ async fn a_fill_of_x_seen_only_by_its_trade_read_stops_the_run_not_flat() {
 #[tokio::test]
 async fn a_touch_that_moves_past_the_caps_after_the_preflight_sends_no_x() {
     // Thread 4605918689. Both caps admit exactly three minimum sizes at the preflight's touch
-    // near 100; by X's place the touch is near 400, where they admit none, while the registry's
+    // near 100; at drop session one's arm, the run's first, the touch moves near 400, where they
+    // admit none, the arm's ack held until the session read it (FBC-ydat), while the registry's
     // lot caps, fixed at the preflight, still admit three: X is not sent, and the run stops,
     // marked, its session ended by a graceful close with no cancel (decision 0113).
-    let moved = model::Touch {
-        bid: Some(("400.00", "1.00")),
-        ask: Some(("400.10", "2.00")),
-        age_secs: 0,
-    };
     let model = QfexModel {
-        touch_moves: Some(moved),
+        touch_moves_at_arm: Some((0, risen_touch())),
         ..QfexModel::default()
     };
     let caps = |argv| {
@@ -7533,21 +8043,70 @@ impl Dropped {
         self.session_conns().iter().map(sent).collect()
     }
 
+    /// [`assert_end_seen_first`] on this run's model.
+    fn assert_end_seen_first(&self, conn: &str) {
+        assert_end_seen_first(&self.venue, conn);
+    }
+
+    /// [`assert_end_seen_first`] for the first named account's drop session two.
+    fn assert_drop_seen_first(&self) {
+        self.assert_end_seen_first(&self.session_conns()[1]);
+    }
+
+    /// The reads after the drop end at their first, which lists neither X nor Y, and
+    /// [`Dropped::assert_drop_seen_first`]: the drop seen first, the first read shows what it did.
+    /// The count comes first: with the ordering off and the record late, the first read lists X
+    /// and Y still, so a second is made, which the run's evidence counts.
+    fn assert_drop_shown_first(&self) {
+        let after = self.after_drop();
+        assert_eq!(after.reads.len(), 1, "{after:?}");
+        assert!(after.absent_after.is_some(), "{after:?}");
+        self.assert_drop_seen_first();
+    }
+
+    /// The reads after the first named account's drop.
+    fn after_drop(&self) -> &verdict::AfterDrop {
+        let after = self.two().after_drop.as_ref();
+        after.expect("the reads after the drop were made")
+    }
+
     /// The trade connections, in order, of the model's sessions (each subscribed).
     fn session_conns(&self) -> Vec<String> {
-        let what = self.what();
-        let mut conns: Vec<String> = Vec::new();
-        for w in what
-            .iter()
-            .filter(|w| w.starts_with("trade ") && w.ends_with(" subscribe"))
-        {
+        session_conns(&self.venue)
+    }
+}
+
+/// The trade connections, in order, of the sessions `venue`'s model saw (each subscribed).
+fn session_conns(venue: &Venue) -> Vec<String> {
+    let mut conns: Vec<String> = Vec::new();
+    for e in venue.log() {
+        let w = &e.what;
+        if w.starts_with("trade ") && w.ends_with(" subscribe") {
             let conn = w.split(' ').nth(1).unwrap().to_owned();
             if !conns.contains(&conn) {
                 conns.push(conn);
             }
         }
-        conns
     }
+    conns
+}
+
+/// Asserts `venue`'s model saw the end of the session armed on trade connection `conn`, its
+/// `cod` line logged, before it was asked anything after the probe printed that session's end
+/// (FBC-ydat): every read after a session, and the next session, is answered only once the
+/// stub's record shows that session's close or drop, so the first of them shows what that end
+/// did. With the ordering off and the record late, the first read is answered first.
+fn assert_end_seen_first(venue: &Venue, conn: &str) {
+    let log = venue.log();
+    let what = || format!("{:?}", log.iter().map(|e| &e.what).collect::<Vec<_>>());
+    let at = |w: &str| log.iter().position(|e| e.what.starts_with(w));
+    let armed = at(&format!("trade {conn} cancel_on_disconnect"));
+    let ends = log[armed.unwrap_or_else(|| panic!("{conn} armed: {}", what()))].ends;
+    let seen = at(&format!("cod {conn} "));
+    let seen = seen.unwrap_or_else(|| panic!("{conn}'s end seen: {}", what()));
+    let asked = |e: &model::Event| e.what.starts_with("trade ") || e.what.starts_with("GET ");
+    let after = log.iter().position(|e| asked(e) && e.ends > ends);
+    assert!(after.is_none_or(|after| seen < after), "{}", what());
 }
 
 #[tokio::test]
@@ -7862,6 +8421,8 @@ async fn an_arm_that_cancels_x_silently_is_recorded_and_stops_after_the_drop() {
     assert!(!two.x_cancel_reported);
     assert_eq!(two.before_drop, Some([false, true]));
     assert_eq!(two.ended_by, Some(stage::DROPPED));
+    // The drop seen first: the first read after it shows Y gone too (FBC-ydat).
+    d.assert_drop_shown_first();
     let verdict = d.verdict();
     assert_eq!(verdict.arm, verdict::ArmCancel::Unreported);
     assert_eq!(verdict.reach, verdict::Reach::NotMeasured);
@@ -7903,6 +8464,8 @@ async fn x_absent_before_the_drop_leaves_the_reach_over_x_not_measured() {
     let d = dropped_in(model, "drop-x-absent", &primary_only(), |a| a).await;
     assert_eq!(d.two().before_drop, Some([false, true]));
     assert!(!d.two().x_cancel_reported && !d.two().x_cancelled_before_drop);
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let verdict = d.verdict();
     assert_eq!(verdict.reach, verdict::Reach::NotMeasured);
     assert!(verdict.passed && verdict.failures.is_empty(), "{verdict:?}");
@@ -7945,6 +8508,8 @@ async fn y_still_open_after_the_wait_fails_the_drop_test() {
         "{after:?}"
     );
     assert!(d.two().resting);
+    // Every read after the drop was made once the model saw it (FBC-ydat).
+    d.assert_drop_seen_first();
     assert!(
         d.printed
             .contains(&format!("RESTING {}", places::HAND_CANCEL_ORDERS))
@@ -7983,6 +8548,8 @@ async fn a_trade_row_naming_y_fails_the_drop_test() {
     assert_eq!(traded.naming, [0, 1]);
     assert!(traded.trades_whole && traded.historic_whole);
     assert_eq!(traded.terminal[1].as_deref(), Some("FILLED"));
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let (report, _) = d.outputs();
     assert!(report.contains("a get_user_trades row names Y"), "{report}");
     // The fields the row carried: names alone, never a value.
@@ -8027,6 +8594,8 @@ async fn a_trade_row_naming_another_order_or_none_after_the_drop_fails_it_unmeas
             .find(|r| r.before == refusals::AFTER_DROP_TWO && r.label == "primary (drop)")
             .unwrap();
         assert!(after.flat, "{after:?}");
+        // The drop seen first: the first read after it lists neither (FBC-ydat).
+        d.assert_drop_shown_first();
         let (report, json) = d.outputs();
         let reach = format!(
             "- The drop's reach over X, an order of an earlier connection: not measured: the \
@@ -8062,6 +8631,8 @@ async fn an_arm_time_absence_with_another_trade_after_it_is_no_unreported_cancel
     };
     let d = dropped_in(model, "drop-arm-silent-other-trade", &primary_only(), |a| a).await;
     assert_eq!(d.two().before_drop, Some([false, true]));
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let verdict = d.verdict();
     let why = verdict::Unmeasured::OtherTrade;
     assert_eq!(
@@ -8105,6 +8676,7 @@ async fn a_graceful_close_not_measured_is_said_so_in_the_drop_tests_summary() {
     )
     .await;
     let run = d.drop_run();
+    assert_x_cancel_read_first(run);
     let why = places::CloseUnmeasured::NotRested;
     assert_eq!(
         (run.close_cancelled_x, run.close_not_measured),
@@ -8279,7 +8851,24 @@ async fn a_taker_iocs_final_order_response_after_its_fill_is_awaited_for_the_fra
         ioc_order_after: Some(Duration::from_millis(300)),
         ..QfexModel::default()
     };
-    let d = dropped(model, "take-order-late").await;
+    // The clock stands still from each account's taker IOC (FBC-ydat): it moves to the IOC's
+    // final order_response, which is read, then on to the IOC's deadline; and so for the
+    // reducing IOC that flattens its fill, whose final order_response comes as late.
+    let script = async |d: &Drive<'_>, _: &mut dyn FnMut()| {
+        for n in [1, 2] {
+            if n == 2 {
+                d.thaw_until("PLACE the taker IOC on", 2).await;
+            }
+            for ioc in [2 * n - 1, 2 * n] {
+                d.scheduled(ioc).await;
+                d.advance(300).await;
+                d.read(ioc).await;
+                d.advance(300).await;
+            }
+        }
+    };
+    let at = Err("PLACE the taker IOC on");
+    let d = driven_run(model, "take-order-late", user(), |a| a, at, script).await;
     assert_eq!((d.ev.stop, d.marker()), (None, None), "{}", d.printed);
     for n in 0..2 {
         let taken = d.take(n).taken.as_ref().expect("the taker IOC");
@@ -8491,6 +9080,8 @@ async fn a_fill_of_y_seen_after_the_drop_stops_not_flat() {
         .find(|r| r.before == refusals::AFTER_DROP_TWO && r.label == "primary (drop)")
         .unwrap();
     assert!(!after.flat);
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     assert!(
         d.ev.stopped
             .as_deref()
@@ -8610,6 +9201,8 @@ async fn a_failed_drop_test_places_nothing_more_on_that_account() {
     let listed = [verdict::Which::X, verdict::Which::Y].map(verdict::Failure::Listed);
     assert_eq!(verdict.failures[..2], listed);
     assert_eq!(verdict.reach, verdict::Reach::NotShown);
+    // Every read after the drop was made once the model saw it (FBC-ydat).
+    d.assert_drop_seen_first();
     // X and Y, then nothing: no session on the subaccount, and nothing after the drop.
     assert_eq!(d.count("add_order"), 2);
     assert_eq!(d.count("subscribe"), 6);
@@ -8655,6 +9248,10 @@ async fn a_passed_verdict_is_not_carried_into_a_second_run() {
     let ev = stopped(ran, &printed);
     assert!(ev.drops[0].verdict.as_ref().unwrap().passed);
     assert_eq!(ev.stop, None);
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    assert_end_seen_first(&venue, &session_conns(&venue)[1]);
+    let two = ev.drops[0].two.as_ref().unwrap();
+    assert_eq!(two.after_drop.as_ref().unwrap().reads.len(), 1, "{two:?}");
     // Nothing of it is kept where a later run looks: the lease directory holds no marker and no
     // verdict.
     assert!(!leases.join(places::MARKER).exists());
@@ -8697,6 +9294,7 @@ async fn a_passed_verdict_is_not_carried_into_a_second_run() {
         2
     );
     assert!(!ev.drops[0].verdict.as_ref().unwrap().passed);
+    assert_end_seen_first(&venue, &session_conns(&venue)[1]);
     assert_eq!(ev.stop, Some("DropFailed"));
 }
 
@@ -8871,6 +9469,7 @@ async fn pressed_at(model: QfexModel, what: &str, at: &'static str) -> Dropped {
     }));
     let hold: stage::Interrupt = Box::pin(std::future::pending());
     let ran = stage::run_places_until(&opts, &places, &lookup, out, hold, presses).await;
+    venue.records_settled().await;
     let printed = printed.text();
     let ev = stopped(ran, &printed);
     assert!(!ev.drops.is_empty(), "{printed}");
@@ -8907,6 +9506,7 @@ async fn acted_at(
     let hold: stage::Interrupt = Box::pin(std::future::pending());
     let presses = interrupt::Presses::none();
     let ran = stage::run_places_until(&opts, &places, &lookup, out, hold, presses).await;
+    venue.records_settled().await;
     let printed = printed.text();
     let ev = stopped(ran, &printed);
     assert!(!ev.drops.is_empty(), "{printed}");
@@ -8961,11 +9561,12 @@ async fn an_arm_refused_in_drop_session_two_ends_it_marked_with_x_left_resting()
 
 #[tokio::test]
 async fn a_failure_in_drop_session_two_that_is_no_stop_marks_x_left_resting() {
-    // The touch is crossed by the time Y is priced: a failure that is no stop, Y not placed, a
-    // graceful close with no cancel. X still rests, so the reads after the session add their
-    // stop, LeftResting, marked for the hand cancel the report asks for (0151 item 6).
+    // The touch turns crossed at drop session two's arm, the run's second, so it is crossed by
+    // the time Y is priced (FBC-ydat): a failure that is no stop, Y not placed, a graceful close
+    // with no cancel. X still rests, so the reads after the session add their stop,
+    // LeftResting, marked for the hand cancel the report asks for (0151 item 6).
     let model = QfexModel {
-        crossed_on_place: Some(0),
+        touch_moves_at_arm: Some((1, crossed_touch())),
         ..QfexModel::default()
     };
     let d = dropped(model, "drop-two-failed").await;
@@ -9001,7 +9602,7 @@ async fn a_trade_naming_x_after_a_failed_drop_session_two_stops_not_flat() {
     // are read after a failure that is no stop, as after drop session one, so the run stops not
     // flat, marked, the position the owner's (0151 item 9), and not LeftResting.
     let model = QfexModel {
-        crossed_on_place: Some(0),
+        touch_moves_at_arm: Some((1, crossed_touch())),
         fill_on_trades_page: Some(1),
         ..QfexModel::default()
     };
@@ -9050,6 +9651,8 @@ async fn after_drop_session_two_a_full_page_still_counts_its_account_read() {
     assert_stopped(&d, places::Stop::DropFailed);
     let two = d.two();
     assert!(two.resting && two.read, "{two:?}");
+    // Every read after the drop was made once the model saw it (FBC-ydat).
+    d.assert_drop_seen_first();
     let (report, json) = d.outputs();
     let session_two = &json["drop_tests"][0]["session_two"];
     assert_eq!(session_two["read_after"], true);
@@ -9389,6 +9992,8 @@ async fn a_late_cancelled_of_x_in_the_arms_window_is_reported_and_leaves_the_rea
     );
     assert!(two.y_open_at_drop, "{two:?}");
     assert_eq!(two.before_drop, Some([false, true]));
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let verdict = d.verdict();
     assert_eq!(verdict.arm, verdict::ArmCancel::Reported);
     assert_eq!(verdict.reach, verdict::Reach::NotMeasured);
@@ -9421,6 +10026,8 @@ async fn the_drop_reaching_only_its_own_orders_fails_with_x_left_resting() {
         ]
     );
     assert_eq!(verdict.reach, verdict::Reach::NotShown);
+    // Every read after the drop was made once the model saw it (FBC-ydat).
+    d.assert_drop_seen_first();
     let model = d.venue.model.lock().unwrap();
     let states: Vec<model::State> = model.orders.iter().map(|o| o.state).collect();
     assert_eq!(states, [model::State::Open, model::State::Cancelled]);
@@ -9708,6 +10315,8 @@ async fn a_refusal_kept_whole_in_the_reads_after_the_drop_fails_the_drop_test() 
         "{after:?}"
     );
     assert_eq!(after.reads.len(), 1, "{after:?}");
+    // That read was made once the model saw the drop (FBC-ydat).
+    d.assert_drop_seen_first();
     assert!(!d.verdict().passed);
 }
 
@@ -9991,6 +10600,8 @@ async fn a_full_page_repeating_the_one_before_after_the_drop_fails_the_read_rath
             .expect("the run ended");
         let two = d.two();
         assert_eq!(two.ended_by, Some(stage::DROPPED), "{two:?}");
+        // The drop seen first: the first read after it lists neither (FBC-ydat).
+        d.assert_drop_shown_first();
         let after = two.after.as_ref().expect("X and Y were read");
         let why = format!("a full {what} page repeated the page before it");
         assert_eq!(after.error.as_deref(), Some(why.as_str()), "{after:?}");
@@ -10088,6 +10699,8 @@ async fn a_position_the_reads_after_a_failed_drop_test_show_stops_the_run_not_fl
     let y = verdict::Which::Y;
     assert_eq!(verdict.failures, [verdict::Failure::NotTerminal(y)]);
     assert_eq!(verdict.stop(), Some(places::Stop::DropFailed));
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let stopped = d.ev.stopped.as_deref().unwrap_or_default();
     assert!(
         stopped.starts_with("NotFlat after drop session two"),
@@ -10166,6 +10779,8 @@ async fn an_order_not_ours_the_reads_after_the_drop_list_fails_the_test_read_dis
     let two = d.two();
     let after = two.after_drop.as_ref().unwrap();
     assert!(after.absent_after.is_some(), "{after:?}");
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let verdict = d.verdict();
     assert_eq!(verdict.failures.len(), 1, "{verdict:?}");
     assert_eq!(verdict.stop(), Some(places::Stop::ReadDisagrees));
@@ -10201,6 +10816,8 @@ async fn an_order_or_twap_not_ours_the_reads_after_drop_session_two_show_stops_r
         let d = dropped(model, what).await;
         assert_stopped(&d, places::Stop::ReadDisagrees);
         assert!(d.verdict().passed, "{:?}", d.verdict());
+        // The drop seen first: the first read after it lists neither (FBC-ydat).
+        d.assert_drop_shown_first();
         let stopped = d.ev.stopped.as_deref().unwrap_or_default();
         assert!(
             stopped.starts_with("ReadDisagrees after drop session two"),
@@ -10263,6 +10880,11 @@ async fn x_resting_when_the_run_ended_is_said_from_the_reads_after_drop_session_
         let d = dropped(model, what).await;
         let (report, json) = d.outputs();
         assert!(report.contains(&resting), "{report}");
+        if what == "drop-two-x-survives" {
+            // Every read after the drop was made once the model saw it (FBC-ydat). A refused
+            // arm keys no hold: that drop cancels nothing, whatever its order.
+            d.assert_drop_seen_first();
+        }
         assert!(!report.contains(&format!("{X_AT_END}no")), "{report}");
         let two = &json["drop_tests"][0]["session_two"];
         assert_eq!(
@@ -10271,6 +10893,8 @@ async fn x_resting_when_the_run_ended_is_said_from_the_reads_after_drop_session_
         );
     }
     let d = dropped(QfexModel::default(), "drop-two-x-absent").await;
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let (report, json) = d.outputs();
     let two = &json["drop_tests"][0]["session_two"];
     assert_eq!(
@@ -10526,6 +11150,8 @@ async fn a_position_the_streams_never_showed_in_the_read_before_the_drop_stops_b
 /// session two, its report saying the position is the owner's when `stop` is `NotFlat`.
 async fn outranked(model: QfexModel, what: &str, judged: places::Stop, stop: places::Stop) {
     let d = dropped(model, what).await;
+    // Every read after the drop was made once the model saw it (FBC-ydat).
+    d.assert_drop_seen_first();
     assert_eq!(d.verdict().stop(), Some(judged), "{:?}", d.verdict());
     assert_stopped(&d, stop);
     let stopped = d.ev.stopped.as_deref().unwrap_or_default();
@@ -11814,6 +12440,8 @@ async fn stop_on_an_order_left_resting_that_only_a_read_shows() {
     };
     let d = dropped_with(model, "cross-read-resting", short_agree).await;
     assert_cross_stopped(&d, places::Stop::ReadDisagrees);
+    // Every read after the crossing session was made once the model saw its end (FBC-ydat).
+    d.assert_end_seen_first(&d.cross_conns()[0]);
     let run = d.cross(0);
     let compared = run.compared.last().unwrap();
     assert_eq!(compared.ended, compare::Ended::Disagreed, "{compared:?}");
@@ -12042,6 +12670,8 @@ async fn the_reads_after_a_held_drop_read_again_until_its_cancel_shows() {
             on: places::RefusedOn::Session,
         },
     );
+    // Every read after the crossing session was made once the model saw its end (FBC-ydat).
+    d.assert_end_seen_first(&d.cross_conns()[0]);
     let run = d.cross(0);
     assert_eq!(run.ended_by, Some(stage::DROPPED));
     let conn: usize = d.cross_conns()[0].parse().unwrap();
@@ -12052,7 +12682,9 @@ async fn the_reads_after_a_held_drop_read_again_until_its_cancel_shows() {
     let line = "READ after the crossing session's drop: primary: ";
     let said = d.printed.lines().find(|l| l.starts_with(line));
     let said = said.unwrap_or_else(|| panic!("{}", d.printed));
-    assert!(!said.contains(": 1 of at most 5 rounds"), "{said}");
+    // The first round shows the read QFEX made stale, the second the drop's cancel: exact,
+    // since the first round is read only once the model saw the drop (FBC-ydat).
+    assert!(said.contains(": 2 of at most 5 rounds"), "{said}");
     assert!(
         said.ends_with("the last judged listing no order of ours"),
         "{said}"
@@ -12077,6 +12709,8 @@ async fn the_reads_after_a_held_drop_end_at_the_wait_with_an_order_still_listed(
             on: places::RefusedOn::Session,
         },
     );
+    // Every read after the crossing session was made once the model saw its end (FBC-ydat).
+    d.assert_end_seen_first(&d.cross_conns()[0]);
     let run = d.cross(0);
     assert_eq!(run.ended_by, Some(stage::DROPPED));
     assert!(run.resting && run.read, "{run:?}");
@@ -12425,13 +13059,13 @@ async fn an_arm_not_accepted_in_the_crossing_session_places_no_crossing_order() 
 
 #[tokio::test]
 async fn a_crossing_post_only_with_no_touch_to_price_it_is_not_placed() {
-    // As the subaccount's Y goes out the MDS touch turns crossed, so the crossing post-only, the
-    // next place, has no touch to be priced from: it is not placed, a failure that is no stop,
-    // recorded as the crossing session's error; the session still cancels by venue id (nothing of
-    // ours rests) and closes, the reads after it are made, and the run ends on that failure, with
-    // no marker.
+    // At the primary account's crossing session's arm, the run's fifth, the MDS touch turns
+    // crossed (FBC-ydat), so the crossing post-only, the next place, has no touch to be priced
+    // from: it is not placed, a failure that is no stop, recorded as the crossing session's
+    // error; the session still cancels by venue id (nothing of ours rests) and closes, the reads
+    // after it are made, and the run ends on that failure, with no marker.
     let model = QfexModel {
-        crossed_on_place: Some(3),
+        touch_moves_at_arm: Some((4, crossed_touch())),
         ..QfexModel::default()
     };
     let d = dropped(model, "cross-no-touch").await;
@@ -12798,7 +13432,23 @@ async fn a_rate_refusal_met_while_the_stops_cancels_wait_holds_them_at_the_waits
         ..resting_cross()
     };
     let rpc = |argv| set(argv, "--rpc-timeout-ms", "4000");
-    let d = pressed_at_place_with(model, "cross-held-late", 5, rpc).await;
+    // The clock stands still from the crossing post-only's send (FBC-ydat): the press once QFEX
+    // read it, then the clock moves to its ACK's instant, the ACK is read, the cancel it lets go
+    // out is refused and that refusal read, and then the clock moves to the wait's end.
+    let rate_user = user();
+    let limiter = shared_limiter(rate_user);
+    let script = async |d: &Drive<'_>, press: &mut dyn FnMut()| {
+        d.logged_n(" add_order", 5).await;
+        press();
+        d.scheduled(1).await;
+        d.advance(1500).await;
+        d.read(1).await;
+        let refused = || limiter.counts().rejected.user > 0;
+        d.ordered_until("the cancel's refusal", refused).await;
+        d.advance(2500).await;
+    };
+    let at = Err("PLACE the crossing post-only on");
+    let d = driven_run(model, "cross-held-late", rate_user, rpc, at, script).await;
     assert_cross_stopped(&d, places::Stop::Interrupted);
     let run = d.cross(0);
     let cancels = run.cancels.as_ref().unwrap();
@@ -12810,6 +13460,13 @@ async fn a_rate_refusal_met_while_the_stops_cancels_wait_holds_them_at_the_waits
     assert_eq!(run.ended_by, Some(stage::DROPPED));
     assert_eq!(d.crossing_orders()[0].state, model::State::Cancelled);
     assert!(d.wrote_naming("cancel_order", &d.crossing_orders()[0].id));
+    // The reads after the drop are made once the model saw it (FBC-ydat), so their first round
+    // shows the drop's cancel. Unordered, with the record late, the first round still lists
+    // the order and a second is made.
+    let line = "READ after the crossing session's drop: primary: ";
+    let said = d.printed.lines().find(|l| l.starts_with(line));
+    let said = said.unwrap_or_else(|| panic!("{}", d.printed));
+    assert!(said.contains(": 1 of at most 5 rounds"), "{said}");
 }
 
 #[tokio::test]
@@ -12974,6 +13631,8 @@ async fn an_order_not_ours_a_read_after_a_crossing_drop_lists_is_not_erased_by_a
     };
     let d = dropped_with(model, "cross-drop-foreign", short_agree).await;
     assert_cross_stopped(&d, places::Stop::ReadDisagrees);
+    // Every read after the crossing session was made once the model saw its end (FBC-ydat).
+    d.assert_end_seen_first(&d.cross_conns()[0]);
     let run = d.cross(0);
     assert_eq!(run.ended_by, Some(stage::DROPPED), "{run:?}");
     assert_eq!(d.crossing_orders()[0].state, model::State::Cancelled);
@@ -13056,6 +13715,8 @@ async fn a_later_round_after_a_crossing_drop_that_cannot_read_an_account_erases_
             on: places::RefusedOn::Session,
         },
     );
+    // Every read after the crossing session was made once the model saw its end (FBC-ydat).
+    d.assert_end_seen_first(&d.cross_conns()[0]);
     let run = d.cross(0);
     assert_eq!(run.ended_by, Some(stage::DROPPED), "{run:?}");
     assert!(run.resting && run.read, "{run:?}");
@@ -13103,6 +13764,8 @@ async fn the_reads_after_a_crossing_drop_end_at_a_round_showing_a_position() {
     };
     let d = dropped_with(model, "cross-drop-position", short_agree).await;
     assert_cross_stopped(&d, places::Stop::ReadDisagrees);
+    // Every read after the crossing session was made once the model saw its end (FBC-ydat).
+    d.assert_end_seen_first(&d.cross_conns()[0]);
     let run = d.cross(0);
     assert_eq!(run.ended_by, Some(stage::DROPPED), "{run:?}");
     assert_eq!(run.not_flat_after, Some(true), "{run:?}");
@@ -13146,6 +13809,8 @@ async fn a_position_the_reads_after_a_crossing_session_show_beside_its_stop_is_t
         stopped.starts_with("ReadDisagrees in the crossing session"),
         "{stopped}"
     );
+    // Every read after the crossing session was made once the model saw its end (FBC-ydat).
+    d.assert_end_seen_first(&d.cross_conns()[0]);
     let run = d.cross(0);
     assert_eq!(run.not_flat_after, Some(true), "{run:?}");
     assert!(!run.resting && run.read, "{run:?}");
@@ -13206,17 +13871,7 @@ async fn an_open_order_rest_alone_counts_after_a_crossing_session_stops_left_res
     assert_eq!(d.stage_two().crosses.len(), 1);
 }
 
-/// [`short_wait`], three reads, for a run whose drop test comes before the step whose wait it
-/// shortens: the drop test's reads after the drop have that wait too, and the model sees the drop
-/// only once the conformance stub has recorded the connection's end on a task of its own, which a
-/// loaded machine can put after a read made at once, so one read is not enough (FBC-4ptk). A
-/// budget held so that a later comparison reads nothing is held well past that comparison's last
-/// read, which begins 2 s after its first.
-fn wait_past_a_drop(argv: Argv) -> Argv {
-    short_wait(argv)
-}
-
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_fill_of_ours_while_the_crossing_sessions_close_waits_for_room_is_flattened_first() {
     // The crossing post-only rests, and QFEX finds it filled whole as a maker as the Stop's
     // cancel of it arrives, the run's first: the FILLED order_response ends it at once, the
@@ -13228,6 +13883,7 @@ async fn a_fill_of_ours_while_the_crossing_sessions_close_waits_for_room_is_flat
     // is flattened once there is room and before the close (0151 item 9), the owner's Flatten
     // taking the market lease again to put the market in Exit, one reducing limit IOC filled,
     // and the market disarmed again after it. The run stops UnexpectedFill, flat.
+    let frozen = freeze();
     let rate_user = user();
     let model = QfexModel {
         hold_on_cancel: Some((shared_limiter(rate_user), Duration::from_secs(6))),
@@ -13235,7 +13891,26 @@ async fn a_fill_of_ours_while_the_crossing_sessions_close_waits_for_room_is_flat
         fill_on_cancel_after: Some(Duration::from_secs(4)),
         ..resting_cross()
     };
-    let d = held_drop(model, "cross-fill-at-close", rate_user, wait_past_a_drop).await;
+    // The clock stands still from the start (FBC-ydat), so the drop tests before the crossing
+    // session take no time. It moves to the resting crossing post-only's deadline
+    // (--rpc-timeout-ms); then, once the session read QFEX's answer to the Stop's cancel, the
+    // order FILLED, past the wait of a comparison after the cancels, so the Stop's disarm comes
+    // and the close waits for room; then to the fill_response's instant, the fill read while the
+    // close waits; then past the hold.
+    let script = async |d: &Drive<'_>| {
+        d.printed("ANSWERED the crossing post-only on primary: it rests")
+            .await;
+        d.advance(600).await;
+        d.answered_n(" cancel_order", 1).await;
+        d.scheduled(1).await;
+        d.advance(2500).await;
+        d.printed("STOP cancels").await;
+        d.advance(1500).await;
+        d.read(1).await;
+        d.advance(2000).await;
+    };
+    let what = "cross-fill-at-close";
+    let d = held_drop_frozen(model, what, rate_user, short_wait, frozen, script).await;
     assert_cross_stopped(&d, places::Stop::UnexpectedFill);
     assert_eq!(d.stage_two().crosses.len(), 1);
     let run = d.cross(0);
@@ -13298,6 +13973,7 @@ async fn hooked(
     let lookup = |var: &str| env.get(var).cloned();
     let out: stage::Out = Rc::new(RefCell::new(printed.clone()));
     let ran = stage::run_places(&opts, &places, &lookup, out).await;
+    venue.records_settled().await;
     let printed = printed.text();
     let ev = stopped(ran, &printed);
     Dropped {
@@ -13577,20 +14253,12 @@ async fn a_position_frame_before_or_after_a_fill_leaves_the_flatten_to_the_regis
             .count();
         // Each fill's position_response, X's and the IOC's, is pushed with its frames. Before
         // them, the session reads both, ahead of each fill_response it waits on. After them,
-        // X's comes ahead of the IOC's answer, which the flatten waits on, so it is read; but
-        // the IOC's comes after its order_response, the last frame the session waits on, and
-        // the session may close before reading it. The journal keeps only what the session
-        // read, so it holds 1 or 2 there, and nothing orders the second (FBC-4ptk's third
-        // kind; PR #277's CI run 44483279366 counted 1).
-        match push {
-            model::PositionPush::Before => {
-                assert_eq!(positions, 2, "X's fill and the IOC's: {push:?}")
-            }
-            model::PositionPush::After => assert!(
-                (1..=2).contains(&positions),
-                "X's fill's, and the IOC's if read before the close: {positions} {push:?}"
-            ),
-        }
+        // X's comes ahead of the IOC's answer, which the flatten waits on, so it is read; the
+        // IOC's comes after its order_response, the last frame the session waits on, behind a
+        // read gate (FBC-4ptk's third kind; PR #277's CI run 44483279366 counted 1): the
+        // comparison after the IOC, which comes before the close, reads nothing until the
+        // session read it (FBC-ydat). The journal keeps only what the session read: 2.
+        assert_eq!(positions, 2, "X's fill and the IOC's: {push:?}");
         assert!(d.ev.errors.is_empty(), "{:?}", d.ev.errors);
     }
 }
@@ -13711,7 +14379,18 @@ async fn ctrl_c_during_the_taker_sessions_stop_cancels_stops_the_run() {
         ..QfexModel::default()
     };
     let rpc = |argv| set(argv, "--rpc-timeout-ms", "5000");
-    let d = pressed_drop(model, "take-stop-cancels-ctrl-c", rpc, &[" cancel_order"]).await;
+    // The clock stands still from the comparison after the taker IOC (FBC-ydat): the press comes
+    // before it moves to the cancel's answer, which is read before it moves past the wait's end.
+    let script = async |d: &Drive<'_>, press: &mut dyn FnMut()| {
+        d.logged_n(" cancel_order", 1).await;
+        press();
+        d.scheduled(1).await;
+        d.advance(2000).await;
+        d.read(1).await;
+        d.advance(3000).await;
+    };
+    let at = Err("COMPARE after the taker IOC");
+    let d = driven_run(model, "take-stop-cancels-ctrl-c", user(), rpc, at, script).await;
     assert_take_stopped(&d, places::Stop::Interrupted);
     assert_eq!(d.stage_two().takes.len(), 1, "{}", d.printed);
     let cancels = d.take(0).cancels.as_ref().expect("the session's Stop");
@@ -14393,7 +15072,7 @@ async fn a_partial_taker_fill_stops_the_run_not_flat() {
         ioc: model::IocAnswer::Partial,
         ..QfexModel::default()
     };
-    let d = dropped_with(model, "take-partial", wait_past_a_drop).await;
+    let d = dropped_with(model, "take-partial", short_wait).await;
     let stop = places::Stop::IocRemainder;
     assert_stopped(&d, stop);
     assert_eq!(events(&d, "ioc Partial"), 1);
@@ -14880,6 +15559,8 @@ async fn the_reads_after_a_taker_sessions_held_drop_read_again_until_its_cancel_
         on: places::RefusedOn::Session,
     };
     assert_eq!(d.ev.stop, Some(refused.name()), "{}", d.printed);
+    // Every read after the taker IOC session was made once the model saw its end (FBC-ydat).
+    d.assert_end_seen_first(&d.take_conns()[0]);
     let run = d.take(0);
     assert_eq!(run.ended_by, Some(stage::DROPPED), "{run:?}");
     assert!(!run.resting && run.read, "{run:?}");
@@ -14887,7 +15568,9 @@ async fn the_reads_after_a_taker_sessions_held_drop_read_again_until_its_cancel_
     let line = "READ after the taker IOC session's drop: primary: ";
     let said = d.printed.lines().find(|l| l.starts_with(line));
     let said = said.unwrap_or_else(|| panic!("{}", d.printed));
-    assert!(!said.contains(": 1 of at most 5 rounds"), "{said}");
+    // The first round shows the read QFEX made stale, the second the drop's cancel: exact,
+    // since the first round is read only once the model saw the drop (FBC-ydat).
+    assert!(said.contains(": 2 of at most 5 rounds"), "{said}");
     assert!(
         said.ends_with("the last judged listing no order of ours"),
         "{said}"
@@ -14896,11 +15579,12 @@ async fn the_reads_after_a_taker_sessions_held_drop_read_again_until_its_cancel_
 
 #[tokio::test]
 async fn a_taker_ioc_with_no_touch_to_price_it_is_not_placed() {
-    // As the primary account's crossing post-only goes out the MDS touch turns crossed, so the
-    // taker IOC has no touch to be priced from: it is not placed, a failure that is no stop,
-    // recorded as the taker IOC session's error, and the run ends on it with no marker.
+    // At the primary account's taker IOC session's arm, the run's sixth, the MDS touch turns
+    // crossed (FBC-ydat), so the taker IOC has no touch to be priced from: it is not placed, a
+    // failure that is no stop, recorded as the taker IOC session's error, and the run ends on it
+    // with no marker.
     let model = QfexModel {
-        crossed_on_place: Some(4),
+        touch_moves_at_arm: Some((5, crossed_touch())),
         ..QfexModel::default()
     };
     let d = dropped(model, "take-no-touch").await;
@@ -15086,11 +15770,12 @@ async fn a_flatten_whose_client_id_is_not_minted_stops_refused() {
 
 #[tokio::test]
 async fn what_followed_a_session_the_run_ended_after_is_the_runs_end() {
-    // The primary account's taker IOC is not placed, no touch to price it from, an error that is
-    // no stop: the run ends on it, so what followed that session is the run's end, not the
-    // subaccount's crossing session, which never ran, nor the run's planned end.
+    // The primary account's taker IOC is not placed, the touch crossed at its session's arm, no
+    // touch to price it from, an error that is no stop: the run ends on it, so what followed that
+    // session is the run's end, not the subaccount's crossing session, which never ran, nor the
+    // run's planned end.
     let model = QfexModel {
-        crossed_on_place: Some(4),
+        touch_moves_at_arm: Some((5, crossed_touch())),
         ..QfexModel::default()
     };
     let d = dropped(model, "followed-take-error").await;
@@ -15101,9 +15786,10 @@ async fn what_followed_a_session_the_run_ended_after_is_the_runs_end() {
         "{section}"
     );
     assert!(!section.contains(taker::THEN_PAGES), "{section}");
-    // The crossing post-only is not placed, likewise: no taker IOC session followed it.
+    // The crossing post-only is not placed, likewise, the touch crossed at its session's arm: no
+    // taker IOC session followed it.
     let model = QfexModel {
-        crossed_on_place: Some(3),
+        touch_moves_at_arm: Some((4, crossed_touch())),
         ..QfexModel::default()
     };
     let d = dropped(model, "followed-cross-error").await;
@@ -15123,6 +15809,15 @@ fn risen_touch() -> model::Touch {
     model::Touch {
         bid: Some(("400.00", "1.00")),
         ask: Some(("400.10", "2.00")),
+        age_secs: 0,
+    }
+}
+
+/// A crossed touch, its bid above its ask: nothing can be priced from it.
+fn crossed_touch() -> model::Touch {
+    model::Touch {
+        bid: Some(("100.20", "1.00")),
+        ask: Some(("100.10", "2.00")),
         age_secs: 0,
     }
 }
@@ -15244,14 +15939,7 @@ async fn a_press_while_the_taker_sessions_close_waits_for_room_is_taken_by_the_r
         ..QfexModel::default()
     };
     let at = "STOP cancels: Kill, then 1 cancels by venue id (decision 0132 item 7, 0148 item 8)";
-    let d = pressed_at_as(
-        model,
-        "take-press-at-close",
-        rate_user,
-        wait_past_a_drop,
-        at,
-    )
-    .await;
+    let d = pressed_at_as(model, "take-press-at-close", rate_user, short_wait, at).await;
     assert_take_stopped(&d, places::Stop::Interrupted);
     let said = d.ev.stopped.as_deref().unwrap();
     assert!(
@@ -15339,7 +16027,7 @@ async fn a_taker_fill_that_reaches_the_session_after_its_steps_is_flattened_befo
     assert!(after.iter().all(|r| r.flat), "{after:?}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_taker_fill_that_reaches_the_session_while_its_close_waits_for_room_is_flattened_first() {
     // As above, the primary account's taker IOC is acked and left open, and QFEX fills it whole as
     // a maker as the Stop's cancel of it arrives, the run's first: the FILLED order_response ends
@@ -15350,6 +16038,7 @@ async fn a_taker_fill_that_reaches_the_session_while_its_close_waits_for_room_is
     // after the Stop's cancels and the disarm, and leaves the registry long: it is flattened once
     // there is room and before the close (0151 item 9), the market disarmed again after it, and,
     // the fill expected, the run stops nothing.
+    let frozen = freeze();
     let rate_user = user();
     let model = QfexModel {
         ioc: model::IocAnswer::Rest,
@@ -15359,7 +16048,26 @@ async fn a_taker_fill_that_reaches_the_session_while_its_close_waits_for_room_is
         fill_on_cancel_after: Some(Duration::from_secs(4)),
         ..QfexModel::default()
     };
-    let d = held_drop(model, "take-fill-at-close", rate_user, wait_past_a_drop).await;
+    // The clock stands still from the start (FBC-ydat), so the stages before the taker IOC
+    // session take no time. Once the session read the taker IOC's ACK (the run's sixth place,
+    // after each account's X and Y and the crossing post-only), it moves to the IOC's deadline
+    // (--rpc-timeout-ms), the IOC left open; then, once the session read QFEX's answer to the
+    // Stop's cancel, the order FILLED, past the wait of a comparison after the cancels, so the
+    // Stop's disarm comes and the close waits for room; then to the fill_response's instant, the
+    // fill read while the close waits; then past the hold.
+    let script = async |d: &Drive<'_>| {
+        d.answered_n(" add_order", 6).await;
+        d.advance(600).await;
+        d.answered_n(" cancel_order", 1).await;
+        d.scheduled(1).await;
+        d.advance(2500).await;
+        d.printed("STOP cancels").await;
+        d.advance(1500).await;
+        d.read(1).await;
+        d.advance(2000).await;
+    };
+    let what = "take-fill-at-close";
+    let d = held_drop_frozen(model, what, rate_user, short_wait, frozen, script).await;
     assert_eq!((d.ev.stop, d.marker()), (None, None), "{}", d.printed);
     let run = d.take(0);
     assert_eq!(run.taken.as_ref().unwrap().ioc, Some(flatten::Ioc::Open));
@@ -16482,6 +17190,8 @@ async fn x_s_account_unread_after_a_drop_session_two_that_reached_its_verdict_co
     };
     let d = dropped_in(model, "drop-two-verdict-unread", &primary_only(), |a| a).await;
     assert!(d.verdict().passed, "{:?}", d.verdict());
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let failed = "primary (drop) could not be read: GET /user/positions";
     assert!(
         d.ev.errors.iter().any(|e| e.starts_with(failed)),
@@ -16534,6 +17244,8 @@ async fn a_named_account_not_read_after_drop_session_two_stops_the_run_marked() 
     })
     .await;
     assert!(d.verdict().passed, "{:?}", d.verdict());
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     assert_stopped(&d, places::Stop::LeftResting);
     assert_eq!(d.ev.drops.len(), 1, "{}", d.printed);
     let line = format!(
@@ -16594,6 +17306,8 @@ async fn an_order_a_read_lists_after_drop_session_two_is_said_seen_resting_with_
     };
     let d = dropped_with(model, "drop-two-seen-resting-unread", |a| a).await;
     assert!(d.verdict().passed, "{:?}", d.verdict());
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     assert_marked(&d, places::Stop::LeftResting);
     let line = format!(
         "LeftResting after drop session two: {}; no further session runs",
@@ -17045,10 +17759,9 @@ async fn an_account_the_read_before_drop_session_two_cannot_read_is_said_counted
     //
     // PR #278's CI (run 44502099758): the 500 is keyed on the first GET /user/positions after
     // the run's first GET /user/historic-orders, X's read after drop session one, never on a
-    // count from X's place. The CANCELLED follows X's ACK in one answer, so on Linux the kernel
-    // can hold it about 40 ms while REST already shows X ended: the comparison after X's place
-    // then makes a second read, and a count would land on the subaccount's read after drop
-    // session one, which stops nothing.
+    // count from X's place. The CANCELLED after X's ACK could reach the session after REST
+    // showed X ended, and the comparison after X's place then made a second read; it now goes
+    // behind a read gate, so that comparison reads once ([`assert_x_cancel_read_first`]).
     let model = QfexModel {
         venue_cancel: true,
         rest_fails_after_historic: true,
@@ -17057,6 +17770,7 @@ async fn an_account_the_read_before_drop_session_two_cannot_read_is_said_counted
     let d = dropped(model, "drop-before-two-unread-said").await;
     assert_marked(&d, places::Stop::LeftResting);
     let run = d.drop_run();
+    assert_x_cancel_read_first(run);
     assert!(run.x_read && !run.x_resting && run.two.is_none(), "{run:?}");
     let stopped = d.ev.stopped.as_deref().unwrap_or_default();
     assert!(
@@ -17156,6 +17870,8 @@ async fn x_s_account_unread_after_a_failed_drop_session_two_with_nothing_counted
         d.ev.stopped.as_deref(),
         Some("a test's Y could not be priced")
     );
+    // Every read after drop session two was made once the model saw its end (FBC-ydat).
+    d.assert_drop_seen_first();
     let two = d.two();
     assert!(two.x_ended && !two.y.submitted, "{two:?}");
     assert!(!two.read && !two.x_read && two.unread.is_none(), "{two:?}");
@@ -17339,6 +18055,8 @@ async fn a_press_as_the_last_read_after_drop_session_two_ends_outranks_an_accoun
     let at = "READ after drop session two: subaccount";
     let d = pressed_at_as(model, "drop-two-press-last-unread", user(), |a| a, at).await;
     assert!(d.verdict().passed, "{:?}", d.verdict());
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     assert_stopped(&d, places::Stop::Interrupted);
     let line = interrupted_after_two();
     assert_eq!(
@@ -17390,6 +18108,8 @@ async fn a_press_during_an_unanswered_read_after_drop_session_two_outranks_the_a
     let wait = |argv| set(argv, "--read-wait-ms", "3000");
     let d = pressed_at_as(model, "drop-two-press-sub-unread", user(), wait, at).await;
     assert!(d.verdict().passed, "{:?}", d.verdict());
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     assert_stopped(&d, places::Stop::Interrupted);
     let line = interrupted_after_two();
     assert_eq!(
@@ -17433,6 +18153,8 @@ async fn a_verdicts_stop_before_an_account_not_read_after_drop_session_two_is_ke
     let judged = places::Stop::DropFailed;
     assert_eq!(d.verdict().stop(), Some(judged), "{:?}", d.verdict());
     assert_stopped(&d, judged);
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let stopped = d.ev.stopped.as_deref().unwrap_or_default();
     assert!(
         stopped.starts_with("DropFailed after the drop"),
@@ -17563,6 +18285,7 @@ async fn gapped_pressing(
         drop(frozen);
     };
     let (ran, ()) = tokio::join!(ran, gap);
+    venue.records_settled().await;
     let printed = printed.text();
     let ev = stopped(ran, &printed);
     assert!(printed.contains(at), "{printed}");
@@ -17706,9 +18429,16 @@ async fn a_touch_ended_between_the_sessions_stops_before_the_next_place() {
         until("the read after the line, held", || venue.holding()).await;
         let mds = venue.model.lock().unwrap().mds_pusher.clone().unwrap();
         mds.close(0).await.unwrap();
-        // The probe's close reply, which only a touch read between the sessions sends.
+        // The probe's close reply, which only a touch read between the sessions sends; then the
+        // stub's record of the connection's end, made as it drops the socket (FBC-ydat). The
+        // probe's touch ends its epoch on reading that end, and the touch is read first on every
+        // wake of the run, so before the released read's answer: no touch of the epoch prices Y.
         until("the probe's reply to the MDS close", || {
             venue.mds.connections()[0].client_closed
+        })
+        .await;
+        until("the stub's record of the MDS connection's end", || {
+            !venue.mds.connections()[0].open
         })
         .await;
         venue.release_held().await;
@@ -17725,7 +18455,8 @@ async fn a_touch_ended_between_the_sessions_stops_before_the_next_place() {
     };
     assert_stopped(&d, places::Stop::LeftResting);
     let two = d.two();
-    assert_eq!(two.error.as_deref(), Some(market::BEFORE_EPOCH));
+    let error = two.error.as_deref();
+    assert_eq!(error, Some(market::BEFORE_EPOCH), "{}", d.printed);
     assert_eq!(two.arm.as_deref(), Some("Accepted"));
     assert!(!two.y.submitted && two.resting, "{two:?}");
     assert_eq!(two.ended_by, Some(stage::GRACEFUL));
@@ -17861,8 +18592,14 @@ async fn a_press_as_the_last_read_after_a_touch_ended_between_the_sessions_outra
         until("the read after the line, held", || venue.holding()).await;
         let mds = venue.model.lock().unwrap().mds_pusher.clone().unwrap();
         mds.close(0).await.unwrap();
+        // The probe's close reply, then the stub's record of the connection's end, as in
+        // a_touch_ended_between_the_sessions_stops_before_the_next_place (FBC-ydat).
         until("the probe's reply to the MDS close", || {
             venue.mds.connections()[0].client_closed
+        })
+        .await;
+        until("the stub's record of the MDS connection's end", || {
+            !venue.mds.connections()[0].open
         })
         .await;
         venue.release_held().await;
@@ -17882,7 +18619,12 @@ async fn a_press_as_the_last_read_after_a_touch_ended_between_the_sessions_outra
     let marker = d.marker().unwrap_or_default();
     assert!(marker.starts_with(&format!("stop: {name}\n")), "{marker}");
     let line = format!("{}; {}", market::BEFORE_EPOCH, interrupted_after_two());
-    assert_eq!(d.ev.stopped.as_deref(), Some(line.as_str()));
+    assert_eq!(
+        d.ev.stopped.as_deref(),
+        Some(line.as_str()),
+        "{}",
+        d.printed
+    );
     let two = d.two();
     assert_eq!(two.error.as_deref(), Some(market::BEFORE_EPOCH));
     assert!(!two.y.submitted && two.resting && two.x_resting, "{two:?}");
@@ -18559,6 +19301,8 @@ async fn stage_three_runs_only_after_a_passed_verdict_and_an_open_exact_echo_gat
     let d = dropped(QfexModel::default(), "pages-gated").await;
     assert_eq!(d.ev.stop, None, "{}", d.printed);
     assert_eq!(d.stage_two().gate, Some(true));
+    // The drop seen first: the first read after it lists neither (FBC-ydat).
+    d.assert_drop_shown_first();
     let accounts: Vec<&str> = d.ev.stage_three.iter().map(|r| r.session.account).collect();
     assert_eq!(accounts, ["primary", "subaccount"]);
     assert!(
@@ -18609,6 +19353,8 @@ async fn stage_three_runs_only_after_a_passed_verdict_and_an_open_exact_echo_gat
         d.printed
     );
     assert!(!d.verdict().passed);
+    // Every read after the drop was made once the model saw it (FBC-ydat).
+    d.assert_drop_seen_first();
     assert_none_of_stage_three(&d);
 }
 
@@ -19661,8 +20407,10 @@ fn without_lags(said: &str) -> String {
     out
 }
 
-/// The model with QFEX's history lagging its cancels by `lag` (FBC-wwoo).
-fn lagging(lag: Duration) -> QfexModel {
+/// The model with QFEX's history lagging its cancels by `lag` reads (FBC-wwoo), counted in
+/// reads, never in time, so which read lists an order does not rest on the run's pace
+/// (FBC-ydat).
+fn lagging(lag: usize) -> QfexModel {
     QfexModel {
         historic_lag: Some(lag),
         ..QfexModel::default()
@@ -19727,14 +20475,10 @@ async fn a_lagging_history_is_read_again_until_it_lists_x_and_y_and_the_drop_tes
     // FBC-wwoo: QFEX's history lags its cancels, so the read after the drop lists neither X nor
     // Y at first. It is read again 5 s after it began, whole, and that read lists both: the drop
     // test passes, and the report and the evidence give each order's lag as a fence met, never a
-    // time of day, and the bound only as the bound the owner set.
-    let d = dropped_in(
-        lagging(Duration::from_secs(3)),
-        "history-lag",
-        &primary_only(),
-        |a| a,
-    )
-    .await;
+    // time of day, and the bound only as the bound the owner set. The lag is one read, so which
+    // read lists them does not rest on the run's pace; the lag the probe measures, whole seconds
+    // from the read's start, is the same for both, and at least the 5 s it waits (FBC-ydat).
+    let d = dropped_in(lagging(1), "history-lag", &primary_only(), |a| a).await;
     let run = d.drop_run();
     assert!(run.verdict.as_ref().unwrap().passed, "{}", d.printed);
     let after = d.two().after.as_ref().unwrap();
@@ -19746,7 +20490,7 @@ async fn a_lagging_history_is_read_again_until_it_lists_x_and_y_and_the_drop_tes
     assert_eq!(after.rereads, 1, "{after:?}");
     assert!(after.historic_whole, "{after:?}");
     let [x, y] = [0, 1].map(|n| after.listed[n].unwrap());
-    assert!((5..=10).contains(&x) && (5..=10).contains(&y), "{after:?}");
+    assert!(x == y && x >= 5, "{after:?}");
     let (report, json) = d.outputs();
     assert!(
         report.contains(&format!(
@@ -19779,16 +20523,20 @@ async fn a_lagging_history_is_read_again_until_it_lists_x_and_y_and_the_drop_tes
 
 #[tokio::test]
 async fn a_history_that_never_lists_x_and_y_within_the_bound_fails_the_drop_test() {
-    // FBC-wwoo: the history lags far past the bound the owner set: the read after the drop is
-    // made again once, 5 s after its first read ended, and not 5 s after that, past the 9 s
-    // bound (a first read of up to 4 s keeps it so, under a loaded test run too); X and Y are
-    // judged on the last whole read, which lists neither, so the drop test fails DropFailed as
-    // before, each order said not listed within the bound the owner set.
-    let d = dropped_with(
-        lagging(Duration::from_secs(3600)),
-        "history-unlisted",
-        |a| set(a, "--history-wait-ms", "9000"),
-    )
+    // FBC-wwoo: the history never lists X or Y, under a 9 s bound: the read after the drop is
+    // made again 5 s after its first read ended, at most once, since the next would be past the
+    // bound, and none is made at or past it; X and Y are judged on the last whole read, which
+    // lists neither, so the drop test fails DropFailed as before, each order said not listed
+    // within the bound the owner set. Whether that one read again comes before the bound rests
+    // on how long the first read takes, so the test holds what does not: at most one, none at
+    // or past the bound, each read the model saw a read the probe counted (FBC-ydat).
+    let model = QfexModel {
+        historic_delay: Some(Duration::ZERO),
+        ..lagging(usize::MAX)
+    };
+    let d = dropped_with(model, "history-unlisted", |a| {
+        set(a, "--history-wait-ms", "9000")
+    })
     .await;
     assert_stopped(&d, places::Stop::DropFailed);
     let verdict = d.drop_run().verdict.as_ref().unwrap();
@@ -19801,11 +20549,10 @@ async fn a_history_that_never_lists_x_and_y_within_the_bound_fails_the_drop_test
     );
     let after = d.two().after.as_ref().unwrap();
     assert_eq!(after.wait, Some(places::HistoryWait::Bound), "{after:?}");
-    assert_eq!(
-        (after.rereads, after.listed.as_slice()),
-        (1, &[None, None][..])
-    );
+    assert!(after.rereads <= 1, "{after:?}");
+    assert_eq!(after.listed, [None, None], "{after:?}");
     assert!(after.historic_whole, "{after:?}");
+    assert_reads_again_before_the_bound(&d, after.rereads, Duration::from_secs(9));
     let (report, json) = d.outputs();
     assert!(
         report.contains(
@@ -19826,11 +20573,13 @@ async fn a_slow_history_read_brings_no_read_again_at_or_past_the_bound() {
     // read ends at about 8 s; its read again is due 5 s later, at about 13 s, and ends at about
     // 21 s. The next is due 5 s after that one began, at about 18 s, before the bound, but that
     // time has passed: it would begin at once, at about 21 s, past the bound, so none is made
-    // and the wait ends at the bound, judged on the last whole read. The read after the drop's
-    // reads came 0 s and about 13 s after its first, each before the bound.
+    // and the wait ends at the bound, judged on the last whole read. How many reads come before
+    // the bound rests on the run's pace, so the test holds what does not (FBC-ydat): at most one
+    // read again, since a second could begin only past the bound, none made at or past it, and
+    // each read the model saw a read the probe counted.
     let model = QfexModel {
         historic_delay: Some(Duration::from_secs(8)),
-        ..lagging(Duration::from_secs(3600))
+        ..lagging(usize::MAX)
     };
     let d = dropped_with(model, "history-slow", |a| {
         let a = set(a, "--history-wait-ms", "20000");
@@ -19840,16 +20589,20 @@ async fn a_slow_history_read_brings_no_read_again_at_or_past_the_bound() {
     assert_stopped(&d, places::Stop::DropFailed);
     let after = d.two().after.as_ref().unwrap();
     assert_eq!(after.wait, Some(places::HistoryWait::Bound), "{after:?}");
-    assert_eq!(
-        (after.rereads, after.listed.as_slice()),
-        (1, &[None, None][..])
-    );
+    assert!(after.rereads <= 1, "{after:?}");
+    assert_eq!(after.listed, [None, None], "{after:?}");
     assert!(after.historic_whole, "{after:?}");
+    assert_reads_again_before_the_bound(&d, after.rereads, Duration::from_secs(20));
+}
+
+/// Asserts that the read after the drop's historic-orders reads, as the model saw them come
+/// ([`QfexModel::historic_delay`]), are its first and the `rereads` it made again, each
+/// begun before `bound` from the first (FBC-ydat).
+fn assert_reads_again_before_the_bound(d: &Dropped, rereads: usize, bound: Duration) {
     let came: Vec<_> = (d.venue.historic_came().into_iter())
         .filter_map(|(at, dropped)| dropped.then_some(at))
         .collect();
-    assert_eq!(came.len(), 2, "{came:?}");
-    let bound = Duration::from_secs(20);
+    assert_eq!(came.len(), rereads + 1, "{came:?}");
     assert!(came.iter().all(|at| *at - came[0] < bound), "{came:?}");
 }
 
@@ -19860,7 +20613,7 @@ async fn a_rate_refusal_of_a_history_read_again_is_a_stop() {
     // historic orders not read whole.
     let model = QfexModel {
         rate_limit: Some(model::Limited::HistoricAgainAfterDrop),
-        ..lagging(Duration::from_secs(3))
+        ..lagging(1)
     };
     let d = dropped(model, "history-again-limited").await;
     let on = places::RefusedOn::Rest;
@@ -19898,7 +20651,7 @@ async fn ctrl_c_during_the_history_wait_is_taken_and_stops_the_run_once_it_ends(
     // reads after a session: the wait goes on, its read again lists X and Y, the verdict passes,
     // and the press is then the run's stop, Interrupted, marked.
     let ready = |venue: &Venue| historic_reads(venue) >= 2;
-    let model = lagging(Duration::from_secs(3));
+    let model = lagging(1);
     let d = pressed_once_when(model, "history-pressed", user(), |a| a, ready).await;
     assert_stopped(&d, places::Stop::Interrupted);
     assert!(
@@ -19919,14 +20672,12 @@ async fn ctrl_c_during_the_history_wait_is_taken_and_stops_the_run_once_it_ends(
 async fn the_taker_iocs_history_read_waits_until_it_lists_the_taker_and_flatten_iocs() {
     // FBC-wwoo: the taker IOC's GET /user/historic-orders read after its session waits for the
     // history as the read after the drop does: read again until it lists the taker IOC and its
-    // flatten IOC, each one's lag given in decision 0132's list. The lag is long enough that the
-    // first read after the session, however late it begins, lists neither.
-    let d = dropped_in(
-        lagging(Duration::from_secs(15)),
-        "history-lag-take",
-        &primary_only(),
-        |a| set(a, "--history-wait-ms", "120000"),
-    )
+    // flatten IOC, each one's lag given in decision 0132's list. The lag is one read, so the
+    // first read after the session lists neither and the next lists both, however late each
+    // begins (FBC-ydat): one read again, and the same lag for each, at least the 5 s it waits.
+    let d = dropped_in(lagging(1), "history-lag-take", &primary_only(), |a| {
+        set(a, "--history-wait-ms", "120000")
+    })
     .await;
     assert_eq!(d.ev.stop, None, "{}", d.printed);
     let traded = d.take(0).traded.as_ref().unwrap();
@@ -19939,10 +20690,10 @@ async fn the_taker_iocs_history_read_waits_until_it_lists_the_taker_and_flatten_
     assert!(traded.terminal.iter().all(Option::is_some), "{traded:?}");
     assert_eq!(traded.listed.len(), traded.terminal.len(), "{traded:?}");
     let lags: Vec<u64> = traded.listed.iter().map(|l| l.unwrap()).collect();
-    assert!(traded.rereads >= 1, "{traded:?}");
+    assert_eq!(traded.rereads, 1, "{traded:?}");
     let taker = lags[0];
     let last = *lags[1..].iter().max().unwrap();
-    assert!(lags.iter().all(|l| (5..=45).contains(l)), "{traded:?}");
+    assert!(lags.iter().all(|l| *l == taker && *l >= 5), "{traded:?}");
     assert!(
         answer(&d, "primary", item("What GET /user/historic-orders")).contains(&format!(
             "the taker IOC FILLED (listed within {taker} s of the read's start); its flatten \
@@ -19970,34 +20721,36 @@ async fn the_read_after_the_drop_waits_for_the_history_only_where_it_can_change_
             "history-not-waited-listed",
             QfexModel {
                 cod_on_drop: false,
-                ..lagging(Duration::from_secs(3600))
+                ..lagging(usize::MAX)
             },
         ),
         (
             "history-not-waited-filled",
             QfexModel {
                 fill_on_drop: true,
-                ..lagging(Duration::from_secs(3600))
+                ..lagging(usize::MAX)
             },
         ),
         (
             "history-not-waited-foreign",
             QfexModel {
                 foreign_on_drop: true,
-                ..lagging(Duration::from_secs(3600))
+                ..lagging(usize::MAX)
             },
         ),
         (
             "history-not-waited-refused",
             QfexModel {
                 rate_limit: Some(model::Limited::RestAfterDrop),
-                ..lagging(Duration::from_secs(3600))
+                ..lagging(usize::MAX)
             },
         ),
     ];
     for (what, model) in cases {
         let d = dropped_with(model, what, short_agree).await;
         assert!(!d.verdict().passed, "{what}: {}", d.printed);
+        // Every read after the drop was made once the model saw it (FBC-ydat).
+        d.assert_drop_seen_first();
         let after = d.two().after.as_ref().unwrap();
         assert_eq!((after.wait, after.rereads), (None, 0), "{what}: {after:?}");
         let (report, json) = d.outputs();

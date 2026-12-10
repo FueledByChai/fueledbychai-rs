@@ -1810,7 +1810,18 @@ holds two of them for one pull request. The rules after the three roles bind all
     `tests/qfex_preprod_probe/model.rs` on the conformance stub's serving scripts (0150), whose
     trade sockets learn each connection's account from its authentication, answer the arm,
     `add_order`, `cancel_order` and the two pages, cancel an armed account's orders on a graceful
-    close or a drop as their knobs say, and take the knobs `ack_delay`, `rate_limit`, `stray_order`,
+    close or a drop as their knobs say, and order what they push (FBC-ydat): a push a knob times
+    goes out on the probe's clock from when the model set it, the paused clock held until the
+    client read it, each counted set and read for a test to wait on; each session's first answer,
+    and in a place run before its preflight each trade socket's, waits in the stub's record for
+    the end of the one before it; a frame a knob sends after an answer that changes what a read
+    shows (`venue_cancel`'s, `stray_fill`'s, a `position_push` after a fill) holds every read
+    socket and REST until the session has read it; the liveness hold's tests reach
+    their step scripts through a relay that hands a judged connection's frames on only once the
+    stub's record shows each close the probe sent before them (`model::TransitRelay::ordered`);
+    `FBC_PROBE_TEST_UNORDERED` turns that order off and `FBC_PROBE_TEST_LATE_MS` makes the pushes
+    and the record of a client's close late, so a test shown to fail so is shown to rest on that
+    order; and take the knobs `ack_delay`, `rate_limit`, `stray_order`,
     `cid_absent_update`, `stray_fill`, `maker_fill`, `server_close`, `rest_lag`, `rest_fails`,
     `cancel_delay`, `close_on_place`, `arm_err`, `foreign_order`, `position_on_place`,
     `position_after_close`, `hold_on_place`, `cancel_place` (on a given place, `cancel_place_on`),
@@ -1835,14 +1846,15 @@ holds two of them for one pull request. The rules after the three roles bind all
     pages until the placing connection's client writes again or ends, as `stray_order` holds
     them), and (held in `place_stages.rs` alone) `silent_auth`, `trade_on_drop` (two trades of an
     order the model never had, one each way, as a connection drops),
-    `crossed_on_place` (a crossed touch pushed on the MDS), `touch_moves_at_arm` (the touch moved
+    `touch_moves_at_arm` (the touch moved
     at a later arm), `stop_order_after_close` (an open order REST counts and no page lists, once a
     session on an account the model placed nothing on ended), `fill_on_trades_page` (X filled as a
     later `get_user_trades` page is asked), `Limited::RestAfterDrop`, `Limited::TradesPage` (a
     later `get_user_trades` page refused), `Limited::HistoricAfterDrop` (the first historic-orders
     read after a drop refused), `Limited::HistoricAgainAfterDrop` (the second refused),
-    `historic_lag` (an ended order listed on historic orders only a set time after the model saw
-    it end; FBC-wwoo), `foreign_order_on` (an order no run placed beside a later place),
+    `historic_lag` (an ended order left out of a set number of historic-orders reads after the
+    model saw it end, counted in reads, never in time; FBC-wwoo, FBC-ydat), `foreign_order_on`
+    (an order no run placed beside a later place),
     `position_on_place_on` (a position moved with a later place), `foreign_on_drop` (one left as a
     connection drops), `twap_after_close` (a TWAP listed once a connection ended) and
     `after_drop_historic` (a position, an order not ours or a TWAP once the first historic-orders

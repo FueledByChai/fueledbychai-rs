@@ -449,6 +449,74 @@ fn session_socket(conn: usize, after_arm: &[&str]) -> Vec<Step> {
     steps
 }
 
+/// The trade origin the probe reaches `server` at, its market data's too: the relay in front of
+/// it when a hold's stub started one ([`HoldStub`]), else its own.
+fn trade_origin(server: &StubServer) -> String {
+    let own = server.ws_url("");
+    let relays = RELAYS.lock().unwrap();
+    let relay = relays.iter().find(|(stub, _)| *stub == own);
+    relay.map_or(own.clone(), |(_, relay)| relay.clone())
+}
+
+/// Each hold stub's trade origin and the origin of the relay in front of it ([`HoldStub`]).
+static RELAYS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The stub of a liveness hold's test (FBC-ydat), reached through a relay of the test's own
+/// ([`trade_origin`]): where the model orders ([`model::Ordering::ordered`]), one that hands
+/// each frame of a judged connection on only once the stub's record shows every close the
+/// client sent before it ([`model::TransitRelay::ordered`]), so [`opened_alone`] and
+/// [`read_after_hold`] judge the record as the probe wrote it, though the stub reads its
+/// connections in no order of their own; with a lateness ([`model::Ordering::late`]), each
+/// close of the client's held that long, so a check the relay does not order meets it late.
+struct HoldStub {
+    server: StubServer,
+    _relay: Option<model::TransitRelay>,
+}
+
+impl HoldStub {
+    /// The stub playing `steps`, its record set in `view`, whose judged connections its relay
+    /// orders.
+    async fn start(view: &View, steps: Vec<Step>, router: impl Into<HttpRouter>) -> HoldStub {
+        let server = StubServer::start(WsScript::new(steps), router)
+            .await
+            .unwrap();
+        view.set(server.connections_view());
+        let ordering = model::Ordering::from_env();
+        let late = ordering.late.unwrap_or(Duration::ZERO);
+        let judged = view.judged.lock().unwrap().clone();
+        let relay = match (ordering.ordered, ordering.late) {
+            (true, _) => Some(model::TransitRelay::ordered(&server, late, judged).await),
+            (false, Some(late)) => Some(model::TransitRelay::start(&server, late, ordering).await),
+            (false, None) => None,
+        };
+        if let Some(relay) = &relay {
+            RELAYS
+                .lock()
+                .unwrap()
+                .push((server.ws_url(""), relay.url()));
+        }
+        HoldStub {
+            server,
+            _relay: relay,
+        }
+    }
+}
+
+impl std::ops::Deref for HoldStub {
+    type Target = StubServer;
+
+    fn deref(&self) -> &StubServer {
+        &self.server
+    }
+}
+
+impl Drop for HoldStub {
+    fn drop(&mut self) {
+        let own = self.server.ws_url("");
+        RELAYS.lock().unwrap().retain(|(stub, _)| *stub != own);
+    }
+}
+
 /// The options of a run against `server`, writing into `dir/evidence`.
 fn options(dir: &Path, server: &StubServer, arms: &[Armed]) -> Options {
     Options {
@@ -456,9 +524,9 @@ fn options(dir: &Path, server: &StubServer, arms: &[Armed]) -> Options {
         arms: arms.to_vec(),
         hold: None,
         production: false,
-        trade_url: server.ws_url(""),
+        trade_url: trade_origin(server),
         rest_url: server.http_url(""),
-        mds_url: server.ws_url(""),
+        mds_url: trade_origin(server),
         proxy: ProxyConfig::Direct,
         rpc_timeout_ms: 600,
         page_size: 1000,
@@ -722,9 +790,15 @@ async fn each_named_account_arms_once_in_turn_with_no_subaccount_listing_and_its
     server.finished().await.unwrap();
 
     // No command but the arm: each read socket sent its authentication and one page, each
-    // session its authentication, its subscriptions, one arm and its resync's one page. Six
-    // connections, so no session attempted a second.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // session its authentication, its subscriptions, one arm and its resync's one page. Each
+    // session counts one attempt, so no session attempted a second, and the stub saw six
+    // connections, every one of them used before the run ended (FBC-ydat: the probe's own count,
+    // not a wait for the stub's).
+    let sessions = &outcome.evidence.sessions;
+    assert_eq!(sessions.len(), 2);
+    for session in sessions {
+        assert_eq!((session.attempts, session.failed_attempts), (1, 0));
+    }
     assert_eq!(server.connections().len(), 6);
     for (conn, account, public) in [
         (0, None, PUBLIC),
@@ -1129,7 +1203,11 @@ async fn with_production_stage_one_completes_with_no_subaccount_listing_names_pr
     // names read before the session, flat with no open order, and one session that sent its
     // authentication, its subscriptions and its arm on one connection attempt, and nothing
     // else. No GET /user/subaccounts (decision 0144), though the stub would have refused it.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The session counts one attempt (FBC-ydat: the probe's own count, not a wait for the
+    // stub's), and the stub saw three connections, every one of them used before the run ended.
+    let sessions = &outcome.evidence.sessions;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!((sessions[0].attempts, sessions[0].failed_attempts), (1, 0));
     assert_eq!(server.connections().len(), 3);
     for (conn, account, public) in [(0, None, PUBLIC), (1, Some(SUB), SUB_PUBLIC)] {
         assert_read_socket(&received(&server, conn), account, public);
@@ -1823,8 +1901,8 @@ async fn a_session_that_never_arms_is_stopped_with_no_second_attempt() {
             let (ran, printed) = probe(&opts, &environment()).await;
             let outcome = ran.unwrap();
             assert!(!outcome.ok, "{printed}");
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            // Two read sockets and the one session: no second attempt.
+            // Two read sockets and the one session, which counts one attempt below: no second
+            // (FBC-ydat: the probe's own count, not a wait for the stub's).
             assert_eq!(server.connections().len(), 3, "{what}");
             let report = fs::read_to_string(opts.evidence_dir.join("report.md")).unwrap();
             assert!(report.contains("Result: INCOMPLETE") && report.contains("No arm was sent"));
@@ -3699,7 +3777,7 @@ async fn a_stage_one_session_at_its_span_bound_is_stopped_through_its_stop_contr
     assert!(!session.authenticated && !session.arm_sent);
     assert_eq!((session.attempts, session.failed_attempts), (1, 0));
     assert!(session.error.is_none(), "{session:?}");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The probe's own count of attempts above, not a wait for the stub's (FBC-ydat).
     assert_eq!(server.connections().len(), 3);
     assert!(
         !outcome.ok && printed.contains("ended by --registry-span"),
@@ -4593,8 +4671,10 @@ fn holding(
 /// The hold's authentication on connection `conn` answered with success only once the stub has
 /// read the close of every connection before it, each a read socket; otherwise it fails the
 /// script, as a hold opened while another connection of the probe was open (decision 0146 item
-/// 3).
+/// 3). On a [`HoldStub`], whose relay orders the authentication behind the closes the probe
+/// sent before it (FBC-ydat).
 fn opened_alone(view: &View, conn: usize) -> Responder {
+    view.judge(conn);
     let view = Arc::clone(view);
     Responder::new(move |_| {
         let conns = view.get().ok_or("no view")?.connections();
@@ -4632,12 +4712,38 @@ fn pings(conn: usize, n: usize) -> Vec<Step> {
 
 /// The stub's view of its connections, set once the stub has started, for responders that look
 /// at another connection.
-type View = Arc<std::sync::OnceLock<fbc_conformance::ConnectionsView>>;
+type View = Arc<Viewed>;
+
+/// The stub's record as a hold test's responders read it, set once the stub starts, and the
+/// connections whose authentication they judge by it ([`opened_alone`], [`read_after_hold`]),
+/// which a [`HoldStub`]'s relay orders behind the closes the probe sent before them (FBC-ydat).
+#[derive(Default)]
+struct Viewed {
+    view: std::sync::OnceLock<fbc_conformance::ConnectionsView>,
+    judged: std::sync::Mutex<Vec<usize>>,
+}
+
+impl Viewed {
+    fn set(&self, view: fbc_conformance::ConnectionsView) {
+        let _ = self.view.set(view);
+    }
+
+    fn get(&self) -> Option<&fbc_conformance::ConnectionsView> {
+        self.view.get()
+    }
+
+    /// Connection `conn`'s authentication is judged by the record.
+    fn judge(&self, conn: usize) {
+        self.judged.lock().unwrap().push(conn);
+    }
+}
 
 /// Connection `conn`, a read socket after the hold, reading `page`: its authentication answered
 /// only once the stub has read the close of the hold's connection, `hold`; otherwise it fails
 /// the script, as a read made while the hold's connection was open (decision 0146 item 3).
+/// On a [`HoldStub`], as [`opened_alone`].
 fn read_after_hold(view: &View, hold: usize, conn: usize, page: &'static str) -> Vec<Step> {
+    view.judge(conn);
     let view = Arc::clone(view);
     let closed = Responder::new(move |_| {
         let conns = view.get().ok_or("no view")?.connections();
@@ -4707,17 +4813,14 @@ async fn hold_only(
     hold: impl FnOnce(&View) -> Vec<Step>,
     duration: Duration,
     how: HoldOnly,
-) -> (Removed, Options, stage::Outcome, String, StubServer) {
+) -> (Removed, Options, stage::Outcome, String, HoldStub) {
     let (dir, removed) = temp_dir(what);
     let view: View = Arc::default();
     let mut steps = read_socket(0, EMPTY_PAGE);
     steps.extend(hold(&view));
     let all = steps.len();
     steps.extend(read_after_hold(&view, 1, 2, how.after_page));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let mut opts = holding(&dir, &server, &[], Armed::Primary, duration);
     opts.production = how.production;
     let env = primary_only();
@@ -4812,14 +4915,11 @@ async fn with_production_a_run_that_only_holds_reads_the_named_accounts_then_hol
     let all = steps.len();
     steps.extend(read_after_hold(&view, 2, 3, EMPTY_PAGE));
     steps.extend(read_after_hold(&view, 2, 4, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     // The options the command line gives with --production, --hold-secs and no --arm, the
-    // stub's origins named in place of production's defaults.
+    // stub's origins named in place of production's defaults, its trade origin the relay's.
     let evidence_dir = dir.join("evidence");
-    let (ws, http) = (server.ws_url(""), server.http_url(""));
+    let (ws, http) = (trade_origin(&server), server.http_url(""));
     let argv = [
         "--production",
         "--evidence-dir",
@@ -5117,10 +5217,7 @@ async fn a_hold_runs_before_the_sessions_and_the_session_opens_only_once_its_con
         with: after_hold(&[AUTH_OK]),
     };
     steps.extend(session);
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let opts = holding(
         &dir,
         &server,
@@ -5320,7 +5417,7 @@ async fn front(
     cut: usize,
     cut_now: tokio::sync::oneshot::Receiver<()>,
 ) -> String {
-    let stub = server.ws_url("").trim_start_matches("ws://").to_owned();
+    let stub = trade_origin(server).trim_start_matches("ws://").to_owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -5362,10 +5459,7 @@ async fn a_hold_whose_connection_ends_with_no_close_frame_records_that_end() {
     // The stub never sees a close on the dropped connection: the reads after it wait for none.
     steps.extend(read_socket(3, EMPTY_PAGE));
     steps.extend(read_socket(4, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let (cut, cut_now) = tokio::sync::oneshot::channel();
     let origin = front(&server, 2, cut_now).await;
     let mut opts = holding(
@@ -5648,10 +5742,7 @@ async fn the_owners_interrupt_ends_the_hold_as_its_duration_does_then_the_reads_
     steps.extend(hold_socket(&view, 1, pings(1, 1)));
     let all = steps.len();
     steps.extend(read_after_hold(&view, 1, 2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let opts = holding(
         &dir,
         &server,
@@ -5762,10 +5853,7 @@ async fn the_owners_interrupt_while_the_hold_closes_stops_a_run_that_also_arms()
     steps.extend(hold_socket(&view, 1, then));
     let all = steps.len();
     steps.extend(read_socket(2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let rate_user = user();
     let limiter = shared_limiter(rate_user);
     let mut opts = holding(
@@ -5855,10 +5943,7 @@ async fn the_owners_interrupt_is_polled_as_the_holds_connection_opens_before_it_
     let mut steps = read_socket(0, EMPTY_PAGE);
     steps.push(Step::Accept);
     steps.extend(read_after_hold(&view, 1, 2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let opts = holding(
         &dir,
         &server,
@@ -6130,7 +6215,7 @@ async fn read_after_the_hold_on_both(
     what: &str,
     primary_after: impl FnOnce(&View) -> Vec<Step>,
     positions: HashMap<Option<&'static str>, Vec<HttpReply>>,
-) -> (Removed, Options, stage::Outcome, String, StubServer) {
+) -> (Removed, Options, stage::Outcome, String, HoldStub) {
     let (dir, removed) = temp_dir(what);
     let view: View = Arc::default();
     let mut steps = read_socket(0, EMPTY_PAGE);
@@ -6140,10 +6225,7 @@ async fn read_after_the_hold_on_both(
     steps.extend(hold_socket(&view, 2, then));
     steps.extend(primary_after(&view));
     steps.extend(read_after_hold(&view, 2, 4, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest_in_turn(positions))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest_in_turn(positions)).await;
     let opts = holding(
         &dir,
         &server,
@@ -6348,7 +6430,7 @@ impl Withholding {
 /// to it, the `held`th (from 0) in the stub's direction only as [`Withholding`] says. Its origin.
 async fn withholding_front(server: &StubServer, held: usize) -> (String, Withholding) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let stub = server.ws_url("").trim_start_matches("ws://").to_owned();
+    let stub = trade_origin(server).trim_start_matches("ws://").to_owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("ws://{}", listener.local_addr().unwrap());
     let hand = Withholding {
@@ -6424,7 +6506,7 @@ async fn withholding_front(server: &StubServer, held: usize) -> (String, Withhol
 /// hold's connection.
 struct Fronted {
     _removed: Removed,
-    server: StubServer,
+    server: HoldStub,
     all: usize,
     opts: Options,
     hand: Withholding,
@@ -6442,10 +6524,7 @@ async fn hold_behind_a_front(what: &str, arms: &[Armed], duration: Duration) -> 
     steps.extend(hold_socket(&view, 1, pings(1, 1)));
     let all = steps.len();
     steps.extend(read_after_hold(&view, 1, 2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let (origin, hand) = withholding_front(&server, 1).await;
     let mut opts = holding(&dir, &server, arms, Armed::Primary, duration);
     opts.trade_url = origin.clone();
@@ -6725,10 +6804,7 @@ async fn a_confirmation_missing_at_qfexs_authentication_deadline_ends_the_hold_r
     // Then the read after the hold, once its connection closed.
     let view: View = Arc::default();
     steps.extend(read_after_hold(&view, 1, 2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let opts = holding(
         &dir,
         &server,
