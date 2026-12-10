@@ -58,6 +58,11 @@
 //!   crate's tests build. Decision 0166 admits QFEX order entry under [`PRODUCTION_SUPERVISED`]
 //!   alone, through that codec's constructor of its own, and leaves this rule standing (its item
 //!   2).
+//! - **The history keys** (decision 0174 items 1 and 2): [`KEY_HISTORY_REREAD`] and
+//!   [`KEY_HISTORY_WAIT`], both or neither, each a positive whole `<n>ms` or `<n>s` and the reread
+//!   no longer than the wait, read only by [`unprobed`] ([`HistoryKeys`]). With no mode
+//!   [`exec_mode`] accepts them unread, so the factory's market-data-only answer is unchanged;
+//!   under every mode it refuses either, naming the key and never its value.
 //!
 //! The factory sees no proxy setting, so the guard checks origins only. A probe that builds its
 //! connector refuses to start when the origins are loopback and the proxy is not direct
@@ -106,6 +111,12 @@ pub const KEY_PRODUCTION_PLACES: &str = "qfex.exec.production_places";
 /// The one value of [`KEY_PRODUCTION_PLACES`]: the codec encodes a single place only as a
 /// post-only GTC or a limit IOC at exactly the instrument's `min_size` (decision 0148 item 4).
 pub const PROBE_PLACE_STAGES: &str = "probe_place_stages";
+/// With no mode alone, optional beside [`KEY_HISTORY_WAIT`] (both or neither): the time between
+/// the codec's reads of `GET /user/historic-orders` (decision 0174 items 2 and 4).
+pub const KEY_HISTORY_REREAD: &str = "qfex.exec.history_reread";
+/// With no mode alone, optional beside [`KEY_HISTORY_REREAD`] (both or neither): how long past
+/// its first read an order stays watched (decision 0174 items 2 and 7).
+pub const KEY_HISTORY_WAIT: &str = "qfex.exec.history_wait";
 
 /// The pre-production Trade WebSocket.
 pub const PREPROD_TRADE: &str = "wss://trade.qfex.io";
@@ -187,6 +198,28 @@ pub const PRODUCTION_PLACES_FIELD: FieldSpec = FieldSpec {
           a single place only as a post-only GTC or a limit IOC at exactly the instrument's \
           min_size (decision 0148); absent, every place is refused unsent (decision 0145); \
           refused under production_supervised (decision 0166)",
+};
+
+/// The time between history reads' schema entry (decision 0174 item 2).
+pub const HISTORY_REREAD_FIELD: FieldSpec = FieldSpec {
+    key: KEY_HISTORY_REREAD,
+    scope: ConfigScope::Account,
+    unit: FieldUnit::Duration,
+    doc: "optional, with qfex.exec.history_wait (both or neither), read only by \
+          QfexExec::unprobed, the codec with no mode, and refused under every mode: the time \
+          between its GET /user/historic-orders reads as positive <n>ms or <n>s, no longer than \
+          qfex.exec.history_wait (decision 0174 items 1 and 2)",
+};
+
+/// The history bound's schema entry (decision 0174 item 2).
+pub const HISTORY_WAIT_FIELD: FieldSpec = FieldSpec {
+    key: KEY_HISTORY_WAIT,
+    scope: ConfigScope::Account,
+    unit: FieldUnit::Duration,
+    doc: "optional, with qfex.exec.history_reread (both or neither), read only by \
+          QfexExec::unprobed, the codec with no mode, and refused under every mode: how long \
+          past its first history read an order stays watched, as positive <n>ms or <n>s \
+          (decision 0174 items 1 and 2)",
 };
 
 /// [`KEY_PRODUCTION_PLACES`] under [`PREPROD_PROBE`], under [`PRODUCTION_SUPERVISED`] or with no
@@ -401,8 +434,10 @@ const NOT_A_PROBE_MODE: ConfigError = ConfigError::Invalid {
 /// [`PRODUCTION_PROBE`]'s guard, its texts included), origins that mix the two sides, a setting
 /// missing or out of range, and [`KEY_PRODUCTION_PLACES`] with any value but
 /// [`PROBE_PLACE_STAGES`] or under any mode but [`PRODUCTION_PROBE`], none and
-/// [`PRODUCTION_SUPERVISED`] included, whatever the origins (decision 0148 item 4). The factory
-/// asks this before it plans or builds anything.
+/// [`PRODUCTION_SUPERVISED`] included, whatever the origins (decision 0148 item 4). Under each
+/// mode it first refuses [`KEY_HISTORY_REREAD`] and [`KEY_HISTORY_WAIT`], naming the first set;
+/// with none it reads neither (decision 0174 item 1). The factory asks this before it plans or
+/// builds anything.
 pub fn exec_mode(cfg: &VenueConfig) -> Result<ExecMode<'_>, ConfigError> {
     let places = cfg.get(KEY_PRODUCTION_PLACES);
     let environment = match cfg.get(KEY_EXEC_MODE) {
@@ -410,7 +445,9 @@ pub fn exec_mode(cfg: &VenueConfig) -> Result<ExecMode<'_>, ConfigError> {
         None => return Ok(ExecMode::MarketData),
         Some(PREPROD_PROBE) => Environment::PreProduction,
         Some(PRODUCTION_PROBE) => Environment::Production,
-        Some(PRODUCTION_SUPERVISED) => return supervised(cfg, places),
+        Some(PRODUCTION_SUPERVISED) => {
+            return no_history(cfg).and_then(|()| supervised(cfg, places));
+        }
         Some(_) => {
             return Err(ConfigError::Invalid {
                 key: KEY_EXEC_MODE,
@@ -419,6 +456,7 @@ pub fn exec_mode(cfg: &VenueConfig) -> Result<ExecMode<'_>, ConfigError> {
             });
         }
     };
+    no_history(cfg)?;
     let place_stages = match (environment, places) {
         (_, None) => false,
         (Environment::PreProduction, Some(_)) => return Err(PLACES_OUTSIDE_PRODUCTION),
@@ -440,6 +478,20 @@ pub fn exec_mode(cfg: &VenueConfig) -> Result<ExecMode<'_>, ConfigError> {
         rpc_timeout: settings.rpc_timeout,
         place_stages,
     }))
+}
+
+/// Decision 0174 item 1: under a mode, [`KEY_HISTORY_REREAD`] or [`KEY_HISTORY_WAIT`] refused,
+/// naming the first set and never its value.
+fn no_history(cfg: &VenueConfig) -> Result<(), ConfigError> {
+    let set = [KEY_HISTORY_REREAD, KEY_HISTORY_WAIT]
+        .into_iter()
+        .find(|key| cfg.get(key).is_some());
+    set.map_or(Ok(()), |key| {
+        Err(ConfigError::Invalid {
+            key,
+            reason: "read only with no qfex.exec.mode (decision 0174 item 1)",
+        })
+    })
 }
 
 /// [`PRODUCTION_SUPERVISED`]'s reading of `cfg` (decision 0166 items 2 and 3), `places` its
@@ -512,6 +564,50 @@ pub struct Unprobed<'a> {
     pub rest: &'a str,
     /// The consumer's account key (decision 0122 item 1).
     pub account: AccountKey,
+    /// Decision 0174's keys, when both are set.
+    pub history: Option<HistoryKeys>,
+}
+
+/// Decision 0174 item 2's keys, read with no mode alone ([`unprobed`]): no default, since a
+/// mechanism takes its numbers from the consumer.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct HistoryKeys {
+    reread: Duration,
+    wait: Duration,
+}
+
+impl HistoryKeys {
+    /// [`KEY_HISTORY_REREAD`]: the time between reads, no longer than the wait.
+    pub fn reread(&self) -> Duration {
+        self.reread
+    }
+
+    /// [`KEY_HISTORY_WAIT`]: how long past its first read an order stays watched.
+    pub fn wait(&self) -> Duration {
+        self.wait
+    }
+}
+
+/// Decision 0174 item 2's keys: neither, or both, each a positive whole `<n>ms` or `<n>s` and
+/// the reread no longer than the wait; one alone is refused as the other missing. Refusals name
+/// the key, never its value.
+fn history(cfg: &VenueConfig) -> Result<Option<HistoryKeys>, ConfigError> {
+    let (reread, wait) = match (cfg.get(KEY_HISTORY_REREAD), cfg.get(KEY_HISTORY_WAIT)) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => return Err(ConfigError::Missing(KEY_HISTORY_WAIT)),
+        (None, Some(_)) => return Err(ConfigError::Missing(KEY_HISTORY_REREAD)),
+        (Some(_), Some(_)) => (
+            duration(cfg, KEY_HISTORY_REREAD)?,
+            duration(cfg, KEY_HISTORY_WAIT)?,
+        ),
+    };
+    if reread > wait {
+        return Err(ConfigError::Invalid {
+            key: KEY_HISTORY_REREAD,
+            reason: "no longer than qfex.exec.history_wait",
+        });
+    }
+    Ok(Some(HistoryKeys { reread, wait }))
 }
 
 /// What [`unprobed`] says of a trade or REST origin that is no loopback address.
@@ -530,7 +626,8 @@ const UNPROBED_ORIGIN: &str =
 /// origin is missing or is anything but a loopback address (`127.0.0.0/8` or `[::1]`, never a
 /// host name) under its schemes, with an optional port and nothing else, so neither QFEX
 /// environment's origins nor any other host is admitted (decision 0132's Alternatives reject a
-/// flag with no host guard); and when a setting is missing or out of range ([`settings`]). The
+/// flag with no host guard); when a setting is missing or out of range ([`settings`]); and when
+/// decision 0174's history keys are not both absent or both admitted ([`HistoryKeys`]). The
 /// market-data origin is not read: the factory's public market data reads it (decision 0117),
 /// so, unlike the probe modes' guard (decision 0132 item 6), a loopback trade and REST origin
 /// beside another market-data origin is no mix it refuses. A loopback origin is loopback only
@@ -555,6 +652,7 @@ pub fn unprobed(cfg: &VenueConfig) -> Result<Unprobed<'_>, ConfigError> {
         settings: settings(cfg)?,
         rest,
         account,
+        history: history(cfg)?,
     })
 }
 

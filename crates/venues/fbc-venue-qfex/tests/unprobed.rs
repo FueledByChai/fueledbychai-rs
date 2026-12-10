@@ -69,11 +69,11 @@ use fbc_conformance::suite::{self, Answer, Setup, Subject, Verdict};
 use fbc_conformance::{Frame, Responder, Step as WsStep, StubServer, WsScript};
 use fbc_core::{
     AccountKey, AckLevel, CidMatch, CidMint, ConfigError, ConnKey, ConnState, CtxCall, Effect,
-    Envelope, ExecCodec, ExecEvent, InstrumentId, ItemRef, Lots, NamespaceLease, NewOrder,
-    NotSentReason, OpKind, OrderKind, OrderShapes, RateCharge, Readiness, RejectKind, RpcId, Side,
-    SignedLots, SpecTable, SubmitHandle, SubmitOutcome, TagSet, Ticks, Tif, TrafficClass,
-    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueOrderState, WallNs, WireSlice,
-    encode_cid,
+    Envelope, ExecCodec, ExecEvent, FieldUnit, InstrumentId, ItemRef, Lots, NamespaceLease,
+    NewOrder, NotSentReason, OpKind, OrderKind, OrderShapes, RateCharge, Readiness, RejectKind,
+    RpcId, Side, SignedLots, SpecTable, SubmitHandle, SubmitOutcome, TagSet, Ticks, Tif,
+    TrafficClass, VenueCommand, VenueConfig, VenueError, VenueFactory, VenueOrderState, WallNs,
+    WireSlice, encode_cid,
 };
 use fbc_oms::CancelChoice;
 use fbc_runtime::{ExecControl, ExecHandler, ExecSession, ExecSessionError};
@@ -83,9 +83,10 @@ use fbc_venue_qfex::exec::{
     ARM, CLIENT_ID_FORMAT, QfexExec, QfexExecCounts, REJECTS, ResyncEvidence, TRADE, TRADES_WEIGHT,
 };
 use fbc_venue_qfex::probe::{
-    self, KEY_EXEC_MODE, KEY_PAGE_SIZE, KEY_PRODUCTION_PLACES, KEY_RESYNC_TIMEOUT, KEY_RPC_TIMEOUT,
-    PREPROD_MDS, PREPROD_PROBE, PREPROD_REST, PREPROD_TRADE, PROBE_PLACE_STAGES, PRODUCTION_MDS,
-    PRODUCTION_PROBE, PRODUCTION_REST, PRODUCTION_TRADE,
+    self, ExecMode, KEY_EXEC_MODE, KEY_HISTORY_REREAD, KEY_HISTORY_WAIT, KEY_PAGE_SIZE,
+    KEY_PRODUCTION_PLACES, KEY_RESYNC_TIMEOUT, KEY_RPC_TIMEOUT, PREPROD_MDS, PREPROD_PROBE,
+    PREPROD_REST, PREPROD_TRADE, PROBE_PLACE_STAGES, PRODUCTION_MDS, PRODUCTION_PROBE,
+    PRODUCTION_REST, PRODUCTION_SUPERVISED, PRODUCTION_TRADE,
 };
 use fbc_venue_qfex::{KEY_MDS_URL, KEY_REST_URL, Qfex};
 use serde_json::Value;
@@ -1202,4 +1203,138 @@ fn caps_truthful_breaches_nothing_with_no_probe_mode_its_placement_control_sent(
     ] {
         assert!(probed.iter().any(|p| p == name), "{name}: {probed:?}");
     }
+}
+
+// ----- (f) Decision 0174's history keys -----
+
+/// `cfg` with both history keys: `reread` between reads, `wait` the bound.
+fn keyed(cfg: VenueConfig, reread: &str, wait: &str) -> VenueConfig {
+    with(
+        with(cfg, KEY_HISTORY_REREAD, reread),
+        KEY_HISTORY_WAIT,
+        wait,
+    )
+}
+
+/// Decision 0174 items 1 and 2: the history keys, both or neither, each a positive whole `<n>ms`
+/// or `<n>s` and the reread no longer than the wait, are read only where the codec with no mode
+/// reads its settings (`probe::unprobed`); with no mode the factory accepts them unread, its
+/// market-data-only answer unchanged; and under every mode either key is refused, naming the
+/// key and never its value, by the factory and by every constructor.
+#[test]
+fn the_history_keys_are_optional_with_no_mode_and_refused_under_every_mode() {
+    // The schema names both, as it names the codec's other durations.
+    let schema = Qfex.config_schema();
+    assert_eq!(schema[0].key, KEY_MDS_URL);
+    let field = |key: &str| schema.iter().find(|f| f.key == key).unwrap();
+    for key in [KEY_HISTORY_REREAD, KEY_HISTORY_WAIT] {
+        assert_eq!(field(key).unit, FieldUnit::Duration, "{key}");
+        assert_eq!(field(key).scope, field(KEY_RESYNC_TIMEOUT).scope, "{key}");
+    }
+
+    // With no mode the factory reads neither, so even values no codec takes leave its answer.
+    for (reread, wait) in [("500ms", "2s"), ("bogus", "0s")] {
+        let cfg = keyed(unprobed("primary"), reread, wait);
+        assert!(matches!(probe::exec_mode(&cfg), Ok(ExecMode::MarketData)));
+        assert_eq!(Qfex.caps(&cfg).unwrap().exec, None);
+        assert_eq!(Qfex.plan_exec(&cfg), Ok(Vec::new()));
+        assert!(Qfex.exec_codec(&cfg, secrets()).is_none());
+    }
+
+    // The codec with no mode reads both, or neither.
+    let both = keyed(unprobed("primary"), "500ms", "2s");
+    let keys = probe::unprobed(&both).unwrap().history.unwrap();
+    assert_eq!(keys.reread(), Duration::from_millis(500));
+    assert_eq!(keys.wait(), Duration::from_secs(2));
+    assert_eq!(unprobed_codec(&both).history_keys(), Some(keys));
+    assert_eq!(probe::unprobed(&unprobed("primary")).unwrap().history, None);
+    assert_eq!(unprobed_codec(&unprobed("primary")).history_keys(), None);
+    let equal = keyed(unprobed("primary"), "2s", "2000ms");
+    assert!(probe::unprobed(&equal).unwrap().history.is_some());
+    unprobed_codec(&equal);
+
+    // Refused by it, naming the key and never its value: one alone, the other missing; either
+    // not a positive whole <n>ms or <n>s; and the reread past the wait.
+    missing(
+        &with(unprobed("primary"), KEY_HISTORY_REREAD, "500ms"),
+        KEY_HISTORY_WAIT,
+    );
+    missing(
+        &with(unprobed("primary"), KEY_HISTORY_WAIT, "2s"),
+        KEY_HISTORY_REREAD,
+    );
+    for bad in ["5", "0s", "0ms", "-1s", "1.5s", "+2s", "2 s"] {
+        let reread = keyed(unprobed("primary"), bad, "2s");
+        invalid(&reread, KEY_HISTORY_REREAD, bad);
+        let wait = keyed(unprobed("primary"), "500ms", bad);
+        invalid(&wait, KEY_HISTORY_WAIT, bad);
+    }
+    let past = keyed(unprobed("primary"), "2001ms", "2s");
+    invalid(&past, KEY_HISTORY_REREAD, "2001ms");
+
+    // Under every mode, on either environment's origins or on loopback, either key alone or both
+    // is refused naming the first set, never its value, before anything else is read.
+    let supervised = |cfg: VenueConfig| with(cfg, KEY_EXEC_MODE, PRODUCTION_SUPERVISED);
+    let modes = [
+        loopback("primary"),
+        probe_harness::preprod("primary"),
+        production_loopback("primary"),
+        probe_harness::production("primary"),
+        supervised(loopback("primary")),
+        supervised(probe_harness::production("primary")),
+    ];
+    for base in modes {
+        assert!(probe::exec_mode(&base).is_ok());
+        let auth = || TradeAuth::new(&base, secrets()).unwrap();
+        for (cfg, key) in [
+            (
+                with(base.clone(), KEY_HISTORY_REREAD, "123ms"),
+                KEY_HISTORY_REREAD,
+            ),
+            (
+                with(base.clone(), KEY_HISTORY_WAIT, "123ms"),
+                KEY_HISTORY_WAIT,
+            ),
+            (keyed(base.clone(), "123ms", "123ms"), KEY_HISTORY_REREAD),
+        ] {
+            let named = |err: Option<ConfigError>| {
+                let err = err.expect("refused");
+                assert!(
+                    matches!(err, ConfigError::Invalid { key: k, .. } if k == key),
+                    "{key}: {err:?}"
+                );
+                assert!(!format!("{err:?} {err}").contains("123ms"), "{err:?}");
+            };
+            named(probe::exec_mode(&cfg).err());
+            named(probe::mode(&cfg).err());
+            named(probe::unprobed(&cfg).err());
+            named(Qfex.caps(&cfg).err());
+            named(Qfex.exec_account_key(&cfg).err());
+            match Qfex.plan_exec(&cfg) {
+                Err(VenueError::Config(err)) => named(Some(err)),
+                other => panic!("{key}: {other:?}"),
+            }
+            let Some(Err(VenueError::Config(err))) = Qfex.exec_codec(&cfg, secrets()) else {
+                panic!("{key}: a codec built");
+            };
+            named(Some(err));
+            named(QfexExec::probe(auth(), &cfg).err());
+            named(QfexExec::supervised(auth(), &cfg).err());
+            named(QfexExec::for_mode(auth(), &cfg).err());
+            named(QfexExec::unprobed(auth(), &cfg).err());
+        }
+    }
+    // An unknown mode is refused as before, whatever the keys.
+    let unknown = keyed(
+        with(unprobed("primary"), KEY_EXEC_MODE, "live"),
+        "123ms",
+        "123ms",
+    );
+    assert!(matches!(
+        probe::exec_mode(&unknown),
+        Err(ConfigError::Invalid {
+            key: KEY_EXEC_MODE,
+            ..
+        })
+    ));
 }

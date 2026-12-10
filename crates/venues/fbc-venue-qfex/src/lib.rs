@@ -114,6 +114,9 @@ const SCHEMA: &[FieldSpec] = &[
     probe::RESYNC_TIMEOUT_FIELD,
     probe::RPC_TIMEOUT_FIELD,
     probe::PRODUCTION_PLACES_FIELD,
+    // Read with no mode alone, and refused under every mode (decision 0174 items 1 and 2).
+    probe::HISTORY_REREAD_FIELD,
+    probe::HISTORY_WAIT_FIELD,
 ];
 
 fn mds_url(cfg: &VenueConfig) -> Result<&str, ConfigError> {

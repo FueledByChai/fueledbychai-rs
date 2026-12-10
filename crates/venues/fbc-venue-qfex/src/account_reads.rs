@@ -467,6 +467,18 @@ pub fn historic_orders(
     ask: HistoricAsk,
 ) -> Result<RestRead, BuildError> {
     let rest = probe::connections(cfg)?.rest;
+    let headers = reader.rest_headers(ctx)?;
+    Ok(historic_orders_request(rest, &ask, headers))
+}
+
+/// The `GET /user/historic-orders` read of `ask` on the REST origin `rest`, carrying `headers`
+/// (signed by the caller's `src/auth` handle): the probe's [`historic_orders`] and the codec's
+/// history read with no mode (decision 0174 item 4) share it, so both write the same bytes.
+pub(crate) fn historic_orders_request(
+    rest: &str,
+    ask: &HistoricAsk,
+    headers: Vec<fbc_core::Header>,
+) -> RestRead {
     let mut path = format!(
         "{HISTORIC_ORDERS_PATH}?limit={}&offset={}",
         ask.limit, ask.offset
@@ -475,7 +487,7 @@ pub fn historic_orders(
         path.push_str("&start=");
         path.push_str(&rfc3339(start).replace(':', "%3A"));
     }
-    Ok(rest_read(rest, &path, reader.rest_headers(ctx)?))
+    rest_read(rest, &path, headers)
 }
 
 /// `secs`, Unix seconds at most [`LATEST_START`], as an RFC 3339 UTC time,

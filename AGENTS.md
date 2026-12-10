@@ -314,6 +314,18 @@ holds two of them for one pull request. The rules after the three roles bind all
   full page adding no new trade, a page past `floor(q / L) + 1` or a trade heard live on an earlier
   opening that the read leaves out each ending the epoch, counted; and, at each `ResyncEnd`, every
   order but those the pages listed open and an owing one not read since it became owing forgotten;
+  with both `qfex.exec.history_reread` and `qfex.exec.history_wait` set (0174: refused under every
+  mode by `probe::exec_mode`, read by `probe::unprobed`; `tests/unprobed.rs`), each order of ours it
+  holds with a venue id, not seen ended, that its epoch's own resync did not list open, watched at
+  that resync's `ResyncEnd` and read on the codec's own timer, at once, then `history_reread` after
+  each answer or failure once that read's trades reads ended, one read in flight: one signed
+  `GET /user/historic-orders?limit=1000&offset=0&start=T`, T the oldest watched send time in whole
+  seconds less 600 s, in RFC 3339 UTC with `%3A`, Normal traffic, built by the builder the probe's
+  `historic_orders` shares; a watched order that exactly one row of a whole read names, that row
+  written byte for byte as `add_order` wrote its client id and `CANCELLED`, its trades read again by
+  its `order_id`, Normal traffic, pushing no fill, then ended `Canceled(Venue)` with the larger
+  filled part; a page past its deadline holding that opening's reads until it comes; one still
+  watched at a firing the wait past its first read dropped; nothing of it ending the epoch, counted;
   `tests/unprobed_resync.rs`), an order shown ended while its fills heard live fall short of the
   filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated held, owing, in every mode that decodes
   (0164 item 3; under either probe mode 0173: its send time bounding the start time, forgotten at
