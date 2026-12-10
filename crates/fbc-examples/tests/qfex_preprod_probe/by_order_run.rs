@@ -122,7 +122,7 @@ fn argv(dir: &Path, venue: &Venue, max: &str) -> Vec<String> {
         "--trades-by-order",
         max,
         "--trade-url",
-        &venue.trade.ws_url(""),
+        &venue.trade_url(),
         "--rest-url",
         &venue.rest_url(),
         "--mds-url",
@@ -210,6 +210,39 @@ fn step_closed(venue: &Venue, n: usize) -> bool {
     };
     let steps: Vec<usize> = (0..conns.len()).filter(trades).collect();
     steps.get(n).is_some_and(|c| conns[*c].client_closed)
+}
+
+/// Where the model orders (FBC-ydat), a freeze of a clock paused from the test's start, so it
+/// moves only by [`past_the_close`]'s advance: a step socket's close, held by the test hook
+/// `step_close_wait`, then ends only after the test pressed Ctrl-C on the stub's record of its
+/// close frame. Unordered, none: the paused clock runs ahead whenever the runtime idles.
+fn closing_frozen(venue: &Venue) -> Option<std::sync::mpsc::Sender<()>> {
+    venue.ordering().ordered.then(freeze)
+}
+
+/// Until `done`, a stub's record the drive presses on: where the model orders, as [`until`]
+/// waits, the clock frozen by [`closing_frozen`], so the close's hold cannot end meanwhile;
+/// unordered, polling the paused clock a millisecond at a time, so it runs ahead whenever the
+/// runtime idles, as it would with nothing holding it, while the record comes late (FBC-ydat).
+async fn until_closing(venue: &Venue, what: &str, done: impl Fn() -> bool) {
+    if venue.ordering().ordered {
+        return until(what, done).await;
+    }
+    let began = std::time::Instant::now();
+    while !done() {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "{what}: not within 60 s"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Moves the clock past the close's hold of 1500 ms, then lets it run on the wall clock.
+async fn past_the_close(frozen: Option<std::sync::mpsc::Sender<()>>) {
+    tokio::time::advance(Duration::from_millis(1_501)).await;
+    tokio::time::resume();
+    drop(frozen);
 }
 
 /// [`step_run`] with no interrupt, its evidence, and what it printed.
@@ -1486,27 +1519,30 @@ async fn an_authentication_whose_write_did_not_finish_ends_the_accounts_reads() 
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ctrl_c_while_the_last_step_socket_closes_stops_the_step_and_the_run() {
     let (dir, _removed) = temp_dir("by-order-interrupted-closing");
     let venue = Venue::start(history()).await;
+    let frozen = closing_frozen(&venue);
     let (press, pressed) = tokio::sync::oneshot::channel::<()>();
     let interrupt: stage::Interrupt = Box::pin(async move {
         let _ = pressed.await;
     });
     // The second step socket, the subaccount's and the last, held 1500 ms as it closes, its
-    // close frame written: Ctrl-C is pressed then, once its reads are over.
+    // close frame written: Ctrl-C is pressed then, once its reads are over, and only then does
+    // the clock move past the hold (FBC-ydat).
     let hooks = |t: &mut probe_args::StepHooks| {
         t.step_close_wait = Some((1, Duration::from_millis(1500)));
     };
     let env = environment();
     let args = argv(&dir, &venue, "100");
     let drive = async {
-        until("the last step socket's close frame", || {
+        until_closing(&venue, "the last step socket's close frame", || {
             step_closed(&venue, 1)
         })
         .await;
         let _ = press.send(());
+        past_the_close(frozen).await;
     };
     let run = step_run_hooked(&venue, args, &env, interrupt, user(), hooks);
     let ((ran, printed), ()) = tokio::join!(run, drive);
@@ -1537,26 +1573,29 @@ async fn ctrl_c_while_the_last_step_socket_closes_stops_the_step_and_the_run() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ctrl_c_while_an_earlier_step_socket_closes_halts_before_the_next_one_opens() {
     let (dir, _removed) = temp_dir("by-order-interrupted-closing-first");
     let venue = Venue::start(history()).await;
+    let frozen = closing_frozen(&venue);
     let (press, pressed) = tokio::sync::oneshot::channel::<()>();
     let interrupt: stage::Interrupt = Box::pin(async move {
         let _ = pressed.await;
     });
-    // The first step socket, the primary's, held as it closes; Ctrl-C is pressed then.
+    // The first step socket, the primary's, held as it closes; Ctrl-C is pressed then, and only
+    // then does the clock move past the hold (FBC-ydat).
     let hooks = |t: &mut probe_args::StepHooks| {
         t.step_close_wait = Some((0, Duration::from_millis(1500)));
     };
     let env = environment();
     let args = argv(&dir, &venue, "100");
     let drive = async {
-        until("the first step socket's close frame", || {
+        until_closing(&venue, "the first step socket's close frame", || {
             step_closed(&venue, 0)
         })
         .await;
         let _ = press.send(());
+        past_the_close(frozen).await;
     };
     let run = step_run_hooked(&venue, args, &env, interrupt, user(), hooks);
     let ((ran, printed), ()) = tokio::join!(run, drive);
@@ -1652,16 +1691,18 @@ fn step_ended(venue: &Venue, n: usize) -> bool {
         .is_some_and(|c| conns[*c].client_closed || !conns[*c].open)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ctrl_c_while_a_step_socket_closes_after_the_step_halted_is_dropped_unrecorded() {
     let (dir, _removed) = temp_dir("by-order-halted-closing");
     // A provider rate refusal on the primary's first page asked by order id halts the step; its
-    // socket is held 1500 ms as it closes, and Ctrl-C is pressed then.
+    // socket is held 1500 ms as it closes, and Ctrl-C is pressed then, once the stub's record
+    // shows its end, and only then does the clock move past the hold (FBC-ydat).
     let venue = Venue::start(QfexModel {
         rate_limit: Some(Limited::ByOrderPage(0)),
         ..history()
     })
     .await;
+    let frozen = closing_frozen(&venue);
     // main.rs's wiring, with presses of the test's own and a count in place of the program's
     // end (status 130, no report).
     let (press, taken, stream) = presses();
@@ -1680,9 +1721,10 @@ async fn ctrl_c_while_a_step_socket_closes_after_the_step_halted_is_dropped_unre
     let env = environment();
     let args = argv(&dir, &venue, "100");
     let drive = async {
-        until("the step socket's end", || step_ended(&venue, 0)).await;
+        until_closing(&venue, "the step socket's end", || step_ended(&venue, 0)).await;
         press.send(()).unwrap();
         until("the press taken", || taken.load(Ordering::SeqCst) == 1).await;
+        past_the_close(frozen).await;
     };
     let run = step_run_hooked(&venue, args, &env, interrupt, user(), hooks);
     let ((ran, printed), ()) = tokio::join!(run, drive);

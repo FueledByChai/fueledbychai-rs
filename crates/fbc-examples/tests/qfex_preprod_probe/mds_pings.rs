@@ -71,7 +71,7 @@ impl Drop for Relay {
 
 /// A WebSocket frame's opcodes the relay reads or writes.
 const TEXT: u8 = 0x1;
-const CLOSE: u8 = 0x8;
+pub(super) const CLOSE: u8 = 0x8;
 const PING: u8 = 0x9;
 const PONG: u8 = 0xA;
 
@@ -206,7 +206,7 @@ pub fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// The end of an HTTP head in `buf`, past its blank line, once it arrived.
-fn head_end(buf: &[u8]) -> Option<usize> {
+pub(super) fn head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|at| at + 4)
