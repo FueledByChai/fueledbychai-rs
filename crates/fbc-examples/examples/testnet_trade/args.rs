@@ -134,7 +134,10 @@ Lines (each step with the milliseconds since the start):
   WARN ...           a cancel of the order that this program did not send ended it:
                      another program on the account, or the Paradex UI; one quoter per account
   NOTE ...           something worth knowing (an unexpected event, a refusal, why a
-                     connection of the order socket ended)
+                     connection of the order socket ended, what Paradex answered about a
+                     place it never acknowledged)
+  NOTE ... possibly live on Paradex: ...  an order of ours nothing showed ended, which may
+                     still rest after the run: check Paradex and cancel it by hand
   NOTE login refused N times: ...  the last refusal; the run stops
   DONE ok|failed     the outcome; ok only when every step happened, every order of ours
                      on the market ended cancelled with nothing filled during the run, every

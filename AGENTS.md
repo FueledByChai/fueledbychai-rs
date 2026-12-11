@@ -1230,7 +1230,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     from `GET /orderbook` (read again just before the place), its size, caps, side, distance and
     client-id namespace all required flags, cancelled, then Stop, the session drained and the
     run audited after it (FBC-s3p2, 0169 item 9; `tests/testnet_trade.rs`, against a
-    Paradex-shaped conformance stub). Its credentials come from environment variables
+    Paradex-shaped conformance stub); a place never acknowledged is asked about by Stop through
+    `Link::ladder` before the session closes, its order cancelled when shown resting and, when
+    left in doubt, named possibly live for the owner to cancel by hand, never placed again
+    (FBC-gkdz, 0005). Its credentials come from environment variables
     through `src/auth.rs`, a review path included by path, not a module of the empty library
     target. And `examples/paradex_testnet_acceptance/` (FBC-xji8): FBC-8xr's owner-run
     acceptance run on Paradex TESTNET, reusing testnet_trade's flags and helpers and, by path, the

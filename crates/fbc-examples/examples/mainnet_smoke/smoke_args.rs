@@ -126,7 +126,10 @@ Lines (each step with the milliseconds since the start):
                      does not say who sent a user cancel): another program on the account, or
                      you in the Paradex UI; one quoter per account (FBC-aoh5)
   NOTE ...           something worth knowing (a refusal with Paradex's status, code and
-                     message, an unexpected event, why a connection ended)
+                     message, an unexpected event, why a connection ended, what Paradex
+                     answered about a place it never acknowledged)
+  NOTE ... possibly live on Paradex: ...  an order of ours nothing showed ended, which may
+                     still rest after the run: check Paradex and cancel it by hand
   DONE ok|failed     the outcome; the exit status is 0 only for ok
 
 Ctrl-C aborts at once: the socket closes and Paradex's cancel-on-disconnect cancels the order.

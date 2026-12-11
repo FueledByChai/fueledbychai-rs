@@ -54,6 +54,29 @@
 //! are answered, the comparison runs again on every run, fills or not; a mismatch that persists
 //! there fails the run with both readings.
 //!
+//! **A place never acknowledged** (FBC-gkdz, decisions 0005, 0081). No cancel can name its order,
+//! since Paradex takes none by client id before it has acknowledged it. So before the session
+//! closes, Stop runs fbc-oms's Unknown ladder on a timer of its own while the session places
+//! ([`Link::ladder`]), which asks Paradex about the order once, by its client id, through the
+//! session, and waits for the acknowledgement, the answer or an order event at most the step
+//! timeout:
+//! - shown resting, the order has a venue id, and its cancel is built by fbc-oms, authorized,
+//!   sent and waited on as any other of Stop's;
+//! - shown ended, the run says how it ended, and nothing is sent for it;
+//! - not listed, or the query not sent, refused, failed or not answered in time, it stays
+//!   Unknown, as fbc-oms leaves it. It may rest: the session's stop closes its connection with a
+//!   close frame, which a venue may read as a graceful close that cancels nothing (decisions
+//!   0160, 0169). So the run names it as possibly live, with its side, size, price and client id,
+//!   for the owner to check the venue and cancel it by hand.
+//!
+//! One that comes to be shown resting after that wait, while Stop compares the positions with the
+//! session still open, is cancelled then, before the session closes.
+//!
+//! The run fails whatever the answer, and never places or resends the order. An order of ours
+//! that had ended here and that a reconnect's resync shows resting (decision 0080) gets no cancel
+//! either: the link asks about it as the session tells it, Stop waits for an answer still to come
+//! within the same time, and one no answer shows ended is named the same way and fails the run.
+//!
 //! **After Stop** (FBC-s3p2, decision 0169 item 9). Once Stop's cancels are answered, the
 //! comparison run and the market disarmed, the run prints the notes it has not printed, asks the
 //! session to drain then stop within [`DRAIN_BOUND`] and waits at most [`DRAIN_WAIT`] for its run
@@ -64,10 +87,9 @@
 //! unmoved and the account's changes. A drain the bound cut, or a run that did not end as a drain
 //! ends within the wait, is a `NOTE` and fails the run ([`drain_notes`]).
 //!
-//! **What is not built here.** No order query on the Unknown ladder yet (FBC-m8vm): an order
-//! whose acknowledgement times out is `Unknown`, and Stop's cancel of every order of ours on the
-//! market, by client id, is what ends it. No instrument discovery (FBC-l5o): the tick, size step
-//! and minimum notional come from the command line.
+//! **What is not built here.** No instrument discovery (FBC-l5o): the tick, size step and minimum
+//! notional come from the command line. No resync is asked for an order the query does not
+//! settle, though the ladder would take one: the owner checks the venue.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -77,12 +99,13 @@ use std::time::{Duration, Instant};
 use fbc_core::{
     Channel, CidMatch, CidMint, ClientOrderId, ConnState, Lots, MarketLease, Namespace,
     NamespaceLease, NewOrder, NonceScope, OrderKind, RpcId, Secrets, Side, SignedLots, SpecTable,
-    SubmitOutcome, Ticks, Tif, VenueConfig, VenueFactory,
+    SubmitOutcome, Ticks, Tif, VenueConfig, VenueFactory, VenueOrderSnapshot, VenueOrderState,
+    encode_cid,
 };
 use fbc_oms::{
-    CancelChoice, CancelEverything, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig,
-    MarketCapsConfig, OrdState, PreTradeCaps, Registry, ResyncSnapshot, Routed, TerminalKind,
-    TestnetRun,
+    CancelChoice, CancelEverything, FillLedger, LadderConfig, LadderResolution, LeaseKeys, Leases,
+    LedgerConfig, MarketCapsConfig, OrdState, PreTradeCaps, Registry, ResyncSnapshot, Routed,
+    TerminalKind, TestnetRun,
 };
 use fbc_runtime::{Connector, DrainBound, ExecControl, ExecCounters, ExecOrders, ExecSession};
 use fbc_venue_paradex::ParadexFactory;
@@ -94,7 +117,9 @@ use tokio::sync::Notify;
 use crate::args::{
     Options, OrderSide, TESTNET_CHAIN, Target, direct_to_stub, hosts, sole, testnet_guard,
 };
-use crate::link::{Link, LinkHandler, Note, async_reject};
+use crate::link::{
+    LadderCommand, LadderNote, Link, LinkHandler, Note, Queried, QueryRead, async_reject, described,
+};
 use crate::positions::{PositionCheck, failure, fill_seen, fills_in};
 use crate::testnet::{
     ACCOUNT_LABEL, ACCT, INST, LOGIN_REFUSALS, Lines, REFUSAL_CAUSES, VENUE, drive_then_drain,
@@ -354,10 +379,13 @@ pub async fn run_on(
         wall_now(),
     )
     .map_err(|e| e.to_string())?;
+    let timeout = Duration::from_secs(opts.step_timeout_secs);
+    // No longer than the step timeout: a place unanswered for a whole step is Unknown to the
+    // ladder by the time Stop runs it, so Stop asks about it within its own step timeout.
     let ladder = LadderConfig::new(
-        Duration::from_secs(5),
+        INTENT_TIMEOUT.min(timeout),
         crate::testnet::SNAPSHOT_SETTLE,
-        Duration::from_secs(60),
+        MAX_UNKNOWN,
         2,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -377,7 +405,7 @@ pub async fn run_on(
         inventory: order.inventory,
         mark: net.mark,
     };
-    let timeout = Duration::from_secs(opts.step_timeout_secs);
+    let shown_resting = Rc::new(RefCell::new(Vec::new()));
     let (session_creds, position_creds) = creds;
     let session_cfg = session_config(factory, cfg.clone(), session_creds, specs.clone(), opts)?;
     // The position check reads over REST through the limiter the session charges, so its reads
@@ -405,6 +433,8 @@ pub async fn run_on(
         hold: Duration::from_secs(opts.hold_secs),
         hwm,
         told: std::cell::Cell::new(0),
+        told_asked: Cell::new(0),
+        shown_resting: Rc::clone(&shown_resting),
         start_position: None,
         owned: Vec::new(),
         recheck,
@@ -451,10 +481,10 @@ pub async fn run_on(
             passes_after_drain(driver.audit(stopped), &notes)
         }
         Err(ended) => {
-            lines.line(format_args!(
-                "NOTE the session ended before the run did: {ended}; nothing more can be sent, \
-                 and Paradex's cancel-on-disconnect cancels what the closed socket left resting"
-            ));
+            let left = may_rest(opts, &link.borrow(), &shown_resting.borrow());
+            for note in ended_first(&ended, &left) {
+                lines.line(format_args!("NOTE {note}"));
+            }
             false
         }
     };
@@ -482,6 +512,253 @@ pub async fn run_on(
         report.cancels_sent
     ));
     Ok(report)
+}
+
+/// How long a command of ours may go unanswered before the Unknown ladder takes its order, when
+/// the step timeout is no shorter: as long as the session's own request deadline
+/// ([`crate::testnet::RPC_WAIT`]).
+const INTENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long an order stays in doubt before the Unknown ladder cancels it by client id (its
+/// tombstone, decision 0005): longer than the longest `--step-timeout` (120 s), all Stop runs the
+/// ladder for, so no run lasts until one. Stop's one question settles the order, or it is named
+/// for the owner.
+pub const MAX_UNKNOWN: Duration = Duration::from_secs(300);
+
+/// How often Stop runs the Unknown ladder while an order's cancel waits for the order to be
+/// acknowledged: the consumer's timer fbc-oms's ladder is run on (decision 0005).
+const LADDER_EVERY: Duration = Duration::from_millis(100);
+
+/// Why an order of ours that nothing shows ended may rest once the run is over.
+const MAY_REST: &str = "the session's stop closes its connection with a close frame, which a \
+                        venue may read as a graceful close that cancels nothing (decisions 0160, \
+                        0169)";
+
+/// Why one may rest that no question went out about ([`asked_about`]).
+const NOT_ASKED: &str = "no question about it went out (the session had no connection that places \
+                         to ask Paradex over, or did not send it), and nothing shows how it \
+                         stands";
+
+/// What the owner does about an order that may rest.
+const BY_HAND: &str = "check Paradex and cancel it by hand";
+
+/// Our order `cid` as the owner finds it on the venue, named as one that may rest there: `of`,
+/// its side, its price (none for an order without one) and its whole size, where the run knows
+/// them, and its client id as it went out.
+fn possibly_live(
+    opts: &Options,
+    link: &Link,
+    cid: ClientOrderId,
+    of: Option<(Side, Option<Ticks>, Lots)>,
+) -> String {
+    let order = of.map_or("an order".to_owned(), |(side, px, qty)| {
+        let side = match side {
+            Side::Buy => "BUY",
+            Side::Sell => "SELL",
+        };
+        let size = Decimal::from(qty.get()) * opts.step;
+        let at = px.map(|px| format!(" at {}", Decimal::from(px.0) * opts.tick));
+        format!("{side} {size}{}", at.unwrap_or_default())
+    });
+    let id = match encode_cid(&link.caps().client_id, cid) {
+        Ok(wire) => format!("client id {wire}"),
+        Err(_) => format!("client id sequence {}", cid.seq()),
+    };
+    format!(
+        "possibly live on Paradex: {order} on {}, {id}; {BY_HAND}",
+        opts.market
+    )
+}
+
+/// [`possibly_live`] for our order `cid` as the registry holds it.
+fn held_live(opts: &Options, link: &Link, cid: ClientOrderId) -> String {
+    let held = link.registry().get(cid);
+    possibly_live(
+        opts,
+        link,
+        cid,
+        held.map(|r| (r.placed().side, r.px(), r.qty())),
+    )
+}
+
+/// What came of the last question the link asked about our order `cid`, shown resting after it
+/// had ended here ([`Queried::Unprotected`]): whether the answer shows it ended, or `None` while
+/// the answer is still to come. One no question was sent for has none to come.
+fn answered_ended(link: &Link, cid: ClientOrderId) -> Option<bool> {
+    let notes = link.ladder_notes();
+    let asked = notes.iter().rev().find_map(|note| match note {
+        LadderNote::Query {
+            cid: of,
+            rpc,
+            of: Queried::Unprotected,
+        } if *of == cid => Some(*rpc),
+        _ => None,
+    });
+    let Some(asked) = asked else {
+        return Some(false);
+    };
+    notes.iter().rev().find_map(|note| match note {
+        LadderNote::QueryAnswer { rpc, read, .. } if *rpc == asked => match read {
+            QueryRead::Outcome(SubmitOutcome::Accepted { .. }) => None,
+            QueryRead::Shown(state) => Some(shown_ended(state)),
+            QueryRead::NotFound | QueryRead::Outcome(_) => Some(false),
+        },
+        _ => None,
+    })
+}
+
+/// Each order of `shown` ([`Driver::shown_resting`]) that no answer has shown ended
+/// ([`answered_ended`]), as [`possibly_live`] names it.
+fn left_resting(opts: &Options, link: &Link, shown: &[VenueOrderSnapshot]) -> Vec<String> {
+    let mut left = Vec::new();
+    for o in shown {
+        if let Some(CidMatch::Ours(cid)) = o.cid
+            && answered_ended(link, cid) != Some(true)
+        {
+            let of = Some((o.side, o.px, o.qty));
+            left.push(possibly_live(opts, link, cid, of));
+        }
+    }
+    left
+}
+
+/// Each order of ours on the market that nothing has shown ended, as [`possibly_live`] names it:
+/// those the registry holds so, and those of `shown` ([`left_resting`]).
+pub fn may_rest(opts: &Options, link: &Link, shown: &[VenueOrderSnapshot]) -> Vec<String> {
+    let live = link.live_on(INST).into_iter();
+    live.map(|cid| held_live(opts, link, cid))
+        .chain(left_resting(opts, link, shown))
+        .collect()
+}
+
+/// Those of `waiting` whose cancel waited for a reference that names them and can now be built
+/// ([`Registry::cancels_due`]).
+fn cancels_due(link: &Link, waiting: &[ClientOrderId]) -> Vec<ClientOrderId> {
+    let mut due = link.registry().cancels_due(link.caps());
+    due.retain(|cid| waiting.contains(cid));
+    due
+}
+
+/// What the run says when its session ended before it did, with why (`ended`): nothing more can
+/// be sent, and each order of ours in `left` ([`may_rest`]) is the owner's to check. A session
+/// that ends so ended in an error, which drops its connection with no close frame (decision
+/// 0160), so a graceful close is not the reason given here.
+pub fn ended_first(ended: &str, left: &[String]) -> Vec<String> {
+    let mut notes = vec![format!(
+        "the session ended before the run did: {ended}; nothing more can be sent"
+    )];
+    notes.extend(left.iter().map(|order| {
+        format!(
+            "an order of ours may rest: the session ended with its connection, and nothing shows \
+             that Paradex cancelled it: {order}"
+        )
+    }));
+    notes
+}
+
+/// Whether `state`, as a venue shows an order, is an end.
+fn shown_ended(state: &VenueOrderState) -> bool {
+    !matches!(
+        state,
+        VenueOrderState::Open | VenueOrderState::Amended { .. }
+    )
+}
+
+/// Whether a question about our order `cid` went out, by `notes` ([`Link::ladder_notes`]): one
+/// was handed to the session, and the session has not reported it not sent.
+pub fn asked_about(notes: &[LadderNote], cid: ClientOrderId) -> bool {
+    let unsent = |asked: RpcId| {
+        notes.iter().any(|note| {
+            matches!(note, LadderNote::QueryAnswer {
+                rpc, read: QueryRead::Outcome(SubmitOutcome::NotSent(_)), ..
+            } if *rpc == asked)
+        })
+    };
+    notes.iter().any(|note| {
+        matches!(note, LadderNote::Query { cid: of, rpc, .. } if *of == cid && !unsent(*rpc))
+    })
+}
+
+/// What the run prints of `note`, a question asked about an order of ours or what answered it
+/// ([`Link::ladder_notes`]); `None` for what [`Note::Unprotected`] already said.
+pub fn asked_text(note: &LadderNote) -> Option<String> {
+    let ours = |cid: &ClientOrderId| format!("our order (client id sequence {})", cid.seq());
+    Some(match note {
+        LadderNote::Query {
+            of: Queried::Unprotected,
+            ..
+        } => return None,
+        LadderNote::Query { cid, rpc, .. } => format!(
+            "asking Paradex about {} by its client id (request {}): nothing has said how it stands",
+            ours(cid),
+            rpc.0
+        ),
+        LadderNote::QueryAnswer {
+            cid,
+            read,
+            resolution,
+            of,
+            ..
+        } => {
+            let left = match resolution {
+                Some(LadderResolution::Inconclusive) => "; it stays in doubt, so it may rest",
+                Some(LadderResolution::TargetMismatch) => {
+                    "; the answer names another order, so nothing of it applies"
+                }
+                Some(LadderResolution::Resolved(_) | LadderResolution::Ignored) | None => "",
+            };
+            let read = match read {
+                QueryRead::Shown(VenueOrderState::Canceled(why)) => {
+                    format!("shows it ended: cancelled ({why:?})")
+                }
+                QueryRead::Shown(VenueOrderState::Rejected(_)) => {
+                    "shows it ended: refused".to_owned()
+                }
+                QueryRead::Shown(state) if shown_ended(state) => {
+                    format!("shows it ended: {state:?}")
+                }
+                QueryRead::Shown(_) => "shows it resting".to_owned(),
+                QueryRead::NotFound => match of {
+                    Queried::Ladder => "does not list it: it never arrived, or the history lags it",
+                    Queried::Unprotected => {
+                        "does not list it, though a resync showed it resting: the history lags it"
+                    }
+                }
+                .to_owned(),
+                QueryRead::Outcome(SubmitOutcome::Accepted { .. }) => {
+                    "took the question, its answer still to come".to_owned()
+                }
+                QueryRead::Outcome(SubmitOutcome::Rejected(reject)) => {
+                    format!("refused the question: {}", described(reject))
+                }
+                QueryRead::Outcome(SubmitOutcome::NotSent(why)) => {
+                    return Some(format!(
+                        "the question about {} was not sent: {why:?}{left}",
+                        ours(cid)
+                    ));
+                }
+                QueryRead::Outcome(other) => format!("gave no answer: {other:?}"),
+            };
+            format!("Paradex, asked about {}, {read}{left}", ours(cid))
+        }
+        LadderNote::Tombstone { cid, rpc } => format!(
+            "{} is still in doubt: a cancel by its client id was sent (request {})",
+            ours(cid),
+            rpc.0
+        ),
+        LadderNote::TombstoneResolved { cid, state, .. } => format!(
+            "the cancel by client id of {} was answered: it is {state:?}",
+            ours(cid)
+        ),
+        LadderNote::Unsent { cid, what, why } => format!(
+            "no {} {} was sent: {why}",
+            match what {
+                LadderCommand::Query => "question about",
+                LadderCommand::Tombstone => "cancel by client id of",
+            },
+            ours(cid)
+        ),
+    })
 }
 
 /// The order as priced and sized, and the caps at its price.
@@ -1008,6 +1285,17 @@ struct Stopped {
     positions: bool,
 }
 
+/// What became of the orders Stop could not name at first ([`Driver::settle_unacknowledged`]).
+struct Settled {
+    /// Those that ended with no cancel of Stop's sent for them: how they ended is checked with
+    /// the cancelled ones.
+    ended: Vec<ClientOrderId>,
+    /// None is left unacknowledged, and every cancel due was built and handed to the session.
+    all: bool,
+    /// Those still unacknowledged once the time passed.
+    waiting: Vec<ClientOrderId>,
+}
+
 /// Waits for each step and makes the next (module documentation).
 struct Driver {
     link: Rc<RefCell<Link>>,
@@ -1020,6 +1308,14 @@ struct Driver {
     hwm: HighWater,
     /// How many of the link's notes were looked at for [`Driver::tell`].
     told: std::cell::Cell<usize>,
+    /// How many of its notes of questions asked and answered were ([`asked_text`]).
+    told_asked: Cell<usize>,
+    /// The orders of ours on the market a resync showed resting that the registry holds ended, or
+    /// not at all, and that hold the market still (decision 0080): no cancel of one can be built,
+    /// and the link asked about each as the session told it ([`Link::on_unprotected`]), with no
+    /// pass of the ladder. Read again ([`Driver::read_shown_resting`]) while the session places;
+    /// otherwise it says none ([`ExecOrders::unprotected`]), so the last ones read are kept.
+    shown_resting: Rc<RefCell<Vec<VenueOrderSnapshot>>>,
     /// The market's inventory once Start armed it: a round trip leaves it unchanged.
     start_position: Option<SignedLots>,
     /// Our orders on the market (the resync's and the one placed), each with what of it had
@@ -1091,6 +1387,7 @@ impl Driver {
     /// a refusal or problem, a fill, an order event of an order not ours, a connection's end;
     /// and a `WARN` line for an order of ours ended by a cancel the run did not send (FBC-aoh5:
     /// another program on the account, or the Paradex UI; with one order, no repeat follows).
+    /// Then one for each question asked about an order of ours and each answer ([`asked_text`]).
     fn tell(&self) {
         self.tell_notes(true);
     }
@@ -1150,6 +1447,27 @@ impl Driver {
                 _ => {}
             }
         }
+        let asked = &link.ladder_notes()[self.told_asked.get()..];
+        self.told_asked.set(link.ladder_notes().len());
+        for text in asked.iter().filter_map(asked_text) {
+            self.note(format_args!("{text}"));
+        }
+        self.read_shown_resting(&link);
+    }
+
+    /// Reads [`Driver::shown_resting`] again, while the session places.
+    fn read_shown_resting(&self, link: &Link) {
+        if !self.orders.may_place() {
+            return;
+        }
+        let ended = |cid| {
+            let held = link.registry().get(cid);
+            held.is_none_or(|r| r.state().is_terminal())
+        };
+        let mut shown = self.orders.unprotected();
+        shown
+            .retain(|o| o.inst == INST && matches!(o.cid, Some(CidMatch::Ours(cid)) if ended(cid)));
+        *self.shown_resting.borrow_mut() = shown;
     }
 
     /// Whether a persisting mismatch after the first fill halts the run's steps (never Stop's).
@@ -1283,12 +1601,14 @@ impl Driver {
     /// The audit once the session has drained after Stop and its run has ended (decision 0169
     /// item 9): the notes since printed (but the drain's own close), then true when every step
     /// happened, Stop sent every cancel and each was accepted, every order of ours on the market
-    /// ended cancelled, none of them filled during the run, no fill moved the inventory, and no
-    /// fill not of our orders or position change came in.
+    /// ended cancelled and none a resync showed resting after its end is left unsettled, none of
+    /// them filled during the run, no fill moved the inventory, and no fill not of our orders or
+    /// position change came in.
     fn audit(&self, found: Stopped) -> bool {
         self.tell_notes(false);
         let unmoved = self.inventory_unmoved();
         let cancelled = self.owned_cancelled();
+        let settled = self.shown_resting_settled();
         let account = self.account_unmoved();
         found.ok
             && !found.halted
@@ -1296,24 +1616,48 @@ impl Driver {
             && found.positions
             && unmoved
             && cancelled
+            && settled
             && account
     }
 
     /// True when every order of ours on the market ended cancelled: one still open, or ended
-    /// otherwise, after Stop fails the run, whatever Stop managed to send.
+    /// otherwise, after Stop fails the run, whatever Stop managed to send. One not shown ended,
+    /// an Unknown one among them, is named as possibly live on the venue, for the owner.
     fn owned_cancelled(&self) -> bool {
         let left = {
             let mut link = self.link.borrow_mut();
             not_cancelled(link.reg(), &self.owned)
         };
         for (cid, state) in &left {
+            let live = match state {
+                Some(OrdState::Terminal(_)) => String::new(),
+                _ => {
+                    let link = self.link.borrow();
+                    format!("; {}", held_live(&self.recheck.opts, &link, *cid))
+                }
+            };
             self.note(format_args!(
-                "an order of ours did not end cancelled: venue order {} is {}",
+                "an order of ours did not end cancelled: venue order {} is {}{live}",
                 self.vid_of(*cid),
                 match state {
                     Some(state) => format!("{state:?}"),
                     None => "not held by the registry".to_owned(),
                 }
+            ));
+        }
+        left.is_empty()
+    }
+
+    /// True when every order a resync showed resting after its end ([`Driver::shown_resting`]) was
+    /// shown ended by an answer, one the drain handed on included: each other one is named as
+    /// possibly live on the venue, for the owner.
+    fn shown_resting_settled(&self) -> bool {
+        let link = self.link.borrow();
+        let left = left_resting(&self.recheck.opts, &link, &self.shown_resting.borrow());
+        for order in &left {
+            self.note(format_args!(
+                "a resync showed an order of ours resting that had ended here, and no order query \
+                 has shown it ended: {order}"
             ));
         }
         left.is_empty()
@@ -1714,13 +2058,13 @@ impl Driver {
             Some(other) => {
                 self.note(format_args!("the place came back {other:?}"));
                 if other == SubmitOutcome::Unknown {
-                    self.unknown_note();
+                    self.unknown_note(cid);
                 }
                 return false;
             }
             None => {
                 self.timed_out("ack", "the place's acknowledgement");
-                self.unknown_note();
+                self.unknown_note(cid);
                 return false;
             }
         }
@@ -1855,11 +2199,18 @@ impl Driver {
         vid.unwrap_or_else(|| "none".to_owned())
     }
 
-    fn unknown_note(&self) {
+    /// Says what Stop does about our order `cid`, whose place was never acknowledged, and what
+    /// is left to the owner when that does not settle it: nothing when an order event already
+    /// ended it.
+    fn unknown_note(&self, cid: ClientOrderId) {
+        let held = |link: &Link| link.registry().get(cid).map(|r| r.state());
+        if matches!(held(&self.link.borrow()), Some(OrdState::Terminal(_))) {
+            return;
+        }
         self.note(format_args!(
-            "the order's fate is not known: no order query is built for the Unknown ladder yet \
-             (FBC-m8vm), so Stop cancels it once Paradex acknowledges it, and otherwise the \
-             socket's close leaves it to Paradex's cancel-on-disconnect"
+            "the order's fate is not known: Stop asks Paradex about it by its client id before the \
+             session closes and cancels it if it rests, and nothing places it again (decision \
+             0005). One still unacknowledged then may rest, since {MAY_REST}; {BY_HAND}"
         ));
     }
 
@@ -1868,10 +2219,14 @@ impl Driver {
     /// otherwise explicit cancels: on Paradex's 6 s snapshot lag bound no resync the session asks
     /// views them, so they are explicit, decision 0165). Paradex takes no cancel by client id
     /// before the venue acknowledged the order, so an unacknowledged order's cancel waits for that
-    /// acknowledgement, built the moment it lands ([`Registry::cancels_due`]), for at most the
-    /// step timeout; one still waiting then is left to cancel-on-disconnect, which the socket's
-    /// close sets off. Then the comparison at Stop ([`Driver::check_at_stop`]) while the
-    /// market's lease is still held, and then the market is disarmed and its leases released.
+    /// acknowledgement, or for an order query's answer showing it resting, for at most the step
+    /// timeout ([`Driver::settle_unacknowledged`]). One still waiting then may rest: the
+    /// session's stop closes its connection with a close frame, which a venue may read as a
+    /// graceful close that cancels nothing (decisions 0160, 0169), so Stop says so and the owner
+    /// checks the venue and cancels it by hand ([`Driver::owned_cancelled`] names it). Then the
+    /// comparison at Stop ([`Driver::check_at_stop`]) while the market's lease is still held, the
+    /// cancel of one that came to be shown resting meanwhile ([`Driver::cancel_shown_late`]), and
+    /// then the market is disarmed and its leases released.
     /// True when every order was cancelled or ended and every cancel was built, sent and
     /// accepted: a cancel refused by the registry or not handed to the session fails it; and
     /// true unless the comparison's mismatch persists.
@@ -1911,66 +2266,37 @@ impl Driver {
         for cmd in cmds {
             sent_all &= self.submit_stop_cancel(cmd, &mut rpcs);
         }
-        let mut waiting = waiting;
-        // Orders that ended while their cancel waited for an acknowledgement: no cancel was
-        // sent for them, so how they ended is checked with the cancelled ones.
-        let mut ended_waiting = Vec::new();
-        if !waiting.is_empty() {
-            self.note(format_args!(
-                "{} orders not yet acknowledged: their cancels wait for the acknowledgement \
-                 (Paradex takes no cancel by client id before it), at most {} s",
-                waiting.len(),
-                self.timeout.as_secs()
-            ));
-        }
-        while !waiting.is_empty() {
-            let due = self
-                .wait(|l| {
-                    let caps = l.caps().clone();
-                    let reg = l.reg();
-                    let ended: Vec<ClientOrderId> = waiting
-                        .iter()
-                        .copied()
-                        .filter(|cid| reg.get(*cid).is_none_or(|r| r.state().is_terminal()))
-                        .collect();
-                    let due: Vec<ClientOrderId> = reg
-                        .cancels_due(&caps)
-                        .into_iter()
-                        .filter(|cid| waiting.contains(cid))
-                        .collect();
-                    (!ended.is_empty() || !due.is_empty()).then_some((ended, due))
-                })
-                .await;
-            let Some((ended, due)) = due else {
-                self.note(format_args!(
-                    "{} orders still unacknowledged: the socket's close leaves Paradex's \
-                     cancel-on-disconnect to cancel them",
-                    waiting.len()
-                ));
-                break;
-            };
-            waiting.retain(|cid| !ended.contains(cid) && !due.contains(cid));
-            ended_waiting.extend(ended);
-            for cid in due {
-                let built = {
-                    let mut link = self.link.borrow_mut();
-                    let caps = link.caps().clone();
-                    link.reg().cancellable(cid).map(|p| p.cancel(&caps))
-                };
-                match built {
-                    Ok(CancelChoice::Send(cmd)) => {
-                        sent_all &= self.submit_stop_cancel(cmd, &mut rpcs);
-                    }
-                    Ok(CancelChoice::AwaitAck) => waiting.push(cid),
-                    Err(refusal) => {
-                        sent_all = false;
-                        self.note(format_args!("no Stop cancel: {refusal:?}"));
-                    }
-                }
-            }
-        }
-        let mut accepted = sent_all && waiting.is_empty();
-        for rpc in &rpcs {
+        let Settled {
+            ended,
+            all,
+            waiting,
+        } = self.settle_unacknowledged(waiting, &mut rpcs).await;
+        let mut accepted = sent_all && all;
+        accepted &= self.cancels_ended(&rpcs, ended).await;
+        // The comparison while the market's lease is still held, so no other process takes
+        // the market while the run compares against its registry (Codex r4305979062 on PR
+        // #157); then the market is disarmed and its leases released at once.
+        let compared = self.check_at_stop().await;
+        accepted &= self.cancel_shown_late(waiting, &mut rpcs).await;
+        self.link.borrow_mut().reg().disarm(INST);
+        self.lines.step(
+            "stop",
+            format_args!(
+                "kill switch on; cancel all: {} cancels sent ({how}); market disarmed, leases \
+                 released, session closing",
+                rpcs.len()
+            ),
+        );
+        (accepted, compared)
+    }
+
+    /// Waits, each at most the step timeout, for the answer to each of Stop's cancels in `rpcs`,
+    /// then for the end of every order they named and of those of `ended` (which ended with no
+    /// cancel of Stop's): true when each cancel was accepted and each order ended cancelled with
+    /// nothing of it filled during the run.
+    async fn cancels_ended(&self, rpcs: &[RpcId], ended: Vec<ClientOrderId>) -> bool {
+        let mut accepted = true;
+        for rpc in rpcs {
             match self.wait(|l| Driver::outcome_of(l, *rpc)).await {
                 Some(SubmitOutcome::Accepted { .. }) => {}
                 Some(other) => {
@@ -1990,7 +2316,7 @@ impl Driver {
             let link = self.link.borrow();
             rpcs.iter()
                 .flat_map(|rpc| link.cids_of(*rpc))
-                .chain(ended_waiting)
+                .chain(ended)
                 .collect()
         };
         if !named.is_empty() {
@@ -2036,35 +2362,165 @@ impl Driver {
                         (TerminalKind::Canceled(_), filled, before) => {
                             accepted = false;
                             self.note(format_args!(
-                                "a Stop cancel's order was cancelled after {} lots of it filled \
-                                 during the run",
+                                "an order of ours was cancelled at Stop after {} lots of it \
+                                 filled during the run",
                                 filled.get() - before.get()
                             ));
                         }
                         (kind, _, _) => {
                             accepted = false;
                             self.note(format_args!(
-                                "a Stop cancel's order ended without being cancelled: {kind:?}"
+                                "an order of ours ended at Stop without being cancelled: {kind:?}"
                             ));
                         }
                     }
                 }
             }
         }
-        // The comparison while the market's lease is still held, so no other process takes
-        // the market while the run compares against its registry (Codex r4305979062 on PR
-        // #157); then the market is disarmed and its leases released at once.
-        let compared = self.check_at_stop().await;
-        self.link.borrow_mut().reg().disarm(INST);
-        self.lines.step(
-            "stop",
-            format_args!(
-                "kill switch on; cancel all: {} cancels sent ({how}); market disarmed, leases \
-                 released, session closing",
-                rpcs.len()
-            ),
-        );
-        (accepted, compared)
+        accepted
+    }
+
+    /// The cancel of each of `waiting`, unacknowledged when Stop's wait for it ended
+    /// ([`Driver::settle_unacknowledged`]), that has come to be shown resting since: the session
+    /// stays open while Stop compares the positions, so an answer, an acknowledgement or an order
+    /// event may still come in. Each goes out and is waited on as Stop's others are, its request
+    /// added to `rpcs`. True when none came to be, or each was cancelled.
+    async fn cancel_shown_late(
+        &mut self,
+        mut waiting: Vec<ClientOrderId>,
+        rpcs: &mut Vec<RpcId>,
+    ) -> bool {
+        let due = cancels_due(&self.link.borrow(), &waiting);
+        if due.is_empty() {
+            return true;
+        }
+        let shown = due.len();
+        let mut late = Vec::new();
+        let sent = self.submit_due(due, &mut waiting, &mut late) && late.len() == shown;
+        let cancelled = self.cancels_ended(&late, Vec::new()).await && sent;
+        rpcs.append(&mut late);
+        if cancelled {
+            self.note(format_args!(
+                "{shown} of the orders left unacknowledged were shown resting since, and Stop's \
+                 cancels ended them: nothing of them is left to cancel by hand"
+            ));
+        }
+        cancelled
+    }
+
+    /// Stop's wait for the orders of ours no cancel of its can name, at most the step timeout in
+    /// all:
+    /// - `waiting`, those Paradex has not acknowledged. The Unknown ladder runs meanwhile every
+    ///   [`LADDER_EVERY`], and asks Paradex about each once ([`Link::ladder`]), never placing one
+    ///   again (decision 0005). It runs only while the session places: a query asked over a
+    ///   connection that has dropped would not be sent, and the ladder asks no second one. An
+    ///   acknowledgement, an order event or an answer showing one resting gives it its venue id,
+    ///   and its cancel is built at once ([`Registry::cancels_due`]), authorized and submitted,
+    ///   its request added to `rpcs`.
+    /// - those a resync showed resting after their end ([`Driver::shown_resting`]), each until
+    ///   the link's query of it is answered: nothing else can be sent for one.
+    async fn settle_unacknowledged(
+        &mut self,
+        mut waiting: Vec<ClientOrderId>,
+        rpcs: &mut Vec<RpcId>,
+    ) -> Settled {
+        let (mut ended_waiting, mut all) = (Vec::new(), true);
+        if !waiting.is_empty() {
+            self.note(format_args!(
+                "{} orders not yet acknowledged: their cancels wait for the acknowledgement, or \
+                 for Paradex's answer about them (Paradex takes no cancel by client id before \
+                 it), at most {} s",
+                waiting.len(),
+                self.timeout.as_secs()
+            ));
+        }
+        let until = tokio::time::Instant::now() + self.timeout;
+        while !waiting.is_empty() || self.answer_to_come() {
+            if !waiting.is_empty() && self.orders.may_place() {
+                let mut link = self.link.borrow_mut();
+                if let Some((now, _)) = link.now() {
+                    link.ladder(&self.orders, now);
+                }
+            }
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            let found = self
+                .wait_for(left.min(LADDER_EVERY), |l| {
+                    let reg = l.registry();
+                    let ended: Vec<ClientOrderId> = waiting
+                        .iter()
+                        .copied()
+                        .filter(|cid| reg.get(*cid).is_none_or(|r| r.state().is_terminal()))
+                        .collect();
+                    let due = cancels_due(l, &waiting);
+                    (!ended.is_empty() || !due.is_empty()).then_some((ended, due))
+                })
+                .await;
+            let Some((ended, due)) = found else {
+                if tokio::time::Instant::now() < until {
+                    continue;
+                }
+                break;
+            };
+            waiting.retain(|cid| !ended.contains(cid) && !due.contains(cid));
+            ended_waiting.extend(ended);
+            all &= self.submit_due(due, &mut waiting, rpcs);
+        }
+        if !waiting.is_empty() {
+            all = false;
+            let asked = {
+                let link = self.link.borrow();
+                let notes = link.ladder_notes();
+                waiting.iter().all(|cid| asked_about(notes, *cid))
+            };
+            let why = if asked { MAY_REST } else { NOT_ASKED };
+            self.note(format_args!(
+                "{} orders still unacknowledged: each may rest on Paradex, since {why}; {BY_HAND}",
+                waiting.len()
+            ));
+        }
+        Settled {
+            ended: ended_waiting,
+            all,
+            waiting,
+        }
+    }
+
+    /// Builds the cancel of each order of `due` ([`cancels_due`]) and submits it
+    /// ([`Driver::submit_stop_cancel`]), its request added to `rpcs`; one that must wait for its
+    /// acknowledgement after all goes back on `waiting`. False when one was not built or not
+    /// handed to the session.
+    fn submit_due(
+        &mut self,
+        due: Vec<ClientOrderId>,
+        waiting: &mut Vec<ClientOrderId>,
+        rpcs: &mut Vec<RpcId>,
+    ) -> bool {
+        let mut all = true;
+        for cid in due {
+            let built = {
+                let mut link = self.link.borrow_mut();
+                let caps = link.caps().clone();
+                link.reg().cancellable(cid).map(|p| p.cancel(&caps))
+            };
+            match built {
+                Ok(CancelChoice::Send(cmd)) => all &= self.submit_stop_cancel(cmd, rpcs),
+                Ok(CancelChoice::AwaitAck) => waiting.push(cid),
+                Err(refusal) => {
+                    all = false;
+                    self.note(format_args!("no Stop cancel: {refusal:?}"));
+                }
+            }
+        }
+        all
+    }
+
+    /// Whether the link's query of an order shown resting after its end
+    /// ([`Driver::shown_resting`]) has its answer still to come.
+    fn answer_to_come(&self) -> bool {
+        let link = self.link.borrow();
+        self.shown_resting.borrow().iter().any(
+            |o| matches!(o.cid, Some(CidMatch::Ours(cid)) if answered_ended(&link, cid).is_none()),
+        )
     }
 
     /// Authorizes and submits one of Stop's cancels, adding its request to `rpcs`: false when it

@@ -5,6 +5,10 @@
 //! is refused before any connection; no credential appears in what it prints; and an order that
 //! does not fit the market's minimum notional is refused before the session connects.
 //!
+//! FBC-gkdz's: a place never acknowledged is asked about once, through the link's Unknown ladder,
+//! before the session closes; its order is cancelled by its venue id and seen to end when the
+//! answer shows it resting, and otherwise, unless shown ended, named possibly live for the owner.
+//!
 //! The stub answers, over HTTP, the login (`POST /v1/auth`, a made-up token), the order book the
 //! order is priced from (the hand-built `fixtures/paradex/rest/orderbook-btc-2002.json`) and the
 //! resync's open orders and positions (none: flat); over the order socket, the auth frame, the
@@ -42,12 +46,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use args::{Options, OrderSide, Parsed, TESTNET_CHAIN, USAGE};
 use fbc_conformance::{
-    Frame, HttpReply, HttpRouter, PathPattern, Pusher, Responder, Step, StubServer, WsScript,
+    ConnectionsView, Frame, HttpReply, HttpRouter, PathPattern, Pusher, Responder, Step,
+    StubServer, WsScript,
 };
 use fbc_core::{Envelope, ExecEvent, Secret, Secrets};
 use fbc_runtime::http::Method;
@@ -960,41 +965,368 @@ async fn an_unanswered_auth_frame_times_out_the_login_and_stops_with_nothing_pla
     );
 }
 
-#[tokio::test]
-async fn an_unanswered_place_times_out_and_stop_leaves_it_to_cancel_on_disconnect() {
-    // Everything is answered but the place: the ack step times out and the order is not
-    // acknowledged. Paradex takes no cancel by client id before the acknowledgement, so Stop's
-    // cancel waits for one; none comes within the step timeout, so nothing more is sent and the
-    // socket's close leaves the order to cancel-on-disconnect.
-    let with = responder(Arc::new(Mutex::new(Placed::default())));
+/// What the venue answers an order query (`GET /orders-history`) about the placed order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum History {
+    /// One row: the order under [`VID`], OPEN, nothing of it filled.
+    Resting,
+    /// One row: the order under [`VID`], CLOSED by USER_CANCELED with nothing filled.
+    Ended,
+    /// No row.
+    Absent,
+    /// HTTP 500.
+    Error,
+}
+
+/// The one row, in the shape of `fixtures/paradex/exec/rest-orders-history-*.json`, of the order
+/// the stub saw placed under [`VID`], `status` and ended for `reason`, nothing of it filled.
+fn history_row(status: &str, reason: &str, placed: &Placed) -> String {
+    let row = json!({
+        "id": VID, "client_id": placed.cid, "market": MARKET, "side": "BUY", "type": "LIMIT",
+        "instruction": "POST_ONLY", "price": placed.price, "size": placed.size,
+        "remaining_size": placed.size, "status": status, "cancel_reason": reason, "flags": [],
+        "avg_fill_price": "", "seq_no": 45, "stp": "EXPIRE_TAKER", "trigger_price": "0",
+    });
+    json!({"next": null, "prev": null, "results": [row]}).to_string()
+}
+
+/// `GET /orders-history`'s answer about the order the stub saw placed, as `history` says.
+fn history_answer(history: History, placed: &Placed) -> HttpReply {
+    match history {
+        History::Resting => reply(200, history_row("OPEN", "", placed)),
+        History::Ended => reply(200, history_row("CLOSED", "USER_CANCELED", placed)),
+        History::Absent => reply(200, r#"{"next":null,"prev":null,"results":[]}"#),
+        History::Error => reply(500, r#"{"error":"INTERNAL_ERROR","message":"a stub"}"#),
+    }
+}
+
+/// Each order query the stub answered: its query string, and whether the order socket's latest
+/// connection was still open then, with no close frame from the session ([`socket_open`]).
+type Asked = Arc<Mutex<Vec<(String, bool)>>>;
+
+/// Whether the latest connection of `view` is open, with no close frame from the session.
+fn socket_open(view: &ConnectionsView) -> bool {
+    view.connections()
+        .last()
+        .is_some_and(|conn| conn.open && !conn.client_closed)
+}
+
+/// [`routes`] with `GET /orders-history` answering `history` about the order `placed`, each
+/// query recorded in `asked` against the stub's connections `conns`.
+fn routes_asked(
+    history: History,
+    placed: Arc<Mutex<Placed>>,
+    asked: Asked,
+    conns: Arc<OnceLock<ConnectionsView>>,
+) -> HttpRouter {
+    routes().route_fn(
+        Method::GET,
+        PathPattern::exact("/v1/orders-history"),
+        move |req| {
+            let open = conns.get().is_some_and(socket_open);
+            let query = req.query.clone().unwrap_or_default();
+            asked.lock().unwrap().push((query, open));
+            history_answer(history, &placed.lock().unwrap())
+        },
+    )
+}
+
+/// [`responder`]'s answers, the place taken and never answered.
+fn respond_unacked(
+    placed: Arc<Mutex<Placed>>,
+) -> impl Fn(&Frame) -> Result<Vec<Frame>, String> + Send + Sync + 'static {
+    let answer = respond_full(
+        placed,
+        Arc::new(Vec::new()),
+        End::Canceled,
+        End::Canceled,
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+    );
+    move |frame| {
+        let frames = answer(frame)?;
+        let placed = matches!(frame, Frame::Text(t) if t.contains(r#""order.create""#));
+        Ok(if placed { Vec::new() } else { frames })
+    }
+}
+
+/// What a run whose place is never acknowledged did.
+struct Unacked {
+    report: trade::Report,
+    printed: String,
+    /// The order frames the session sent on the socket, in order: every `order.` method but the
+    /// cancel-on-disconnect arm, with its params.
+    sent: Vec<(String, Value)>,
+    /// Each order query the stub answered ([`Asked`]).
+    asked: Vec<(String, bool)>,
+    placed: Placed,
+}
+
+/// The order frames `stub` received: every `order.` method but the cancel-on-disconnect arm,
+/// with its params, in order.
+fn order_frames(stub: &StubServer) -> Vec<(String, Value)> {
+    stub.connections()
+        .iter()
+        .flat_map(|c| c.received.iter())
+        .filter_map(|f| match f {
+            Frame::Text(t) => serde_json::from_str::<Value>(t).ok(),
+            Frame::Binary(_) => None,
+        })
+        .map(|v| {
+            (
+                v["method"].as_str().unwrap_or("").to_owned(),
+                v["params"].clone(),
+            )
+        })
+        .filter(|(m, _)| m.starts_with("order.") && m != "order.cancel_on_disconnect")
+        .collect()
+}
+
+/// Runs testnet_trade against a stub that never acknowledges the place and answers an order
+/// query as `history` says, with a step timeout of `timeout` seconds; `frames` frames come in on
+/// the socket.
+async fn run_unacked(history: History, timeout: u64, frames: usize) -> Unacked {
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let with = Responder::new(respond_unacked(Arc::clone(&placed)));
     let mut script = vec![Step::Accept];
-    script.extend((0..6).map(|_| Step::Respond {
+    script.extend((0..frames).map(|_| Step::Respond {
         conn: 0,
         with: with.clone(),
     }));
-    script.push(Step::Read { conn: 0 });
-    let stub = StubServer::start(WsScript::new(script), routes())
-        .await
-        .unwrap();
+    run_unacked_on(script, placed, history, timeout).await
+}
+
+/// A stub on a thread and a runtime of its own, so a responder that waits holds nothing of the
+/// run: both end once the sender handed back with it is dropped.
+async fn stub_apart(
+    script: WsScript,
+    routes: HttpRouter,
+) -> (StubServer, tokio::sync::oneshot::Sender<()>) {
+    let (hand, started) = tokio::sync::oneshot::channel();
+    let (running, done) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _ = hand.send(StubServer::start(script, routes).await.unwrap());
+            let _ = done.await;
+        });
+    });
+    (started.await.unwrap(), running)
+}
+
+/// Runs testnet_trade against a stub playing `script`, whose responders keep the order placed in
+/// `placed`, and answering an order query as `history` says, with a step timeout of `timeout`
+/// seconds.
+async fn run_unacked_on(
+    script: Vec<Step>,
+    placed: Arc<Mutex<Placed>>,
+    history: History,
+    timeout: u64,
+) -> Unacked {
+    let asked: Asked = Arc::default();
+    let conns = Arc::new(OnceLock::new());
+    let routes = routes_asked(
+        history,
+        Arc::clone(&placed),
+        Arc::clone(&asked),
+        Arc::clone(&conns),
+    );
+    let (stub, _running) = stub_apart(WsScript::new(script), routes).await;
+    let _ = conns.set(stub.connections_view());
     let mut opts = options(&stub, "10");
-    opts.step_timeout_secs = 1;
+    opts.step_timeout_secs = timeout;
     let (report, printed) = run_against(&opts).await;
     stub.finished().await.unwrap();
-    assert!(!report.ok, "{printed}");
+    let sent = order_frames(&stub);
+    let asked = asked.lock().unwrap().clone();
+    let placed = std::mem::take(&mut *placed.lock().unwrap());
+    Unacked {
+        report,
+        printed,
+        sent,
+        asked,
+        placed,
+    }
+}
+
+/// The order the stub saw placed, as the run names one possibly live on the venue.
+fn possibly_live(placed: &Placed) -> String {
+    format!(
+        "possibly live on Paradex: BUY {} at {} on {MARKET}, client id {}; check Paradex and \
+         cancel it by hand",
+        placed.size, placed.price, placed.cid
+    )
+}
+
+/// Asserts what every run whose place was never acknowledged holds to: it fails, it goes on to
+/// Stop from the place, it places once and never again (decision 0005), and it asks Paradex
+/// about the order once, by its client id, while the order socket is open.
+fn asked_once_and_never_placed_again(run: &Unacked) {
+    let Unacked { printed, .. } = run;
+    assert!(!run.report.ok, "{printed}");
+    assert!(printed.contains("DONE failed"), "{printed}");
     assert_eq!(
-        steps(&printed),
+        steps(printed),
         ["login", "arm", "resync", "start", "place", "stop"],
         "{printed}"
     );
+    let creates = run.sent.iter().filter(|(m, _)| m == "order.create").count();
+    assert_eq!(creates, 1, "{:?}", run.sent);
+    assert_eq!(run.report.places_sent, 1, "{printed}");
+    assert_eq!(run.asked.len(), 1, "{:?}:\n{printed}", run.asked);
+    let (query, open) = &run.asked[0];
+    assert!(
+        query
+            .split('&')
+            .any(|p| p == format!("client_id={}", run.placed.cid)),
+        "{query}"
+    );
+    assert!(open, "the query came after the close:\n{printed}");
+    assert!(
+        printed.contains("NOTE asking Paradex about our order (client id sequence "),
+        "{printed}"
+    );
+    assert!(!printed.contains("FBC-m8vm"), "{printed}");
+}
+
+/// Asserts the run ended naming the order possibly live on the venue, with why it may rest, and
+/// that nothing but the place went out on the socket.
+fn named_possibly_live(run: &Unacked) {
+    let Unacked { printed, .. } = run;
+    assert_eq!(run.sent.len(), 1, "{:?}", run.sent);
+    assert_eq!(run.report.cancels_sent, 0, "{printed}");
+    let stop = printed.find("STEP stop").unwrap();
+    let why = printed
+        .find(
+            "NOTE 1 orders still unacknowledged: each may rest on Paradex, since the session's \
+             stop closes its connection with a close frame, which a venue may read as a graceful \
+             close that cancels nothing (decisions 0160, 0169); check Paradex and cancel it by \
+             hand",
+        )
+        .unwrap_or_else(|| panic!("why the order may rest is not said:\n{printed}"));
+    assert!(why < stop, "{printed}");
+    let named = format!(
+        "NOTE an order of ours did not end cancelled: venue order none is Unknown; {}",
+        possibly_live(&run.placed)
+    );
+    let named = printed
+        .find(&named)
+        .unwrap_or_else(|| panic!("no line {named:?}:\n{printed}"));
+    assert!(
+        drain_line(printed) < named && named < printed.find("DONE failed").unwrap(),
+        "{printed}"
+    );
+}
+
+#[tokio::test]
+async fn an_unacknowledged_place_shown_resting_is_cancelled_by_its_venue_id_before_the_close() {
+    // Nothing answers the place. With the step timeout at 10 s the session's own request
+    // deadline (5 s) reports it Unknown, which ends the ack's wait; at 2 s the wait ends first,
+    // and the ladder's intent timeout, no longer than the step timeout, moves the order to
+    // Unknown. Either way Stop's pass of the ladder asks Paradex about it, the answer shows it
+    // resting under its venue id, and Stop's cancel of it is built, sent, acknowledged and seen
+    // to end it, all before the session closes. The run still fails: the place was never
+    // acknowledged.
+    for timeout in [10, 2] {
+        let run = run_unacked(History::Resting, timeout, 8).await;
+        let Unacked { printed, sent, .. } = &run;
+        asked_once_and_never_placed_again(&run);
+        let how = if timeout == 10 {
+            "the place came back Unknown"
+        } else {
+            "TIMEOUT ack"
+        };
+        assert!(printed.contains(how), "{how}:\n{printed}");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1].0, "order.cancel", "{sent:?}");
+        assert_eq!(sent[1].1["id"], VID, "{sent:?}");
+        assert_eq!(run.report.cancels_sent, 1, "{printed}");
+        assert!(printed.contains("shows it resting"), "{printed}");
+        assert!(printed.contains("cancel all: 1 cancels sent"), "{printed}");
+        // Nothing is left to check by hand (that Stop waits for the cancel's answer and the
+        // order's end: `stop_waits_for_its_cancels_answer_and_the_orders_end_before_the_close`).
+        for left in [
+            "orders still unacknowledged",
+            "possibly live",
+            "did not end cancelled",
+        ] {
+            assert!(!printed.contains(left), "{left}:\n{printed}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unacknowledged_place_shown_ended_is_said_ended_and_nothing_cancels_it() {
+    let run = run_unacked(History::Ended, 2, 7).await;
+    let Unacked { printed, sent, .. } = &run;
+    asked_once_and_never_placed_again(&run);
+    assert!(
+        printed.contains("shows it ended: cancelled (Requested)"),
+        "{printed}"
+    );
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(run.report.cancels_sent, 0, "{printed}");
+    for left in [
+        "orders still unacknowledged",
+        "possibly live",
+        "did not end cancelled",
+    ] {
+        assert!(!printed.contains(left), "{left}:\n{printed}");
+    }
+}
+
+#[tokio::test]
+async fn an_unacknowledged_place_the_history_does_not_list_is_named_possibly_live() {
+    // fbc-oms ends no order on one answer that does not list it: the history may lag the order
+    // (decisions 0005, 0109), so the run says so and names it.
+    let run = run_unacked(History::Absent, 2, 7).await;
+    asked_once_and_never_placed_again(&run);
+    assert!(
+        run.printed
+            .contains("does not list it: it never arrived, or the history lags it"),
+        "{}",
+        run.printed
+    );
+    named_possibly_live(&run);
+}
+
+#[tokio::test]
+async fn an_unanswered_place_whose_query_fails_is_named_possibly_live_for_the_owner_to_cancel() {
+    // Everything is answered but the place, and the order query fails (HTTP 500): the ack step
+    // times out, no cancel can name the order, since Paradex takes none by client id before the
+    // acknowledgement, and nothing shows how it stands. It may rest: the session's stop closes
+    // its connection with a close frame, which a venue may read as a graceful close that cancels
+    // nothing (decisions 0160, 0169), so no line leaves it to cancel-on-disconnect.
+    let run = run_unacked(History::Error, 2, 7).await;
+    let printed = &run.printed;
+    asked_once_and_never_placed_again(&run);
     assert!(printed.contains("TIMEOUT ack"), "{printed}");
-    assert!(printed.contains("FBC-m8vm"), "{printed}");
+    assert!(
+        printed.contains(
+            "NOTE the order's fate is not known: Stop asks Paradex about it by its client id \
+             before the session closes and cancels it if it rests, and nothing places it again \
+             (decision 0005). One still unacknowledged then may rest, since the session's stop \
+             closes its connection with a close frame, which a venue may read as a graceful close \
+             that cancels nothing (decisions 0160, 0169); check Paradex and cancel it by hand"
+        ),
+        "{printed}"
+    );
     assert!(
         printed.contains("1 orders not yet acknowledged"),
         "{printed}"
     );
+    assert!(printed.contains("gave no answer: Unknown"), "{printed}");
+    // No line but the arm's own names cancel-on-disconnect, which nothing is left to.
+    let named: Vec<&str> = printed
+        .lines()
+        .filter(|l| l.contains("cancel-on-disconnect"))
+        .collect();
     assert!(
-        printed.contains("cancel-on-disconnect to cancel them"),
-        "{printed}"
+        named.len() == 1 && named[0].starts_with("STEP arm"),
+        "{named:?}"
     );
     assert!(
         printed.contains(
@@ -1002,20 +1334,612 @@ async fn an_unanswered_place_times_out_and_stop_leaves_it_to_cancel_on_disconnec
         ),
         "{printed}"
     );
-    assert_eq!(
-        (report.places_sent, report.cancels_sent),
-        (1, 0),
+    named_possibly_live(&run);
+}
+
+/// Runs testnet_trade as [`run_unacked_on`] does, its REST served apart from the order socket's
+/// stub ([`rest_server`]), so an answer held back on one holds nothing of the other: each
+/// request is answered by `rest`, given its path, which answers `/v1/orders-history` itself.
+async fn run_apart<A, F>(
+    script: Vec<Step>,
+    placed: Arc<Mutex<Placed>>,
+    timeout: u64,
+    rest: A,
+) -> Unacked
+where
+    A: Fn(String) -> F + Clone + Send + 'static,
+    F: Future<Output = Vec<u8>> + Send + 'static,
+{
+    let (stub, _running) = stub_apart(WsScript::new(script), HttpRouter::new()).await;
+    let asked: Asked = Arc::default();
+    let (conns, heard) = (stub.connections_view(), Arc::clone(&asked));
+    let mut opts = options(&stub, "10");
+    opts.step_timeout_secs = timeout;
+    opts.rest_url = rest_server(move |line: String| {
+        let target = line.split(' ').nth(1).unwrap_or("");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if path == "/v1/orders-history" {
+            let query = (query.to_owned(), socket_open(&conns));
+            heard.lock().unwrap().push(query);
+        }
+        rest(path.to_owned())
+    })
+    .await;
+    let (report, printed) = run_against(&opts).await;
+    stub.finished().await.unwrap();
+    let asked = asked.lock().unwrap().clone();
+    Unacked {
+        report,
+        printed,
+        sent: order_frames(&stub),
+        asked,
+        placed: std::mem::take(&mut *placed.lock().unwrap()),
+    }
+}
+
+/// `frames` steps answering connection `conn`'s frames with `with`.
+fn answered(conn: usize, with: &Responder, frames: usize) -> impl Iterator<Item = Step> {
+    let with = with.clone();
+    (0..frames).map(move |_| Step::Respond {
+        conn,
+        with: with.clone(),
+    })
+}
+
+/// The milliseconds since the start on the line of `printed` that starts with `said`.
+fn line_ms(printed: &str, said: &str) -> u64 {
+    let line = printed.lines().find(|l| l.starts_with(said));
+    let line = line.unwrap_or_else(|| panic!("no line {said:?}:\n{printed}"));
+    let at = line.split_whitespace().find_map(|w| w.strip_prefix('+'));
+    at.unwrap().trim_end_matches("ms").parse().unwrap()
+}
+
+#[tokio::test]
+async fn an_unanswered_place_and_query_end_within_the_step_timeout_named_possibly_live() {
+    // Neither the place nor the order query is ever answered: Stop waits for either at most the
+    // step timeout, then says the order may rest and ends.
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let with = Responder::new(respond_unacked(Arc::clone(&placed)));
+    let mut script = vec![Step::Accept];
+    script.extend(answered(0, &with, 7));
+    let run = run_apart(script, placed, 2, |path| async move {
+        if path == "/v1/orders-history" {
+            return std::future::pending().await;
+        }
+        flat_rest(&path)
+    })
+    .await;
+    asked_once_and_never_placed_again(&run);
+    assert!(!run.printed.contains("gave no answer"), "{}", run.printed);
+    named_possibly_live(&run);
+    // From the ack's timeout to the end of Stop: its one wait of 2 s, with room for a loaded
+    // host, and never a second one.
+    let waited = line_ms(&run.printed, "STEP stop") - line_ms(&run.printed, "TIMEOUT ack");
+    assert!(
+        (2_000..4_000).contains(&waited),
+        "{waited}:\n{}",
+        run.printed
+    );
+}
+
+/// What the stub answers Stop's cancel of the order the query showed resting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopCancel {
+    /// Queued and then ended by it, 700 ms after it came in.
+    Late,
+    /// Nothing.
+    Unanswered,
+    /// An error of the venue's refusing it; the order stays.
+    Refused,
+    /// The order's fill, its end with nothing open, and then that error: a fill came first.
+    FilledFirst,
+}
+
+/// Runs testnet_trade against a stub that never acknowledges the place, shows its order resting
+/// when asked, and answers Stop's cancel of it as `cancel` says, with a step timeout of 2 s.
+/// `GET /positions` shows what filled.
+async fn run_shown_resting(cancel: StopCancel) -> Unacked {
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let answer = respond_unacked(Arc::clone(&placed));
+    let order = Arc::clone(&placed);
+    let with = Responder::new(move |frame| {
+        let frames = answer(frame)?;
+        let req: Value = match frame {
+            Frame::Text(text) => serde_json::from_str(text).map_err(|e| e.to_string())?,
+            Frame::Binary(_) => return Ok(frames),
+        };
+        if req["method"] != "order.cancel" {
+            return Ok(frames);
+        }
+        let refused = Frame::text(
+            json!({"jsonrpc": "2.0", "error": {"code": 100, "message": "a stub"}, "id": req["id"]})
+                .to_string(),
+        );
+        Ok(match cancel {
+            StopCancel::Late => {
+                // The stub has a thread of its own, so this holds nothing of the run.
+                std::thread::sleep(Duration::from_millis(700));
+                frames
+            }
+            StopCancel::Unanswered => Vec::new(),
+            StopCancel::Refused => vec![refused],
+            StopCancel::FilledFirst => {
+                let p = order.lock().unwrap();
+                let filled = order_ended(End::Filled, 1, 5_001, VID, &p.cid, &p.price, &p.size);
+                vec![
+                    Frame::Binary(fill_event(5_000, VID, &p.cid, &p.price)),
+                    Frame::Binary(filled),
+                    refused,
+                ]
+            }
+        })
+    });
+    let mut script = vec![Step::Accept];
+    script.extend(answered(0, &with, 8));
+    let shown = Arc::clone(&placed);
+    let asked = Arc::new(AtomicU64::new(0));
+    let run = run_apart(script, placed, 2, move |path| {
+        let body = match path.as_str() {
+            "/v1/orders-history" => {
+                asked.fetch_add(1, Ordering::SeqCst);
+                history_row("OPEN", "", &shown.lock().unwrap()).into_bytes()
+            }
+            // Stop's own read, after the query.
+            "/v1/positions"
+                if cancel == StopCancel::FilledFirst && asked.load(Ordering::SeqCst) > 0 =>
+            {
+                position_answer("0.00001").into_bytes()
+            }
+            _ => flat_rest(&path),
+        };
+        async move { body }
+    })
+    .await;
+    asked_once_and_never_placed_again(&run);
+    let Unacked { printed, sent, .. } = &run;
+    // One cancel, by the venue id the answer gave, never sent again.
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1].0, "order.cancel", "{sent:?}");
+    assert_eq!(sent[1].1["id"], VID, "{sent:?}");
+    assert_eq!(run.report.cancels_sent, 1, "{printed}");
+    run
+}
+
+#[tokio::test]
+async fn stop_waits_for_its_cancels_answer_and_the_orders_end_before_the_close() {
+    // Nothing of the cancel's answer is there when Stop asks for the positions, which are
+    // answered at once: Stop waits for it, and for the order event ending the order, first.
+    let run = run_shown_resting(StopCancel::Late).await;
+    let printed = &run.printed;
+    assert!(
+        printed.contains("DRAIN 0 frames and HTTP answers handed on after Stop"),
         "{printed}"
     );
-    let sent = methods(&stub);
-    assert_eq!(sent.iter().filter(|m| *m == "order.create").count(), 1);
-    // No cancel names the unacknowledged order, since none can before its acknowledgement, and
-    // no instrument cancel-all is built (decision 0165): it is left to cancel-on-disconnect.
-    let cancels: Vec<&String> = sent
-        .iter()
-        .filter(|m| m.starts_with("order.cancel") && *m != "order.cancel_on_disconnect")
-        .collect();
-    assert!(cancels.is_empty(), "{sent:?}");
+    for left in ["possibly live", "did not end cancelled", "TIMEOUT stop"] {
+        assert!(!printed.contains(left), "{left}:\n{printed}");
+    }
+}
+
+#[tokio::test]
+async fn an_order_shown_resting_whose_cancel_is_refused_or_unanswered_is_named_possibly_live() {
+    for cancel in [StopCancel::Refused, StopCancel::Unanswered] {
+        let run = run_shown_resting(cancel).await;
+        let printed = &run.printed;
+        let said = match cancel {
+            StopCancel::Refused => "came back Rejected",
+            _ => "a Stop cancel's acknowledgement did not happen within 2 s",
+        };
+        assert!(printed.contains(said), "{cancel:?}:\n{printed}");
+        let named = format!(
+            "NOTE an order of ours did not end cancelled: venue order {VID} is Open; {}",
+            possibly_live(&run.placed)
+        );
+        assert!(
+            printed.contains(&named),
+            "{cancel:?}: {named:?}:\n{printed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_fill_that_comes_before_stops_cancel_fails_the_run_and_is_not_called_possibly_live() {
+    let run = run_shown_resting(StopCancel::FilledFirst).await;
+    let printed = &run.printed;
+    for said in [
+        "NOTE a fill: ",
+        "NOTE an order of ours ended at Stop without being cancelled: Filled",
+        "NOTE the inventory moved from 0 to 1 lots during the run: a fill happened",
+    ] {
+        assert!(printed.contains(said), "{said:?}:\n{printed}");
+    }
+    assert!(!printed.contains("possibly live"), "{printed}");
+}
+
+#[tokio::test]
+async fn an_order_shown_resting_once_stops_wait_is_over_is_cancelled_before_the_close() {
+    // The answer comes only once Stop, its wait over, reads the positions, whose answer waits
+    // for it: the session is still open, so the order is cancelled then, once, and seen to end.
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let with = Responder::new(respond_unacked(Arc::clone(&placed)));
+    let mut script = vec![Step::Accept];
+    script.extend(answered(0, &with, 8));
+    let shown = Arc::clone(&placed);
+    let (compares, answers) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let reads = Arc::new(AtomicU64::new(0));
+    let run = run_apart(script, placed, 2, move |path| {
+        let (shown, reads) = (Arc::clone(&shown), Arc::clone(&reads));
+        let (compares, answers) = (Arc::clone(&compares), Arc::clone(&answers));
+        async move {
+            if path == "/v1/orders-history" {
+                compares.notified().await;
+                answers.notify_one();
+                return history_row("OPEN", "", &shown.lock().unwrap()).into_bytes();
+            }
+            // The first read of the positions is the resync's, the second Stop's own.
+            if path == "/v1/positions" && reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                compares.notify_one();
+                answers.notified().await;
+                // Time for the session to read the query's answer.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            flat_rest(&path)
+        }
+    })
+    .await;
+    asked_once_and_never_placed_again(&run);
+    let Unacked { printed, sent, .. } = &run;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1].0, "order.cancel", "{sent:?}");
+    assert_eq!(sent[1].1["id"], VID, "{sent:?}");
+    assert_eq!(run.report.cancels_sent, 1, "{printed}");
+    for said in [
+        "NOTE 1 orders still unacknowledged: ",
+        "shows it resting",
+        "NOTE 1 of the orders left unacknowledged were shown resting since, and Stop's cancels \
+         ended them: nothing of them is left to cancel by hand",
+        "cancel all: 1 cancels sent",
+    ] {
+        assert!(printed.contains(said), "{said:?}:\n{printed}");
+    }
+    for left in ["possibly live", "did not end cancelled"] {
+        assert!(!printed.contains(left), "{left}:\n{printed}");
+    }
+}
+
+#[tokio::test]
+async fn a_place_whose_connection_dropped_is_asked_about_once_the_session_places_again() {
+    // The connection drops with the place unanswered, and the next one's login is answered only
+    // after the ack's wait, so Stop begins with no connection to ask over. The ladder asks about
+    // an order once (decision 0005), so Stop keeps that question until the session places again:
+    // that connection's resync lists no open order, Paradex's answer shows the order resting,
+    // and it is cancelled on that connection.
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let answer = Arc::new(respond_unacked(Arc::clone(&placed)));
+    let first = {
+        let answer = Arc::clone(&answer);
+        Responder::new(move |frame| answer(frame))
+    };
+    let next = Responder::new(move |frame| {
+        if matches!(frame, Frame::Text(t) if t.contains(r#""method":"auth""#)) {
+            // Past the ack's 3 s from the place, and well within Stop's after it. The stub has
+            // a thread of its own, so this holds nothing of the run.
+            std::thread::sleep(Duration::from_millis(3_300));
+        }
+        answer(frame)
+    });
+    let mut script = vec![Step::Accept];
+    script.extend((0..7).map(|_| Step::Respond {
+        conn: 0,
+        with: first.clone(),
+    }));
+    script.extend([Step::Close { conn: 0 }, Step::Accept]);
+    // auth, four subscriptions, the arm and the cancel.
+    script.extend((0..7).map(|_| Step::Respond {
+        conn: 1,
+        with: next.clone(),
+    }));
+    let run = run_unacked_on(script, placed, History::Resting, 3).await;
+    let Unacked { printed, sent, .. } = &run;
+    asked_once_and_never_placed_again(&run);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1].0, "order.cancel", "{sent:?}");
+    assert_eq!(sent[1].1["id"], VID, "{sent:?}");
+    assert!(!printed.contains("possibly live"), "{printed}");
+}
+
+#[tokio::test]
+async fn a_place_whose_connection_never_comes_back_is_named_possibly_live_and_said_not_asked_about()
+{
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let answer = Responder::new(respond_unacked(Arc::clone(&placed)));
+    let mut script = vec![Step::Accept];
+    script.extend((0..7).map(|_| Step::Respond {
+        conn: 0,
+        with: answer.clone(),
+    }));
+    // Nothing completes another connection's upgrade.
+    script.push(Step::Close { conn: 0 });
+    let run = run_unacked_on(script, placed, History::Resting, 2).await;
+    let Unacked { printed, sent, .. } = &run;
+    assert!(!run.report.ok, "{printed}");
+    assert!(run.asked.is_empty(), "{:?}:\n{printed}", run.asked);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    for said in [
+        "NOTE 1 orders still unacknowledged: each may rest on Paradex, since no question about it \
+         went out (the session had no connection that places to ask Paradex over, or did not send \
+         it), and nothing shows how it stands; check Paradex and cancel it by hand",
+        &possibly_live(&run.placed),
+    ] {
+        assert!(printed.contains(said), "{said:?}:\n{printed}");
+    }
+    assert!(printed.contains("DONE failed"), "{printed}");
+}
+
+/// Runs testnet_trade against a stub whose order event ends the placed order before any answer
+/// to the place, and then drops the connection; the next one's resync still lists the order
+/// resting, and an order query about it is answered as `history` says, `held` after it came in:
+/// its report, what it printed, the order frames it sent, each query and the order.
+async fn run_shown_resting_after_it_ended(history: History, held: Duration) -> Unacked {
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let with = responder(Arc::clone(&placed));
+    // The place, taken and answered by its order's end alone.
+    let ends = {
+        let placed = Arc::clone(&placed);
+        let takes = respond_unacked(Arc::clone(&placed));
+        Responder::new(move |frame| {
+            takes(frame)?;
+            let p = placed.lock().unwrap();
+            let ended = order_closed_on(1, 5_001, VID, &p.cid, &p.price, &p.size);
+            Ok(vec![Frame::Binary(ended)])
+        })
+    };
+    let mut script = vec![Step::Accept];
+    script.extend(answered(0, &with, 6));
+    script.extend([
+        Step::Respond {
+            conn: 0,
+            with: ends,
+        },
+        // The session has read the order's end before its connection drops.
+        Step::Barrier { conn: 0 },
+        Step::Close { conn: 0 },
+        Step::Accept,
+    ]);
+    script.extend(answered(1, &with, 6));
+    let shown = Arc::clone(&placed);
+    run_apart(script, placed, 3, move |path| {
+        let shown = Arc::clone(&shown);
+        async move {
+            let listed = |history| history_answer(history, &shown.lock().unwrap()).body;
+            match path.as_str() {
+                "/v1/orders-history" => {
+                    tokio::time::sleep(held).await;
+                    listed(history)
+                }
+                // The open orders lag: the placed order still rests there after its end.
+                "/v1/orders" if !shown.lock().unwrap().cid.is_empty() => listed(History::Resting),
+                _ => flat_rest(&path),
+            }
+        }
+    })
+    .await
+}
+
+/// The line naming the order `placed`, shown resting after it ended here, as one that may rest.
+fn shown_resting_named(placed: &Placed) -> String {
+    format!(
+        "NOTE a resync showed an order of ours resting that had ended here, and no order query \
+         has shown it ended: {}",
+        possibly_live(placed)
+    )
+}
+
+#[tokio::test]
+async fn an_order_a_resync_shows_resting_after_it_ended_is_queried_and_named_unless_shown_ended() {
+    // Decision 0080: the registry holds the order ended, so no cancel of it can be built; the
+    // session tells it unprotected and the link asks about it, with no pass of the ladder. An
+    // answer showing it ended settles it. One showing it resting, or not listing it, leaves it
+    // possibly live, and the run names it, since Stop can send nothing for it.
+    for history in [History::Ended, History::Resting, History::Absent] {
+        let run = run_shown_resting_after_it_ended(history, Duration::ZERO).await;
+        let Unacked { printed, sent, .. } = &run;
+        assert!(!run.report.ok, "{history:?}:\n{printed}");
+        assert_eq!(run.asked.len(), 1, "{history:?}: {:?}", run.asked);
+        assert_eq!(sent.len(), 1, "{history:?}: {sent:?}");
+        assert_eq!(sent[0].0, "order.create", "{history:?}: {sent:?}");
+        assert!(
+            printed.contains("the registry holds it ended or not at all"),
+            "{history:?}:\n{printed}"
+        );
+        let answered = match history {
+            History::Ended => "shows it ended: cancelled (Requested)",
+            History::Resting => "shows it resting",
+            _ => "does not list it, though a resync showed it resting: the history lags it",
+        };
+        assert!(printed.contains(answered), "{history:?}:\n{printed}");
+        let named = shown_resting_named(&run.placed);
+        assert_eq!(
+            printed.contains(&named),
+            history != History::Ended,
+            "{history:?}: {named:?}:\n{printed}"
+        );
+        assert!(printed.contains("DONE failed"), "{history:?}:\n{printed}");
+    }
+}
+
+#[tokio::test]
+async fn stop_waits_for_the_answer_about_an_order_a_resync_showed_resting_after_it_ended() {
+    // The query goes out within the ack's 3 s and is answered 3.7 s later: after Stop began and
+    // before its own 3 s are over.
+    let held = Duration::from_millis(3_700);
+    let run = run_shown_resting_after_it_ended(History::Ended, held).await;
+    let printed = &run.printed;
+    let answer = "shows it ended: cancelled (Requested)";
+    assert!(
+        printed_before(printed, "TIMEOUT ack", answer)
+            && printed_before(printed, answer, "STEP stop"),
+        "{printed}"
+    );
+    assert!(!printed.contains("possibly live"), "{printed}");
+}
+
+#[tokio::test]
+async fn a_clean_round_trip_whose_ended_order_a_reconnect_shows_resting_fails_and_names_it() {
+    // Every step happened and the order ended cancelled. As Stop reads the positions, its
+    // connection drops, and the next one's resync and the link's query both show the order
+    // resting: that alone fails the run, which names the order.
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let serves = Arc::clone(&placed);
+    let (script, pusher) = WsScript::serving(move |_| responder(Arc::clone(&serves)));
+    let stub = StubServer::start(script, HttpRouter::new()).await.unwrap();
+    let mut opts = options(&stub, "10");
+    let shown = Arc::clone(&placed);
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let reads = Arc::new(AtomicU64::new(0));
+    opts.rest_url = rest_server(move |line: String| {
+        let (shown, pusher) = (Arc::clone(&shown), pusher.clone());
+        let (asked, reads) = (Arc::clone(&asked), Arc::clone(&reads));
+        async move {
+            let target = line.split(' ').nth(1).unwrap_or("");
+            let path = target.split('?').next().unwrap_or("");
+            let resting = || history_row("OPEN", "", &shown.lock().unwrap()).into_bytes();
+            match path {
+                "/v1/orders-history" => {
+                    asked.notify_one();
+                    return resting();
+                }
+                "/v1/orders" if !shown.lock().unwrap().cid.is_empty() => return resting(),
+                // The first read is the resync's, the second Stop's own.
+                "/v1/positions" if reads.fetch_add(1, Ordering::SeqCst) == 1 => {
+                    pusher.close(0).await.unwrap();
+                    asked.notified().await;
+                    // Time for the session to read the query's answer.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                _ => {}
+            }
+            flat_rest(path)
+        }
+    })
+    .await;
+    let (report, printed) = run_against(&opts).await;
+    assert!(stub.failures().is_empty(), "{:?}", stub.failures());
+    assert_eq!(
+        steps(&printed),
+        [
+            "login",
+            "arm",
+            "resync",
+            "start",
+            "place",
+            "ack",
+            "cancel",
+            "cancel-ack",
+            "closed",
+            "stop"
+        ],
+        "{printed}"
+    );
+    assert_eq!(
+        (report.places_sent, report.cancels_sent),
+        (1, 1),
+        "{printed}"
+    );
+    let named = shown_resting_named(&placed.lock().unwrap());
+    assert!(printed.contains(&named), "{named:?}:\n{printed}");
+    assert!(!report.ok, "{printed}");
+    assert!(printed.contains("DONE failed"), "{printed}");
+}
+
+/// The client ids of the next `N` orders of account 1 in our namespace, under a lease of their
+/// own.
+fn minted<const N: usize>() -> [fbc_core::ClientOrderId; N] {
+    use fbc_core::{AccountKey, CidMint, Namespace, NamespaceLease, WallNs};
+    let lease =
+        NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
+    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    std::array::from_fn(|_| mint.mint().unwrap())
+}
+
+#[test]
+fn a_question_counts_as_asked_unless_the_session_says_it_was_not_sent() {
+    use fbc_core::{AckLevel, NotSentReason, RpcId, SubmitOutcome};
+    use fbc_oms::LadderResolution;
+    use link::{LadderCommand, LadderNote, Queried, QueryRead};
+    let [cid, other] = minted();
+    let query = |cid, rpc| LadderNote::Query {
+        cid,
+        rpc: RpcId(rpc),
+        of: Queried::Ladder,
+    };
+    let answer = |rpc, read| LadderNote::QueryAnswer {
+        cid,
+        rpc: RpcId(rpc),
+        of: Queried::Ladder,
+        read,
+        resolution: Some(LadderResolution::Inconclusive),
+    };
+    let not_sent = |rpc| {
+        let why = SubmitOutcome::NotSent(NotSentReason::RateBudget);
+        answer(rpc, QueryRead::Outcome(why))
+    };
+    let unsent = LadderNote::Unsent {
+        cid,
+        what: LadderCommand::Query,
+        why: "Ended".to_owned(),
+    };
+    assert!(!trade::asked_about(&[], cid));
+    assert!(!trade::asked_about(&[unsent], cid));
+    assert!(!trade::asked_about(&[query(other, 1)], cid));
+    assert!(!trade::asked_about(&[query(cid, 1), not_sent(1)], cid));
+    // Waiting for its answer, or answered otherwise: it went out.
+    assert!(trade::asked_about(&[query(cid, 1)], cid));
+    assert!(trade::asked_about(
+        &[query(cid, 1), query(other, 2), not_sent(2)],
+        cid
+    ));
+    for read in [
+        QueryRead::NotFound,
+        QueryRead::Outcome(SubmitOutcome::Unknown),
+        QueryRead::Outcome(SubmitOutcome::Accepted {
+            ack: AckLevel::Provisional,
+        }),
+    ] {
+        let notes = [query(cid, 1), answer(1, read)];
+        assert!(trade::asked_about(&notes, cid), "{notes:?}");
+    }
+    // The run never says Paradex was asked when it was not.
+    let said = trade::asked_text(&not_sent(1)).unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "the question about our order (client id sequence {}) was not sent: RateBudget; it \
+             stays in doubt, so it may rest",
+            cid.seq()
+        )
+    );
+}
+
+#[test]
+fn the_ladder_sends_no_cancel_by_client_id_within_the_longest_step_timeout() {
+    // Stop runs the ladder for at most one step timeout: at the longest one the flag takes, an
+    // order in doubt is asked about and named, as the module documentation says, and the
+    // ladder's tombstone never comes due.
+    let with = |secs: &str| {
+        let mut argv = strings(&MARKET_ARGS);
+        argv.extend(strings(&["--step-timeout", secs]));
+        args::parse(argv)
+    };
+    let Ok(Parsed::Trade(longest)) = with("120") else {
+        panic!("120 s is taken");
+    };
+    assert!(with("121").is_err());
+    // With the session's own request deadline, which may come before Stop does.
+    let longest = Duration::from_secs(longest.step_timeout_secs) + Duration::from_secs(5);
+    assert!(trade::MAX_UNKNOWN > longest);
 }
 
 #[tokio::test]
@@ -2341,41 +3265,25 @@ fn sbe_fixture(name: &str) -> Vec<u8> {
         .collect()
 }
 
-/// A loopback HTTP/1.1 server standing in for the stub's REST endpoint in one test: it answers
-/// the login, the order book and `GET /orders` as [`routes`] does, and `GET /positions` flat;
-/// as the second read of the positions (Stop's, the resync's being the first) comes in, it first
-/// pushes `position` on the order socket through `pusher` and waits for the session's pong to a
-/// ping sent after it, so the session has read it, then answers. Its base URL, at `/v1`.
-async fn stop_read_server(pusher: Pusher, position: Vec<u8>) -> String {
+/// A loopback HTTP/1.1 server standing in for the stub's REST endpoint in one test: each request
+/// is handed to `answer` by its request line and answered 200 with the body that gives, or not at
+/// all while that never ends. Its base URL, at `/v1`.
+async fn rest_server<A, F>(answer: A) -> String
+where
+    A: Fn(String) -> F + Clone + Send + 'static,
+    F: Future<Output = Vec<u8>> + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
-    let book = Arc::new(fs::read(fixture("paradex/rest/orderbook-btc-2002.json")).unwrap());
-    let reads = Arc::new(AtomicU64::new(0));
     tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
-            let (pusher, position) = (pusher.clone(), position.clone());
-            let (book, reads) = (Arc::clone(&book), Arc::clone(&reads));
+            let answer = answer.clone();
             tokio::spawn(async move {
                 let (mut socket, line) = read_request(socket).await;
-                let path = line.split(' ').nth(1).unwrap_or("");
-                let path = path.split('?').next().unwrap_or("");
-                let empty = br#"{"results":[]}"#.to_vec();
-                let body = match path {
-                    "/v1/auth" => format!(r#"{{"jwt_token":"{TOKEN}"}}"#).into_bytes(),
-                    "/v1/orders" => empty,
-                    "/v1/positions" => {
-                        if reads.fetch_add(1, Ordering::SeqCst) == 1 {
-                            pusher.push(0, Frame::Binary(position)).await.unwrap();
-                            assert!(pusher.barrier(0).await, "the session read the position");
-                        }
-                        empty
-                    }
-                    _ if path == format!("/v1/orderbook/{MARKET}") => book.to_vec(),
-                    _ => panic!("an unexpected request {line}"),
-                };
+                let body = answer(line).await;
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -2387,6 +3295,40 @@ async fn stop_read_server(pusher: Pusher, position: Vec<u8>) -> String {
         }
     });
     format!("http://{addr}/v1")
+}
+
+/// What [`rest_server`] answers on `path` as [`routes`] does: the login, the order book, and no
+/// open order or position.
+fn flat_rest(path: &str) -> Vec<u8> {
+    match path {
+        "/v1/auth" => format!(r#"{{"jwt_token":"{TOKEN}"}}"#).into_bytes(),
+        "/v1/orders" | "/v1/positions" => br#"{"results":[]}"#.to_vec(),
+        _ if path == format!("/v1/orderbook/{MARKET}") => {
+            fs::read(fixture("paradex/rest/orderbook-btc-2002.json")).unwrap()
+        }
+        _ => panic!("an unexpected request of {path}"),
+    }
+}
+
+/// A [`rest_server`] answering as [`flat_rest`] says; as the second read of the positions
+/// (Stop's, the resync's being the first) comes in, it first pushes `position` on the order
+/// socket through `pusher` and waits for the session's pong to a ping sent after it, so the
+/// session has read it, then answers.
+async fn stop_read_server(pusher: Pusher, position: Vec<u8>) -> String {
+    let reads = Arc::new(AtomicU64::new(0));
+    rest_server(move |line: String| {
+        let (pusher, position, reads) = (pusher.clone(), position.clone(), Arc::clone(&reads));
+        async move {
+            let target = line.split(' ').nth(1).unwrap_or("");
+            let path = target.split('?').next().unwrap_or("");
+            if path == "/v1/positions" && reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                pusher.push(0, Frame::Binary(position)).await.unwrap();
+                assert!(pusher.barrier(0).await, "the session read the position");
+            }
+            flat_rest(path)
+        }
+    })
+    .await
 }
 
 /// Reads one HTTP/1.1 request off `socket` whole, its head and then its body by its
@@ -4242,6 +5184,140 @@ fn drain_notes_name_a_cut_drain_and_a_run_that_did_not_end() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("it did not end within 5 s"), "{notes:?}");
     assert_eq!(trade::drain_notes(&late, &cut).len(), 2);
+}
+
+#[test]
+fn a_session_that_ended_before_the_run_names_each_order_that_may_rest() {
+    // Of four orders of ours: `open` rests, `unknown`'s place was never answered, `shown` ended
+    // here and a reconnect's resync showed it resting, and `ended` ended. All but the last may
+    // rest once the session is gone.
+    use fbc_core::{
+        CancelReason, Channel, CidMatch, ItemRef, MonoNs, Namespace, NewOrder, OrderKind, Side,
+        SubmitOutcome, Ticks, Tif, VenueOrderSnapshot, VenueOrderState, WallNs, encode_cid,
+    };
+    use fbc_core::{InstrumentId, Lots};
+    use fbc_oms::{
+        FillLedger, LadderConfig, LedgerConfig, OrderKey, OrderOp, Registry, ResyncSnapshot,
+    };
+    let [open, unknown, shown, ended] = minted();
+    let caps = fbc_venue_paradex::factory::caps();
+    let order_caps = caps.exec.clone().unwrap().order;
+    let (inst, qty) = (InstrumentId::new(1), Lots::new(3).unwrap());
+    let row = |cid, vid: &str, state| VenueOrderSnapshot {
+        cid: Some(CidMatch::Ours(cid)),
+        vid: fbc_core::dispatch(&caps, Namespace::new(1), |s| s.venue_order_id(vid)).unwrap(),
+        inst,
+        side: Side::Sell,
+        state,
+        px: Some(Ticks(620_000)),
+        qty,
+        cum_filled: Lots::ZERO,
+        post_only: None,
+        reduce_only: None,
+    };
+    let ladder = LadderConfig::new(
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+        2,
+    )
+    .unwrap();
+    let snapshot = |orders| ResyncSnapshot {
+        watermark: WallNs(0),
+        requested_at: MonoNs(0),
+        orders,
+        positions: vec![],
+    };
+    let key = |n| OrderKey {
+        venue: Some(n),
+        ingest: n,
+    };
+    let rests = |cid, vid| row(cid, vid, VenueOrderState::Open);
+    let mut reg = Registry::new();
+    let first = vec![rests(open, "V-1"), rests(shown, "V-3"), rests(ended, "V-4")];
+    reg.resync(&ladder, &order_caps, &snapshot(first), key(1))
+        .unwrap();
+    reg.insert(NewOrder {
+        cid: unknown,
+        inst,
+        side: Side::Buy,
+        qty,
+        kind: OrderKind::Limit { px: Ticks(610_000) },
+        tif: Tif::Gtc,
+        channel: Channel::Public,
+        post_only: true,
+        reduce_only: false,
+        reducing: false,
+    })
+    .unwrap();
+    let item = ItemRef {
+        idx: 0,
+        cid: Some(unknown),
+        vid: None,
+    };
+    reg.on_outcome(
+        unknown,
+        OrderOp::Place,
+        &item,
+        &SubmitOutcome::Unknown,
+        MonoNs(1),
+    )
+    .unwrap();
+    let ledger = FillLedger::new(
+        LedgerConfig {
+            max_age: Duration::from_secs(60),
+            max_entries: 10,
+        },
+        WallNs(0),
+    )
+    .unwrap();
+    let mut link = link::Link::new(reg, ledger, order_caps.clone(), ladder);
+    // The link learns each order from what the session tells it; no session is attached, so it
+    // sends nothing.
+    link.on_unprotected(&[
+        rests(open, "V-1"),
+        rests(unknown, "V-2"),
+        rests(shown, "V-3"),
+        rests(ended, "V-4"),
+    ]);
+    let gone = |cid, vid| row(cid, vid, VenueOrderState::Canceled(CancelReason::Requested));
+    let second = vec![rests(open, "V-1"), gone(shown, "V-3"), gone(ended, "V-4")];
+    link.reg()
+        .resync(&ladder, &order_caps, &snapshot(second), key(2))
+        .unwrap();
+    let Ok(Parsed::Trade(opts)) = args::parse(strings(&MARKET_ARGS)) else {
+        panic!("the market flags parse");
+    };
+    let left = trade::may_rest(&opts, &link, &[rests(shown, "V-3")]);
+    let named = |cid, of: &str| {
+        format!(
+            "possibly live on Paradex: {of} on {MARKET}, client id {}; check Paradex and cancel it \
+             by hand",
+            encode_cid(&order_caps.client_id, cid).unwrap()
+        )
+    };
+    assert_eq!(
+        left,
+        [
+            named(open, "SELL 0.00003 at 62000.0"),
+            named(unknown, "BUY 0.00003 at 61000.0"),
+            named(shown, "SELL 0.00003 at 62000.0"),
+        ]
+    );
+    // The session is gone with its connection, dropped with no close frame: that is the reason.
+    let notes = trade::ended_first("it failed", &left[..1]);
+    assert_eq!(
+        notes,
+        [
+            "the session ended before the run did: it failed; nothing more can be sent".to_owned(),
+            format!(
+                "an order of ours may rest: the session ended with its connection, and nothing \
+                 shows that Paradex cancelled it: {}",
+                left[0]
+            ),
+        ]
+    );
+    assert_eq!(trade::ended_first("it failed", &[]), notes[..1]);
 }
 
 #[test]

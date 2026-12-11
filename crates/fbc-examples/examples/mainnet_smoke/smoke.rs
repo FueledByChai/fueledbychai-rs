@@ -20,7 +20,10 @@
 //! order well away from the touch, its ack, its cancel, the cancel's ack, and Stop (the kill
 //! switch and the cancels of our orders still open, by venue id: no resync the session asks views
 //! the account's open orders on Paradex's 6 s snapshot lag bound, so fbc-oms builds no instrument
-//! cancel-all, decision 0165).
+//! cancel-all, decision 0165). A place never acknowledged is asked about before the session
+//! closes, and its order cancelled when Paradex shows it resting; one left in doubt may rest, and
+//! the run names it for the owner to check Paradex and cancel it by hand (FBC-gkdz,
+//! [`crate::trade`]).
 
 use std::time::{Duration, Instant};
 
