@@ -10,7 +10,8 @@
 //! handlers. And wherever on a current-thread runtime the host runs, the answer to each ladder
 //! command that is in the kernel before the next one's turn is handled before the next one is
 //! submitted, and a frame in the kernel as the shard drains before the pass is decided
-//! (FBC-y0cj).
+//! (FBC-y0cj); and so is, before its session ends, a frame in the kernel as a member's own
+//! drain begins (decision 0169, FBC-0imh).
 //!
 //! The reference frames are written from the shard's own thread during the decide pass, on a
 //! socket the test holds, after the pass drained every input; a byte then sent through a second
@@ -23,6 +24,7 @@ mod common;
 #[path = "../../fbc-conformance/src/toy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod exec_toy;
+mod places;
 
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
@@ -48,6 +50,7 @@ use fbc_runtime::{
     MdSession, MdSessionConfig, MdVenue, MdVenueConfig, Member, ProxyConfig, ReconnectPacing,
     ShardError, ShardHost, Unsubmitted, WriteStall,
 };
+use places::{PLACES, Place, Sibling, run_at};
 
 /// The price of the toy's trade the market-data server sends with its upgrade answer.
 const FIRST_PX: i64 = 100;
@@ -1263,111 +1266,6 @@ async fn a_ladder_command_submitted_as_the_session_is_asked_to_drain_is_withdraw
 // host is polled.
 // ---------------------------------------------------------------------------------------------
 
-/// Where, on a current-thread runtime, a shard host's run is polled.
-#[derive(Copy, Clone, Debug)]
-enum Place {
-    /// In `Runtime::block_on`'s own future.
-    BlockOn,
-    /// In a task of the runtime's queue (`tokio::spawn`).
-    Spawn,
-    /// In a task of a `LocalSet` (its `spawn_local`).
-    LocalSet,
-    /// In a task of a `LocalRuntime`'s queue (`spawn_local` with no `LocalSet`).
-    LocalRuntime,
-}
-
-/// [`Place`], every one of them.
-const PLACES: [Place; 4] = [
-    Place::BlockOn,
-    Place::Spawn,
-    Place::LocalSet,
-    Place::LocalRuntime,
-];
-
-/// What shares the run's task, polled before the run each time the task is.
-#[derive(Copy, Clone, Debug)]
-enum Sibling {
-    /// Nothing.
-    None,
-    /// A branch that wakes the task each time, as a wake from anywhere may.
-    Wakes,
-    /// A branch that also spends the whole of the task poll's coop budget every other time, as
-    /// one reading a channel that is never empty does beside the run in a `join!`, which starts
-    /// at another of its branches each time.
-    Spends,
-}
-
-impl Sibling {
-    /// The branch, which never ends.
-    async fn run(self) -> std::convert::Infallible {
-        let mut spend = false;
-        std::future::poll_fn(|cx| {
-            if !matches!(self, Sibling::None) {
-                cx.waker().wake_by_ref();
-            }
-            spend = matches!(self, Sibling::Spends) && !spend;
-            while spend && tokio::task::coop::has_budget_remaining() {
-                let _ = futures_util::FutureExt::now_or_never(tokio::task::coop::consume_budget());
-            }
-            std::task::Poll::Pending
-        })
-        .await
-    }
-}
-
-thread_local! {
-    /// What [`Place::Spawn`]'s task polls. A host's run is not `Send` and `tokio::spawn` takes
-    /// only what is, so the run stays here and the task, which a current-thread runtime polls
-    /// on the one thread that drives it, reaches it here.
-    static SPAWNED: RefCell<Option<LocalRun>> = const { RefCell::new(None) };
-}
-
-/// A run kept for [`SPAWNED`].
-type LocalRun = std::pin::Pin<Box<dyn Future<Output = ()>>>;
-
-/// Runs `run` where `place` says, beside `sibling`, on a runtime of its own whose clock stands
-/// still, so no timer fires: what `run` returns.
-fn run_at<T: 'static>(place: Place, sibling: Sibling, run: impl Future<Output = T> + 'static) -> T {
-    let returned = Rc::new(RefCell::new(None));
-    let slot = Rc::clone(&returned);
-    let run = async move {
-        // A blocked thread keeps the paused clock from auto-advancing while the sockets are idle.
-        let (thaw, frozen) = std::sync::mpsc::channel::<()>();
-        tokio::task::spawn_blocking(move || frozen.recv());
-        let ran = tokio::select! {
-            biased;
-            never = sibling.run() => match never {},
-            ran = run => ran,
-        };
-        *slot.borrow_mut() = Some(ran);
-        drop(thaw);
-    };
-    let mut builder = tokio::runtime::Builder::new_current_thread();
-    builder.enable_all().start_paused(true);
-    match place {
-        Place::BlockOn => builder.build().unwrap().block_on(run),
-        Place::Spawn => {
-            SPAWNED.set(Some(Box::pin(run)));
-            let polled = std::future::poll_fn(|cx| {
-                SPAWNED.with_borrow_mut(|run| run.as_mut().unwrap().as_mut().poll(cx))
-            });
-            let task = async { tokio::spawn(polled).await.unwrap() };
-            builder.build().unwrap().block_on(task);
-            SPAWNED.set(None);
-        }
-        Place::LocalSet => {
-            let runtime = builder.build().unwrap();
-            let task = async { tokio::task::spawn_local(run).await.unwrap() };
-            tokio::task::LocalSet::new().block_on(&runtime, task);
-        }
-        Place::LocalRuntime => {
-            let runtime = builder.build_local(Default::default()).unwrap();
-            runtime.block_on(async { tokio::task::spawn_local(run).await.unwrap() });
-        }
-    }
-    returned.take().expect("the run returned")
-}
-
 /// Reads one masked text frame, as a client sends one, from `socket`.
 fn client_text(socket: &mut std::net::TcpStream) -> String {
     let mut head = [0u8; 2];
@@ -1636,4 +1534,97 @@ fn a_trade_in_the_kernel_as_the_shard_drains_is_handled_before_the_pass_wherever
             assert_eq!(passes, [2], "{place:?} beside {sibling:?}");
         }
     }
+}
+
+/// A decide pass that, on the first pass that finds its session taking places, pushes `planned`
+/// fee queries, writes a venue mode to the session from the shard's own thread, sees it
+/// delivered and asks the session to drain, all in one poll of the host, so the runtime has not
+/// polled its I/O driver since.
+struct DrainsWithAFrameIn {
+    orders: ExecOrders,
+    control: ExecControl,
+    socket: ServerEnd,
+    planned: usize,
+    asked: bool,
+}
+
+impl Decide for DrainsWithAFrameIn {
+    fn decide(&mut self, _: &[InstrumentId], ladder: &mut Ladder) {
+        if !self.orders.may_place() || std::mem::replace(&mut self.asked, true) {
+            return;
+        }
+        for _ in 0..self.planned {
+            ladder.push_control(&self.orders, ControlCommand::FeeQuery);
+        }
+        let mut socket = self.socket.lock().unwrap();
+        let mode = text_frame("mode|m=halted");
+        socket.as_mut().unwrap().write_all(&mode).unwrap();
+        Delivered::new().pass();
+        let bound = DrainBound::new(Duration::from_secs(3_600)).unwrap();
+        self.control.drain_then_stop(bound);
+    }
+}
+
+/// An order-entry handler that counts the venue modes it is handed.
+struct Modes(Rc<Cell<usize>>);
+
+impl ExecHandler for Modes {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        if let ExecEvent::Mode { .. } = env.body {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+}
+
+/// Runs a shard of one order-entry session that [`DrainsWithAFrameIn`] drains with `planned`
+/// commands on the ladder: how many modes the handler was handed, what the session's drain took
+/// and whether it was cut, and the commands handed back.
+async fn drained_with_a_frame_in(planned: usize) -> (usize, (u64, u64), u64) {
+    let (url, socket) = ws_server(Vec::new()).await;
+    let clock = IngestClock::new();
+    let mut config = session_config(&url, &Reserved::default());
+    config.clock = clock.clone();
+    let modes = Rc::new(Cell::new(0));
+    let (mut exec, control) = ExecSession::new(config, Modes(Rc::clone(&modes))).unwrap();
+    let venue = AtOnce {
+        socket: Arc::clone(&socket),
+        delivered: Delivered::new(),
+    };
+    exec.set_journal(Journal::new(Rc::new(RefCell::new(venue))));
+    let mut decide = DrainsWithAFrameIn {
+        orders: exec.orders(),
+        control,
+        socket,
+        planned,
+        asked: false,
+    };
+    let mut host = ShardHost::new(clock);
+    host.run(vec![Member::exec(&mut exec)], &mut decide)
+        .await
+        .unwrap();
+    let counters = exec.counters();
+    let took = (counters.drained, counters.drains_cut);
+    (modes.get(), took, host.unsubmitted())
+}
+
+/// A member's drain hands on what the kernel held as it began (decision 0169 item 3, FBC-0imh),
+/// wherever the host runs, whatever wakes its task or spends its budget meanwhile, and with
+/// commands left on the ladder, which the host hands back. With one `yield_now` in place of the
+/// drain's wait for a driver poll, the frame was left in every case but `block_on`'s with no
+/// command on the ladder: asking the drain wakes the host's task, and with a command to hand
+/// back the host polls its members again in the same poll of it.
+#[test]
+fn a_members_drain_hands_on_a_frame_in_the_kernel_as_it_begins() {
+    let mut left = Vec::new();
+    for place in PLACES {
+        for sibling in [Sibling::None, Sibling::Wakes, Sibling::Spends] {
+            for planned in [0, 1, 2] {
+                let ran = run_at(place, sibling, drained_with_a_frame_in(planned));
+                if ran != (1, (1, 0), planned as u64) {
+                    left.push(format!("{place:?} {sibling:?} {planned}: {ran:?}"));
+                }
+            }
+        }
+    }
+    assert!(left.is_empty(), "{left:#?}");
 }

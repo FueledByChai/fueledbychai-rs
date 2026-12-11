@@ -9,11 +9,15 @@
 //! other) reaches only the epoch that asked or the connection it names; an event of another
 //! endpoint never readies the order connection; and the session ends every endpoint's epoch on
 //! a stop, an error, a dropped run and a drop as it does its order connection's.
+//!
+//! And a session's drain (FBC-s3p2, decision 0169), which hands on what the kernel holds as it
+//! begins wherever on a current-thread runtime the session runs (FBC-0imh).
 
 mod common;
 #[path = "../../fbc-conformance/src/toy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod exec_toy;
+mod places;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -44,13 +48,14 @@ use fbc_core::{
 use fbc_journal::{ControlEvent, JournalSink, Record, RecordRef, Recorded};
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
-    BucketKey, Connector, DrainBound, ExecControl, ExecHandler, ExecOrders, ExecReplay,
-    ExecReplayConfig, ExecReplayCounters, ExecSession, ExecSessionConfig, ExecSessionError,
-    InProcessStream, IngestClock, Input, Journal, Ladder, Member, OrderEntryPeer, ProxyConfig,
-    RateLimiter, ReconnectPacing, ResyncRefusal, SafetyReserve, SessionError, ShardHost,
-    SubmitRefusal, WriteStall,
+    BucketKey, Connector, DrainBound, ExecControl, ExecCounters, ExecHandler, ExecOrders,
+    ExecReplay, ExecReplayConfig, ExecReplayCounters, ExecSession, ExecSessionConfig,
+    ExecSessionError, InProcessStream, IngestClock, Input, Journal, Ladder, Member, OrderEntryPeer,
+    ProxyConfig, RateLimiter, ReconnectPacing, ResyncRefusal, SafetyReserve, SessionError,
+    ShardHost, SubmitRefusal, WriteStall,
 };
 use futures_util::{FutureExt, StreamExt};
+use places::{PLACES, Place, Sibling, run_at, run_every};
 use tokio::net::TcpListener;
 use tokio::time::{Instant, advance};
 
@@ -2401,13 +2406,19 @@ enum Hook {
     Look,
     /// Hands the control the handler holds to a task of its own, which drops it once the
     /// session's task next yields (the test's runtime has one thread, so the task runs no
-    /// sooner), then spends the budget, so the session's next read or poll yields first.
+    /// sooner).
+    StopNext,
+    /// A [`Hook::StopNext`], then spends the budget, so the session's next read or poll yields
+    /// first.
     SpendThenStop,
+    /// Has a task of its own move the paused clock on by that much once the session's task next
+    /// yields, as a [`Hook::StopNext`] drops the control.
+    PassNext(Duration),
     /// Drops the control the handler holds at once, as the handler is handed the event.
     StopNow,
-    /// Spends the task's cooperative budget down to one unit, so the session's next read finds
-    /// one left and its second read of the socket finds none.
-    LeaveOne,
+    /// Spends the task's cooperative budget down to that many units. With one, the session's next
+    /// read finds one left and its second read of the socket finds none.
+    Leave(usize),
     /// Writes this text on the handler's [`Plain`] connection, from the session's own thread,
     /// and returns once it has been delivered to the session's socket.
     Write(&'static str),
@@ -2418,6 +2429,30 @@ enum Hook {
     /// writes it once the session's task next yields (the test's runtime has one thread, so the
     /// task runs no sooner) and ends once it has been delivered.
     Rest,
+    /// Answers the handler's held HTTP request with a header of that many bytes, from the
+    /// session's own thread ([`answer_now`]), and returns once the answer has been delivered.
+    Answer(usize),
+}
+
+/// Spends the cooperative budget of the task's poll down to `left` units, if it has more.
+fn leave(left: usize) {
+    let spend = std::future::poll_fn(|cx| {
+        let mut units = Vec::new();
+        while tokio::task::coop::has_budget_remaining()
+            && let Poll::Ready(unit) = tokio::task::coop::poll_proceed(cx)
+        {
+            units.push(unit);
+        }
+        // A unit given back puts the budget where it stood before it was taken.
+        let given_back = units.len().saturating_sub(left);
+        for (n, unit) in units.into_iter().enumerate() {
+            if n != given_back {
+                unit.made_progress();
+            }
+        }
+        Poll::Ready(())
+    });
+    let _ = spend.now_or_never();
 }
 
 /// What a drain test's handler read of the session's orders at a [`Hook::Look`].
@@ -2452,6 +2487,8 @@ struct Drains {
     looked: Rc<RefCell<Vec<Looked>>>,
     /// The connection a [`Hook::Write`] writes on, once the test has accepted it.
     plain: Rc<RefCell<Option<Plain>>>,
+    /// The connection of the request a [`Hook::Answer`] answers, once the test holds it.
+    asked: Rc<RefCell<Option<TcpStream>>>,
 }
 
 impl Drains {
@@ -2466,6 +2503,7 @@ impl Drains {
             reports: Rc::default(),
             looked: Rc::default(),
             plain: Rc::default(),
+            asked: Rc::default(),
         }
     }
 
@@ -2503,27 +2541,20 @@ impl Drains {
                     let _ = tokio::task::coop::consume_budget().now_or_never();
                 }
             }
-            Hook::SpendThenStop => {
+            Hook::StopNext => {
                 if let Some(control) = self.keep.control.borrow_mut().take() {
                     tokio::spawn(async move { drop(control) });
                 }
+            }
+            Hook::SpendThenStop => {
+                self.run(Hook::StopNext);
                 self.run(Hook::Spend);
             }
-            Hook::StopNow => drop(self.keep.control.borrow_mut().take()),
-            Hook::LeaveOne => {
-                // A unit taken that leaves none is given back, which leaves exactly one.
-                let leave_one = std::future::poll_fn(|cx| {
-                    while let Poll::Ready(unit) = tokio::task::coop::poll_proceed(cx) {
-                        if !tokio::task::coop::has_budget_remaining() {
-                            drop(unit);
-                            break;
-                        }
-                        unit.made_progress();
-                    }
-                    Poll::Ready(())
-                });
-                let _ = leave_one.now_or_never();
+            Hook::PassNext(d) => {
+                tokio::spawn(tokio::time::advance(d));
             }
+            Hook::StopNow => drop(self.keep.control.borrow_mut().take()),
+            Hook::Leave(units) => leave(units),
             Hook::Write(text) => {
                 let mut plain = self.plain.borrow_mut();
                 plain.as_mut().expect("the plain connection").write(text);
@@ -2535,6 +2566,10 @@ impl Drains {
             Hook::Rest => {
                 let mut plain = self.plain.borrow_mut();
                 plain.as_mut().expect("the plain connection").rest();
+            }
+            Hook::Answer(header) => {
+                let asked = self.asked.borrow_mut().take();
+                answer_now(vec![asked.expect("the held request")], header);
             }
             Hook::Look => {
                 let orders = self.orders.borrow();
@@ -4674,12 +4709,16 @@ fn held_http() -> (String, tokio::sync::mpsc::UnboundedReceiver<TcpStream>) {
     (url, rx)
 }
 
-/// Answers every connection of `held` with a `200 OK`, ending each, from the caller's thread,
-/// and returns once every answer has been delivered to the session's sockets.
-fn answer_now(held: Vec<TcpStream>) {
-    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+/// Answers every connection of `held` with a `200 OK` that carries a header of `header` bytes,
+/// ending each, from the caller's thread, and returns once every answer has been delivered to the
+/// session's sockets.
+fn answer_now(held: Vec<TcpStream>, header: usize) {
+    let pad = "x".repeat(header);
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    );
     for mut stream in held {
-        stream.write_all(answer).unwrap();
+        stream.write_all(answer.as_bytes()).unwrap();
         stream.shutdown(Shutdown::Write).unwrap();
     }
     Delivered::new().pass();
@@ -4799,7 +4838,7 @@ async fn a_stop_in_the_drain_between_polls_of(on: StreamId, hook: Hook) {
             a.send_all(asks);
         }
         let held = vec![heads.recv().await.unwrap(), heads.recv().await.unwrap()];
-        answer_now(held);
+        answer_now(held, 0);
         let ask = bound(Duration::from_secs(3_600));
         asking
             .borrow()
@@ -4977,6 +5016,25 @@ async fn the_drains_first_yield_lets_it_read_a_frame_delivered_before_the_driver
 /// item 3; the independent review's mutant budget-waits on PR #332).
 #[tokio::test]
 async fn a_drain_whose_budget_runs_out_partway_through_a_frame_takes_it_whole_after_its_yield() {
+    a_frame_whose_rest_comes_as_the_drain_yields_is_taken_whole().await;
+}
+
+/// The same wherever the session runs and whatever else wakes its task: the drain's yield ends
+/// once the runtime has polled its I/O driver, so the rest of the frame is readable by then
+/// (FBC-0imh). With a `yield_now` there, the frame was left in a spawned task a sibling had
+/// awake.
+#[test]
+fn in_every_place_a_drain_whose_budget_runs_out_partway_through_a_frame_takes_it_whole() {
+    for place in PLACES {
+        for sibling in [Sibling::None, Sibling::Wakes, Sibling::Spends] {
+            println!("{place:?} {sibling:?}");
+            let run = a_frame_whose_rest_comes_as_the_drain_yields_is_taken_whole();
+            run_at(place, sibling, run);
+        }
+    }
+}
+
+async fn a_frame_whose_rest_comes_as_the_drain_yields_is_taken_whole() {
     let (url, plain) = Plain::listen();
     let mut account = ScriptedWs::start().await;
     let (config, _) = setup(Two::leak(), &url, &account.url(), floor(10));
@@ -4987,7 +5045,7 @@ async fn a_drain_whose_budget_runs_out_partway_through_a_frame_takes_it_whole_af
             VenueMode::PostOnly,
             Hook::Drain(Duration::from_secs(3_600), None),
         ),
-        (VenueMode::Halted, Hook::LeaveOne),
+        (VenueMode::Halted, Hook::Leave(1)),
         (VenueMode::Halted, Hook::Rest),
     ];
     let handler = Drains::new(&log, hooks);
@@ -5115,4 +5173,402 @@ async fn a_drain_asked_as_the_handler_is_handed_the_authentication_encodes_no_ar
     assert_eq!(used[1] - used[0], 1, "{used:?}");
     assert_eq!(ended(&log), [key(0), acct(0)]);
     closed_once_and_replayed(records, &cfg, &log);
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the kernel holds as the drain begins, wherever the session runs (FBC-0imh, decision 0169
+// item 3).
+// ---------------------------------------------------------------------------------------------
+
+/// What the kernel holds for one connection as a drain begins.
+#[derive(Copy, Clone, Debug)]
+enum Holds {
+    /// A frame on the connection's socket.
+    Frame,
+    /// Two, the first of which, as the drain hands it on, spends the task's budget: the drain
+    /// waits before it reads the second.
+    Frames,
+    /// The answer to an HTTP request the connection's calls asked for, on that request's socket,
+    /// with a header of that many bytes.
+    Answer(usize),
+    /// A [`LONG`] answer, longer than one read of its socket takes, behind a frame on the
+    /// connection's that, as the drain hands it on, leaves the task's budget at [`LEFT`]: the
+    /// drain's poll of the request has one unit to spend, and it is spent with the answer part
+    /// read.
+    LongAnswer,
+}
+
+/// The units of the budget that leave one for the drain's first poll of a connection's requests,
+/// the drain's read that finds nothing more on the connection coming between. On Linux that read
+/// takes a unit: the session reads its sockets with a call of its own there (`src/tcp.rs`), and a
+/// socket it has read stays marked readable until a read finds nothing on it. Elsewhere tokio
+/// unmarks a socket as a read of it comes back short, and a read that waits takes none.
+const LEFT: usize = if cfg!(target_os = "linux") { 2 } else { 1 };
+
+/// The header of an answer that takes the HTTP client more than one read: it reads 8 KiB at
+/// first, and has nothing to hand on until it has read every header.
+const LONG: usize = 12 << 10;
+
+/// The bound of these tests' drains: the paused clock passes it only where a test moves it on.
+const HOUR: Duration = Duration::from_secs(3_600);
+
+/// What the handler of a [`drained_from_the_kernel`] runs for a test, by the wait of the drain
+/// that it comes in.
+#[derive(Copy, Clone, Debug)]
+enum In {
+    /// The drain's first: run right after the drain is asked.
+    First(Hook),
+    /// Its next, between two reads or two polls of a request: run as the handler is handed the
+    /// first frame of a [`Holds::Frames`], or the one of a [`Holds::LongAnswer`].
+    Next(Hook),
+}
+
+/// What a run of [`drained_from_the_kernel`] came to.
+#[derive(Debug, PartialEq)]
+struct Came {
+    /// The modes the handler heard.
+    modes: Vec<(ConnKey, ExecEvent)>,
+    /// [`ExecCounters::drained`](fbc_runtime::ExecCounters::drained).
+    drained: u64,
+    /// [`ExecCounters::drains_cut`](fbc_runtime::ExecCounters::drains_cut).
+    cut: u64,
+    ended: Vec<ConnKey>,
+}
+
+/// What a drain that hands on all that `holds` says comes to, the kernel holding it for `conn`
+/// and the handler having asked the drain on an event of `other`.
+fn all_of(holds: Holds, conn: ConnKey, other: ConnKey) -> Came {
+    let modes = match holds {
+        Holds::Frame | Holds::Answer(_) => vec![VenueMode::Halted],
+        Holds::Frames | Holds::LongAnswer => vec![VenueMode::CancelOnly, VenueMode::Halted],
+    };
+    let asked_on = (other, mode(VenueMode::PostOnly));
+    Came {
+        drained: modes.len() as u64,
+        modes: [asked_on]
+            .into_iter()
+            .chain(modes.into_iter().map(|of| (conn, mode(of))))
+            .collect(),
+        cut: 0,
+        ended: vec![key(0), acct(0)],
+    }
+}
+
+/// Runs a session whose drain begins with what `holds` says in the kernel for `on`'s connection:
+/// the handler, as it is handed an event of the other connection, writes it from the session's
+/// own thread, sees it delivered and asks the drain, all in one poll of the session, so the
+/// runtime has not polled its I/O driver since and holds that socket not readable. The handler
+/// runs `hook` too, where that says.
+async fn drained_from_the_kernel(on: StreamId, holds: Holds, hook: Option<In>) -> Came {
+    let log = Log::default();
+    let (run, counters) = draining_from_the_kernel(&log, on, holds, hook).await;
+    run.unwrap();
+    Came {
+        modes: modes_on(&log),
+        drained: counters.drained,
+        cut: counters.drains_cut,
+        ended: ended(&log),
+    }
+}
+
+/// [`drained_from_the_kernel`]'s run, its handler keeping what it hears in `log`.
+async fn draining_from_the_kernel(
+    log: &Log,
+    on: StreamId,
+    holds: Holds,
+    hook: Option<In>,
+) -> (Result<(), ExecSessionError>, ExecCounters) {
+    let (url, plain) = Plain::listen();
+    let mut other = ScriptedWs::start().await;
+    let (trade, account) = if on == EXEC_STREAM {
+        (url, other.url())
+    } else {
+        (other.url(), url)
+    };
+    let (mut config, _) = setup(Two::leak(), &trade, &account, floor(10));
+    let (base, mut heads) = held_http();
+    config.cfg.insert(HTTP, &base);
+    let (first_frame, halted) = (
+        Hook::Write("mode|m=cancelonly"),
+        Hook::Write("mode|m=halted"),
+    );
+    let (mut first, spend) = match holds {
+        Holds::Frame => (vec![halted], None),
+        Holds::Frames => (vec![first_frame, halted], Some(Hook::Spend)),
+        Holds::Answer(header) => (vec![Hook::Answer(header)], None),
+        Holds::LongAnswer => {
+            let hooks = vec![first_frame, Hook::Answer(LONG)];
+            (hooks, Some(Hook::Leave(LEFT)))
+        }
+    };
+    first.push(Hook::Drain(HOUR, None));
+    let mut next = Vec::new();
+    match hook {
+        Some(In::First(hook)) => first.push(hook),
+        Some(In::Next(hook)) => next.push(hook),
+        None => {}
+    }
+    next.extend(spend);
+    let first = first.into_iter().map(|hook| (VenueMode::PostOnly, hook));
+    let next = next.into_iter().map(|hook| (VenueMode::CancelOnly, hook));
+    let handler = Drains::new(log, first.chain(next).collect());
+    let (slot, held) = (Rc::clone(&handler.keep.control), Rc::clone(&handler.plain));
+    let asked = Rc::clone(&handler.asked);
+    let (mut session, control) = ExecSession::new(config, handler).unwrap();
+    *slot.borrow_mut() = Some(control);
+    let script = async move {
+        let mut other = other.accept().await;
+        let _ = other.recv().await;
+        let mut plain = plain.await.unwrap();
+        // A second request of the connection's, held unanswered until the session has ended.
+        // With it in flight a poll of the requests that the budget cuts short wakes nothing;
+        // alone, the request cut short would have the set wake its task.
+        let mut unanswered = None;
+        if let Holds::LongAnswer = holds {
+            plain.write("ask|path=/never");
+            unanswered = Some(heads.recv().await.unwrap());
+        }
+        if let Holds::Answer(_) | Holds::LongAnswer = holds {
+            plain.write("ask|path=/a");
+            *asked.borrow_mut() = Some(heads.recv().await.unwrap());
+        }
+        *held.borrow_mut() = Some(plain);
+        other.send("mode|m=postonly");
+        assert_eq!(other.next().await, None);
+        drop(unanswered);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    (run, session.counters())
+}
+
+/// Each endpoint of [`Two`] the kernel may hold something for: its stream, its connection and
+/// the other's.
+fn each_endpoint() -> [(StreamId, ConnKey, ConnKey); 2] {
+    [(EXEC_STREAM, key(0), acct(0)), (ACCOUNT, acct(0), key(0))]
+}
+
+/// A drain on a session run at `place` hands on, before the session ends, the frame and the HTTP
+/// result the kernel holds as it begins, on the order connection and on the account stream, alone
+/// in its task and beside a sibling that has the task awake already or spends its budget.
+///
+/// With the drain's one `yield_now` in place of its wait for a driver poll, every case beside a
+/// sibling failed in a spawned task, a `LocalSet`'s and a `LocalRuntime`'s, and none of the frame
+/// and the short answer failed on `block_on` or with no sibling. The long answer failed in every
+/// place, with and without a sibling: the drain took a request its spent budget had cut short
+/// for one that waits.
+#[track_caller]
+fn a_drain_hands_on_what_the_kernel_holds_at(place: Place) {
+    let mut left = Vec::new();
+    for sibling in [Sibling::None, Sibling::Wakes, Sibling::Spends] {
+        for (on, conn, other) in each_endpoint() {
+            for holds in [Holds::Frame, Holds::Answer(0), Holds::LongAnswer] {
+                let came = run_at(place, sibling, drained_from_the_kernel(on, holds, None));
+                if came != all_of(holds, conn, other) {
+                    left.push(format!("{sibling:?} {conn:?} {holds:?}: {came:?}"));
+                }
+            }
+        }
+    }
+    assert!(left.is_empty(), "{place:?}: {left:#?}");
+}
+
+#[test]
+fn on_block_on_a_drain_hands_on_what_the_kernel_holds_as_it_begins() {
+    a_drain_hands_on_what_the_kernel_holds_at(Place::BlockOn);
+}
+
+#[test]
+fn in_a_spawned_task_a_drain_hands_on_what_the_kernel_holds_as_it_begins() {
+    a_drain_hands_on_what_the_kernel_holds_at(Place::Spawn);
+}
+
+#[test]
+fn in_a_local_sets_task_a_drain_hands_on_what_the_kernel_holds_as_it_begins() {
+    a_drain_hands_on_what_the_kernel_holds_at(Place::LocalSet);
+}
+
+#[test]
+fn in_a_local_runtimes_task_a_drain_hands_on_what_the_kernel_holds_as_it_begins() {
+    a_drain_hands_on_what_the_kernel_holds_at(Place::LocalRuntime);
+}
+
+/// `then`, in the drain's first wait, has it hand on nothing of a frame and an HTTP result the
+/// kernel holds, in every place and beside every sibling, and count `cut` drains cut.
+#[track_caller]
+fn the_drains_first_wait_is_not_past(then: Hook, cut: u64) {
+    for place in PLACES {
+        for sibling in [Sibling::None, Sibling::Wakes, Sibling::Spends] {
+            for (on, _, other) in each_endpoint() {
+                for holds in [Holds::Frame, Holds::Answer(0)] {
+                    let run = drained_from_the_kernel(on, holds, Some(In::First(then)));
+                    let want = Came {
+                        modes: vec![(other, mode(VenueMode::PostOnly))],
+                        drained: 0,
+                        cut,
+                        ended: vec![key(0), acct(0)],
+                    };
+                    let case = format!("{place:?} {sibling:?} {on:?} {holds:?}");
+                    assert_eq!(run_at(place, sibling, run), want, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A control dropped while the drain waits for the runtime to poll its I/O driver ends the drain
+/// as a stop does: nothing more is read, and no drain is counted cut (decision 0169 item 7).
+#[test]
+fn a_control_dropped_in_the_drains_first_wait_leaves_what_the_kernel_holds_unread() {
+    the_drains_first_wait_is_not_past(Hook::StopNext, 0);
+}
+
+/// A bound that passes while the drain waits for the runtime to poll its I/O driver cuts it:
+/// nothing more is read (decision 0169 item 4).
+#[test]
+fn a_bound_that_passes_in_the_drains_first_wait_cuts_it_with_nothing_read() {
+    the_drains_first_wait_is_not_past(Hook::PassNext(HOUR), 1);
+}
+
+/// A control dropped, or a bound passed, in a later wait of the drain, between two reads of a
+/// connection or two polls of a request the spent budget cut short, ends the drain there in every
+/// place too: the second frame, or the answer, is left (decision 0169 items 4 and 7).
+#[test]
+fn a_stop_or_a_passed_bound_in_a_later_wait_of_the_drain_leaves_the_rest_unread() {
+    for (then, cut) in [(Hook::StopNext, 0), (Hook::PassNext(HOUR), 1)] {
+        for place in PLACES {
+            for sibling in [Sibling::None, Sibling::Spends] {
+                for (on, conn, other) in each_endpoint() {
+                    for holds in [Holds::Frames, Holds::LongAnswer] {
+                        let run = drained_from_the_kernel(on, holds, Some(In::Next(then)));
+                        let want = Came {
+                            modes: vec![
+                                (other, mode(VenueMode::PostOnly)),
+                                (conn, mode(VenueMode::CancelOnly)),
+                            ],
+                            drained: 1,
+                            cut,
+                            ended: vec![key(0), acct(0)],
+                        };
+                        let case = format!("{then:?} {place:?} {sibling:?} {on:?} {holds:?}");
+                        assert_eq!(run_at(place, sibling, run), want, "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The units of the budget a branch beside the session leaves it at the branch's poll of this
+/// number; `None`, all of them.
+type Leaves = fn(usize) -> Option<usize>;
+
+/// [`drained_from_the_kernel`] of the order connection beside a branch of the session's own task
+/// that keeps the task awake and, from the poll after the drain began, spends the budget before
+/// the session down to the units `leaves` gives for the poll's number, if it gives any. At the
+/// `LAST` such poll the branch passes the drain's bound, so a drain that reads nothing ends
+/// there, cut; it then spends no more, since the script shares this task's budget.
+async fn drained_beside_a_spender(holds: Holds, leaves: Leaves) -> Came {
+    // A drain that reads is over within 500: its waits take 61 polls each in a `LocalSet`.
+    const LAST: usize = 2_000;
+    let log = Log::default();
+    let mut polls = 0;
+    let spender = std::future::poll_fn(|cx| {
+        // The drain has begun once the handler has heard the mode it asks on.
+        if !modes_on(&log).is_empty() && polls < LAST {
+            polls += 1;
+            if let Some(units) = leaves(polls) {
+                leave(units);
+            }
+            if polls == LAST {
+                let _ = tokio::time::advance(HOUR).now_or_never();
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::<std::convert::Infallible>::Pending
+    });
+    let (run, counters) = tokio::select! {
+        biased;
+        never = spender => match never {},
+        ran = draining_from_the_kernel(&log, EXEC_STREAM, holds, None) => ran,
+    };
+    run.unwrap();
+    Came {
+        modes: modes_on(&log),
+        drained: counters.drained,
+        cut: counters.drains_cut,
+        ended: ended(&log),
+    }
+}
+
+/// A branch that leaves the drain some of the budget, at some polls or a part of each, keeps
+/// nothing the kernel holds from it, though the runtime polls its driver after every fourth poll
+/// at the latest here.
+///
+/// With that interval, one of the two branches that spend every other poll's budget spends it at
+/// each poll a wait for the driver ends on. The drain reads at the next poll that has some; had it
+/// waited for the driver again it would have read nothing in a spawned task or a `LocalRuntime`'s,
+/// and come to its bound. The third leaves one unit at each poll, so the budget runs out again
+/// partway through a request polled after such a wait, and the drain waits for the driver again,
+/// which is what wakes that request.
+#[test]
+fn a_branch_that_leaves_the_drain_some_of_the_budget_keeps_nothing_from_it() {
+    let branches: [(&str, Leaves); 3] = [
+        ("none at even polls", |n| (n % 2 == 0).then_some(0)),
+        ("none at odd polls", |n| (n % 2 == 1).then_some(0)),
+        ("one unit", |_| Some(1)),
+    ];
+    let mut left = Vec::new();
+    for place in PLACES {
+        for (name, leaves) in branches {
+            for holds in [Holds::Frame, Holds::Answer(LONG), Holds::LongAnswer] {
+                let run = drained_beside_a_spender(holds, leaves);
+                let came = run_every(Some(4), place, Sibling::None, run);
+                if came != all_of(holds, key(0), acct(0)) {
+                    left.push(format!("{place:?} {name} {holds:?}: {came:?}"));
+                }
+            }
+        }
+    }
+    assert!(left.is_empty(), "{left:#?}");
+}
+
+/// What the drain cannot guard against (the session's module docs): a branch of the session's
+/// own task that spends the whole budget before the session at every poll. The drain reads
+/// nothing, however often it is polled, and its bound ends it, counted cut.
+#[test]
+fn a_branch_that_spends_every_budget_before_the_session_holds_the_drain_to_its_bound() {
+    for place in PLACES {
+        let run = drained_beside_a_spender(Holds::Frame, |_| Some(0));
+        let want = Came {
+            modes: vec![(acct(0), mode(VenueMode::PostOnly))],
+            drained: 0,
+            cut: 1,
+            ended: vec![key(0), acct(0)],
+        };
+        assert_eq!(run_at(place, Sibling::None, run), want, "{place:?}");
+    }
+}
+
+/// A session run alone on a multi-thread runtime's `block_on`, where no scheduler polls its task
+/// and nothing says when a driver is polled, still drains: it yields as it can, hands on what the
+/// kernel held if a worker had polled the driver by then, and ends, its budget spent on the way
+/// or not (the session's module docs).
+#[test]
+fn on_a_multi_thread_runtimes_block_on_a_drain_still_ends() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    for holds in [Holds::Frame, Holds::LongAnswer] {
+        let mut came = runtime.block_on(drained_from_the_kernel(EXEC_STREAM, holds, None));
+        let read = came.modes.split_off(1);
+        assert_eq!(came.modes, [(acct(0), mode(VenueMode::PostOnly))]);
+        assert_eq!(came.drained, read.len() as u64);
+        let mut held = [VenueMode::CancelOnly, VenueMode::Halted]
+            .map(|of| (key(0), mode(of)))
+            .into_iter();
+        assert!(read.iter().all(|one| held.any(|of| of == *one)), "{read:?}");
+        assert_eq!((came.cut, came.ended), (0, vec![key(0), acct(0)]));
+    }
 }

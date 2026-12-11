@@ -349,28 +349,48 @@
 //! ([`SubmitRefusal::Ended`](crate::SubmitRefusal::Ended)), reads no place and no order held
 //! unprotected, and each command waiting is reported `NotSent(Disconnected)` with nothing
 //! reserved or written, but the shard host's kept command, which the host withdraws (item 5).
-//! The drain then yields once to the runtime, and reads each connection with an open epoch, the
-//! order connection first, then each other endpoint in plan order: every WebSocket message a
-//! read gives without waiting, up to a read that would wait, the connection's end or a drained
-//! input asking to reconnect its stream (nothing reconnects; nor is another endpoint's stream
-//! read at all whose reconnect an input taken before the call asked for and the session did not
-//! execute, item 2), then every result that has come back of that connection's HTTP requests
-//! (item 3), each stamped, journaled under its class in its open epoch and decoded as any turn
-//! takes it, its events handed on, and counted ([`ExecCounters::drained`]). Where such a
-//! reconnect is the order connection's, its epoch ends in the turn that reads the call, its end
+//! The drain then yields once to the runtime, until the runtime has polled its I/O driver, so that
+//! what the kernel has delivered by the drain's beginning is readable, and reads each connection
+//! with an open epoch, the order connection first, then each other endpoint in plan order: every
+//! WebSocket message a read gives without waiting, up to a read that would wait, the connection's
+//! end or a drained input asking to reconnect its stream (nothing reconnects; nor is another
+//! endpoint's stream read at all whose reconnect an input taken before the call asked for and the
+//! session did not execute, item 2), then every result that has come back of that connection's
+//! HTTP requests (item 3), each stamped, journaled under its class in its open epoch and decoded
+//! as any turn takes it, its events handed on, and counted ([`ExecCounters::drained`]). Where such
+//! a reconnect is the order connection's, its epoch ends in the turn that reads the call, its end
 //! told before the drain begins, and the drain reads the other endpoints alone (items 2 and 6).
-//! The drain yields whenever the runtime's cooperative budget is spent, and once the control has
-//! dropped it reads and takes nothing more after a yield (item 7). The bound runs from the
-//! drain's beginning on the runtime's clock and is checked before each read and poll; once it
-//! has passed nothing more is taken, what is left is never stamped, and the drain is counted cut
-//! ([`ExecCounters::drains_cut`]) unless it had already read and polled everything (item 4).
-//! Each epoch it read then ends as at a stop, the order connection's first: its `Closed`
-//! journaled after every drained input, a close frame where the buckets admit one, the handler
-//! told its end once, the requests in flight and timers dropped, and `run` returns `Ok(())`
-//! (item 6). Dropping the control during the drain ends it at once as a stop (item 7). The
-//! journal gains no record (item 8): decoder replay feeds the drained inputs as the live session
-//! took them, and [`ExecReplay`](crate::ExecReplay)'s control takes the call and does nothing
-//! with it.
+//! The drain yields so again whenever the runtime's cooperative budget is spent, then tries again
+//! a read or poll the spent budget cut short, and once the control has dropped it reads and takes
+//! nothing more after a yield (item 7). The bound runs from the drain's beginning on the runtime's
+//! clock and is checked before each read and poll; once it has passed nothing more is taken, what
+//! is left is never stamped, and the drain is counted cut ([`ExecCounters::drains_cut`]) unless it
+//! had already read and polled everything (item 4). Each epoch it read then ends as at a stop, the
+//! order connection's first: its `Closed` journaled after every drained input, a close frame where
+//! the buckets admit one, the handler told its end once, the requests in flight and timers
+//! dropped, and `run` returns `Ok(())` (item 6). Dropping the control during the drain ends it at
+//! once as a stop (item 7). The journal gains no record (item 8): decoder replay feeds the drained
+//! inputs as the live session took them, and [`ExecReplay`](crate::ExecReplay)'s control takes the
+//! call and does nothing with it.
+//!
+//! **What a drain reads, by where the session runs (FBC-0imh).** In any task that a current-thread
+//! runtime's scheduler polls, `block_on`'s, a spawned one, a `LocalSet`'s or a `LocalRuntime`'s,
+//! the drain hands on, within its bound, every message and HTTP result the kernel had delivered
+//! whole as it began, on each connection it reads to what would wait, whatever else wakes the task
+//! meanwhile and though a sibling branch of it spends the task's budget at some polls. The drain
+//! of a [`ShardHost`](crate::ShardHost)'s member does so too, at the polls its host gives it: what
+//! starves the host starves the drain.
+//!
+//! It cannot promise that:
+//! - where no driver poll can be waited for: on a multi-thread runtime, in the `block_on` of a
+//!   runtime's `Handle`, and in a `Runtime::block_on` while another thread drives that runtime. A
+//!   session run alone is not refused there. Its yield is one `yield_now`, over at the task's next
+//!   poll. A message no driver poll has reported by then is left unread, its socket closed, and
+//!   the drain is not counted cut;
+//! - under the `Handle::enter` guard of another runtime, which the session's sockets register
+//!   with: the wait says nothing of that one's driver;
+//! - beside a branch of its own task that spends the whole budget before it at every poll. The
+//!   drain reads nothing until its bound passes, and is counted cut.
 //!
 //! One thread drives a session (design §5.1): [`ExecSession::run`] spawns no task.
 
@@ -406,6 +426,7 @@ use crate::auth::HandshakeHeaders;
 use crate::bounds::{InFlight, ReservedBound};
 use crate::connector::Connector;
 use crate::drain_bound::DrainBound;
+use crate::driver_turn::driver_turn;
 use crate::epoch::{Admit, EpochError, Epochs, Input};
 use crate::exec_gate::Hold;
 use crate::exec_orders::{
@@ -827,7 +848,9 @@ impl ExecControl {
     /// then ending before the drain begins), and takes
     /// each HTTP result that has come back, handing each on as any turn does, within `bound`
     /// from the drain's beginning; then it ends every epoch as at a stop, and
-    /// [`ExecSession::run`] returns `Ok(())`. The module docs say more.
+    /// [`ExecSession::run`] returns `Ok(())`. The module docs say more, and where the session has
+    /// to run for the drain to read all the kernel had delivered as it began: in a task that a
+    /// current-thread runtime's scheduler polls. They list the places where it may leave some.
     ///
     /// It returns at once, and may be called from the handler, from another task or from
     /// another thread. The first call's bound counts; a later call changes nothing. Dropping the
@@ -1449,9 +1472,9 @@ impl<H: ExecHandler> ExecSession<H> {
     /// from then on the session takes no command and places nothing ([`Shared::stop_taking`]).
     /// Another endpoint's stream whose reconnect an input taken before the session read the call
     /// asked for, not executed since, is read no more, as one a drained input asks to reconnect
-    /// (decision 0169 item 2). Then it yields once to the runtime, so the I/O driver may report
-    /// what the kernel has delivered. A stop while it reports leaves the rest unreported,
-    /// released (0053, 0152).
+    /// (decision 0169 item 2). Then it yields once to the runtime ([`drain_yield`]), so the I/O
+    /// driver reports what the kernel has delivered. A stop while it reports leaves the rest
+    /// unreported, released (0053, 0152).
     async fn begin_drain(&mut self) {
         if self.drain_run.is_some() {
             return;
@@ -1477,7 +1500,7 @@ impl<H: ExecHandler> ExecSession<H> {
             }
             report_disconnected(&mut self.handler, queued);
         }
-        tokio::task::yield_now().await;
+        drain_yield(&mut false).await;
     }
 
     /// The drain of the other endpoints alone, the order connection having no open epoch as it
@@ -2523,6 +2546,27 @@ enum Drained<T> {
     Stopped,
 }
 
+/// A drain's yield to the runtime (decision 0169 item 3): until the runtime has polled its I/O
+/// driver, whatever else wakes the task, so that a socket the kernel has delivered to is
+/// readable and a request whose poll a spent budget cut short is ready to be polled again, both
+/// of which the runtime tells only then; the next poll of the task has a fresh budget, and the
+/// shard host's other members are polled between (0100). It waits for no event: a current-thread
+/// runtime polls its drivers at the latest after `event_interval` polls of its tasks, and no
+/// timer could end the wait sooner, since the runtime fires its timers there too. So the caller
+/// reads the bound and a stop once it is over. Where no scheduler polls the task (a multi-thread
+/// runtime's `block_on` and the others the `driver_turn` module names), it is one `yield_now`,
+/// over at the task's next poll, the driver polled or not.
+///
+/// `waited` says whether the drain has so waited for the read or poll it is at, and is set. A
+/// sibling branch may have spent the budget of the very poll the wait ended on. The drain then
+/// yields again, but only to the task's next poll: another wait for the driver could end on such
+/// a poll each time, and the drain pass over every poll between that has budget.
+async fn drain_yield(waited: &mut bool) {
+    if std::mem::replace(waited, true) || !driver_turn().await {
+        tokio::task::yield_now().await;
+    }
+}
+
 /// What a read of `ws` gives without waiting, within `run`'s bound (decision 0169 items 3 and
 /// 4): a message, or the connection's end. The drain yields first whenever the task's
 /// cooperative budget is spent, so the shard's other members are polled between (0100), and
@@ -2533,12 +2577,13 @@ async fn read_drained(
     run: &mut DrainRun,
     stop: &watch::Receiver<()>,
 ) -> Drained<Option<Result<Message, WsError>>> {
+    let mut waited = false;
     loop {
         if run.passed() {
             return Drained::Cut;
         }
         if !tokio::task::coop::has_budget_remaining() {
-            tokio::task::yield_now().await;
+            drain_yield(&mut waited).await;
             if stop.has_changed().is_err() {
                 return Drained::Stopped;
             }
@@ -2556,31 +2601,38 @@ async fn read_drained(
 /// The next HTTP result of `set` that a poll ends without waiting, within `run`'s bound
 /// (decision 0169 items 3 and 4). The set is polled again while a poll leaves one of its
 /// requests ready to be polled again (one woke itself, as a kept-alive exchange does once it
-/// has read its response), yielding first whenever the budget is spent; a request a poll leaves
-/// waiting on its socket or a timer has not come back. Nothing more is taken after a yield once
-/// `stop` shows the control dropped (item 7).
+/// has read its response) or a spent budget cut a poll short, yielding first whenever the budget
+/// is spent; a request a poll leaves waiting on its socket or a timer has not come back. Nothing
+/// more is taken after a yield once `stop` shows the control dropped (item 7).
 async fn poll_drained(
     set: &mut FuturesUnordered<Pending>,
     run: &mut DrainRun,
     stop: &watch::Receiver<()>,
 ) -> Drained<Answered> {
+    let mut waited = false;
     loop {
         if run.passed() {
             return Drained::Cut;
         }
         if !tokio::task::coop::has_budget_remaining() {
-            tokio::task::yield_now().await;
+            drain_yield(&mut waited).await;
             if stop.has_changed().is_err() {
                 return Drained::Stopped;
             }
             continue;
         }
+        // A request this poll cuts short is woken only once the runtime next polls its driver,
+        // so the yield after it waits for that again.
+        waited = false;
         let woke = Arc::new(Woke::default());
         let waker = Waker::from(Arc::clone(&woke));
         match set.poll_next_unpin(&mut Context::from_waker(&waker)) {
             Poll::Ready(Some(done)) => return Drained::Took(done),
             Poll::Ready(None) => return Drained::Waits,
             Poll::Pending if woke.0.load(Ordering::Relaxed) => {}
+            // The budget may have run out partway through a request, which woke nothing: the
+            // scheduler wakes it as the drain yields, and the set then polls it again.
+            Poll::Pending if !tokio::task::coop::has_budget_remaining() => {}
             Poll::Pending => return Drained::Waits,
         }
     }
@@ -3683,6 +3735,20 @@ mod tests {
             reason: "test",
         };
         assert!(!carried(&[frame, reconnect], false));
+    }
+
+    /// Where no scheduler polls the task, here outside tokio, a drain's yield is one `yield_now`,
+    /// the first as any later one: it gives the thread up once, so a drain with its budget spent
+    /// does not spin there, and is over at the task's next poll (FBC-0imh).
+    #[test]
+    fn a_drains_yield_gives_the_thread_up_once_where_no_driver_turn_can_be_waited_for() {
+        let mut waited = false;
+        for _ in 0..2 {
+            let mut yielded = std::pin::pin!(drain_yield(&mut waited));
+            assert_eq!(yielded.as_mut().now_or_never(), None);
+            assert_eq!(yielded.now_or_never(), Some(()));
+        }
+        assert!(waited);
     }
 
     #[test]
