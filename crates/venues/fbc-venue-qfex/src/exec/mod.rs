@@ -197,12 +197,13 @@
 //!   0132 items 5 and 8) with the epoch kept open: an `order_response` into an order update, a
 //!   live `FILLED` ending the order only when its `quantity_remaining` is zero, its post-only
 //!   and reduce-only flags where it echoes them (FBC-jdj7); one of a reject status into no
-//!   update; a `fill_response` into a fill keyed by its `trade_id`; a `position_response` into
-//!   the account's position; a page no read asked for into nothing; and one on a symbol the spec
-//!   table does not hold into nothing, counted (decision 0147 item 2). Each event carries no
-//!   venue time. A frame not as documented, an unmapped status among them, is a decode error
-//!   and pushes nothing; only a frame the codec does not recognise ends the epoch. A page the
-//!   resync asked for is read by the resync (`resync.rs`).
+//!   update, but the refusal of the place it names or an error no request carries, as the
+//!   commands' paragraphs below say; a `fill_response` into a fill keyed by its `trade_id`; a
+//!   `position_response` into the account's position; a page no read asked for into nothing; and
+//!   one on a symbol the spec table does not hold into nothing, counted (decision 0147 item 2).
+//!   Each event carries no venue time. A frame not as documented, an unmapped status among them,
+//!   is a decode error and pushes nothing; only a frame the codec does not recognise ends the
+//!   epoch. A page the resync asked for is read by the resync (`resync.rs`).
 //! - **Commands.** A limit GTC, ALO (post-only) or limit IOC place, and a cancel or an order
 //!   query by the venue's order UUID, each one frame naming its request with the consumer's
 //!   deadline and labelled with its command's traffic class, sent only on an authenticated
@@ -259,10 +260,22 @@
 //!       This frame is no reply naming the order: decision 0162 makes it the one exception to
 //!       decision 0132 item 8's rule that nothing is matched by arrival order. Where it reads
 //!       wrong the place is labelled, never moved: no position leaves it provisional, and after
-//!       the position a `CANCELLED` is an order update alone and a reject status is counted
-//!       (`rejects_unmatched`), while an `AsyncReject` would change nothing in fbc-oms either.
+//!       the position a `CANCELLED` is an order update alone and a reject status answers no
+//!       place, as below, while an `AsyncReject` would change nothing in fbc-oms either.
 //!
 //!     A new epoch forgets what awaits.
+//!   - **A reject status that answers no place** (FBC-valg), no place in flight or awaiting its
+//!     second phase being echoed exactly: it names none, or one inexactly (a re-cased or escaped
+//!     client id, another symbol), or the place it names was made final by a position, was
+//!     answered or is past its deadline already, or is not one this codec sent on the epoch. It
+//!     settles nothing and ends no order, so an order it names goes on counting as resting in
+//!     fbc-oms (decision 0162 item 3), and the consumer is told: it is counted
+//!     (`rejects_unmatched`) and pushed as `ExecEvent::UncorrelatedError`, with its kind and the
+//!     status as its code, which fbc-live's link notes as a problem. One read before the stream
+//!     is authenticated is pushed right after the event that reports it so, since a consumer
+//!     reads an error before that event as a refused login, and is dropped, counted alone, when
+//!     the epoch ends first. One on a symbol the spec table does not hold is counted and pushes
+//!     nothing, as every order frame on one is (decision 0147 item 2).
 //!
 //!   An err or an ack settles no cancel and no place, whatever it echoes, and an
 //!   `order_response` echoing no place in flight answers none: each such request ends `Unknown`
@@ -375,8 +388,10 @@ pub struct QfexExecCounts {
     /// Places rejected, each by a status of the enums page's refusals echoing it exactly while
     /// in flight (decision 0132 item 8).
     pub places_rejected: u64,
-    /// Reject statuses that echoed no place in flight and none awaiting its second phase: each
-    /// pushed nothing (decision 0132 item 8).
+    /// Reject statuses that echoed no place in flight and none awaiting its second phase
+    /// (decision 0132 item 8): each settled nothing and was pushed as an
+    /// `ExecEvent::UncorrelatedError` (FBC-valg), but one on a symbol the spec table does not
+    /// hold (decision 0147 item 2) and one whose epoch ended before it was authenticated.
     pub rejects_unmatched: u64,
     /// Provisional acceptances followed by a final one: an executed status naming the order, a
     /// `CANCELLED` after something filled, or the next position of its instrument (decision
@@ -636,6 +651,9 @@ pub struct QfexExec {
     /// The places accepted provisionally on the current epoch that await their second phase,
     /// in the order accepted; a new epoch forgets them, as Paradex's codec does (decision 0092).
     awaiting: Vec<Awaiting>,
+    /// The reject statuses the current epoch read before it was authenticated that answered no
+    /// place, in order, pushed once it is (`confirmed`); a new epoch drops them.
+    refused_early: Vec<Reject>,
     counts: QfexExecCounts,
     last: Option<PrivateState>,
     /// The REST origin its mode's guard admitted, without a trailing `/`; empty for the
@@ -791,6 +809,7 @@ impl QfexExec {
             arm_rate_refused: false,
             in_flight: Vec::new(),
             awaiting: Vec::new(),
+            refused_early: Vec::new(),
             counts: QfexExecCounts::default(),
             last: None,
             rest,
@@ -1097,16 +1116,21 @@ impl QfexExec {
     /// echoes exactly, with the status as its code; refuses the place awaiting its second phase
     /// it echoes exactly, a refusal after its `ACK` (`ExecEvent::AsyncReject`, decision 0085),
     /// which ends the wait and no order, as no page shows what QFEX did with it; and one echoing
-    /// neither is counted and answers nothing.
+    /// neither answers nothing and is told as such ([`Self::refused_unmatched`]), `unheld` when it
+    /// names a symbol the spec table does not hold.
     fn refused(
         &mut self,
         status: &'static str,
         kind: RejectKind,
         echo: &Echo,
+        unheld: bool,
         sink: &mut dyn ExecSink,
     ) {
         let Some((rpc, key)) = self.place_echoed(echo) else {
-            return self.refused_after_ack(status, kind, echo, sink);
+            if !self.refused_after_ack(status, kind, echo, sink) {
+                self.refused_unmatched(status, kind, unheld, sink);
+            }
+            return;
         };
         self.counts.places_rejected += 1;
         let item = ItemRef {
@@ -1114,32 +1138,52 @@ impl QfexExec {
             cid: Some(key.cid),
             vid: None,
         };
-        let reject = Reject {
-            kind,
-            venue_code: Some(status.into()),
-            raw: Arc::from(status),
-        };
-        self.answer(rpc, Some(item), SubmitOutcome::Rejected(reject), sink);
+        let outcome = SubmitOutcome::Rejected(refusal_of(status, kind));
+        self.answer(rpc, Some(item), outcome, sink);
     }
 
     /// [`Self::refused`] for a place awaiting its second phase whose client id and symbol `echo`
-    /// repeats exactly, byte for byte, as a place in flight is matched; none such counted.
+    /// repeats exactly, byte for byte, as a place in flight is matched. Whether one was refused.
     fn refused_after_ack(
         &mut self,
         status: &'static str,
         kind: RejectKind,
         echo: &Echo,
         sink: &mut dyn ExecSink,
-    ) {
+    ) -> bool {
         let (cid, symbol) = (echo.cid.as_deref(), echo.symbol.as_deref());
         let echoes = |a: &Awaiting| cid == Some(&a.key.wire) && symbol == Some(&a.key.symbol);
         let Some(at) = self.awaiting.iter().position(echoes) else {
-            self.counts.rejects_unmatched += 1;
-            return;
+            return false;
         };
         let place = self.awaiting.remove(at);
         self.counts.places_refused += 1;
         sink.push(VenueMeta::NONE, place.refusal(kind, Some(status), status));
+        true
+    }
+
+    /// [`Self::refused`] for a status that answers no place (FBC-valg): counted, and told to the
+    /// consumer as an error no request carries, which settles nothing and ends no order, so the
+    /// order it may name counts as resting as before (decision 0162 item 3). Before the stream is
+    /// authenticated it is held until [`Self::confirmed`] reports it so, since a consumer reads an
+    /// error before that as a refused login. An `unheld` one pushes nothing (decision 0147 item 2).
+    fn refused_unmatched(
+        &mut self,
+        status: &'static str,
+        kind: RejectKind,
+        unheld: bool,
+        sink: &mut dyn ExecSink,
+    ) {
+        self.counts.rejects_unmatched += 1;
+        if unheld {
+            return;
+        }
+        let reject = refusal_of(status, kind);
+        if self.phase == Phase::Authenticated {
+            sink.push(VenueMeta::NONE, ExecEvent::UncorrelatedError(reject));
+        } else {
+            self.refused_early.push(reject);
+        }
     }
 
     /// An err: the arm's rejection when it echoes the arm in flight (`arm`) with a code other
@@ -1208,8 +1252,8 @@ impl QfexExec {
     }
 
     /// QFEX confirmed the subscription of `CHANNELS[at]`. The confirmation that completes the
-    /// epoch's three reports the stream authenticated; a repeat, or one once reported, changes
-    /// nothing.
+    /// epoch's three reports the stream authenticated, and then tells each refusal held until it
+    /// was ([`Self::refused_unmatched`]); a repeat, or one once reported, changes nothing.
     fn confirmed(&mut self, at: usize, sink: &mut dyn ExecSink) {
         self.counts.subscribed += 1;
         let Phase::Subscribing(mask) = self.phase else {
@@ -1228,6 +1272,9 @@ impl QfexExec {
                 state: ConnState::Authenticated,
             },
         );
+        for reject in self.refused_early.drain(..) {
+            sink.push(VenueMeta::NONE, ExecEvent::UncorrelatedError(reject));
+        }
     }
 
     /// A frame past the auth reply, whether or not every subscription is confirmed yet.
@@ -1293,7 +1340,8 @@ impl QfexExec {
     /// Each answer is pushed before the order's update or the position that gives it: an order
     /// response answers the place echoing it exactly (FBC-jdj7) and the cancel naming its order,
     /// a `CANCELLED` and an executed status give a provisionally accepted place its second
-    /// phase, a reject status rejects its place and is no update, a `NO_SUCH_ORDER` settles its
+    /// phase, a reject status rejects or refuses its place, or with none to answer is told as an
+    /// error no request carries, and is no update, a `NO_SUCH_ORDER` settles its
     /// cancel and is no update, and a position makes final every place of its instrument still
     /// awaiting its second phase (the module documentation, item 8).
     fn on_decoded(
@@ -1355,7 +1403,12 @@ impl QfexExec {
                 }
                 sink.push(VenueMeta::NONE, ExecEvent::Order(update));
             }
-            Decoded::Refused { status, kind, echo } => self.refused(status, kind, &echo, sink),
+            Decoded::Refused {
+                status,
+                kind,
+                echo,
+                unheld,
+            } => self.refused(status, kind, &echo, unheld, sink),
             Decoded::NoSuchOrder(vid) => {
                 let reject = Reject {
                     kind: RejectKind::NotFound,
@@ -1426,6 +1479,16 @@ fn accepted() -> SubmitOutcome {
 
 fn accepted_at(ack: AckLevel) -> SubmitOutcome {
     SubmitOutcome::Accepted { ack }
+}
+
+/// A `status` of [`private::REJECTS`], of `kind`, as fbc-core carries a refusal: the status is its
+/// code and all QFEX's frame says of it.
+fn refusal_of(status: &str, kind: RejectKind) -> Reject {
+    Reject {
+        kind,
+        venue_code: Some(status.into()),
+        raw: Arc::from(status),
+    }
 }
 
 /// The journal's spans of a frame off a trade socket with no arm sent on it: decision 0134's
@@ -1516,6 +1579,7 @@ impl ExecCodec for QfexExec {
         self.arm_rate_refused = false;
         self.in_flight.clear();
         self.awaiting.clear();
+        self.refused_early.clear();
         self.history_open();
         if stream != TRADE {
             return;

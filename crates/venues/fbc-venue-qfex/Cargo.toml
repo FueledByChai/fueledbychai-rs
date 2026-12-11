@@ -29,6 +29,10 @@ fbc-conformance = { path = "../../fbc-conformance" }
 # (decisions 0006 and 0028), and tests/liveness.rs runs fbc-runtime's order-entry session and
 # reads its journal (FBC-39ks). scripts/check-deps.sh does not count dev-dependencies.
 fbc-journal = { path = "../../fbc-journal" }
+# tests/supervised_session.rs routes a supervised session through fbc-live's link, which notes a
+# refusal that answers no place as a problem (FBC-valg, decision 0155). fbc-live depends on no
+# venue crate, and scripts/check-deps.sh does not count dev-dependencies.
+fbc-live = { path = "../../fbc-live" }
 # tests/probe_resync.rs hands the probe's resync to fbc-oms's registry, which seeds no position
 # from an untrustworthy snapshot (FBC-jxau, decision 0132 item 5). scripts/check-deps.sh does not
 # count dev-dependencies.

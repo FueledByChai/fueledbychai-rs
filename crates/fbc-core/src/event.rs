@@ -601,7 +601,8 @@ pub enum ExecEvent {
         rpc: Option<RpcId>,
         rates: Vec<(InstrumentId, Channel, Liquidity, FeeRate)>,
     },
-    /// An error that names no order or request.
+    /// An error that answers no request and is tied to no order: it names none, or one the codec
+    /// awaits no answer about.
     UncorrelatedError(Reject),
 }
 

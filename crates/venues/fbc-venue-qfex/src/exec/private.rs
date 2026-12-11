@@ -263,10 +263,12 @@ pub(super) fn trade_rows<'n, 'a>(
 /// One rejects a place, and so ends its order in fbc-oms, only as the place's first answer. After
 /// the place's `ACK`, while it awaits its second phase, one is an `AsyncReject`; once a position
 /// has made the place final (decision 0162 item 3), or where it echoes no place in flight or
-/// awaiting that phase exactly, it is only counted (`rejects_unmatched`) and the consumer hears
-/// nothing of it. fbc-oms ends no order on either, so an order refused so keeps counting as
-/// resting. Neither is a decode error, which decision 0166 item 10 (c) has the consumer stop on:
-/// the `AsyncReject` is the consumer's to judge.
+/// awaiting that phase exactly, it is an `UncorrelatedError` with the same kind and code, counted
+/// (`rejects_unmatched`) and told once the stream is authenticated, but on a symbol the spec table
+/// does not hold, where it is counted alone (decision 0147 item 2). fbc-oms ends no order on
+/// either, so an order refused so keeps counting as resting. Neither is a decode error, which
+/// decision 0166 item 10 (c) has the consumer stop on: each is the consumer's to judge, and
+/// fbc-live's link notes the second as a problem (FBC-valg).
 ///
 /// QFEX may refuse a place by an err instead: its
 /// [errors page](https://docs.qfex.com/websocket/errors) shows one for a price outside the price
@@ -378,11 +380,13 @@ pub(crate) enum Decoded {
     },
     /// An `order_response` whose status is one of [`REJECTS`], read for its `client_order_id`
     /// and `symbol` alone, since no page or capture shows a refused order's other members: no
-    /// order update, as the order never rested.
+    /// order update, as the order never rested. `unheld` when its symbol is one the spec table
+    /// does not hold (decision 0147 item 2), and not when it names none.
     Refused {
         status: &'static str,
         kind: RejectKind,
         echo: Echo,
+        unheld: bool,
     },
     /// A `NO_SUCH_ORDER` `order_response`, read for its `order_id` alone: no page shows its
     /// shape, so the other members are not read, and it is no order update. It ends nothing
@@ -486,6 +490,7 @@ fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<
                 status,
                 kind: *kind,
                 echo: echo(row),
+                unheld: matches!(held(row, specs), Ok(None)),
             });
         }
     };
