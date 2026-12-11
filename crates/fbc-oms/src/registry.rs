@@ -24,7 +24,7 @@ use crate::ladder;
 use crate::ledger::AcceptedFill;
 use crate::orphans::Orphans;
 use crate::permit::{
-    self, CancelChoice, CancelPlan, Cancellable, Dropped, Live, PermitRefusal, PermittedCommand,
+    self, CancelForm, CancelPlan, Cancellable, Dropped, Live, PermitRefusal, PermittedCommand,
     PlacePlan, Release, places_of,
 };
 use crate::planner::PlanRefusal;
@@ -811,6 +811,27 @@ impl Registry {
             .and_then(|side| side.admit_exit(mark, rec.exposure()).err())
     }
 
+    /// Every order of ours on `inst`, not terminal, that Exit's admission refuses as it rests,
+    /// with why, in client id order (decision 0172 item 2): judged as the planner judges the
+    /// orders it holds (decision 0168 item 1), the planner's own included. Empty while `inst` is
+    /// not in Exit. It sends nothing, takes no lease and needs no arming; like every mutating
+    /// call it first applies a trip of the registry's markets to Cancel-only that came since
+    /// (decision 0139) and releases what dropped commands and authorizations held (decisions
+    /// 0084, 0152). fbc-live's Exit path cancels those of them no planner holds
+    /// ([`ExecutionPlanner::holds`](crate::ExecutionPlanner::holds)).
+    pub fn exit_refused_on(&mut self, inst: InstrumentId) -> Vec<(ClientOrderId, ExitRefusal)> {
+        self.reap_dropped();
+        let on = |rec: &&OrderRecord| rec.placed().inst == inst && !rec.state().is_terminal();
+        let mut refused: Vec<(ClientOrderId, ExitRefusal)> = self
+            .orders
+            .values()
+            .filter(on)
+            .filter_map(|rec| Some((rec.cid(), self.exit_refuses(rec.cid())?)))
+            .collect();
+        refused.sort_by_key(|(cid, _)| *cid);
+        refused
+    }
+
     /// Whether a place or batch item on `exposure`'s side bringing `qty` (carrying the venue's
     /// reduce-only flag when `flagged`) is refused while an order not ours is shown resting on
     /// its market (decision 0158 item 2).
@@ -1591,10 +1612,11 @@ impl Registry {
     /// apiece; an item with only a reference the batch does not declare goes as a single
     /// cancel (on a venue whose batch cancel takes venue ids only, a client-id cancel carrying
     /// its market); one with no usable reference yet waits for its acknowledgement
-    /// ([`CancelChoice::AwaitAck`]); one with no permit is refused.
+    /// ([`CancelChoice::AwaitAck`](crate::CancelChoice::AwaitAck)); one with no permit is
+    /// refused. Whether an item waits is what [`Registry::cancel_can_name`] answers before.
     pub fn cancel_many(&mut self, cids: &[ClientOrderId], caps: &OrderCaps) -> CancelPlan {
         self.reap_dropped();
-        let batch = caps.batch_cancel.filter(|b| b.max_items > 0);
+        let batch = permit::usable_batch(caps);
         let mut plan = CancelPlan::default();
         let mut items = Vec::new();
         let mut singles = Vec::new();
@@ -1610,15 +1632,10 @@ impl Registry {
                     continue;
                 }
             };
-            if let Some(b) = batch
-                && let Some(item) = permit.batch_item(caps, b.refs)
-            {
-                items.push((item, permit.order().handle()));
-                continue;
-            }
-            match permit.cancel(caps) {
-                CancelChoice::Send(cmd) => singles.push(cmd),
-                CancelChoice::AwaitAck => plan.awaiting_ack.push(cid),
+            match permit.choose(caps) {
+                Some(CancelForm::Item(item)) => items.push((item, permit.order().handle())),
+                Some(CancelForm::Single(cancel)) => singles.push(permit.single(cancel)),
+                None => plan.awaiting_ack.push(cid),
             }
         }
         if let Some(b) = batch {
@@ -1626,6 +1643,18 @@ impl Registry {
         }
         plan.commands.extend(singles);
         plan
+    }
+
+    /// Whether a cancel of our order `cid` built now under `caps` could name it, as
+    /// [`Registry::cancel_many`] would build it (decision 0172 item 2): as an item of the venue's
+    /// cancel-many, where it declares one with room for an item, or as a single cancel. False for
+    /// an order the registry does not hold or that is terminal. It marks nothing, where
+    /// `cancel_many` marks an order no reference can name yet as waiting for its acknowledgement
+    /// ([`OrderRecord::cancel_awaits_ack`]).
+    pub fn cancel_can_name(&self, cid: ClientOrderId, caps: &OrderCaps) -> bool {
+        self.orders.get(&cid).is_some_and(|rec| {
+            !rec.state().is_terminal() && permit::choose_cancel(rec, caps).is_some()
+        })
     }
 
     /// Our orders whose cancel waited for their acknowledgement and can now be built: a

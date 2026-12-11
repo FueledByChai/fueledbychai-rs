@@ -21,6 +21,10 @@
 //! command the host takes back is undone: a place of ours ends not sent (0152), and a control
 //! command or another account's command changes nothing in the link, which hands it back whole for
 //! the consumer to pass to `Decide::unsubmitted`, as `withdrawn`'s default would.
+//!
+//! The Exit path on the ladder (FBC-aaeu, decision 0172): the cancels `exit::build_unheld` gives,
+//! pushed on the ladder, count in flight in the link from the host's submission of each, so the
+//! next pass leaves their orders out and cancels the one the pass before was given in `skip`.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -38,7 +42,9 @@ use fbc_core::{
     SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig, VenueFactory, VenueOrderSnapshot, WallNs,
     dispatch_market_data,
 };
+use fbc_live::exit::{ExitBuild, ExitCall, build_unheld};
 use fbc_live::link::{Link, LinkHandler, Note};
+use fbc_live::sweep::RateHold;
 use fbc_oms::{
     Authorization, CancelChoice, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig,
     MarketCapsConfig, OrdState, OrderKey, PreTradeCaps, Registry, ResyncSnapshot, TerminalKind,
@@ -121,7 +127,7 @@ struct Order {
 
 /// The test's toy venue, shared with the stub's responder: it acknowledges each place with a
 /// venue id, but holds the second's acknowledgement for the test to push, and accepts each
-/// cancel, then ends its order by the request.
+/// cancel, then ends its order by the request, unless it answers none.
 #[derive(Default)]
 struct Venue {
     seq: u64,
@@ -130,6 +136,8 @@ struct Venue {
     read: Vec<(&'static str, RpcId)>,
     /// The second place's acknowledgement, held.
     held: Option<String>,
+    /// No cancel is answered.
+    hold_cancels: bool,
 }
 
 type Shared = Arc<Mutex<Venue>>;
@@ -187,14 +195,15 @@ fn respond(venue: &Shared, frame: &Frame) -> Responded {
             };
             v.seq += 1;
             let o = &v.orders[idx];
-            vec![
+            let answer = vec![
                 format!("item|rpc={}|i=0|res=ok", field(head, "rpc")),
                 format!(
                     "order|cid={}|vid={}|sym={SYMBOL_A}|side={}|st=canceled|why=requested|cum=0|\
                      qty={}|po=1|ro=0|seq={}",
                     o.cid, o.vid, o.side, o.qty, v.seq
                 ),
-            ]
+            ];
+            if v.hold_cancels { Vec::new() } else { answer }
         }
         "ping" => Vec::new(),
         other => return Err(format!("the test's venue reads no {other}")),
@@ -254,8 +263,8 @@ fn ladder_config() -> LadderConfig {
     .unwrap()
 }
 
-/// A link over `reg` under the toy's order caps.
-fn link_over(reg: Registry) -> Link {
+/// A link over `reg` under `caps`.
+fn link_over(reg: Registry, caps: OrderCaps) -> Link {
     let ledger = FillLedger::new(
         LedgerConfig {
             max_age: Duration::from_secs(3600),
@@ -264,7 +273,7 @@ fn link_over(reg: Registry) -> Link {
         WallNs(0),
     )
     .unwrap();
-    Link::new(reg, ledger, order_caps(), ladder_config())
+    Link::new(reg, ledger, caps, ladder_config())
 }
 
 /// The toy's venue symbol of `INST_A`.
@@ -327,11 +336,18 @@ enum Plan {
     /// switch. Pass 3 pushes a dead-man refresh to a session of the link's account that never
     /// runs.
     Kill,
+    /// Pass 1 places C beside A and B. Once all three rest, pass 2 is the owner's Flatten, the
+    /// position flat, and pushes the cancels `exit::build_unheld` gives with C in `skip`, which
+    /// the venue leaves unanswered; pass 3 pushes what a second call gives. The link's caps take
+    /// no batch cancel, so each cancel names one order, and the link is attached to another
+    /// session of the account, which has ended.
+    Exit,
 }
 
 /// A ladder command the host handed over ([`Decide::submitted`]): what it was, its account and
 /// request id, what `Link::host_submitted` returned, and the link's requests held, live orders
-/// on `INST_A` and clock (`Link::now`, whether it has one) before and after the call.
+/// on `INST_A` and clock (`Link::now`, whether it has one) before and after the call; for a
+/// cancel, whether the link counted a cancel of its order in flight before and after.
 #[derive(Debug)]
 struct Handed {
     what: String,
@@ -341,6 +357,7 @@ struct Handed {
     held: (usize, usize),
     live: (Vec<ClientOrderId>, Vec<ClientOrderId>),
     clock: (bool, bool),
+    in_flight: Option<(bool, bool)>,
 }
 
 /// A ladder command the host took back ([`Decide::withdrawn`]): its account and request id,
@@ -380,6 +397,8 @@ struct Script {
     protective: Option<RpcId>,
     /// How many commands will have been handed over once pass 3's are.
     tail: Option<usize>,
+    /// What each call of the Exit path built, its authorizations pushed on the ladder.
+    exits: Vec<ExitBuild>,
 }
 
 impl Script {
@@ -447,7 +466,7 @@ impl ExecHandler for Handler {
         let named = |name| script.cids.iter().any(|(n, c)| *n == name && names == [*c]);
         let (is_c, is_d) = (named("C"), named("D"));
         let mut link = self.inner.link.borrow_mut();
-        if is_c && self.plan != Plan::Kill {
+        if is_c && matches!(self.plan, Plan::Ladder | Plan::Direct) {
             script.at_c = Some((before, after, link.live_on(INST_A)));
             let b = script.cid("B");
             let choice = link.reg().cancellable(b).unwrap().cancel(&order_caps());
@@ -533,20 +552,46 @@ impl Consumer {
         script.tail = Some(script.handed.len() + n);
     }
 
+    /// The order `cmd`, a single cancel, names.
+    fn cancels(&self, cmd: &VenueCommand) -> Option<ClientOrderId> {
+        let VenueCommand::Cancel(c) = cmd else {
+            return None;
+        };
+        let link = self.link.borrow();
+        let by_vid = || c.target.venue().and_then(|v| link.registry().cid_of(v));
+        Some(c.target.client().or_else(by_vid).unwrap())
+    }
+
     /// What `cmd` is, by the names of the orders it names.
     fn what(&self, cmd: &VenueCommand) -> String {
         let script = self.script.borrow();
         match cmd {
             VenueCommand::Place(o) => format!("place {}", script.name(o.cid)),
-            VenueCommand::Cancel(c) => {
-                let link = self.link.borrow();
-                let by_vid = || c.target.venue().and_then(|v| link.registry().cid_of(v));
-                let cid = c.target.client().or_else(by_vid).unwrap();
-                format!("cancel {}", script.name(cid))
+            VenueCommand::Cancel(_) => {
+                format!("cancel {}", script.name(self.cancels(cmd).unwrap()))
             }
             VenueCommand::RefreshDeadMan => "dead-man refresh".to_owned(),
             other => panic!("the test pushes no {other:?}"),
         }
+    }
+
+    /// A call of the Exit path on `INST_A`, no planner holding an order there, with the orders
+    /// named `skip` in its `skip`: each cancel it builds pushed on `ladder`, and what it gave
+    /// kept.
+    fn exit(&mut self, ladder: &mut Ladder, skip: &[&str]) {
+        let skip: Vec<ClientOrderId> = skip.iter().map(|n| self.script.borrow().cid(n)).collect();
+        let call = ExitCall {
+            acct: ACCT,
+            inst: INST_A,
+            hold: RateHold::new(LATER).unwrap(),
+            now: self.orders.now().0,
+            skip: &skip,
+        };
+        let mut built = build_unheld(&mut self.link.borrow_mut(), &self.orders, None, &call);
+        for auth in built.auths.drain(..) {
+            ladder.push(&self.orders, auth).unwrap();
+        }
+        self.script.borrow_mut().exits.push(built);
     }
 }
 
@@ -564,9 +609,15 @@ impl Decide for Consumer {
                 let b = self.place("B", Side::Sell, 110);
                 ladder.push(&self.orders, a).unwrap();
                 ladder.push(&self.orders, b).unwrap();
+                if self.plan == Plan::Exit {
+                    let c = self.place("C", Side::Buy, 99);
+                    ladder.push(&self.orders, c).unwrap();
+                }
             }
             1 => {
-                if self.state("A") != OrdState::Open || self.state("B") != OrdState::Open {
+                let placed = self.script.borrow().cids.clone();
+                let open = |name| self.state(name) == OrdState::Open;
+                if !placed.into_iter().all(|(name, _)| open(name)) {
                     return;
                 }
                 match self.plan {
@@ -587,6 +638,12 @@ impl Decide for Consumer {
                         let e = self.place("E", Side::Buy, 97);
                         ladder.push(&self.orders, d).unwrap();
                         ladder.push(&self.orders, e).unwrap();
+                    }
+                    Plan::Exit => {
+                        let mut link = self.link.borrow_mut();
+                        link.reg().flatten(INST_A, Leases::none()).unwrap();
+                        drop(link);
+                        self.exit(ladder, &["C"]);
                     }
                 }
             }
@@ -618,6 +675,10 @@ impl Decide for Consumer {
                     ladder.push_control(&self.unrun, fbc_oms::ControlCommand::RefreshDeadMan);
                     self.tail(1);
                 }
+                Plan::Exit => {
+                    self.exit(ladder, &[]);
+                    self.tail(1);
+                }
             },
             _ => return,
         }
@@ -630,11 +691,16 @@ impl Decide for Consumer {
 
     fn submitted(&mut self, submission: LadderSubmission<'_>) {
         let what = self.what(submission.command());
+        let cancels = self.cancels(submission.command());
         let mut link = self.link.borrow_mut();
+        let now = submission.orders().now().0;
+        let flying = |l: &Link| cancels.map(|cid| l.cancel_in_flight(cid, now));
+        let flew = flying(&link);
         let read = |l: &Link| (l.requests_held(), l.live_on(INST_A), l.now().is_some());
         let before = read(&link);
         let result = link.host_submitted(&submission);
         let after = read(&link);
+        let in_flight = flew.zip(flying(&link));
         drop(link);
         self.script.borrow_mut().handed.push(Handed {
             what,
@@ -644,6 +710,7 @@ impl Decide for Consumer {
             held: (before.0, after.0),
             live: (before.1, after.1),
             clock: (before.2, after.2),
+            in_flight,
         });
     }
 
@@ -811,13 +878,18 @@ fn play(plan: Plan) -> Played {
         tokio::task::spawn_blocking(move || frozen.recv());
         let clock = IngestClock::new();
         let venue: Shared = Arc::default();
+        lock(&venue).hold_cancels = plan == Plan::Exit;
         let served = Arc::clone(&venue);
         let (script, pusher) = WsScript::serving(move |_conn| {
             let venue = Arc::clone(&served);
             Responder::new(move |frame| respond(&venue, frame))
         });
         let server = StubServer::start(script, HttpRouter::new()).await.unwrap();
-        let link = Rc::new(RefCell::new(link_over(registry("test-acct"))));
+        let caps = OrderCaps {
+            batch_cancel: order_caps().batch_cancel.filter(|_| plan != Plan::Exit),
+            ..order_caps()
+        };
+        let link = Rc::new(RefCell::new(link_over(registry("test-acct"), caps)));
         let script = Rc::new(RefCell::new(Script::default()));
         let shared_orders = Rc::new(RefCell::new(None));
         let handler = Handler {
@@ -834,9 +906,20 @@ fn play(plan: Plan) -> Played {
         let (mut member, control) = session(&url, &clock, rpc_ids.clone(), ACCT, handler);
         *shared_orders.borrow_mut() = Some(member.orders());
         // The ladder run leaves the link unattached, so the clock it times its sends on is the
-        // one `Link::host_submitted` takes.
-        if plan != Plan::Ladder {
-            link.borrow_mut().attach(member.orders(), ACCT);
+        // one `Link::host_submitted` takes. The Exit run attaches it to a session that has ended,
+        // so a cancel counts in flight only by the session the host submitted it to.
+        let attached = match plan {
+            Plan::Ladder => None,
+            Plan::Direct | Plan::Kill => Some(member.orders()),
+            Plan::Exit => {
+                let idle = |_: Envelope<ExecEvent>| {};
+                let (ended, _) = session(&url, &clock, RpcIds::default(), ACCT, idle);
+                Some(ended.orders())
+            }
+        };
+        if let Some(orders) = attached {
+            assert_eq!(orders.ended(), plan == Plan::Exit);
+            link.borrow_mut().attach(orders, ACCT);
         }
         // A session for the link's account on the member's clock and request ids, and one for
         // another account with ids of its own, neither ever run. The other account's first id
@@ -886,7 +969,7 @@ fn play(plan: Plan) -> Played {
             dir: dir.0.clone(),
         };
         let mut host = ShardHost::new(clock.clone());
-        let driven = drive(&link, &script, &venue, &pusher, control);
+        let driven = drive(plan, &link, &script, &venue, &pusher, control);
         let members = vec![Member::exec(&mut member)];
         let (ran, ()) = tokio::join!(host.run(members, &mut decide), driven);
         drop(thaw);
@@ -901,8 +984,11 @@ fn play(plan: Plan) -> Played {
     })
 }
 
-/// What the test does while the host runs ([`play`]).
+/// What the test does while the host runs ([`play`]). In the Exit plan, once the venue read pass
+/// 2's two cancels, it shows C still resting, which calls for pass 3, and waits for pass 3's
+/// cancel to be read too.
 async fn drive(
+    plan: Plan,
     link: &Rc<RefCell<Link>>,
     script: &Rc<RefCell<Script>>,
     venue: &Shared,
@@ -918,6 +1004,26 @@ async fn drive(
     tokio::time::advance(LATER).await;
     let ack = lock(venue).held.take().unwrap();
     pusher.push(0, Frame::Text(ack)).await.unwrap();
+    let cancels = || {
+        let venue = lock(venue);
+        let read = venue.read.iter().filter(|(kind, _)| *kind == "cancel");
+        read.count()
+    };
+    if plan == Plan::Exit {
+        until("pass 2's cancels read", || cancels() == 2).await;
+        let shown = {
+            let mut v = lock(venue);
+            v.seq += 1;
+            let c = &v.orders[2];
+            format!(
+                "order|cid={}|vid={}|sym={SYMBOL_A}|side={}|st=open|cum=0|px=99|qty={}|po=1|ro=0|\
+                 seq={}",
+                c.cid, c.vid, c.side, c.qty, v.seq
+            )
+        };
+        pusher.push(0, Frame::Text(shown)).await.unwrap();
+        until("pass 3's cancel read", || cancels() == 3).await;
+    }
     until("pass 3's commands handed over", || {
         let script = script.borrow();
         script.tail.is_some_and(|n| script.handed.len() >= n)
@@ -1203,4 +1309,42 @@ fn a_ladder_place_reported_not_sent_after_a_kill_switch_ends_not_sent() {
     drop(script);
     assert_eq!(played.unsubmitted, 1);
     assert_eq!(played.problems(), Vec::<String>::new());
+}
+
+/// Decision 0172 items 2, 3, 5 and 8 on the shard host: `exit::build_unheld` gives the cancels of
+/// the orders Exit refuses but the one in `skip`, and the link counts each in flight from its
+/// `host_submitted`, not before. The next pass, the venue having answered neither, leaves both
+/// orders out and cancels the third; one cancel goes out for each order.
+#[test]
+fn the_paths_cancels_go_through_the_ladder_and_are_left_out_while_in_flight() {
+    let played = play(Plan::Exit);
+    let script = played.script.borrow();
+    let cancels = ["cancel A", "cancel B", "cancel C"];
+    for what in cancels {
+        let handed = script.handed(what);
+        assert_eq!(handed.result, Ok(true), "{what}");
+        assert_eq!(handed.in_flight, Some((false, true)), "{what}");
+    }
+    let [first, second] = &script.exits[..] else {
+        panic!("{:?}", script.exits)
+    };
+    for built in [first, second] {
+        let refused: Vec<ClientOrderId> = built.refused.iter().map(|j| j.cid).collect();
+        assert_eq!(names_of(&script, &refused), ["A", "B", "C"]);
+        assert!(built.placed && built.failed.is_none(), "{built:?}");
+        let others = [&built.unsent, &built.unnamed, &built.held];
+        assert!(others.iter().all(|list| list.is_empty()), "{built:?}");
+    }
+    let left = |built: &ExitBuild| {
+        let names = |cids| names_of(&script, cids);
+        (names(&built.in_flight), names(&built.skipped))
+    };
+    assert_eq!(left(first), (vec![], vec!["C"]));
+    assert_eq!(left(second), (vec!["A", "B"], vec![]));
+    drop(script);
+    let read = played.read();
+    assert_eq!(read[..3], ["place A", "place B", "place C"]);
+    assert_eq!(read[3..], cancels);
+    assert_eq!(played.problems(), Vec::<String>::new());
+    assert_eq!(played.unsubmitted, 0);
 }

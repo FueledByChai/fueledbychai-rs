@@ -29,11 +29,12 @@ use armed_oms::{Oms, Reserved, churn, session_config, settle, watermark};
 use common::{Peer, ScriptedWs};
 use exec_toy::INST_A;
 use fbc_core::{
-    Envelope, ExecEvent, MonoNs, NotSentReason, RpcId, SubmitHandle, TrafficClass, WallNs,
+    ConnKey, Envelope, ExecEvent, MonoNs, NotSentReason, RpcId, SubmitHandle, TrafficClass,
+    VenueCommand, WallNs,
 };
-use fbc_journal::{JournalSink, Record, Recorded};
-use fbc_oms::{Leases, Registry};
-use fbc_runtime::{ExecHandler, ExecOrders, Journal, SubmitRefusal};
+use fbc_journal::{ControlEvent, JournalSink, Record, Recorded};
+use fbc_oms::{Leases, OrdState, Registry, TerminalKind};
+use fbc_runtime::{ExecHandler, ExecOrders, Journal, ResyncRefusal, SubmitRefusal};
 
 type Handles = Rc<RefCell<Vec<SubmitHandle>>>;
 type Events = Rc<RefCell<Vec<ExecEvent>>>;
@@ -151,9 +152,11 @@ async fn an_authorized_place_and_batch_are_encoded_with_one_reserved_nonce_per_i
     assert_eq!(session.counters().unready_refusals, 0);
 }
 
-/// Codex P2 r4214607587 on PR #115: a run dropped on an epoch that takes places leaves the
-/// session to end that epoch when a journal is set; its orders end with it, so nothing is taken
-/// that the run-once session could never send.
+/// Codex P2 r4214607587 on PR #115: a run dropped on an epoch that takes places takes nothing
+/// more that the run-once session could never send: its orders end as the run drops, before a
+/// journal is set or anything else is done with the session, and a place then waiting is dropped
+/// with them, its authorization released, never reported (decision 0172 items 2 and 9). Setting
+/// one still ends that epoch, once, in the journal that holds its `Opened`.
 #[tokio::test(start_paused = true)]
 async fn a_journal_set_after_a_run_dropped_on_a_ready_epoch_ends_its_orders() {
     // A blocked thread keeps the paused clock from auto-advancing while the sockets are idle.
@@ -168,35 +171,68 @@ async fn a_journal_set_after_a_run_dropped_on_a_ready_epoch_ends_its_orders() {
     };
     let config = session_config(&server.url(), &reserved);
     let (mut session, _control) = fbc_runtime::ExecSession::new(config, keep).unwrap();
+    let [first, second] = [(); 2].map(|()| Rc::new(RefCell::new(Closes::default())));
+    session.set_journal(Journal::new(Rc::clone(&first)));
     let orders = session.orders();
     let mut oms = Oms::armed();
-    {
+    let (_peer, waiting) = {
         let run = session.run();
         tokio::pin!(run);
         let ready = async {
             let mut peer = server.accept().await;
             armed_and_resynced(&mut peer, &orders, &events).await;
-            peer
+            assert!(orders.may_place_on(INST_A));
+            // Waiting as the run drops: the session has no turn after it.
+            let auth = oms.place();
+            let VenueCommand::Place(order) = auth.command() else {
+                panic!("{:?}", auth.command())
+            };
+            let waiting = order.cid;
+            orders.submit(auth).unwrap();
+            (peer, waiting)
         };
-        let _peer = tokio::select! {
+        tokio::select! {
             _ = &mut run => panic!("the run ended"),
-            peer = ready => peer,
-        };
-    }
-    assert!(orders.may_place());
-    session.set_journal(Journal::new(Rc::new(RefCell::new(Offered))));
-    drop(thaw);
+            ready = ready => ready,
+        }
+    };
+    assert!(orders.ended());
+    // The session is kept: what waited was released by the run's drop alone, as the registry's
+    // next mutating call finds.
+    let state = |oms: &Oms| oms.reg.get(waiting).unwrap().state();
+    assert_eq!(state(&oms), OrdState::PendingNew);
+    assert_eq!(oms.reg.exit_refused_on(INST_A), []);
+    let not_sent = TerminalKind::NotSent(NotSentReason::StaleAuthorization);
+    assert_eq!(state(&oms), OrdState::Terminal(not_sent));
+    assert!(handles.borrow().is_empty());
     assert!(!orders.may_place());
+    assert!(!orders.may_place_on(INST_A));
+    assert_eq!(orders.resync(), Err(ResyncRefusal::Ended));
     let refused = orders.submit(oms.place());
     assert!(matches!(refused, Err(SubmitRefusal::Ended)), "{refused:?}");
+    assert!(first.borrow().0.is_empty());
+    let left = session.current();
+    session.set_journal(Journal::new(Rc::clone(&second)));
+    assert_eq!(first.borrow().0, [left]);
+    drop(thaw);
+    drop(session);
+    assert_eq!((first.borrow().0.len(), second.borrow().0.len()), (1, 0));
     assert!(handles.borrow().is_empty());
 }
 
-/// A journal sink that takes every record and keeps none.
-struct Offered;
+/// A journal sink that keeps the epochs journaled closed.
+#[derive(Default)]
+struct Closes(Vec<ConnKey>);
 
-impl JournalSink for Offered {
-    fn record(&mut self, _: TrafficClass, _: WallNs, _: &Record) -> Recorded {
+impl JournalSink for Closes {
+    fn record(&mut self, _: TrafficClass, _: WallNs, record: &Record) -> Recorded {
+        if let Record::Control {
+            ev: ControlEvent::Closed(key),
+            ..
+        } = record
+        {
+            self.0.push(*key);
+        }
         Recorded::Ok
     }
 

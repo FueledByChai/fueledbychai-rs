@@ -40,8 +40,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use fbc_core::{
-    AmendOrder, AmendQty, CancelOrder, ChosenRef, ClientOrderId, InstrumentId, Lots, Namespace,
-    OrderCaps, OrderKind, OrderRef, Side, TagSet, Ticks, VenueCommand,
+    AmendOrder, AmendQty, CancelBatch, CancelOrder, ChosenRef, ClientOrderId, InstrumentId, Lots,
+    Namespace, OrderCaps, OrderKind, OrderRef, Side, TagSet, Ticks, VenueCommand,
 };
 
 use crate::caps::{Adds, CapRefusal, ExitMark, Exposure};
@@ -759,17 +759,31 @@ impl<'r> Cancellable<'r> {
         match cancel_of(self.rec, caps, caps.cancel_refs) {
             Some(cancel) => {
                 self.rec.set_cancel_awaits_ack(false);
-                CancelChoice::Send(PermittedCommand::cancel(
-                    VenueCommand::Cancel(cancel),
-                    self.origin,
-                    vec![self.rec.handle()],
-                ))
+                CancelChoice::Send(self.single(cancel))
             }
             None => {
                 self.rec.set_cancel_awaits_ack(true);
                 CancelChoice::AwaitAck
             }
         }
+    }
+
+    /// The order's cancel in the form [`Registry::cancel_many`](crate::Registry::cancel_many)
+    /// builds it ([`choose_cancel`]), clearing any wait for the acknowledgement; `None` when no
+    /// reference can name the order yet, which is then marked so.
+    pub(crate) fn choose(&mut self, caps: &OrderCaps) -> Option<CancelForm> {
+        let form = choose_cancel(self.rec, caps);
+        self.rec.set_cancel_awaits_ack(form.is_none());
+        form
+    }
+
+    /// `cancel`, of the order, as a single cancel.
+    pub(crate) fn single(&self, cancel: CancelOrder) -> PermittedCommand {
+        PermittedCommand::cancel(
+            VenueCommand::Cancel(cancel),
+            self.origin,
+            vec![self.rec.handle()],
+        )
     }
 
     /// The order's cancel as an item of a batch cancel, when the batch declares a usable
@@ -784,6 +798,30 @@ impl<'r> Cancellable<'r> {
         self.rec.set_cancel_awaits_ack(false);
         Some(cancel)
     }
+}
+
+/// The venue's cancel-many, where it declares one with room for an item.
+pub(crate) fn usable_batch(caps: &OrderCaps) -> Option<CancelBatch> {
+    caps.batch_cancel.filter(|b| b.max_items > 0)
+}
+
+/// A cancel as [`Registry::cancel_many`](crate::Registry::cancel_many) sends it.
+pub(crate) enum CancelForm {
+    /// An item of the venue's cancel-many ([`usable_batch`]).
+    Item(CancelOrder),
+    /// A single cancel.
+    Single(CancelOrder),
+}
+
+/// How [`Registry::cancel_many`](crate::Registry::cancel_many) cancels `rec`: as an item of the
+/// venue's cancel-many where one of the references that batch declares can name the order
+/// ([`cancel_of`]), otherwise as a single cancel where one of the single cancel's can; `None`
+/// when no cancel built now could name it, which
+/// [`Registry::cancel_can_name`](crate::Registry::cancel_can_name) says (decision 0172 item 2).
+pub(crate) fn choose_cancel(rec: &OrderRecord, caps: &OrderCaps) -> Option<CancelForm> {
+    let item = usable_batch(caps).and_then(|b| cancel_of(rec, caps, b.refs));
+    item.map(CancelForm::Item)
+        .or_else(|| cancel_of(rec, caps, caps.cancel_refs).map(CancelForm::Single))
 }
 
 /// The cancel of `rec`, naming it by the first of `declared` the command carries, as a codec

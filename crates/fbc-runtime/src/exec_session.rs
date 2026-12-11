@@ -32,7 +32,9 @@
 //! charged together first: buckets that refuse it for now end the epoch as a drop, so `on_open`
 //! runs again on the next, opened no sooner than they would admit it, and frames that never fit
 //! together end the session. A session runs once ([`ExecSession::run`]): after an error, or once
-//! stopped or drained, the consumer builds a new one to connect again. A frame or reconnect for
+//! stopped or drained or its run dropped, the consumer builds a new one to connect again, and its
+//! [`ExecOrders`] say it has ended from then on ([`ExecOrders::ended`], decision 0172 item 2), a
+//! run dropped once polled included, so nothing is built for it. A frame or reconnect for
 //! another stream is a codec defect, refused and counted. A write waits on its peer at most the
 //! consumer's [`WriteStall`] window (0036).
 //!
@@ -405,7 +407,9 @@ use crate::connector::Connector;
 use crate::drain_bound::DrainBound;
 use crate::epoch::{Admit, EpochError, Epochs, Input};
 use crate::exec_gate::Hold;
-use crate::exec_orders::{ExecOrders, OnDemandHold, Queued, RpcIds, Rpcs, Shared, Taken};
+use crate::exec_orders::{
+    EndOnDrop, ExecOrders, OnDemandHold, Queued, RpcIds, Rpcs, Shared, Taken,
+};
 use crate::in_process::{InProcessStream, Link};
 use crate::journal::Journal;
 use crate::liveness::{Alive, Liveness};
@@ -457,15 +461,15 @@ pub trait ExecHandler {
     /// why it was not. A consumer whose OMS awaits a command's outcome implements it: a command
     /// not sent is reported here only.
     ///
-    /// Once the session ends (a stop or an error) nothing more is reported: not the commands
-    /// still waiting, nor the one whose nonces the source mis-reserved, and a command reported
-    /// sent as the control dropped may never have been written. A drain (decision 0169 item 5)
-    /// reports each command waiting as it begins not sent, `NotSent(Disconnected)`, but the
-    /// shard host's kept one, which the host hands back; a command already reported sent is
-    /// written. The consumer treats every
-    /// submission not reported, and every one reported sent and not answered, as unresolved
-    /// until the venue is read again (0013 rule 1). A command submitted from this call waits for
-    /// the session's next turn; one not sent is never resubmitted as it was (0013 rule 1).
+    /// Once the session ends (a stop, an error, or its run dropped once polled, decision 0172 item
+    /// 2) nothing more is reported: not the commands still waiting, nor the one whose nonces the
+    /// source mis-reserved, and a command reported sent as the control dropped, or as the run was
+    /// dropped, may never have been written. A drain (decision 0169 item 5) reports each command
+    /// waiting as it begins not sent, `NotSent(Disconnected)`, but the shard host's kept one, which
+    /// the host hands back; a command already reported sent is written. The consumer treats every
+    /// submission not reported, and every one reported sent and not answered, as unresolved until
+    /// the venue is read again (0013 rule 1). A command submitted from this call waits for the
+    /// session's next turn; one not sent is never resubmitted as it was (0013 rule 1).
     ///
     /// A consumer that runs fbc-oms's retention pass records here each amend's, cancel's or
     /// tombstone's report (`amend_sent`, `cancel_sent`, `tombstone_sent`, or the not-sent
@@ -1205,7 +1209,7 @@ impl<H: ExecHandler> ExecSession<H> {
     /// nonces it reserves and the contexts it gives its codec (0006); the module docs say what
     /// is recorded, and under which class. An epoch a dropped run left connected is ended first,
     /// the handler told, so its `Closed` goes to the journal that holds its `Opened` (Codex P2
-    /// r4213946641 on PR #115).
+    /// r4213946641 on PR #115); that run's orders ended when it was dropped (decision 0172 item 2).
     pub fn set_journal(&mut self, journal: Journal) {
         self.end_left_epoch();
         self.rec.journal = Some(journal.clone());
@@ -1222,7 +1226,9 @@ impl<H: ExecHandler> ExecSession<H> {
     }
 
     /// What commands reach the session through: authorizations for its account, and control
-    /// commands (decision 0057). It takes none once the session has run or dropped.
+    /// commands (decision 0057). It takes none once the session has ended
+    /// ([`ExecOrders::ended`]): its run returned or was dropped once polled, the session dropped,
+    /// or its drain began.
     pub fn orders(&self) -> ExecOrders {
         ExecOrders {
             shared: Rc::clone(&self.orders),
@@ -1278,10 +1284,12 @@ impl<H: ExecHandler> ExecSession<H> {
     ///
     /// A session runs once (decision 0053): a run that ended, in an error or not, or whose
     /// future was dropped, leaves nothing to run again, and a later call returns
-    /// [`ExecSessionError::Ended`] without connecting (Codex r4189174493, r4189174502). A run
-    /// dropped while connected leaves its epoch to be ended there or when the session drops:
-    /// the handler is told it ended either way (Codex r4188995359, r4189174470). A run that
-    /// ends in an error retires its epoch as a drop (Codex r4188802893).
+    /// [`ExecSessionError::Ended`] without connecting (Codex r4189174493, r4189174502). Its
+    /// orders end as the run returns or, once polled, as its future is dropped
+    /// ([`ExecOrders::ended`], decision 0172 item 2); a future dropped before its first poll
+    /// started no run. A run dropped while connected leaves its epoch to be ended there or when
+    /// the session drops: the handler is told it ended either way (Codex r4188995359,
+    /// r4189174470). A run that ends in an error retires its epoch as a drop (Codex r4188802893).
     ///
     /// HTTP requests still in flight when it ends are dropped (0027).
     pub async fn run(&mut self) -> Result<(), ExecSessionError> {
@@ -1294,6 +1302,10 @@ impl<H: ExecHandler> ExecSession<H> {
             // its requests hold in the consumer's table, which the session, kept, never reports
             // again (decision 0105; Codex P1 r4312949559 on PR #174).
             let _give_back = self.rpcs.give_back_on_drop();
+            // Dropped with the run's future too: a session runs once, so the orders of a run
+            // dropped once polled end at once, not only as the session is next used or dropped
+            // (decision 0172 item 2).
+            let _end = EndOnDrop(Rc::clone(&self.orders));
             // A drain asked before the run connects nothing (decision 0169 item 2): the wait to
             // connect sees the drain before it makes an attempt, and no leg is polled.
             let ran = self.run_epochs().await;
@@ -1309,7 +1321,6 @@ impl<H: ExecHandler> ExecSession<H> {
             ran.and(self.legs.finish(&mut feed!(self), drained))
         };
         self.core.http.clear();
-        self.orders.end();
         // Nothing more is reported: the requests still in flight give back their places in the
         // consumer's table (decision 0105).
         self.rpcs.clear();
@@ -1375,8 +1386,9 @@ impl<H: ExecHandler> ExecSession<H> {
     }
 
     /// Ends the epoch a dropped run left connected, if one did: its orders ended, since the
-    /// session runs once and can never send them (Codex P2 r4214607587 on PR #115), its
-    /// per-connection buckets forgotten (Codex r4189428438) and the handler told.
+    /// session runs once and can never send them (Codex P2 r4214607587 on PR #115; they ended as
+    /// the run dropped, decision 0172 item 2, unless its future was leaked), its per-connection
+    /// buckets forgotten (Codex r4189428438) and the handler told.
     fn end_left_epoch(&mut self) {
         if let Some(key) = self.in_epoch.take() {
             self.orders.end();

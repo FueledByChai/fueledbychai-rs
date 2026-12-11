@@ -193,6 +193,11 @@
 //!   placed here or by a ladder command the link recorded ([`Link::host_submitted`]), shown open by
 //!   a resync or told unprotected, and not ended in the registry, in the order the link learnt
 //!   them. They are what a cancel-all of ours covers, and what [`crate::sweep`] cancels.
+//! - **Cancels in flight** (FBC-aaeu, decision 0172 item 2). [`Link::cancel_in_flight`] says
+//!   whether a cancel of ours may still end an order, which the Exit path ([`crate::exit`])
+//!   leaves out for it. Beside what each cancel recorded here covers, the link keeps the session
+//!   it went through and when that session reported it sent, and, for each order, whether the
+//!   venue accepted it or answered it `Unknown`, for as long as the request covers an order.
 //! - **Markets a fill moved** (FBC-l0y7, decisions 0168 item 2 and 0106 rule 6).
 //!   [`Link::markets_filled`] names each market a fill moved since [`Link::take_markets_filled`]
 //!   last took them, once, in the order first moved: a fill the ledger admits that the registry
@@ -308,6 +313,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use fbc_core::{
     AccountKey, AckLevel, CancelReason, CancelScope, CidMatch, ClientOrderId, ConnKey, ConnState,
@@ -318,8 +324,9 @@ use fbc_core::{
 };
 use fbc_oms::{
     Admission, Applied, Authorization, ControlCommand, FillLedger, FillRouted, FillTime,
-    LadderConfig, LadderResolution, LadderStep, OrdState, OrderKey, OrderOp, OutcomeApplied,
-    Registry, ResyncReport, ResyncSnapshot, Retained, RetentionConfig, Routed, TerminalKind,
+    LadderConfig, LadderResolution, LadderStep, OrdState, OrderKey, OrderOp, OrderRecord,
+    OutcomeApplied, Registry, ResyncReport, ResyncSnapshot, Retained, RetentionConfig, Routed,
+    TerminalKind,
 };
 use fbc_runtime::{
     ExecHandler, ExecOrders, LadderSubmission, LadderWithdrawal, OnDemandResync, ResyncRefusal,
@@ -652,12 +659,38 @@ pub fn described(reject: &Reject) -> String {
 /// [`Coverage::refused`] hands the held order back to be noted then (Codex r4310042612 on PR
 /// #159). The link keeps each request the coverage waits on an answer to ([`Coverage::waits_on`])
 /// through [`Link::forget`], so that answer still reaches it (Codex on PR #303).
+///
+/// For [`Link::cancel_in_flight`] alone (decision 0172 item 2) it also keeps, of each request the
+/// link recorded, the session's orders it went through and when the session reported it sent, and
+/// of each order and request, whether an `Unknown` answer came last; nothing else reads them.
 #[derive(Debug, Default)]
 pub struct Coverage {
-    /// Each order covered, with the requests covering it and whether each was accepted.
-    covered: HashMap<ClientOrderId, HashMap<RpcId, bool>>,
+    /// Each order covered, with the requests covering it and what each was answered for it.
+    covered: HashMap<ClientOrderId, HashMap<RpcId, Covering>>,
     pending: HashMap<RpcId, Vec<ClientOrderId>>,
     held: HashMap<ClientOrderId, Held>,
+    /// Each request the link recorded that `pending` or `covered` still names. The orders kept
+    /// here run nothing and end nothing: they hold their session's shared state in memory, its
+    /// handle on the consumer's journal included, while an order the request names lives.
+    requests: HashMap<RpcId, Through>,
+}
+
+/// What a request covering an order was answered for it.
+#[derive(Copy, Clone, Debug, Default)]
+struct Covering {
+    /// The venue accepted it, at whatever answer.
+    accepted: bool,
+    /// Its last answer was `Unknown`: it may still land, so it still covers the order, but
+    /// nothing settles it, so it is not in flight ([`Link::cancel_in_flight`]).
+    unknown: bool,
+}
+
+/// What [`Link::cancel_in_flight`] reads of a request: the orders of the session it was submitted
+/// through, and when that session reported it sent.
+#[derive(Debug)]
+struct Through {
+    orders: ExecOrders,
+    sent: Option<MonoNs>,
 }
 
 /// An order of ours ended by a user cancel while only unanswered requests of ours covered it
@@ -690,24 +723,88 @@ impl Coverage {
         let Some(cids) = self.pending.remove(&rpc) else {
             return;
         };
-        if sent {
-            for cid in cids {
-                self.covered.entry(cid).or_default().insert(rpc, false);
+        if !sent || cids.is_empty() {
+            self.requests.remove(&rpc);
+            return;
+        }
+        for cid in cids {
+            let covering = Covering::default();
+            self.covered.entry(cid).or_default().insert(rpc, covering);
+        }
+    }
+
+    /// Request `rpc`, just submitted, went through `orders`: what [`Coverage::in_flight`] reads
+    /// its session's end from. Called once every order it cancels is named
+    /// ([`Coverage::submitted`]), since [`Coverage::retain`] drops a request nothing names.
+    fn through(&mut self, rpc: RpcId, orders: &ExecOrders) {
+        let orders = orders.clone();
+        self.requests.insert(rpc, Through { orders, sent: None });
+    }
+
+    /// The session reported request `rpc` sent, or not, at `at`.
+    fn sent_at(&mut self, rpc: RpcId, at: MonoNs) {
+        if let Some(through) = self.requests.get_mut(&rpc) {
+            through.sent = Some(at);
+        }
+    }
+
+    /// The venue answered request `rpc` `Unknown` for order `cid` (`None`: for every order it
+    /// covers): it still covers it, and is in flight for it no longer, unless it is accepted
+    /// later.
+    fn unknown(&mut self, rpc: RpcId, cid: Option<ClientOrderId>) {
+        self.answered(rpc, cid, |covering| covering.unknown = true);
+    }
+
+    /// Changes as `set` does what request `rpc` was answered for order `cid` (`None`: for every
+    /// order it covers).
+    fn answered(&mut self, rpc: RpcId, cid: Option<ClientOrderId>, set: impl Fn(&mut Covering)) {
+        for (covered, rpcs) in &mut self.covered {
+            if cid.is_none_or(|c| c == *covered)
+                && let Some(covering) = rpcs.get_mut(&rpc)
+            {
+                set(covering);
             }
         }
+    }
+
+    /// Whether a cancel of ours may still end our order `cid`, which lives, at `now`
+    /// ([`Link::cancel_in_flight`]): one submitted and not yet reported, while its session has
+    /// not ended; or one reported sent less than `timeout` ago and not last answered `Unknown`
+    /// for `cid`, which the venue accepted for it or which, unanswered for it, the link still
+    /// holds (`held`) on a session that has not ended.
+    fn in_flight(
+        &self,
+        cid: ClientOrderId,
+        now: MonoNs,
+        timeout: Duration,
+        held: impl Fn(RpcId) -> bool,
+    ) -> bool {
+        let live = |through: &Through| !through.orders.ended();
+        let pending = self
+            .pending
+            .iter()
+            .any(|(rpc, cids)| cids.contains(&cid) && self.requests.get(rpc).is_some_and(live));
+        let rpcs = self.covered.get(&cid);
+        let covering = rpcs.into_iter().flatten().any(|(rpc, covering)| {
+            self.requests.get(rpc).is_some_and(|through| {
+                through.sent.is_some_and(|at| now < at + timeout)
+                    && !covering.unknown
+                    && (covering.accepted || held(*rpc) && live(through))
+            })
+        });
+        pending || covering
     }
 
     /// The venue accepted request `rpc` for order `cid` (`None`: for every order it covers): a
     /// cancel of ours, so an order it covers that a user cancel ends was cancelled by us, and a
     /// held one is ours ([`Coverage::hold`]).
     pub fn accepted(&mut self, rpc: RpcId, cid: Option<ClientOrderId>) {
-        for (covered, rpcs) in &mut self.covered {
-            if cid.is_none_or(|c| c == *covered)
-                && let Some(accepted) = rpcs.get_mut(&rpc)
-            {
-                *accepted = true;
-            }
-        }
+        self.answered(rpc, cid, |covering| {
+            *covering = Covering {
+                accepted: true,
+                unknown: false,
+            };
+        });
         self.held
             .retain(|held, h| !(cid.is_none_or(|c| c == *held) && h.rpcs.contains(&rpc)));
     }
@@ -720,7 +817,7 @@ impl Coverage {
         let Some(rpcs) = self.covered.get(&cid) else {
             return false;
         };
-        if rpcs.values().any(|accepted| *accepted) {
+        if rpcs.values().any(|covering| covering.accepted) {
             return false;
         }
         let rpcs = rpcs.keys().copied().collect();
@@ -748,7 +845,7 @@ impl Coverage {
             true
         });
         released.sort_by_key(|r| r.cid);
-        let uncover = |rpcs: &mut HashMap<RpcId, bool>| {
+        let uncover = |rpcs: &mut HashMap<RpcId, Covering>| {
             rpcs.remove(&rpc);
             !rpcs.is_empty()
         };
@@ -761,11 +858,14 @@ impl Coverage {
                 }
                 if let Some(cids) = self.pending.get_mut(&rpc) {
                     cids.retain(|c| *c != cid);
+                } else if !self.covered.values().any(|rpcs| rpcs.contains_key(&rpc)) {
+                    self.requests.remove(&rpc);
                 }
             }
             None => {
                 self.covered.retain(|_, rpcs| uncover(rpcs));
                 self.pending.remove(&rpc);
+                self.requests.remove(&rpc);
             }
         }
         released
@@ -785,7 +885,7 @@ impl Coverage {
             || self
                 .covered
                 .iter()
-                .any(|(cid, rpcs)| rpcs.get(&rpc) == Some(&false) && live(cid))
+                .any(|(cid, rpcs)| rpcs.get(&rpc).is_some_and(|c| !c.accepted) && live(cid))
     }
 
     /// Whether a request of ours reported sent covers `cid`.
@@ -793,14 +893,18 @@ impl Coverage {
         self.covered.contains_key(&cid)
     }
 
-    /// Keeps the orders `keep` takes (the live ones), forgetting the rest, pending or covered;
-    /// the held ones, ended, stay until their requests are answered.
+    /// Keeps the orders `keep` takes (the live ones), forgetting the rest, pending or covered,
+    /// and each request none of them is named by; the held ones, ended, stay until their requests
+    /// are answered.
     pub fn retain(&mut self, keep: impl Fn(&ClientOrderId) -> bool) {
         self.covered.retain(|cid, _| keep(cid));
         self.pending.retain(|_, cids| {
             cids.retain(|cid| keep(cid));
             !cids.is_empty()
         });
+        let mut named: HashSet<RpcId> = self.pending.keys().copied().collect();
+        named.extend(self.covered.values().flat_map(|rpcs| rpcs.keys().copied()));
+        self.requests.retain(|rpc, _| named.contains(rpc));
     }
 }
 
@@ -815,6 +919,14 @@ enum Item {
         px: Ticks,
         qty: Lots,
     },
+}
+
+impl Item {
+    /// The order it names.
+    fn cid(self) -> ClientOrderId {
+        let (Item::Place(cid) | Item::Cancel(cid) | Item::Amend { cid, .. }) = self;
+        cid
+    }
 }
 
 /// What a cancel submitted here cancels ([`Link::is_cancel_on`]).
@@ -1290,6 +1402,31 @@ impl Link {
         self.cancels.get(&rpc).is_some_and(|c| c.on(inst))
     }
 
+    /// Whether a cancel of ours may still end our order `cid` at `now`, on the shard's monotonic
+    /// clock (decision 0172 item 2): what the Exit path ([`crate::exit`]) leaves an order out for
+    /// beside the registry's own `Intent::PendingCancel`. False for an order the registry holds
+    /// ended, or not at all. A request counts that names `cid`, or is a cancel-all that covered it
+    /// when it was submitted ([`Link::submit`]) or recorded ([`Link::host_submitted`]):
+    ///
+    /// - before its session reports it, released ([`Link::release`]) or not, while that session
+    ///   has not ended ([`ExecOrders::ended`]): an ended session drops what waited in it and never
+    ///   reports it;
+    /// - once its session reported it sent, for less than the intent timeout of the link's
+    ///   [`LadderConfig`] since that report, when the venue accepted it for `cid`, whatever was
+    ///   released or forgotten since; or when it has had no answer for `cid`, the link still holds
+    ///   it and its session has not ended, since no answer to it would reach the link otherwise.
+    ///
+    /// A refusal ends its count for `cid`, and so does an `Unknown` answer, which nothing settles:
+    /// the last answer decides, so one accepted after it counts again. The registry still holds
+    /// an explicit cancel answered so in flight, so this read alone does not say that an order
+    /// may be cancelled again.
+    pub fn cancel_in_flight(&self, cid: ClientOrderId, now: MonoNs) -> bool {
+        let lives = |rec: &OrderRecord| !rec.state().is_terminal();
+        let held = |rpc| self.sent.contains_key(&rpc);
+        let timeout = self.ladder.intent_timeout();
+        self.reg.get(cid).is_some_and(lives) && self.covered.in_flight(cid, now, timeout, held)
+    }
+
     /// What [`Link::sent_counts`] counts in `notes`.
     fn counted(&self, notes: &[Note]) -> (usize, usize) {
         let mut counts = (0, 0);
@@ -1416,7 +1553,14 @@ impl Link {
     /// [`Link::host_withdrew`]) or dropped ([`Link::forget`], module documentation): none after.
     pub fn cids_of(&self, rpc: RpcId) -> Vec<ClientOrderId> {
         let items = self.sent.get(&rpc).map_or(&[][..], Vec::as_slice);
-        items.iter().map(|it| Link::op(*it, rpc).0).collect()
+        items.iter().map(|it| it.cid()).collect()
+    }
+
+    /// The orders `cmd`, a cancel an fbc-oms registry built, names, as [`Link::cids_of`] gives
+    /// them once it is submitted.
+    pub(crate) fn names_in(&self, cmd: &VenueCommand) -> Vec<ClientOrderId> {
+        let items = self.items_of(cmd).into_iter().flatten();
+        items.map(Item::cid).collect()
     }
 
     /// How many logins were refused in a row since a connection last authenticated, and the
@@ -1469,7 +1613,7 @@ impl Link {
         let recording = self.recording(auth.command())?;
         self.take_clock(orders);
         let rpc = orders.submit(auth).map_err(|e| format!("{e:?}"))?;
-        self.record(rpc, recording);
+        self.record(rpc, recording, orders);
         Ok(rpc)
     }
 
@@ -1523,7 +1667,7 @@ impl Link {
             return Ok(false);
         };
         self.take_clock(submission.orders());
-        self.record(submission.rpc(), recording);
+        self.record(submission.rpc(), recording, submission.orders());
         Ok(true)
     }
 
@@ -1609,10 +1753,11 @@ impl Link {
         })
     }
 
-    /// Records `recording` under request `rpc`, just submitted: a cancel pending on the orders
-    /// it names, a cancel-all on every live order of ours on its market now, until the session
-    /// reports it sent; the orders it places live; its items, and what a cancel cancels on.
-    fn record(&mut self, rpc: RpcId, recording: Recording) {
+    /// Records `recording` under request `rpc`, just submitted through `orders`: a cancel pending
+    /// on the orders it names, a cancel-all on every live order of ours on its market now, until
+    /// the session reports it sent; the orders it places live; its items, and what a cancel
+    /// cancels on.
+    fn record(&mut self, rpc: RpcId, recording: Recording, orders: &ExecOrders) {
         let Recording {
             items,
             scope,
@@ -1643,6 +1788,7 @@ impl Link {
         self.sent.insert(rpc, items);
         if let Some(cancels) = cancels {
             self.cancels.insert(rpc, cancels);
+            self.covered.through(rpc, orders);
         }
     }
 
@@ -1921,6 +2067,7 @@ impl Link {
         {
             self.answer(rpc, None, &SubmitOutcome::NotSent(reason));
         }
+        self.covered.sent_at(rpc, mono);
         self.covered.reported(rpc, sent.is_ok());
         let unsent = sent.err();
         self.notes.push(Note::Submitted { rpc, sent });
@@ -2016,7 +2163,7 @@ impl Link {
                     released = self.covered.refused(rpc, cid);
                 }
                 SubmitOutcome::Accepted { .. } => self.covered.accepted(rpc, cid),
-                _ => {}
+                SubmitOutcome::Unknown => self.covered.unknown(rpc, cid),
             }
         }
         let mut resolved = Vec::new();
@@ -2632,16 +2779,25 @@ impl ExecHandler for LinkHandler {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::time::Duration;
 
+    use fbc_conformance::toy::{EXEC_URL_KEY, OWN_NS, REST_URL_KEY, ToyFactory};
     use fbc_core::{
-        AccountKey, AmendOrder, CancelOrder, CancelScope, Channel, CidMint, InstrumentId, Lots,
-        Namespace, NamespaceLease, NewOrder, OrderKind, OrderRef, QueryOrder, Side, Ticks, Tif,
-        VenueCommand, WallNs, dispatch_market_data,
+        AccountKey, AmendOrder, CancelOrder, CancelScope, Channel, CidMint, ClientOrderId,
+        InstrumentId, Lots, MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock, NonceSource,
+        OrderKind, OrderRef, QueryOrder, RpcId, Secrets, Side, Ticks, Tif, VenueCommand,
+        VenueConfig, VenueFactory, WallNs, dispatch_market_data,
     };
     use fbc_oms::{FillLedger, LadderConfig, LedgerConfig, Registry};
+    use fbc_runtime::{
+        Connector, ExecControl, ExecSession, ExecSessionConfig, InFlight, IngestClock, ProxyConfig,
+        RateLimiter, ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds, SafetyReserve,
+        WriteStall,
+    };
 
-    use super::{Link, kind};
+    use super::{Coverage, Link, LinkHandler, kind};
 
     /// A link over a fresh registry under the conformance toy's order caps.
     fn link() -> Link {
@@ -2662,6 +2818,124 @@ mod tests {
         )
         .unwrap();
         Link::new(Registry::new(), ledger, caps, ladder)
+    }
+
+    /// Nonces from 1, none of them used: the session below never runs.
+    struct Counting;
+
+    impl NonceSource for Counting {
+        fn reserve(&mut self, len: u16) -> NonceBlock {
+            NonceBlock::consecutive(1, len).unwrap()
+        }
+    }
+
+    /// An order-entry session on the conformance toy, never run: its URLs are loopback ports
+    /// nothing listens on, and its orders are what a request is recorded through.
+    fn session() -> (ExecSession<LinkHandler>, ExecControl) {
+        let mut cfg = VenueConfig::new();
+        cfg.insert(EXEC_URL_KEY, "ws://127.0.0.1:9/");
+        cfg.insert(REST_URL_KEY, "http://127.0.0.1:9");
+        let (ms, long) = (Duration::from_millis, Duration::from_secs(60));
+        let limits = ToyFactory.caps(&cfg).unwrap().limits;
+        let config = ExecSessionConfig {
+            venue: &ToyFactory,
+            cfg,
+            creds: Secrets::new(),
+            acct: AccountKey::new(1),
+            account_wide_cod_authority: None,
+            rpc_ids: RpcIds::default(),
+            ns: OWN_NS,
+            specs: fbc_conformance::toy::specs(),
+            connector: Connector::new(ProxyConfig::Direct),
+            pacing: ReconnectPacing::new(ms(10), ms(100), 1, long, ms(5_000)).unwrap(),
+            clock: IngestClock::new(),
+            nonces: Box::new(Counting),
+            nonce_source: fbc_journal::NonceSourceId(1),
+            conn: 0,
+            limiter: RateLimiter::new(&limits, SafetyReserve::percent(0).unwrap()).unwrap(),
+            write_stall: WriteStall::new(long).unwrap(),
+            resync_deadline: ResyncDeadline::new(long).unwrap(),
+            liveness: fbc_runtime::Liveness::new(Duration::MAX, ms(1)).unwrap(),
+            http_max_body: 4096,
+            outbound: ReservedBound::new(64, 64).unwrap(),
+            in_flight: InFlight::new(ReservedBound::new(64, 64).unwrap()),
+        };
+        let handler = LinkHandler {
+            link: Rc::new(RefCell::new(link())),
+            wake: Box::new(|| {}),
+        };
+        ExecSession::new(config, handler).unwrap()
+    }
+
+    /// The coverage keeps a request's session and report time only while something names the
+    /// request: each way its last order goes drops them, and nothing before it does.
+    #[test]
+    fn the_coverage_keeps_no_request_once_nothing_names_it() {
+        let dir =
+            std::env::temp_dir().join(format!("fbc-live-link-requests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), OWN_NS).unwrap();
+        let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+        let (a, b) = (mint.mint().unwrap(), mint.mint().unwrap());
+        let session = session();
+        let orders = session.0.orders();
+        let rpc = RpcId(1);
+        // A request submitted through the session's orders to cancel `cids`; `sent` reports it.
+        let submitted = |cids: &[ClientOrderId]| {
+            let mut covered = Coverage::default();
+            covered.submitted(rpc, cids.iter().copied());
+            covered.through(rpc, &orders);
+            assert_eq!(covered.requests.len(), 1);
+            covered
+        };
+        let sent = |covered: &mut Coverage| {
+            covered.sent_at(rpc, MonoNs(1));
+            covered.reported(rpc, true);
+        };
+
+        // Refused whole, before its report and after it.
+        let mut covered = submitted(&[a, b]);
+        covered.refused(rpc, None);
+        assert!(covered.requests.is_empty());
+        let mut covered = submitted(&[a, b]);
+        sent(&mut covered);
+        assert_eq!(covered.requests.len(), 1);
+        covered.refused(rpc, None);
+        assert!(covered.requests.is_empty());
+
+        // Refused item by item: kept until the last.
+        let mut covered = submitted(&[a, b]);
+        sent(&mut covered);
+        covered.refused(rpc, Some(a));
+        assert_eq!(covered.requests.len(), 1);
+        covered.refused(rpc, Some(b));
+        assert!(covered.requests.is_empty());
+        // Refused so before its report, which is still to come: dropped at the report.
+        let mut covered = submitted(&[a]);
+        covered.refused(rpc, Some(a));
+        assert_eq!(covered.requests.len(), 1);
+        sent(&mut covered);
+        assert!(covered.requests.is_empty());
+
+        // Reported not sent; and a cancel-all that covered nothing, reported sent.
+        let mut covered = submitted(&[a, b]);
+        covered.reported(rpc, false);
+        assert!(covered.requests.is_empty());
+        let mut covered = submitted(&[]);
+        sent(&mut covered);
+        assert!(covered.requests.is_empty());
+
+        // Its orders ended, before its report and after it: kept while one lives.
+        let mut pending = submitted(&[a, b]);
+        let mut covered = submitted(&[a, b]);
+        sent(&mut covered);
+        for covered in [&mut pending, &mut covered] {
+            covered.retain(|cid| *cid == b);
+            assert_eq!(covered.requests.len(), 1);
+            covered.retain(|_| false);
+            assert!(covered.requests.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
