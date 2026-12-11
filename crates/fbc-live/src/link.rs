@@ -81,9 +81,15 @@
 //! - **Refusals and connection ends.** A venue error naming no request
 //!   ([`ExecEvent::UncorrelatedError`]) that comes before the connection authenticated is a
 //!   refused login ([`Note::LoginRefused`]: the REST login refused or unanswered, or the auth
-//!   frame refused); after it, a problem. Either is kept as the reason its connection ended,
-//!   which [`Note::EpochEnd`] carries; with none, the end names what the session saw: its codec
-//!   closed the connection, or the socket ended and fbc-runtime does not say why (FBC-dmlw).
+//!   frame refused); after it, a problem ([`Note::Problem`]). [`Note::EpochEnd`] names the last
+//!   such error as why its connection ended in two cases only (FBC-mecp): the connection never
+//!   authenticated after it (a refused login, whether or not the codec closed on it), or the
+//!   codec reported it in the same call as the close ([`ConnState::Closed`]; a private channel
+//!   refused, say), so under the same ingest sequence. Any other left the connection open (an
+//!   error frame with no id, say), and the end does not name it, even where the venue then
+//!   closed the socket over it: its own note, made as it came, stands before the end's. With no
+//!   error to name, the end says that the codec closed the connection ([`CODEC_CLOSED`]) or that
+//!   nothing told why it ended ([`ENDED_UNSAID`], until FBC-dmlw).
 //!   A venue error is shown through [`shown`]: a venue's codec may withhold a login refusal's
 //!   echoed words itself, but an auth frame's refusal can be the venue's message as received,
 //!   and that frame can carry the session token. Each end is also reported to the registry
@@ -401,7 +407,10 @@ pub enum Note {
     /// The login was refused before the connection authenticated (module documentation): the
     /// venue's error as [`described`] shows it.
     LoginRefused(String),
-    /// A connection epoch ended, and why, as far as the session reported it.
+    /// A connection epoch ended, and why, as far as the session reported it: a venue error only
+    /// where the connection never authenticated after it (a refused login) or the codec reported
+    /// it with the close, any other being a note of its own, made as it came (module
+    /// documentation).
     EpochEnd { key: ConnKey, why: String },
     /// The session told the orders of ours its connection's cancel-on-disconnect may not cover
     /// (decision 0080): each with its market, the Safety cancel requests submitted for them,
@@ -519,12 +528,14 @@ struct Query {
     accepted: bool,
 }
 
-/// Why a connection ended when the session reported no venue error with it: its codec
-/// closed it ([`CODEC_CLOSED`]), or nothing the handler is told says ([`ENDED_UNSAID`]: the
-/// codec asks for a reconnect with no event when a login cannot be signed; FBC-dmlw).
-pub const CODEC_CLOSED: &str = "the session closed it to log in again, with no venue error";
+/// Why a connection ended when its end names no venue error (module documentation): its codec
+/// closed it ([`CODEC_CLOSED`]), or nothing the handler is told says ([`ENDED_UNSAID`],
+/// FBC-dmlw). Beside a socket that ended and a write that stalled, that is a codec asking for a
+/// reconnect with no event (a login it could not sign, a resync read that failed) and the
+/// session's own ends (a silence, a rotation, its resync deadline, a stop).
+pub const CODEC_CLOSED: &str = "the session closed it to log in again, naming no venue error";
 pub const ENDED_UNSAID: &str = concat!(
-    "the socket closed or failed, a write stalled, or the login could not be signed ",
+    "the socket closed or failed, a write stalled, or the session ended it with no reason told ",
     "(fbc-runtime does not say which yet, FBC-dmlw)"
 );
 
@@ -1049,11 +1060,12 @@ pub struct Link {
     authenticated: HashMap<ConnKey, MonoNs>,
     /// The receive time of the last envelope the session handed the link.
     last_recv: Option<MonoNs>,
-    /// The current connection: whether it authenticated, whether the codec closed it, and the
-    /// last venue error naming no request it reported (its end's reason).
+    /// The current connection: whether it authenticated, the ingest sequence of the input the
+    /// codec closed it on, and the last venue error naming no request it reported, with its
+    /// input's: what its end names, and when (module documentation).
     epoch_authenticated: bool,
-    epoch_closed: bool,
-    epoch_error: Option<String>,
+    epoch_closed: Option<u64>,
+    epoch_error: Option<(u64, String)>,
     /// The orders of the session the link was last attached to or submitted through: whose
     /// shard clock [`Link::now`] reads.
     clock: Option<ExecOrders>,
@@ -1109,7 +1121,7 @@ impl Link {
             authenticated: HashMap::new(),
             last_recv: None,
             epoch_authenticated: false,
-            epoch_closed: false,
+            epoch_closed: None,
             epoch_error: None,
             clock: None,
             notes: Vec::new(),
@@ -2489,7 +2501,7 @@ impl Link {
                         // 4), before the resync the session asks next is applied.
                         self.reg.order_entry_stream_live(now);
                     }
-                    ConnState::Closed => self.epoch_closed = true,
+                    ConnState::Closed => self.epoch_closed = Some(env.stamp.ingest_seq),
                     _ => {}
                 }
                 self.notes.push(Note::Conn(state));
@@ -2502,7 +2514,7 @@ impl Link {
             }
             ExecEvent::UncorrelatedError(reject) => {
                 let why = described(&reject);
-                self.epoch_error = Some(why.clone());
+                self.epoch_error = Some((env.stamp.ingest_seq, why.clone()));
                 if self.epoch_authenticated {
                     self.problem(format!(
                         "venue error naming no request: {:?}, {why}",
@@ -2645,13 +2657,19 @@ impl Link {
         self.authenticated.remove(&key);
         self.reg
             .order_entry_epoch_ended(self.last_recv.unwrap_or(MonoNs(0)));
-        let why = match (self.epoch_error.take(), self.epoch_closed) {
-            (Some(error), _) => error,
-            (None, true) => CODEC_CLOSED.to_owned(),
-            (None, false) => ENDED_UNSAID.to_owned(),
+        let closed = self.epoch_closed.take();
+        // Once the connection authenticated, only an error told by the input the codec closed it
+        // on is why it ended (module documentation).
+        let cause = self
+            .epoch_error
+            .take()
+            .filter(|(at, _)| !self.epoch_authenticated || closed == Some(*at));
+        let why = match (cause, closed) {
+            (Some((_, error)), _) => error,
+            (None, Some(_)) => CODEC_CLOSED.to_owned(),
+            (None, None) => ENDED_UNSAID.to_owned(),
         };
         self.epoch_authenticated = false;
-        self.epoch_closed = false;
         self.notes.push(Note::EpochEnd { key, why });
     }
 
