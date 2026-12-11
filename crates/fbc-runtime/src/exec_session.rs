@@ -96,6 +96,7 @@
 //! stream had no epoch the codec reported authenticated
 //! ([`ConnState::Authenticated`](fbc_core::ConnState::Authenticated)), or on an epoch that has
 //! since ended, is `NotSent(Disconnected)`. The session takes an authorization over at its turn
+//! (it has one while the order connection waits to connect or reconnect too) or as a drain begins
 //! ([`Authorization::hand_over`](fbc_oms::Authorization::hand_over), decision 0152), before it
 //! checks, encodes or reports it, so only what it never took (refused for another account or an
 //! ended session, or still waiting when it ends) and what it took and gave back unencoded on its
@@ -1474,13 +1475,7 @@ impl<H: ExecHandler> ExecSession<H> {
             if self.stopped() {
                 break;
             }
-            let Queued { rpc, item, .. } = queued;
-            // Taken over before it is reported, and dropped once the handler has recorded the
-            // report (decisions 0152, 0157 item 3d).
-            let item = item.take();
-            let receipt = Err(NotSentReason::Disconnected);
-            self.handler.on_submitted(SubmitHandle { rpc, receipt });
-            drop(item);
+            report_disconnected(&mut self.handler, queued);
         }
         tokio::task::yield_now().await;
     }
@@ -3044,17 +3039,31 @@ fn carries(
     one_way && !effects.iter().any(refused) && fx.carry_request(rpc, class)
 }
 
+/// Tells `handler` that `queued`, a command that waited and is never encoded, was not sent,
+/// `NotSent(Disconnected)`. It is taken over before that, so its drop releases nothing and the
+/// report alone settles its orders (decision 0152), and dropped after, so its handles pin the
+/// orders it names until the handler has recorded the report (decision 0157 item 3d).
+fn report_disconnected<H: ExecHandler>(handler: &mut H, queued: Queued) {
+    let Queued { rpc, item, .. } = queued;
+    let item = item.take();
+    let receipt = Err(NotSentReason::Disconnected);
+    handler.on_submitted(SubmitHandle { rpc, receipt });
+    drop(item);
+}
+
 /// The order-entry session as the core waits to connect: the control's drop, and what still
-/// reaches the handler meanwhile (FBC-0ga). A command submitted is `NotSent(Disconnected)`, and
-/// a request whose deadline falls due is handed to the codec's `on_rpc_timeout`, its events
-/// stamped under `key`, the epoch the session waits to open, and the firing journaled at that
-/// stamp first (decision 0090); once the control has dropped, the handler is told neither.
+/// reaches the handler meanwhile (FBC-0ga). A command submitted is taken over and reported
+/// `NotSent(Disconnected)` ([`report_disconnected`]), and a request whose deadline falls due is
+/// handed to the codec's `on_rpc_timeout`, its events stamped under `key`, the epoch the session
+/// waits to open, and the firing journaled at that stamp first (decision 0090); once the control
+/// has dropped, the handler is told neither.
 /// The other endpoints keep going meanwhile (decision 0115): what wakes one is taken as on an
 /// open order connection, what it asks for on the order connection's stream refused and
 /// counted, and an error that ends the session left in `fault`, which stops the wait. The
 /// consumer's call to drain stops the wait too, at once, abandoning an attempt under way; from
-/// then on no command is reported and no deadline handed on here, since the drain's beginning
-/// reports what waits (decision 0169 items 2 and 5).
+/// then on no deadline is handed on here, and no command reported but what is left of a turn
+/// whose own report asked for the drain, since the drain's beginning reports what waits then
+/// (decision 0169 items 2 and 5).
 struct Between<'a, H> {
     stop: watch::Receiver<()>,
     drain: watch::Receiver<Option<DrainBound>>,
@@ -3167,11 +3176,7 @@ impl<H: ExecHandler> Control for Between<'_, H> {
         while !self.stopped()
             && let Some(queued) = turn.next().and_then(|()| self.orders.pop())
         {
-            let receipt = Err(NotSentReason::Disconnected);
-            let rpc = queued.rpc;
-            // `queued` is dropped after the report, so its handles pin the orders it names
-            // until the handler has recorded it (decision 0157 item 3d).
-            self.handler.on_submitted(SubmitHandle { rpc, receipt });
+            report_disconnected(self.handler, queued);
         }
         // Once the control has dropped, the sink hands the handler nothing; once the drain has
         // been asked, as the handler took one of them, the rest are handed on to no codec

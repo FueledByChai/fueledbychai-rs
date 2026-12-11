@@ -537,8 +537,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     (FBC-aaeu, 0172 item 2; `tests/exec_endpoints.rs`, `tests/exec_authorized.rs`,
     `tests/exec_unprotected.rs`); commands reach its
     codec only through its `ExecOrders`, as an fbc-oms `Authorization` for its account or a
-    `ControlCommand` (an authorization taken over at its turn or as it is refused for want of
-    room, and dropped unspent, so released, when refused for another account or an ended session
+    `ControlCommand` (an authorization taken over at its turn (it has one while the order
+    connection waits to connect or reconnect too), as a drain begins or as it is refused for want
+    of room, and dropped unspent, so released, when refused for another account or an ended session
     or left waiting at the session's end; 0152, `tests/released_authorization.rs`), each encoded
     on its next turn with one reserved nonce per item and reported at most once to
     `ExecHandler::on_submitted` (sent, or `NotSent` with nothing written: no authenticated epoch,

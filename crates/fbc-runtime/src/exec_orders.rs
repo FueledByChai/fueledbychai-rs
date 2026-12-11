@@ -137,17 +137,19 @@ pub(crate) enum OnDemandHold {
 /// until the command is encoded so fbc-oms's submit-time re-check (decision 0060) runs then, in
 /// `ExecSession::send` just before the encode, not at queue time (decisions 0057, 0062; PR #87
 /// Reviewer B B7), or a command that affects no order. Until the session takes it over, at its
-/// turn or as it reports it refused for want of room, a dropped authorization releases its
-/// orders (decision 0152): one refused for another account or an ended session, and one still
-/// waiting when the session ends.
+/// turn (it has one while the order connection waits to connect or reconnect too), as a drain
+/// begins, or as it is refused for want of room, a dropped authorization releases its orders
+/// (decision 0152): one refused for another account or an ended session, and one still waiting
+/// when the session ends.
 pub(crate) enum Submitted {
     Authorized(Authorization),
     Control(VenueCommand),
 }
 
-/// A submitted command the session took at its turn: an authorization taken over
+/// A submitted command the session took ([`Submitted::take`]): an authorization taken over
 /// ([`Authorization::hand_over`]), whose drop releases nothing, as everything the session does
-/// with it from then on is reported to the handler (decision 0152), or a control command.
+/// with it from then on is reported, to the handler or, refused for want of room, by the refusal
+/// (decision 0152), or a control command.
 pub(crate) enum Taken {
     Handed(Handed),
     Control(VenueCommand),
@@ -182,8 +184,8 @@ impl Taken {
 }
 
 impl Submitted {
-    /// Taken at the session's turn: an authorization taken over, before anything checks,
-    /// encodes or reports it (decision 0152).
+    /// Taken by the session: an authorization taken over, before anything checks, encodes or
+    /// reports it (decision 0152).
     pub(crate) fn take(self) -> Taken {
         match self {
             Submitted::Authorized(auth) => Taken::Handed(auth.hand_over()),
@@ -616,11 +618,13 @@ impl ExecOrders {
     /// request id, or why nothing was submitted (an authorization for another account, or a
     /// session that has ended or begun its drain, either dropped unspent, so its orders are
     /// released at its registry's next mutating call, decisions 0152 and 0169 item 5). The
-    /// session keeps the authorization until its turn takes it over, just before fbc-oms's
+    /// session keeps the authorization until its turn takes it over, before fbc-oms's
     /// submit-time re-check: one the check refuses is reported `NotSent(StaleAuthorization)`,
-    /// nothing reserved or written (decisions 0057, 0060, 0062); one still waiting when the
-    /// session ends is dropped unspent and released, and one still waiting when its drain begins
-    /// is reported `NotSent(Disconnected)` and released (decision 0169 item 5).
+    /// nothing reserved or written (decisions 0057, 0060, 0062). One whose turn comes while the
+    /// order connection waits to connect or reconnect, or still waiting when its drain begins, is
+    /// taken over and reported `NotSent(Disconnected)`, not re-checked, which the consumer settles
+    /// (decisions 0152, 0169 item 5); one still waiting when the session ends is dropped unspent
+    /// and released.
     pub fn submit(&self, auth: Authorization) -> Result<RpcId, SubmitRefusal> {
         if auth.account() != self.shared.acct {
             return Err(SubmitRefusal::OtherAccount);
