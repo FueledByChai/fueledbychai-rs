@@ -221,12 +221,21 @@ pub(super) fn trade_rows<'n, 'a>(
 
 /// The `order_response` statuses that refuse a new order, each with the kind it maps to: those
 /// QFEX's [enums page](https://docs.qfex.com/api-reference/enums) (its OrderStatus table,
-/// "returned on any order response", read 2026-12-02) describes as refusing an order, as
-/// decision 0132 item 8 asks, each to the closest fbc-core kind (FBC-jdj7). The place stages'
-/// run captured no reject (`fixtures/qfex/exec-recorded/places-production/README.md`), so the
-/// list is the page's alone:
+/// "returned on any order response", read 2026-12-10) describes as refusing an order, as
+/// decision 0132 item 8 asks, in the page's order, each to the closest fbc-core kind (FBC-jdj7,
+/// FBC-e0mj). No capture shows any of them: the place stages' run met no reject
+/// (`fixtures/qfex/exec-recorded/places-production/README.md`), so the list is the page's alone:
 ///
-/// - `INVALID_PRICE` (an invalid price), `InvalidPrice`; `INVALID_QUANTITY`, `InvalidQty`;
+/// - `InvalidPrice`: `INVALID_PRICE`, a price below the symbol's minimum
+///   (`PRICE_LESS_THAN_MIN_PRICE`) or above its maximum (`PRICE_GREATER_THAN_MAX_PRICE`), off
+///   its tick (`INVALID_TICK_SIZE_PRECISION_PRICE`), or outside the permitted price band
+///   (`REJECTED_GREATER_THAN_MAX_PRICE_BAND`, `REJECTED_LESS_THAN_MIN_PRICE_BAND`), where QFEX's
+///   [risk limits](https://docs.qfex.com/qfex/risk-limits) say an order can be rejected before
+///   matching;
+/// - `InvalidQty`: `INVALID_QUANTITY`, a quantity off the symbol's lot size
+///   (`INVALID_TICK_SIZE_PRECISION_QUANTITY`), below its minimum
+///   (`QUANTITY_LESS_THAN_MIN_QUANTITY`) or above its maximum
+///   (`QUANTITY_GREATER_THAN_MAX_QUANTITY`);
 /// - `REJECTED_LESS_THAN_MIN_NOTIONAL` (notional below the minimum), `MinNotional`, and
 ///   `FAILED_MARGIN_CHECK`, `Margin`;
 /// - `INVALID_ORDER_TYPE` and `INVALID_TIME_IN_FORCE` (one invalid "for this order type"),
@@ -234,33 +243,59 @@ pub(super) fn trade_rows<'n, 'a>(
 /// - `REJECTED_MARKET_CLOSED`, the symbol "not accepting orders", `VenueMode(Halted)`;
 /// - every other refusal the page describes, `Other`: `REJECTED` ("order rejected"),
 ///   `USER_NOT_FOUND`, `PERMISSION_DENIED`, `BAD_SYMBOL` (an invalid symbol),
-///   `REJECTED_FAILED_TO_PROCESS` (failed to process the order) and `INVALID_CLIENT_ORDER_ID`.
+///   `REJECTED_FAILED_TO_PROCESS` (failed to process the order), `INVALID_CLIENT_ORDER_ID`, and
+///   those a nearer kind would say something untrue of:
+///   - `REJECTED_WOULD_BREACH_MAX_POSITION` and `REJECTED_WOULD_BREACH_MAX_NOTIONAL`, limits on
+///     the account's size that no kind names: the quantity is a valid one, and `MinNotional` is
+///     the other end of the notional;
+///   - `REJECTED_OPEN_INTEREST_LIMIT` and `REJECTED_TOTAL_OPEN_INTEREST_LIMIT`, limits on open
+///     interest: neither is a lack of margin, and `VenueMode(ReduceOnly)` would say that a
+///     reducing order still passes, which the page does not;
+///   - `REJECTED_TOO_MANY_OPEN_ORDERS`, a count of open orders: `RateLimited` would say that
+///     waiting clears it, and waiting alone does not;
+///   - `USER_IN_LIQUIDATION`: the page states the account's condition, "currently being
+///     liquidated", and no refusal. It is read as one of the place whose first answer it is, and
+///     later ends no order, as below. The page does not say which orders QFEX still takes, so it
+///     is no `VenueMode`, nor that this order lacked margin;
+///   - `INVALID_TAKE_PROFIT_PRICE` and `INVALID_STOP_LOSS_PRICE`, the price of an attached stop:
+///     the codec sends neither, so the order's own price is not what was refused.
 ///
-/// Not here, each an unmapped status, a decode error that settles nothing, so its place ends
-/// `Unknown` at its deadline and keeps counting as resting (decision 0132 item 8):
+/// One rejects a place, and so ends its order in fbc-oms, only as the place's first answer. After
+/// the place's `ACK`, while it awaits its second phase, one is an `AsyncReject`; once a position
+/// has made the place final (decision 0162 item 3), or where it echoes no place in flight or
+/// awaiting that phase exactly, it is only counted (`rejects_unmatched`) and the consumer hears
+/// nothing of it. fbc-oms ends no order on either, so an order refused so keeps counting as
+/// resting. Neither is a decode error, which decision 0166 item 10 (c) has the consumer stop on:
+/// the `AsyncReject` is the consumer's to judge.
 ///
-/// - the statuses the page lists with no description, until a capture shows them:
-///   `PRICE_LESS_THAN_MIN_PRICE`, `PRICE_GREATER_THAN_MAX_PRICE`,
-///   `INVALID_TICK_SIZE_PRECISION_PRICE`, `INVALID_TICK_SIZE_PRECISION_QUANTITY`,
-///   `QUANTITY_LESS_THAN_MIN_QUANTITY`, `QUANTITY_GREATER_THAN_MAX_QUANTITY`,
-///   `REJECTED_GREATER_THAN_MAX_PRICE_BAND`, `REJECTED_LESS_THAN_MIN_PRICE_BAND`,
-///   `REJECTED_WOULD_BREACH_MAX_POSITION`, `REJECTED_WOULD_BREACH_MAX_NOTIONAL`,
-///   `USER_IN_LIQUIDATION`, `INVALID_TAKE_PROFIT_PRICE`, `INVALID_STOP_LOSS_PRICE`,
-///   `REJECTED_TOO_MANY_OPEN_ORDERS`, `REJECTED_OPEN_INTEREST_LIMIT` and
-///   `REJECTED_TOTAL_OPEN_INTEREST_LIMIT`;
-/// - the modify statuses (`MODIFIED`, the `CANNOT_MODIFY_*` ones,
-///   `REJECTED_MUST_CHANGE_VALUE_MODIFY`, `NO_CHANGE_NO_UPDATE`), since the codec sends no
-///   modify;
-/// - `NOT_FOUND`, "requested order not found", which answers a request naming an order and
+/// QFEX may refuse a place by an err instead: its
+/// [errors page](https://docs.qfex.com/websocket/errors) shows one for a price outside the price
+/// bands, answering a modify. An err settles no place, which then ends `Unknown` at its deadline
+/// (decision 0132 item 8). No capture shows either refusal of a place.
+///
+/// Not here, each an unmapped status, a decode error that settles nothing, so a place nothing
+/// else answers ends `Unknown` at its deadline and keeps counting as resting (decision 0132
+/// item 8):
+///
+/// - `MODIFIED`, which refuses nothing: the codec sends no modify, but QFEX also sends it unasked
+///   for a resting order it converts to reduce-only in soft liquidation
+///   ([order responses](https://docs.qfex.com/websocket/channels/trade/order)). That order lives
+///   on, and the decode error is the consumer's sign of it and, by decision 0166 item 10 (c), its
+///   stop;
+/// - the statuses that refuse a modify (the `CANNOT_MODIFY_*` ones,
+///   `REJECTED_MUST_CHANGE_VALUE_MODIFY`, `NO_CHANGE_NO_UPDATE`), since the codec sends none;
+/// - `NOT_FOUND`, "requested order was not found", which answers a request naming an order and
 ///   refuses no new one (decision 0132 item 8 maps no status that refuses only a request about
 ///   an existing order);
-/// - and `CANCELLED_STP`, a self-trade prevention cancel, which ends an order rather than
-///   refusing it, and which item 8's order-update rule does not map either until a capture
-///   shows it.
+/// - `CANCELLED_STP`, a self-trade prevention cancel, which ends an order rather than refusing
+///   it, and which item 8's order-update rule does not map either until a capture shows it;
+/// - and `EXPIRED`, which QFEX's
+///   [trade AsyncAPI document](https://docs.qfex.com/websocket/trade.yaml) lists and the enums
+///   page does not describe, until a capture shows it.
 ///
 /// Nor the statuses the codec decodes as order updates ([`Status`]), `NO_SUCH_ORDER`
 /// ([`Decoded::NoSuchOrder`]) and `RATE_LIMITED` (read before decoding).
-pub const REJECTS: [(&str, RejectKind); 13] = [
+pub const REJECTS: [(&str, RejectKind); 29] = [
     ("INVALID_PRICE", RejectKind::InvalidPrice),
     ("INVALID_QUANTITY", RejectKind::InvalidQty),
     ("USER_NOT_FOUND", RejectKind::Other),
@@ -268,14 +303,42 @@ pub const REJECTS: [(&str, RejectKind); 13] = [
     ("REJECTED", RejectKind::Other),
     ("INVALID_ORDER_TYPE", RejectKind::Unsupported),
     ("BAD_SYMBOL", RejectKind::Other),
+    ("PRICE_LESS_THAN_MIN_PRICE", RejectKind::InvalidPrice),
+    ("PRICE_GREATER_THAN_MAX_PRICE", RejectKind::InvalidPrice),
     ("FAILED_MARGIN_CHECK", RejectKind::Margin),
+    (
+        "INVALID_TICK_SIZE_PRECISION_PRICE",
+        RejectKind::InvalidPrice,
+    ),
+    (
+        "INVALID_TICK_SIZE_PRECISION_QUANTITY",
+        RejectKind::InvalidQty,
+    ),
+    ("QUANTITY_LESS_THAN_MIN_QUANTITY", RejectKind::InvalidQty),
+    ("QUANTITY_GREATER_THAN_MAX_QUANTITY", RejectKind::InvalidQty),
+    (
+        "REJECTED_GREATER_THAN_MAX_PRICE_BAND",
+        RejectKind::InvalidPrice,
+    ),
+    (
+        "REJECTED_LESS_THAN_MIN_PRICE_BAND",
+        RejectKind::InvalidPrice,
+    ),
     ("INVALID_TIME_IN_FORCE", RejectKind::Unsupported),
+    ("REJECTED_WOULD_BREACH_MAX_POSITION", RejectKind::Other),
+    ("REJECTED_WOULD_BREACH_MAX_NOTIONAL", RejectKind::Other),
     (
         "REJECTED_MARKET_CLOSED",
         RejectKind::VenueMode(VenueMode::Halted),
     ),
+    ("USER_IN_LIQUIDATION", RejectKind::Other),
     ("REJECTED_FAILED_TO_PROCESS", RejectKind::Other),
+    ("INVALID_TAKE_PROFIT_PRICE", RejectKind::Other),
+    ("INVALID_STOP_LOSS_PRICE", RejectKind::Other),
     ("INVALID_CLIENT_ORDER_ID", RejectKind::Other),
+    ("REJECTED_TOO_MANY_OPEN_ORDERS", RejectKind::Other),
+    ("REJECTED_OPEN_INTEREST_LIMIT", RejectKind::Other),
+    ("REJECTED_TOTAL_OPEN_INTEREST_LIMIT", RejectKind::Other),
     ("REJECTED_LESS_THAN_MIN_NOTIONAL", RejectKind::MinNotional),
 ];
 

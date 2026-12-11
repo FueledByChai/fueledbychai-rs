@@ -360,9 +360,10 @@ pub enum AloCross {
     Fills,
 }
 
-/// The status [`AloCross::Unmapped`] answers: one the adapter does not map, made up, since
-/// FBC-jdj7 maps `REJECTED` and the enums page's other described refusals as rejects
-/// ([`AloCross::Rejected`]).
+/// The status [`AloCross::Unmapped`] answers: one the adapter does not map, since QFEX's trade
+/// AsyncAPI lists it and its enums page does not describe it. Each status that page describes as
+/// refusing a new order is a reject ([`AloCross::Rejected`]) but `RATE_LIMITED` and a crossing
+/// post-only's `CANCELLED` ([`AloCross::Cancelled`]).
 pub const UNMAPPED: &str = "EXPIRED";
 
 /// How the model answers a limit IOC ([`QfexModel::ioc`]; FBC-ou9g: every flatten IOC).
