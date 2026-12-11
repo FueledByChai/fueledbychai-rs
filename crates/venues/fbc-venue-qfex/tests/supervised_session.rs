@@ -1,6 +1,6 @@
 //! FBC-cnyh: decision 0166's three fences on the codec `production_supervised` builds, and a
-//! rehearsal of the mode on QFEX's factory against the conformance stub; and FBC-e0mj: a quote
-//! QFEX refuses.
+//! rehearsal of the mode on QFEX's factory against the conformance stub; FBC-e0mj: a quote
+//! QFEX refuses; and FBC-valg: a refusal that answers no place, told to the consumer.
 //!
 //! - **Fence (a): one connection epoch per codec.** A second or later `on_open` asks for no
 //!   nonce, writes nothing, the authentication included, ends its epoch and is counted, so the
@@ -36,6 +36,15 @@
 //!   codec still does not map is a decode error that settles nothing. Against the stub, a quote
 //!   refused for the price band ends in the registry with nothing of it resting, and the next
 //!   one goes out on the same epoch.
+//! - **A refusal that answers no place** (0132 item 8, 0162 item 3, FBC-valg). Under the mode and
+//!   in every other that decodes, a reject status naming a place its instrument's position has
+//!   made final, or echoing another client id, another held symbol or neither, is counted and
+//!   pushed as one `UncorrelatedError` with its kind and the status as its code, settling
+//!   nothing, with no decode error and the epoch kept open; one on a symbol the spec table does
+//!   not hold is counted alone (0147 item 2); and one before the stream is authenticated is
+//!   pushed right after the authentication. Against the stub, through fbc-live's link, each is
+//!   noted as a problem naming the status and never as a refused login, while the order it names
+//!   goes on counting as resting in fbc-oms until a cancel ends it.
 //!
 //! The rules the record leaves to the consumer and the owner (its items 9 and 10: one account,
 //! no reconnect, the empty start checked in QFEX's app, the proxy, the span, the two shapes) are
@@ -66,11 +75,13 @@ use fbc_conformance::{
 };
 use fbc_core::{
     AccountKey, AckLevel, CancelReason, Channel, CidMatch, CidMint, ClientOrderId, ConnKey,
-    CtxCall, DecodeError, Effect, Envelope, ExecCodec, ExecEvent, ItemRef, Lots, MarketLease,
-    MonoNs, NamespaceLease, NewOrder, NotSentReason, OpKind, OrderCaps, OrderKind, OrderRef,
-    Reject, RejectKind, RpcId, Side, SignedLots, SnapshotSource, SpecTable, SubmitHandle,
-    SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig, VenueFactory, VenueOrderState, WallNs,
+    ConnState, CtxCall, DecodeError, Effect, Envelope, ExecCodec, ExecEvent, InstrumentId, ItemRef,
+    Lots, MarketLease, MonoNs, NamespaceLease, NewOrder, NotSentReason, OpKind, OrderCaps,
+    OrderKind, OrderRef, Reject, RejectKind, RpcId, Side, SignedLots, SnapshotSource, SpecTable,
+    SubmitHandle, SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig, VenueFactory,
+    VenueOrderState, WallNs,
 };
+use fbc_live::link::{Link, LinkHandler, Note, described};
 use fbc_oms::{
     Admission, ArmRefusal, CancelChoice, EntryState, ExitKind, FillLedger, LeaseKeys, Leases,
     LedgerConfig, MarketCapsConfig, OrdState, OrderKey, PreTradeCaps, Registry, ResyncSnapshot,
@@ -83,7 +94,9 @@ use fbc_runtime::{
 };
 use fbc_venue_qfex::Qfex;
 use fbc_venue_qfex::auth::TradeAuth;
-use fbc_venue_qfex::exec::{ARM, QfexExec, TRADE, probe_exec_caps, supervised_exec_caps};
+use fbc_venue_qfex::exec::{
+    ARM, CHANNELS, QfexExec, REJECTS, TRADE, probe_exec_caps, supervised_exec_caps,
+};
 use fbc_venue_qfex::probe::{
     KEY_EXEC_MODE, KEY_PRODUCTION_PLACES, PREPROD_PROBE, PROBE_PLACE_STAGES, PRODUCTION_SUPERVISED,
 };
@@ -91,8 +104,9 @@ use serde_json::Value;
 
 use glue::{Glue, GlueHandler};
 use probe_harness::{
-    ARM_ON, AUTHENTICATED, NS, ORDER_ROW, Out, SUB, Step, ack, cids, epoch, gtc, order_frame,
-    position_frame, quoted, refused, row, run_twice_on, secrets, unknown, venue_id, wire_cid, with,
+    ARM_ON, AUTHENTICATED, NS, ORDER_ROW, Out, SUB, Step, ack, authenticated, cancel, cids,
+    confirm, epoch, gtc, held, order_frame, position_frame, quoted, refused, row, run_twice_on,
+    secrets, spec_for, unknown, venue_id, wire_cid, with,
 };
 use unprobed_venue::{Dir, ladder, session_config, setup_cfg};
 
@@ -145,6 +159,12 @@ fn unprobed() -> QfexExec {
 fn place_stages() -> QfexExec {
     let cfg = probe_harness::production_loopback(SUB);
     probe_harness::probe_on(&with(cfg, KEY_PRODUCTION_PLACES, PROBE_PLACE_STAGES))
+}
+
+/// The `production_probe` codec on the same loopback origins with no place stages' key: it decodes
+/// as under that key and refuses every place unsent (decision 0145).
+fn unplaced() -> QfexExec {
+    probe_harness::probe_on(&probe_harness::production_loopback(SUB))
 }
 
 /// The spec table the codec tests read against: the conformance setup's `XMPL-USD`, under the
@@ -684,6 +704,9 @@ const DECODING: [(&str, Make); 4] = [
     ("production_probe's place stages", place_stages),
 ];
 
+/// The one mode that decodes QFEX's order responses and places nothing, by its name.
+const UNPLACED: (&str, Make) = ("production_probe with no place key", unplaced);
+
 /// The statuses FBC-e0mj maps, in the enums page's order, each with its kind: the refusals of a
 /// new order that page describes since FBC-jdj7 read it.
 const NEWLY_MAPPED: [(&str, RejectKind); 16] = [
@@ -881,15 +904,228 @@ fn a_status_still_unmapped_settles_no_place_in_any_mode() {
     }
 }
 
+// ----- A refusal that answers no place (FBC-valg) -----
+
+/// A second symbol [`two_held`] holds, made up.
+const OTHER: &str = "QMPL-USD";
+
+/// [`table`] with [`OTHER`] beside `XMPL-USD`.
+fn two_held() -> SpecTable {
+    let mut specs = table();
+    specs.insert(spec_for(OTHER, InstrumentId::new(8)));
+    specs
+}
+
+/// An `order_response` of `status` with `names`, the JSON of the members naming its order, and
+/// nothing else: what the codec reads of a refusal.
+fn refusal_of(status: &str, names: &str) -> Step {
+    Step::Frame(format!(
+        r#"{{"order_response":{{{names}"status":"{status}"}}}}"#
+    ))
+}
+
+/// What the consumer hears of a refusal that answers no place: `status` as an error no request
+/// carries, and nothing else.
+fn told(status: &str, kind: RejectKind) -> ExecEvent {
+    ExecEvent::UncorrelatedError(reject(status, kind))
+}
+
+/// Decisions 0132 item 8 and 0162 item 3, in every mode that decodes and places: each status the
+/// codec maps as a refusal, naming a place exactly once its instrument's position has made it
+/// final, or echoing another client id of ours, another symbol the table holds, or no order at
+/// all, is pushed as one `UncorrelatedError` with its kind and the status as its code, and
+/// counted. It is no outcome, no asynchronous reject, no order update, no decode error and no end
+/// of the epoch, on which the next place is sent. On a symbol the spec table does not hold it is
+/// counted and pushes nothing (decision 0147 item 2). `RATE_LIMITED` is a hold alone (0126).
+/// Each run is journaled and replayed.
+#[test]
+fn a_refusal_that_answers_no_place_is_told_as_an_uncorrelated_error_in_every_mode() {
+    let cid = |n: usize| quoted(&wire_cid(n));
+    for (mode, make) in DECODING {
+        for (status, kind) in REJECTS {
+            let say = format!("{status} under {mode}");
+            let mut steps = started();
+            steps.extend([
+                Step::Encode(quote(0), 3),
+                quote_response(0, "ACK"),
+                // Not this place's, awaiting its second phase: another client id, another
+                // symbol, none.
+                refusal_of(
+                    status,
+                    &format!(r#""client_order_id":{},"symbol":{XMPL},"#, cid(1)),
+                ),
+                refusal_of(
+                    status,
+                    &format!(r#""client_order_id":{},"symbol":"{OTHER}","#, cid(0)),
+                ),
+                refusal_of(status, ""),
+                // On a symbol the table does not hold.
+                refusal_of(
+                    status,
+                    &format!(r#""client_order_id":{},"symbol":{UNHELD},"#, cid(0)),
+                ),
+                Step::Frame(position_frame(&[
+                    ("symbol", Some(XMPL)),
+                    ("position", Some("0")),
+                ])),
+                // This place's exactly, once its position made it final.
+                quote_response(0, status),
+                quote_response(0, "RATE_LIMITED"),
+                Step::Encode(quote(1), 4),
+            ]);
+            let (codec, outs, _) = run_twice_on(&two_held(), make, &steps);
+            let outs = &outs[STARTED..];
+            assert!(sent_one(&outs[0]), "{say}: {:?}", outs[0]);
+            assert!(
+                answers(&outs[1], 3, accepted(AckLevel::Provisional)),
+                "{say}: {:?}",
+                outs[1]
+            );
+            for (at, names) in [
+                (2, "another client id"),
+                (3, "another held symbol"),
+                (4, "no order"),
+                (7, "a place made final"),
+            ] {
+                let want = Out::events(vec![told(status, kind)]);
+                assert_eq!(outs[at], want, "{say}, naming {names}");
+            }
+            assert_eq!(outs[5], Out::quiet(), "{say}, on a symbol not held");
+            assert!(
+                answers(&outs[6], 3, accepted(AckLevel::Final)),
+                "{say}: {:?}",
+                outs[6]
+            );
+            assert_eq!(outs[8], held(None), "{say}");
+            assert!(sent_one(&outs[9]), "{say}: {:?}", outs[9]);
+            let counts = codec.counts();
+            assert_eq!(
+                (
+                    counts.rejects_unmatched,
+                    counts.places_rejected,
+                    counts.places_refused,
+                    counts.places_final,
+                    counts.unmapped_statuses,
+                    counts.unheld,
+                ),
+                (5, 0, 0, 1, 0, 0),
+                "{say}"
+            );
+        }
+    }
+}
+
+/// The same under [`UNPLACED`], with no place of ours to answer: each status naming a client id of
+/// ours, another symbol the table holds or no order is told and counted, and one on a symbol it
+/// does not hold is counted alone, with no decode error and the epoch open for a cancel. Each run
+/// is journaled and replayed.
+#[test]
+fn a_refusal_is_told_too_in_the_mode_that_decodes_and_places_nothing() {
+    let (mode, make) = UNPLACED;
+    let cid = quoted(&wire_cid(0));
+    let on = |symbol: &str| format!(r#""client_order_id":{cid},"symbol":{symbol},"#);
+    for (status, kind) in REJECTS {
+        let say = format!("{status} under {mode}");
+        let mut steps = started();
+        steps.extend([
+            Step::Encode(quote(0), 3),
+            refusal_of(status, &on(XMPL)),
+            refusal_of(status, &on(&quoted(OTHER))),
+            refusal_of(status, ""),
+            refusal_of(status, &on(UNHELD)),
+            Step::Encode(cancel(ORDERS[0]), 4),
+        ]);
+        let (codec, outs, _) = run_twice_on(&two_held(), make, &steps);
+        let outs = &outs[STARTED..];
+        assert_eq!(outs[0], refused(NotSentReason::Unsupported), "{say}");
+        let want = Out::events(vec![told(status, kind)]);
+        assert_eq!(outs[1..4], [want.clone(), want.clone(), want], "{say}");
+        assert_eq!(outs[4], Out::quiet(), "{say}, on a symbol not held");
+        assert!(sent_one(&outs[5]), "{say}: {:?}", outs[5]);
+        let counts = codec.counts();
+        assert_eq!(
+            (counts.rejects_unmatched, counts.unmapped_statuses),
+            (4, 0),
+            "{say}"
+        );
+    }
+}
+
+/// A refusal read before QFEX has confirmed the last private channel, in every mode that
+/// decodes: counted as it comes, and pushed once the stream is authenticated, right after the
+/// event that says so and in the order heard, since a consumer reads an error before that event
+/// as a refused login (fbc-live's link does). An epoch that ends before it is authenticated takes
+/// what it held with it, counted alone. Each run is journaled and replayed.
+#[test]
+fn a_refusal_before_the_stream_is_authenticated_is_told_right_after_it_is() {
+    let refusal = |status| refusal_of(status, &format!(r#""symbol":{XMPL},"#));
+    let confirmed = |at: usize| Step::Frame(confirm(CHANNELS[at]));
+    let opening = |n| {
+        [
+            Step::Open(n),
+            Step::frame(AUTHENTICATED),
+            confirmed(0),
+            refusal("REJECTED"),
+        ]
+    };
+    for (mode, make) in DECODING.into_iter().chain([UNPLACED]) {
+        let mut steps = opening(1).to_vec();
+        steps.extend([
+            confirmed(1),
+            refusal("FAILED_MARGIN_CHECK"),
+            confirmed(2),
+            refusal("INVALID_PRICE"),
+            confirmed(2),
+        ]);
+        let (codec, outs, _) = run_twice_on(&table(), make, &steps);
+        let held_back = [Out::quiet(), Out::quiet(), Out::quiet()];
+        assert_eq!(
+            outs[3..6],
+            held_back,
+            "{mode}: nothing until it is authenticated"
+        );
+        let after = Out::events(vec![
+            authenticated(),
+            told("REJECTED", RejectKind::Other),
+            told("FAILED_MARGIN_CHECK", RejectKind::Margin),
+        ]);
+        assert_eq!(outs[6], after, "{mode}");
+        let at_once = Out::events(vec![told("INVALID_PRICE", RejectKind::InvalidPrice)]);
+        assert_eq!(outs[7], at_once, "{mode}");
+        assert_eq!(outs[8], Out::quiet(), "{mode}: told once");
+        assert_eq!(codec.counts().rejects_unmatched, 3, "{mode}");
+
+        // The epoch ends first. production_supervised serves one epoch (decision 0166 item 4
+        // (a)), so nothing tells it there; in the other modes the next one tells its own alone.
+        let mut steps = opening(1).to_vec();
+        steps.extend(epoch(2));
+        let (codec, outs, _) = run_twice_on(&table(), make, &steps);
+        let events: Vec<&ExecEvent> = outs
+            .iter()
+            .flat_map(|o| &o.events)
+            .map(|(_, e)| e)
+            .collect();
+        match mode {
+            PRODUCTION_SUPERVISED => assert!(events.is_empty(), "{mode}: {events:?}"),
+            _ => assert_eq!(events, [&authenticated()], "{mode}"),
+        }
+        assert_eq!(codec.counts().rejects_unmatched, 1, "{mode}");
+    }
+}
+
 // ----- Against the conformance stub -----
 
 /// What the stub's venue remembers: each order it accepted, by its venue id, and how many
-/// places it heard; and the status it refuses its first place with, if any.
+/// places it heard; and the status it refuses its first place with, if any, or names that place
+/// with once it has acknowledged it and sent its position (`refuses_late`), or sends before the
+/// last private channel is confirmed, naming no order (`refuses_early`).
 #[derive(Default)]
 struct Book {
     orders: HashMap<String, Value>,
     adds: u64,
     refuses: Option<&'static str>,
+    refuses_late: Option<&'static str>,
+    refuses_early: Option<&'static str>,
 }
 
 /// An `order_response` of `params`, an `add_order`'s, under `vid` and `status`, with
@@ -974,16 +1210,21 @@ impl Book {
         }
         self.orders.insert(vid.clone(), params.clone());
         let ack = order_response(params, &vid, "ACK", &qty);
-        let frames = match self.adds {
+        let frames = match (self.refuses_late, self.adds) {
+            (Some(status), _) => vec![
+                ack,
+                position_response(symbol, "0", 1),
+                order_response(params, &vid, status, &qty),
+            ],
             _ if self.refuses.is_some() => vec![ack, position_response(symbol, "0", 1)],
-            1 => vec![
+            (_, 1) => vec![
                 ack,
                 position_response(symbol, "0", 1),
                 fill_response(params, &vid),
                 order_response(params, &vid, "FILLED", "0"),
                 position_response(symbol, &qty, 0),
             ],
-            2 => vec![
+            (_, 2) => vec![
                 ack,
                 position_response(symbol, "0.02", 1),
                 order_response(params, &vid, "CANCELLED", "0"),
@@ -994,14 +1235,20 @@ impl Book {
         Ok(frames.into_iter().map(Frame::text).collect())
     }
 
-    /// A `cancel_order` by venue id: the order cancelled with all of it left.
+    /// A `cancel_order` by venue id: the order cancelled with all of it left, on a flat account
+    /// where no place filled.
     fn cancel(&mut self, params: &Value) -> Responded {
         let vid = params["order_id"].as_str().ok_or("no order_id")?;
         let order = self.orders.get(vid).ok_or(format!("no order {vid}"))?;
         let qty = order["quantity"].to_string();
+        let held = if self.refuses_late.is_some() {
+            "0"
+        } else {
+            "0.02"
+        };
         Ok(vec![
             Frame::text(order_response(order, vid, "CANCELLED", &qty)),
-            Frame::text(position_response(&order["symbol"], "0.02", 0)),
+            Frame::text(position_response(&order["symbol"], held, 0)),
         ])
     }
 }
@@ -1020,9 +1267,13 @@ fn responder(page: String, book: Arc<Mutex<Book>>) -> Responder {
             "auth" => Ok(vec![Frame::text(AUTHENTICATED)]),
             "subscribe" => {
                 let channel = req["params"]["channels"][0].as_str().ok_or("no channel")?;
-                Ok(vec![Frame::text(format!(
-                    r#"{{"subscribed":"{channel}"}}"#
-                ))])
+                let mut frames = vec![Frame::text(confirm(channel))];
+                if let (Some(status), "order_responses") = (book.refuses_early, channel) {
+                    let refusal =
+                        format!(r#"{{"order_response":{{"symbol":{XMPL},"status":"{status}"}}}}"#);
+                    frames.push(Frame::text(refusal));
+                }
+                Ok(frames)
             }
             "cancel_on_disconnect" => Ok(vec![Frame::text(format!(
                 r#"{{"ack":{{"incoming_message":{text}}}}}"#
@@ -1750,6 +2001,214 @@ async fn a_quote_refused_for_the_price_band_ends_and_the_next_one_goes_out_on_th
         let sent = kinds(&server, 0);
         assert_eq!(sent[6..], ["add_order", "add_order"], "{status}");
     }
+}
+
+/// A supervised session against `server` whose handler is fbc-live's link, its registry fresh and
+/// the link attached to it, as a consumer wires one.
+fn linked(
+    cfg: &VenueConfig,
+) -> (
+    ExecSession<LinkHandler>,
+    ExecControl,
+    ExecOrders,
+    Rc<RefCell<Link>>,
+    AccountKey,
+) {
+    let config = session_config(&Qfex, cfg);
+    let acct = config.acct;
+    let order = Qfex.caps(cfg).unwrap().exec.unwrap().order;
+    let ledger = LedgerConfig {
+        max_age: Duration::from_secs(3_600),
+        max_entries: 1_000,
+    };
+    let ledger = FillLedger::new(ledger, glue::wall_now()).unwrap();
+    let reg = fresh_registry(&order, acct);
+    let link = Rc::new(RefCell::new(Link::new(reg, ledger, order, ladder())));
+    let handler = LinkHandler {
+        link: Rc::clone(&link),
+        wake: Box::new(|| {}),
+    };
+    let (session, control) = ExecSession::new(config, handler).unwrap();
+    let orders = session.orders();
+    link.borrow_mut().attach(orders.clone(), acct);
+    (session, control, orders, link, acct)
+}
+
+/// Lets the session run until `done` of its link, failing after 30 s with what the link noted.
+async fn until(what: &str, link: &Rc<RefCell<Link>>, done: impl Fn(&Link) -> bool) {
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !done(&link.borrow()) {
+        if tokio::time::Instant::now() >= end {
+            panic!("{what}: not within 30 s\n{:#?}", link.borrow().notes());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// The problems `link` noted.
+fn problems(link: &Link) -> Vec<String> {
+    (link.notes().iter())
+        .filter_map(|note| match note {
+            Note::Problem(why) => Some(why.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What `link` noted of each answer to request `rpc`, in order.
+fn outcomes(link: &Link, rpc: RpcId) -> Vec<SubmitOutcome> {
+    (link.notes().iter())
+        .filter_map(|note| match note {
+            Note::Outcome {
+                rpc: r, outcome, ..
+            } if *r == rpc => Some(outcome.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The problem the link notes of `status`, of `kind`, as an error no request carries.
+fn problem(status: &str, kind: RejectKind) -> String {
+    format!("venue error naming no request: {kind:?}, {status}")
+}
+
+/// FBC-valg on the wire, through fbc-live's link: under the mode the stub acknowledges a post-only
+/// quote, sends its instrument's position, which makes the place final (decision 0162 item 3),
+/// and then names it in an `order_response` with a reject status. The link notes one problem,
+/// naming the status, and no refused login or asynchronous reject; the order stays open in
+/// fbc-oms and counts as resting whole, the epoch stays open with no decode error, and a cancel by
+/// the venue's id goes out and ends it. Every status the codec maps is one the link shows whole.
+#[tokio::test]
+async fn a_refusal_of_a_place_made_final_is_a_problem_to_the_link_and_its_order_rests_on() {
+    for (status, kind) in REJECTS {
+        assert_eq!(described(&reject(status, kind)), status);
+    }
+    let dir = dir("refused-late");
+    let symbol = setup::spec().venue_symbol;
+    let xmpl = setup::XMPL;
+    let two = Lots::new(2).unwrap();
+    for (status, kind) in [
+        (
+            "REJECTED_GREATER_THAN_MAX_PRICE_BAND",
+            RejectKind::InvalidPrice,
+        ),
+        ("FAILED_MARGIN_CHECK", RejectKind::Margin),
+    ] {
+        let book = Book {
+            refuses_late: Some(status),
+            ..Book::default()
+        };
+        let (server, _pusher) = stub_of(EMPTY_PAGE, FLAT, book).await;
+        let cfg = session_cfg(&server, PRODUCTION_SUPERVISED);
+        let (mut session, control, orders, link, acct) = linked(&cfg);
+        let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
+        let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+        let cid = mint.mint().unwrap();
+        let mut control = Some(control);
+        let script = async {
+            until("the session may place", &link, |_| orders.may_place()).await;
+            let lease = MarketLease::acquire(&dir.0, Qfex.id(), LABEL, &symbol).unwrap();
+            let placed = {
+                let mut link = link.borrow_mut();
+                link.reg().start(xmpl, Leases::market(lease)).unwrap();
+                let quote = post_only(cid, Side::Buy, 2, 20_050, false);
+                let cmd = link.reg().place(quote).unwrap();
+                let auth = link.reg().authorize(acct, cmd).unwrap();
+                link.submit(&orders, auth).unwrap()
+            };
+            until("the refusal", &link, |link| !problems(link).is_empty()).await;
+            let cancelled = {
+                let mut link = link.borrow_mut();
+                assert_eq!(problems(&link), [problem(status, kind)]);
+                let levels = [accepted(AckLevel::Provisional), accepted(AckLevel::Final)];
+                assert_eq!(outcomes(&link, placed), levels, "{status}");
+                let rec = link.registry().get(cid).unwrap();
+                assert_eq!(rec.state(), OrdState::Open, "{status}");
+                let resting = link.registry().resting_on(xmpl, Side::Buy);
+                assert_eq!(resting, Some(two), "{status}: it counts as resting");
+                assert_eq!(link.live_on(xmpl), [cid], "{status}");
+                assert!(orders.may_place(), "{status}: the epoch is open");
+                let order = link.caps().clone();
+                let choice = link.reg().cancellable(cid).unwrap().cancel(&order);
+                let CancelChoice::Send(cmd) = choice else {
+                    panic!("the cancel waits for an acknowledgement");
+                };
+                let auth = link.reg().authorize(acct, cmd).unwrap();
+                link.submit(&orders, auth).unwrap()
+            };
+            until("the cancel's end", &link, |link| {
+                !outcomes(link, cancelled).is_empty() && link.live_on(xmpl).is_empty()
+            })
+            .await;
+            let link = link.borrow();
+            assert_eq!(outcomes(&link, cancelled), [accepted(AckLevel::Final)]);
+            assert!(link.registry().get(cid).unwrap().state().is_terminal());
+            let resting = link.registry().resting_on(xmpl, Side::Buy);
+            assert_eq!(resting, Some(Lots::ZERO), "{status}");
+            assert_eq!(problems(&link), [problem(status, kind)]);
+            assert!(
+                !(link.notes().iter()).any(|note| matches!(
+                    note,
+                    Note::LoginRefused(_) | Note::AsyncReject { .. } | Note::EpochEnd { .. }
+                )),
+                "{status}: {:#?}",
+                link.notes()
+            );
+            drop(control.take());
+        };
+        let (ran, ()) = tokio::join!(session.run(), script);
+        ran.unwrap();
+        let counters = session.counters();
+        assert_eq!(
+            (counters.attempts, counters.decode_errors),
+            (1, 0),
+            "{status}"
+        );
+        drop(session);
+        assert_eq!(server.connections().len(), 1, "{status}");
+        let sent = kinds(&server, 0);
+        assert_eq!(sent[6..], ["add_order", "cancel_order"], "{status}");
+    }
+}
+
+/// FBC-valg on the wire, before the stream is authenticated: under the mode the stub sends a
+/// refusal naming no order right after it confirms `order_responses`, with the other two channels
+/// still to confirm. The link notes the connection authenticated, then one problem naming the
+/// status, and no refused login, on which a consumer would give the session up; the epoch goes on
+/// to its arm and resync, and the session may place.
+#[tokio::test]
+async fn a_refusal_before_the_stream_is_authenticated_is_no_refused_login_to_the_link() {
+    let book = Book {
+        refuses_early: Some("REJECTED"),
+        ..Book::default()
+    };
+    let (server, _pusher) = stub_of(EMPTY_PAGE, FLAT, book).await;
+    let cfg = session_cfg(&server, PRODUCTION_SUPERVISED);
+    let (mut session, control, orders, link, _) = linked(&cfg);
+    let mut control = Some(control);
+    let script = async {
+        until("the session may place", &link, |_| orders.may_place()).await;
+        let link = link.borrow();
+        let notes = link.notes();
+        let live = (notes.iter())
+            .position(|note| matches!(note, Note::Conn(ConnState::Authenticated)))
+            .unwrap();
+        let why = problem("REJECTED", RejectKind::Other);
+        assert!(
+            matches!(notes.get(live + 1), Some(Note::Problem(text)) if *text == why),
+            "{notes:#?}"
+        );
+        assert_eq!(problems(&link), [why]);
+        assert!(
+            !(notes.iter())
+                .any(|note| matches!(note, Note::LoginRefused(_) | Note::EpochEnd { .. })),
+            "{notes:#?}"
+        );
+        drop(control.take());
+    };
+    let (ran, ()) = tokio::join!(session.run(), script);
+    ran.unwrap();
+    assert_eq!(session.counters().decode_errors, 0);
 }
 
 /// The contrast the flip makes (0055, 0067): the very flat snapshot the session's start gives

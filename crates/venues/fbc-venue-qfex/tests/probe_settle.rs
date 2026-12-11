@@ -24,7 +24,8 @@
 //!   reject status of the enums page's by rejecting it; a provisional place's second phase
 //!   comes from an executed status, a `CANCELLED` (refused, final once filled, or ours) or its
 //!   instrument's next position; nothing echoing anything else settles it, which then ends
-//!   `Unknown` at its deadline.
+//!   `Unknown` at its deadline. A reject status that answers no place and refuses none awaiting
+//!   its second phase is told as an `UncorrelatedError` and settles nothing (FBC-valg).
 //! - Replaying the journal, redacted as 0132 item 3 and 0134 say, gives the same events and
 //!   effects (`probe_harness::run_twice`, which the scripts here run through).
 //!
@@ -1818,8 +1819,10 @@ fn a_cancelled_after_an_ack_reads_something_filled_from_the_fills_heard_not_its_
 
 /// FBC-jdj7 (reviewers' finding): a reject status echoing a place's client id and symbol exactly
 /// after its `ACK` is its second phase, an asynchronous reject with the status as its code, and
-/// no later position makes it final; one echoing another client id or symbol, or none exactly,
-/// refuses nothing, and neither does one after the place's position made it final.
+/// no later position makes it final; one echoing another client id, or none exactly, refuses
+/// nothing and is told as an error no request carries (FBC-valg), and so is one after the
+/// place's refusal or after its position made it final; one on a symbol the spec table does not
+/// hold is counted alone (decision 0147 item 2).
 #[test]
 fn a_reject_status_after_an_ack_refuses_the_place_awaiting_its_second_phase() {
     for cfg in place_modes() {
@@ -1839,7 +1842,7 @@ fn a_reject_status_after_an_ack_refuses_the_place_awaiting_its_second_phase() {
                 [
                     Out::events(vec![refusal(0, kind, Some(status), status)]),
                     Out::events(vec![long()]),
-                    Out::quiet(),
+                    Out::events(vec![told(status, kind)]),
                 ],
                 "{status}"
             );
@@ -1854,9 +1857,9 @@ fn a_reject_status_after_an_ack_refuses_the_place_awaiting_its_second_phase() {
                 "{status}"
             );
         }
-        // Not this place's exactly: another client id, another symbol, our id upper-cased, no
-        // client id; the place then final on its position, and a reject after that refuses
-        // nothing.
+        // Not this place's exactly: another client id, another symbol, which the spec table
+        // does not hold, our id upper-cased, no client id; the place then final on its position,
+        // and a reject after that refuses nothing.
         let upper = format!(
             r#"{{"order_response":{{"client_order_id":{},"symbol":"AAPL-USD","status":"REJECTED"}}}}"#,
             q(&wire_cid(0).to_uppercase())
@@ -1882,12 +1885,12 @@ fn a_reject_status_after_an_ack_refuses_the_place_awaiting_its_second_phase() {
         assert_eq!(
             outs[1..],
             [
+                Out::events(vec![told("REJECTED", RejectKind::Other)]),
                 Out::quiet(),
-                Out::quiet(),
-                Out::quiet(),
-                Out::quiet(),
+                Out::events(vec![told("REJECTED", RejectKind::Other)]),
+                Out::events(vec![told("REJECTED", RejectKind::Other)]),
                 Out::events(vec![placed(1, 0, Some(ORDER), final_ack()), long()]),
-                Out::quiet(),
+                Out::events(vec![told("REJECTED", RejectKind::Other)]),
             ]
         );
         let counts = codec.counts();
@@ -1950,8 +1953,9 @@ fn our_cancel_answered_no_such_order_stands_no_longer_for_the_place_awaiting_its
 /// FBC-jdj7, the second phase from a position (decision 0162): where a position of
 /// the instrument comes between a post-only's `ACK` and its `CANCELLED`, the place is final on
 /// the position and the `CANCELLED` is its order's update alone, with no asynchronous reject;
-/// a reject status then is counted and refuses nothing. The order ends either way: only the
-/// outcome's label is wrong, as the module documentation says.
+/// a reject status then is told as an error no request carries, counted, and refuses nothing.
+/// The order ends either way: only the outcome's label is wrong, as the module documentation
+/// says.
 #[test]
 fn a_position_between_a_post_onlys_ack_and_its_cancelled_makes_it_final_and_the_end_an_update() {
     for cfg in place_modes() {
@@ -1976,7 +1980,7 @@ fn a_position_between_a_post_onlys_ack_and_its_cancelled_makes_it_final_and_the_
                     0,
                     true
                 )]),
-                Out::quiet(),
+                Out::events(vec![told("REJECTED", RejectKind::Other)]),
             ]
         );
         let counts = codec.counts();
@@ -2057,6 +2061,16 @@ fn reject_frame(n: usize, status: &str) -> String {
     )
 }
 
+/// What the consumer hears of a reject `status` that answers no place (FBC-valg): an error no
+/// request carries, with its `kind` and the status as its code.
+fn told(status: &str, kind: RejectKind) -> ExecEvent {
+    ExecEvent::UncorrelatedError(Reject {
+        kind,
+        venue_code: Some(status.into()),
+        raw: status.into(),
+    })
+}
+
 #[test]
 fn a_reject_status_naming_a_place_exactly_rejects_it_and_nothing_else_settles_it() {
     for cfg in place_modes() {
@@ -2066,8 +2080,8 @@ fn a_reject_status_naming_a_place_exactly_rejects_it_and_nothing_else_settles_it
                 venue_code: Some(status.into()),
                 raw: status.into(),
             });
-            // Read for its client id and symbol alone, whatever else it carries; a second is
-            // quiet, the place no longer in flight.
+            // Read for its client id and symbol alone, whatever else it carries; a second
+            // answers nothing, the place no longer in flight, and is told as such.
             for frame in [
                 reject_frame(0, status),
                 our_order(0, &[("status", Some(&q(status))), ("price", Some("0"))]),
@@ -2081,7 +2095,7 @@ fn a_reject_status_naming_a_place_exactly_rejects_it_and_nothing_else_settles_it
                     outs,
                     [
                         Out::events(vec![placed(1, 0, None, rejected.clone())]),
-                        Out::quiet(),
+                        Out::events(vec![told(status, kind)]),
                     ],
                     "{frame}"
                 );
@@ -2089,7 +2103,8 @@ fn a_reject_status_naming_a_place_exactly_rejects_it_and_nothing_else_settles_it
         }
         // None of these settles the place, which ends Unknown at its deadline: an unmapped
         // status naming it, a rate refusal naming it, an err echoing its add_order, a reject
-        // naming another client id or another symbol, and a reject with no place in flight.
+        // naming another client id or a symbol the spec table does not hold, and a reject with
+        // no place in flight. The first and the last of the three rejects are told.
         let add_order = r#"{"type":"add_order","params":{"symbol":"AAPL-USD"}}"#;
         let other_symbol = format!(
             r#"{{"order_response":{{"client_order_id":{},"symbol":"XMPL-USD","status":"REJECTED"}}}}"#,
@@ -2116,9 +2131,10 @@ fn a_reject_status_naming_a_place_exactly_rejects_it_and_nothing_else_settles_it
             }
         );
         assert_eq!(outs[1], held(None));
-        assert_eq!(outs[2..5], [Out::quiet(), Out::quiet(), Out::quiet()]);
+        let refusal = Out::events(vec![told("REJECTED", RejectKind::Other)]);
+        assert_eq!(outs[2..5], [Out::quiet(), refusal.clone(), Out::quiet()]);
         assert_eq!(outs[5], Out::events(vec![unknown(1)]));
-        assert_eq!(outs[6], Out::quiet());
+        assert_eq!(outs[6], refusal);
         let counts = codec.counts();
         assert_eq!((counts.places_rejected, counts.rejects_unmatched), (0, 3));
         assert_eq!(counts.unmapped_statuses, 1);
