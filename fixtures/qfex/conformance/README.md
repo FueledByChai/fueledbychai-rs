@@ -35,8 +35,8 @@ stages (`fixtures/qfex/exec-recorded/`), and the market-data frames the shape of
 - `reject_coverage/table.txt`: each status QFEX's enums page describes as refusing a new order,
   with the kind the codec maps it to (`src/exec/private.rs`, `REJECTS`, which
   `tests/conformance.rs` holds the table to); the run captured no reject, so the list is the
-  page's. The statuses the page lists with no description stay unmapped until a capture shows
-  them (decision 0132 item 8).
+  page's, read 2026-12-10. The table's header names the statuses it leaves out, and why
+  (decision 0132 item 8).
 - `book_channels/level2.frames` and `no_exch_ts_synthesized/level2.frames`: pulsed `level2`
   snapshots, which show the public book alone and each carry their time, and, in the second, an
   err refusing the subscription, whose refusal carries none. `continuity/` holds nothing: the

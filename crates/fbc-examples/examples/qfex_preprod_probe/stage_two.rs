@@ -689,8 +689,8 @@ impl AsEncoded {
 
 /// The `order_response` statuses the adapter maps as order updates or answers
 /// (`fbc-venue-qfex`'s `exec/private.rs`, and the codec's `RATE_LIMITED`); beside them it maps
-/// each reject status of its enums-page table, `fbc_venue_qfex::exec::REJECTS` (FBC-jdj7). Every
-/// other is unmapped (decision 0132 item 8): [`mapped`].
+/// each reject status of its enums-page table, `fbc_venue_qfex::exec::REJECTS` (FBC-jdj7,
+/// FBC-e0mj). Every other is unmapped (decision 0132 item 8): [`mapped`].
 pub const MAPPED: [&str; 7] = [
     "ACK",
     "FILLED",
@@ -707,7 +707,8 @@ pub fn mapped(status: &str) -> bool {
 }
 
 /// Whether `status` is one of the adapter's reject statuses, its enums-page table
-/// (`fbc_venue_qfex::exec::REJECTS`, FBC-jdj7), which reject a place they echo exactly.
+/// (`fbc_venue_qfex::exec::REJECTS`, each status the page describes as refusing a new order but
+/// `RATE_LIMITED`), which reject a place they echo exactly.
 pub fn is_reject(status: &str) -> bool {
     fbc_venue_qfex::exec::REJECTS
         .iter()

@@ -1058,14 +1058,9 @@ fn an_order_response_decodes_to_an_order_update_by_its_status_and_quantities() {
         );
 
         // Unmapped statuses, counted; and every shape QFEX's pages do not give: a decode error
-        // each, nothing pushed, the epoch kept open for a cancel. Unmapped: a status no page
-        // lists, the modify statuses (the codec sends no modify), NOT_FOUND and CANCELLED_STP,
-        // and every status the enums page lists with no description (decision 0132 item 8:
-        // not mapped until a capture shows them; FBC-jdj7).
-        let unmapped_frames: Vec<String> = ["EXPIRED", "NOT_FOUND", "CANCELLED_STP"]
+        // each, nothing pushed, the epoch kept open for a cancel.
+        let unmapped_frames: Vec<String> = UNMAPPED
             .into_iter()
-            .chain(MODIFY_STATUSES)
-            .chain(UNDESCRIBED)
             .map(|status| order_frame(&[("status", Some(&q(status)))]))
             .collect();
         let invalid_frames: Vec<String> = [
@@ -1996,8 +1991,8 @@ fn a_position_between_a_post_onlys_ack_and_its_cancelled_makes_it_final_and_the_
     }
 }
 
-/// Every status QFEX's enums page describes as refusing a new order, and the kind each maps to
-/// (decision 0132 item 8).
+/// Every status QFEX's enums page describes as refusing a new order, in the page's order, and
+/// the kind each maps to (decision 0132 item 8; the page read 2026-12-10, FBC-e0mj).
 fn mapped_rejects() -> Vec<(&'static str, RejectKind)> {
     use RejectKind::*;
     vec![
@@ -2008,47 +2003,49 @@ fn mapped_rejects() -> Vec<(&'static str, RejectKind)> {
         ("REJECTED", Other),
         ("INVALID_ORDER_TYPE", Unsupported),
         ("BAD_SYMBOL", Other),
+        ("PRICE_LESS_THAN_MIN_PRICE", InvalidPrice),
+        ("PRICE_GREATER_THAN_MAX_PRICE", InvalidPrice),
         ("FAILED_MARGIN_CHECK", Margin),
+        ("INVALID_TICK_SIZE_PRECISION_PRICE", InvalidPrice),
+        ("INVALID_TICK_SIZE_PRECISION_QUANTITY", InvalidQty),
+        ("QUANTITY_LESS_THAN_MIN_QUANTITY", InvalidQty),
+        ("QUANTITY_GREATER_THAN_MAX_QUANTITY", InvalidQty),
+        ("REJECTED_GREATER_THAN_MAX_PRICE_BAND", InvalidPrice),
+        ("REJECTED_LESS_THAN_MIN_PRICE_BAND", InvalidPrice),
         ("INVALID_TIME_IN_FORCE", Unsupported),
+        ("REJECTED_WOULD_BREACH_MAX_POSITION", Other),
+        ("REJECTED_WOULD_BREACH_MAX_NOTIONAL", Other),
         (
             "REJECTED_MARKET_CLOSED",
             VenueMode(fbc_core::VenueMode::Halted),
         ),
+        ("USER_IN_LIQUIDATION", Other),
         ("REJECTED_FAILED_TO_PROCESS", Other),
+        ("INVALID_TAKE_PROFIT_PRICE", Other),
+        ("INVALID_STOP_LOSS_PRICE", Other),
         ("INVALID_CLIENT_ORDER_ID", Other),
+        ("REJECTED_TOO_MANY_OPEN_ORDERS", Other),
+        ("REJECTED_OPEN_INTEREST_LIMIT", Other),
+        ("REJECTED_TOTAL_OPEN_INTEREST_LIMIT", Other),
         ("REJECTED_LESS_THAN_MIN_NOTIONAL", MinNotional),
     ]
 }
 
-/// The enums page's modify statuses: unmapped while the codec sends no modify.
-const MODIFY_STATUSES: [&str; 6] = [
+/// Every status QFEX's pages list that the codec does not map (decision 0132 item 8): `MODIFIED`,
+/// which refuses nothing and which QFEX also sends unasked for a resting order it makes
+/// reduce-only; the five that refuse a modify, since the codec sends none; `NOT_FOUND`, which
+/// answers a request naming an order; `CANCELLED_STP`, which ends an order; and `EXPIRED`, which
+/// the trade AsyncAPI lists and the enums page does not describe.
+const UNMAPPED: [&str; 9] = [
     "MODIFIED",
     "CANNOT_MODIFY_NO_SUCH_ORDER",
     "CANNOT_MODIFY_PARTIAL_FILL",
     "CANNOT_MODIFY_ALO_WOULD_CROSS",
     "REJECTED_MUST_CHANGE_VALUE_MODIFY",
     "NO_CHANGE_NO_UPDATE",
-];
-
-/// The statuses the enums page lists with no description: unmapped until a capture shows them
-/// (decision 0132 item 8).
-const UNDESCRIBED: [&str; 16] = [
-    "PRICE_LESS_THAN_MIN_PRICE",
-    "PRICE_GREATER_THAN_MAX_PRICE",
-    "INVALID_TICK_SIZE_PRECISION_PRICE",
-    "INVALID_TICK_SIZE_PRECISION_QUANTITY",
-    "QUANTITY_LESS_THAN_MIN_QUANTITY",
-    "QUANTITY_GREATER_THAN_MAX_QUANTITY",
-    "REJECTED_GREATER_THAN_MAX_PRICE_BAND",
-    "REJECTED_LESS_THAN_MIN_PRICE_BAND",
-    "REJECTED_WOULD_BREACH_MAX_POSITION",
-    "REJECTED_WOULD_BREACH_MAX_NOTIONAL",
-    "USER_IN_LIQUIDATION",
-    "INVALID_TAKE_PROFIT_PRICE",
-    "INVALID_STOP_LOSS_PRICE",
-    "REJECTED_TOO_MANY_OPEN_ORDERS",
-    "REJECTED_OPEN_INTEREST_LIMIT",
-    "REJECTED_TOTAL_OPEN_INTEREST_LIMIT",
+    "NOT_FOUND",
+    "CANCELLED_STP",
+    "EXPIRED",
 ];
 
 /// A reject `status` naming our `n`th client id on `AAPL-USD`, its status and those two alone.

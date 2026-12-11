@@ -297,7 +297,10 @@ holds two of them for one pull request. The rules after the three roles bind all
   the `order_response` naming its order,
   `CANCELLED` accepting and `NO_SUCH_ORDER` rejecting `NotFound`, and a place by the first
   `order_response` echoing its client id and symbol byte for byte (FBC-jdj7): `ACK` provisionally,
-  an executed status at Final, a status of `REJECTS` (the refusals QFEX's enums page describes)
+  an executed status at Final, a status of `REJECTS` (each one QFEX's enums page describes as
+  refusing a new order but `RATE_LIMITED`, those for its price bands, size limits and
+  open-interest limits among them, FBC-e0mj; no capture shows one, and the modify statuses,
+  `NOT_FOUND`, `CANCELLED_STP` and the undescribed `EXPIRED` stay unmapped, settling nothing)
   rejecting it; a place an `ACK` accepted gets its second phase from an executed status, a
   `CANCELLED` (with nothing filled and no cancel of ours standing, an `AsyncReject`, a crossing
   post-only's refusal), a reject status echoing it (an `AsyncReject`) or its instrument's next
