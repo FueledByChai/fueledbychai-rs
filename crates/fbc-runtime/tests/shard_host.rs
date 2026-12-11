@@ -7,7 +7,10 @@
 //! (`NotSent(StaleAuthorization)`) while the ladder's cancels still go out, and so does a fill
 //! the handler applies there that moves the market's position (decision 0153); and one `Cycle`
 //! record is journaled per decide pass, after every input stamped before it reached the
-//! handlers.
+//! handlers. And wherever on a current-thread runtime the host runs, the answer to each ladder
+//! command that is in the kernel before the next one's turn is handled before the next one is
+//! submitted, and a frame in the kernel as the shard drains before the pass is decided
+//! (FBC-y0cj).
 //!
 //! The reference frames are written from the shard's own thread during the decide pass, on a
 //! socket the test holds, after the pass drained every input; a byte then sent through a second
@@ -21,7 +24,7 @@ mod common;
 #[allow(dead_code, unused_imports)]
 mod exec_toy;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -158,15 +161,24 @@ fn trade(px: i64, seq: i64) -> String {
     format!("trade|sym=A|px={px}|qty=1|seq={seq}")
 }
 
-/// A market-data server for one connection on a 127.0.0.1 ephemeral port: it answers the
-/// upgrade by hand, with the trade at [`FIRST_PX`] in the same write, then leaves the socket in
-/// the returned slot as a blocking stream, so the test writes what else it sends from the
-/// shard's own thread. Its URL and the slot.
-async fn md_server() -> (String, Arc<Mutex<Option<std::net::TcpStream>>>) {
+/// The server's end of a connection, once its upgrade is answered: a blocking stream, so the
+/// test reads and writes it from the shard's own thread.
+type ServerEnd = Arc<Mutex<Option<std::net::TcpStream>>>;
+
+/// A market-data server ([`ws_server`]) that sends the trade at [`FIRST_PX`] with its upgrade
+/// answer.
+async fn md_server() -> (String, ServerEnd) {
+    ws_server(text_frame(&trade(FIRST_PX, 1))).await
+}
+
+/// A WebSocket server for one connection on a 127.0.0.1 ephemeral port: it answers the upgrade
+/// by hand, with `first` in the same write, then leaves its end of the connection in the returned
+/// slot. Its URL and the slot.
+async fn ws_server(first: Vec<u8>) -> (String, ServerEnd) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}/md", listener.local_addr().unwrap());
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let slot = Arc::new(Mutex::new(None));
     let filled = Arc::clone(&slot);
     tokio::spawn(async move {
@@ -190,7 +202,7 @@ async fn md_server() -> (String, Arc<Mutex<Option<std::net::TcpStream>>>) {
              Upgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         )
         .into_bytes();
-        reply.extend(text_frame(&trade(FIRST_PX, 1)));
+        reply.extend(first);
         tcp.write_all(&reply).await.unwrap();
         let std = tcp.into_std().unwrap();
         std.set_nonblocking(false).unwrap();
@@ -899,6 +911,8 @@ async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_hande
 /// (decision 0019), and its `yield_now` hands the task's waker to the scheduler, which wakes it
 /// only once it has run out of ready tasks and polled the driver; this pins that, so a tokio
 /// that stops doing it fails here rather than leaving a delivered frame unread between commands.
+/// In `block_on`'s own future, as here, the yield lasts until that wake; elsewhere any wake of the
+/// task ends it, so the host waits for the scheduler's own (FBC-y0cj, the tests of where it runs).
 #[tokio::test]
 async fn one_yield_to_the_runtime_polls_the_io_driver_before_the_task_resumes() {
     use std::io::ErrorKind::WouldBlock;
@@ -1242,4 +1256,384 @@ async fn a_ladder_command_submitted_as_the_session_is_asked_to_drain_is_withdraw
         !heard.iter().any(|text| text.starts_with("fees|")),
         "{heard:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Where the host runs (FBC-y0cj): the read before a pass and between two commands, wherever the
+// host is polled.
+// ---------------------------------------------------------------------------------------------
+
+/// Where, on a current-thread runtime, a shard host's run is polled.
+#[derive(Copy, Clone, Debug)]
+enum Place {
+    /// In `Runtime::block_on`'s own future.
+    BlockOn,
+    /// In a task of the runtime's queue (`tokio::spawn`).
+    Spawn,
+    /// In a task of a `LocalSet` (its `spawn_local`).
+    LocalSet,
+    /// In a task of a `LocalRuntime`'s queue (`spawn_local` with no `LocalSet`).
+    LocalRuntime,
+}
+
+/// [`Place`], every one of them.
+const PLACES: [Place; 4] = [
+    Place::BlockOn,
+    Place::Spawn,
+    Place::LocalSet,
+    Place::LocalRuntime,
+];
+
+/// What shares the run's task, polled before the run each time the task is.
+#[derive(Copy, Clone, Debug)]
+enum Sibling {
+    /// Nothing.
+    None,
+    /// A branch that wakes the task each time, as a wake from anywhere may.
+    Wakes,
+    /// A branch that also spends the whole of the task poll's coop budget every other time, as
+    /// one reading a channel that is never empty does beside the run in a `join!`, which starts
+    /// at another of its branches each time.
+    Spends,
+}
+
+impl Sibling {
+    /// The branch, which never ends.
+    async fn run(self) -> std::convert::Infallible {
+        let mut spend = false;
+        std::future::poll_fn(|cx| {
+            if !matches!(self, Sibling::None) {
+                cx.waker().wake_by_ref();
+            }
+            spend = matches!(self, Sibling::Spends) && !spend;
+            while spend && tokio::task::coop::has_budget_remaining() {
+                let _ = futures_util::FutureExt::now_or_never(tokio::task::coop::consume_budget());
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+}
+
+thread_local! {
+    /// What [`Place::Spawn`]'s task polls. A host's run is not `Send` and `tokio::spawn` takes
+    /// only what is, so the run stays here and the task, which a current-thread runtime polls
+    /// on the one thread that drives it, reaches it here.
+    static SPAWNED: RefCell<Option<LocalRun>> = const { RefCell::new(None) };
+}
+
+/// A run kept for [`SPAWNED`].
+type LocalRun = std::pin::Pin<Box<dyn Future<Output = ()>>>;
+
+/// Runs `run` where `place` says, beside `sibling`, on a runtime of its own whose clock stands
+/// still, so no timer fires: what `run` returns.
+fn run_at<T: 'static>(place: Place, sibling: Sibling, run: impl Future<Output = T> + 'static) -> T {
+    let returned = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&returned);
+    let run = async move {
+        // A blocked thread keeps the paused clock from auto-advancing while the sockets are idle.
+        let (thaw, frozen) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || frozen.recv());
+        let ran = tokio::select! {
+            biased;
+            never = sibling.run() => match never {},
+            ran = run => ran,
+        };
+        *slot.borrow_mut() = Some(ran);
+        drop(thaw);
+    };
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    builder.enable_all().start_paused(true);
+    match place {
+        Place::BlockOn => builder.build().unwrap().block_on(run),
+        Place::Spawn => {
+            SPAWNED.set(Some(Box::pin(run)));
+            let polled = std::future::poll_fn(|cx| {
+                SPAWNED.with_borrow_mut(|run| run.as_mut().unwrap().as_mut().poll(cx))
+            });
+            let task = async { tokio::spawn(polled).await.unwrap() };
+            builder.build().unwrap().block_on(task);
+            SPAWNED.set(None);
+        }
+        Place::LocalSet => {
+            let runtime = builder.build().unwrap();
+            let task = async { tokio::task::spawn_local(run).await.unwrap() };
+            tokio::task::LocalSet::new().block_on(&runtime, task);
+        }
+        Place::LocalRuntime => {
+            let runtime = builder.build_local(Default::default()).unwrap();
+            runtime.block_on(async { tokio::task::spawn_local(run).await.unwrap() });
+        }
+    }
+    returned.take().expect("the run returned")
+}
+
+/// Reads one masked text frame, as a client sends one, from `socket`.
+fn client_text(socket: &mut std::net::TcpStream) -> String {
+    let mut head = [0u8; 2];
+    socket.read_exact(&mut head).unwrap();
+    assert_eq!(
+        (head[0], head[1] & 0x80),
+        (0x81, 0x80),
+        "a masked text frame"
+    );
+    let len = match head[1] & 0x7f {
+        126 => {
+            let mut len = [0u8; 2];
+            socket.read_exact(&mut len).unwrap();
+            usize::from(u16::from_be_bytes(len))
+        }
+        len => usize::from(len),
+    };
+    let mut mask = [0u8; 4];
+    socket.read_exact(&mut mask).unwrap();
+    let mut text = vec![0u8; len];
+    socket.read_exact(&mut text).unwrap();
+    let keys = mask.iter().cycle();
+    text.iter_mut()
+        .zip(keys)
+        .for_each(|(byte, key)| *byte ^= key);
+    String::from_utf8(text).unwrap()
+}
+
+/// The venue's end of an order-entry connection, played on the shard's own thread from the
+/// session's journal. Told that the session wrote a frame, it reads it and writes its answer,
+/// and returns once that answer is in the kernel: so a command's answer is there, unread, as the
+/// host moves on from the command, with no timer and no other thread in it.
+struct AtOnce {
+    socket: ServerEnd,
+    delivered: Delivered,
+}
+
+impl JournalSink for AtOnce {
+    fn record(&mut self, _: TrafficClass, _: WallNs, record: &Record) -> Recorded {
+        let written = fbc_journal::WriteRes::Written;
+        if matches!(record, Record::WriteResult { result, .. } if *result == written) {
+            let mut socket = self.socket.lock().unwrap();
+            let socket = socket.as_mut().unwrap();
+            let asked = client_text(socket);
+            let answer = if asked.starts_with("auth|") {
+                text_frame("auth|ok=1|token=toy-session-token")
+            } else if asked.starts_with("resync|") {
+                let begin = format!("rsbegin|wm={}", watermark(&asked));
+                [text_frame(&begin), text_frame("rsend")].concat()
+            } else {
+                text_frame(&format!("item|rpc={}|i=0|res=ok", rpc_of(&asked).0))
+            };
+            socket.write_all(&answer).unwrap();
+            self.delivered.pass();
+        }
+        Recorded::Ok
+    }
+
+    fn omit(&mut self, _: TrafficClass, _: WallNs) -> Recorded {
+        Recorded::Ok
+    }
+}
+
+/// A step of a ladder whose every command the venue answers at once.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Rung {
+    /// The host submitted this command.
+    Submitted(RpcId),
+    /// The venue's answer to it reached the order-entry handler.
+    Answered(RpcId),
+}
+
+/// How many places [`answered_ladder`] plans.
+const RUNGS: usize = 4;
+
+/// The consumer of [`answered_ladder`]: it plans [`RUNGS`] places on the first pass that finds
+/// its session taking them, and drops the session's control once each was answered.
+struct Climber {
+    rungs: Vec<Rung>,
+    oms: Oms,
+    orders: ExecOrders,
+    control: Option<ExecControl>,
+    planned: bool,
+}
+
+/// [`Climber`]'s decide pass.
+struct Climbs(Rc<RefCell<Climber>>);
+
+impl Decide for Climbs {
+    fn decide(&mut self, _: &[InstrumentId], ladder: &mut Ladder) {
+        let climber = &mut *self.0.borrow_mut();
+        if climber.planned || !climber.orders.may_place() {
+            return;
+        }
+        climber.planned = true;
+        for _ in 0..RUNGS {
+            ladder.push(&climber.orders, climber.oms.place()).unwrap();
+        }
+    }
+
+    fn submitted(&mut self, submission: LadderSubmission<'_>) {
+        let rung = Rung::Submitted(submission.rpc());
+        self.0.borrow_mut().rungs.push(rung);
+    }
+}
+
+/// [`Climber`]'s order-entry handler, filled in once its session exists.
+#[derive(Clone, Default)]
+struct Answers(Rc<RefCell<Option<Rc<RefCell<Climber>>>>>);
+
+impl ExecHandler for Answers {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        let climber = self.0.borrow().clone().unwrap();
+        let climber = &mut *climber.borrow_mut();
+        let ExecEvent::Outcome { rpc, .. } = env.body else {
+            return;
+        };
+        // The session's own arm is answered before any command is planned.
+        if climber.planned {
+            climber.rungs.push(Rung::Answered(rpc));
+            let answered = |r: &&Rung| matches!(r, Rung::Answered(_));
+            if climber.rungs.iter().filter(answered).count() == RUNGS {
+                climber.control = None;
+            }
+        }
+    }
+}
+
+/// Runs a shard of one order-entry session whose venue answers every frame at once
+/// ([`AtOnce`]), and which plans one ladder of [`RUNGS`] places: each submission of the ladder
+/// and each answer, in the order the consumer saw them.
+async fn answered_ladder() -> Vec<Rung> {
+    let (url, socket) = ws_server(Vec::new()).await;
+    let clock = IngestClock::new();
+    let mut config = session_config(&url, &Reserved::default());
+    config.clock = clock.clone();
+    let answers = Answers::default();
+    let (mut exec, control) = ExecSession::new(config, answers.clone()).unwrap();
+    let delivered = Delivered::new();
+    let venue = AtOnce { socket, delivered };
+    exec.set_journal(Journal::new(Rc::new(RefCell::new(venue))));
+    let climber = Rc::new(RefCell::new(Climber {
+        rungs: Vec::new(),
+        oms: Oms::armed(),
+        orders: exec.orders(),
+        control: Some(control),
+        planned: false,
+    }));
+    *answers.0.borrow_mut() = Some(Rc::clone(&climber));
+    let mut host = ShardHost::new(clock);
+    let mut decide = Climbs(Rc::clone(&climber));
+    host.run(vec![Member::exec(&mut exec)], &mut decide)
+        .await
+        .unwrap();
+    std::mem::take(&mut climber.borrow_mut().rungs)
+}
+
+/// The answer to each of the ladder's commands, in the kernel before the host moves on from the
+/// command, was handled before the next command was submitted.
+#[track_caller]
+fn each_answer_before_the_next_command(place: Place, sibling: Sibling) {
+    let rungs = run_at(place, sibling, answered_ladder());
+    let submitted: Vec<RpcId> = rungs
+        .iter()
+        .filter_map(|rung| match rung {
+            Rung::Submitted(rpc) => Some(*rpc),
+            Rung::Answered(_) => None,
+        })
+        .collect();
+    assert_eq!(submitted.len(), RUNGS);
+    let want: Vec<Rung> = submitted
+        .iter()
+        .flat_map(|rpc| [Rung::Submitted(*rpc), Rung::Answered(*rpc)])
+        .collect();
+    assert_eq!(rungs, want, "{place:?} beside {sibling:?}");
+}
+
+/// Decision 0100 items 2 and 4, on `block_on`.
+#[test]
+fn on_block_on_the_answer_to_a_ladder_command_is_handled_before_the_next_is_submitted() {
+    each_answer_before_the_next_command(Place::BlockOn, Sibling::None);
+}
+
+/// Decision 0100 items 2 and 4, in a spawned task (FBC-y0cj): the submission of a command wakes
+/// the host's own task as it is polled, and tokio may poll a task already awake again before its
+/// drivers.
+#[test]
+fn in_a_spawned_task_the_answer_to_a_ladder_command_is_handled_before_the_next_is_submitted() {
+    each_answer_before_the_next_command(Place::Spawn, Sibling::None);
+}
+
+/// As in a spawned task, in one a `LocalSet` polls.
+#[test]
+fn in_a_local_sets_task_the_answer_to_a_ladder_command_is_handled_before_the_next_is_submitted() {
+    each_answer_before_the_next_command(Place::LocalSet, Sibling::None);
+}
+
+/// As in a spawned task, in one `spawn_local` puts in a `LocalRuntime`'s own queue.
+#[test]
+fn in_a_local_runtimes_task_the_answer_to_a_ladder_command_is_handled_before_the_next_is_submitted()
+{
+    each_answer_before_the_next_command(Place::LocalRuntime, Sibling::None);
+}
+
+/// However often the host's task is woken meanwhile: a fixed number of yields ends early once
+/// for each wake, so none is enough.
+#[test]
+fn a_task_woken_at_every_poll_still_handles_each_answer_before_the_next_command() {
+    for place in PLACES {
+        each_answer_before_the_next_command(place, Sibling::Wakes);
+    }
+}
+
+/// Where the task's coop budget was spent before the host was polled, its sockets report nothing
+/// ready, so the round that finds it so has read nothing and is run again (decision 0100 item 2).
+#[test]
+fn beside_a_branch_that_spends_the_budget_each_answer_is_handled_before_the_next_command() {
+    for place in PLACES {
+        each_answer_before_the_next_command(place, Sibling::Spends);
+    }
+}
+
+/// Runs a shard of one market-data session whose venue delivers a second trade while the handler
+/// has the first: how many trades had been handled as each decide pass ran.
+async fn trades_at_each_pass() -> Vec<usize> {
+    let (url, socket) = md_server().await;
+    let clock = IngestClock::new();
+    let trades = Rc::new(Cell::new(0));
+    let handled = Rc::clone(&trades);
+    let mut delivered = Delivered::new();
+    let handler = move |env: Envelope<MdEvent>| {
+        if !matches!(env.body, MdEvent::Trade { .. }) {
+            return;
+        }
+        handled.set(handled.get() + 1);
+        if handled.get() == 1 {
+            let mut socket = socket.lock().unwrap();
+            let second = text_frame(&trade(REFERENCE_PX[0], 2));
+            socket.as_mut().unwrap().write_all(&second).unwrap();
+            delivered.pass();
+        }
+    };
+    let (mut md, control) = MdSession::new(md_config(&url, &clock), handler).unwrap();
+    let mut control = Some(control);
+    let mut passes = Vec::new();
+    let mut decide = |_: &[InstrumentId], _: &mut Ladder| {
+        passes.push(trades.get());
+        if trades.get() == 2 {
+            control = None;
+        }
+    };
+    let mut host = ShardHost::new(clock);
+    host.run(vec![Member::md(&mut md)], &mut decide)
+        .await
+        .unwrap();
+    passes
+}
+
+/// Decision 0100 item 2, wherever the host runs: a pass decides only once what the kernel held
+/// was read, whatever wakes the host's task or spends its budget meanwhile.
+#[test]
+fn a_trade_in_the_kernel_as_the_shard_drains_is_handled_before_the_pass_wherever_the_host_runs() {
+    for place in PLACES {
+        for sibling in [Sibling::Wakes, Sibling::Spends] {
+            let passes = run_at(place, sibling, trades_at_each_pass());
+            assert_eq!(passes, [2], "{place:?} beside {sibling:?}");
+        }
+    }
 }

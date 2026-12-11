@@ -623,11 +623,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     (FBC-ak22, 0133, `tests/wall_nonces.rs`, `tests/exec_journal.rs`);
     `ShardHost` is the shard host (0100): one loop driving a shard's session runs as its
     `Member`s on one task, sharing one `IngestClock`, that drains every input they have ready
-    (yield to the runtime, poll every member, again while a round spent the task's coop
-    budget, until a round stamps nothing), journals a `Cycle`
+    (wait until the runtime has polled its I/O driver, poll every member, again while a round
+    spent the task's coop budget or a sibling in the host's task had spent it before, until a
+    round stamps nothing), journals a `Cycle`
     record under Normal with the instruments the consumer marked through `Changed`, runs the
     consumer's `Decide` pass, and submits the `Ladder` of authorizations and control commands it
-    decides one at a time, each once every order-entry session holds nothing, with a yield and
+    decides one at a time, each once every order-entry session holds nothing, with that wait and
     a poll of every member between two, so what a handler submits meanwhile goes first and every
     remaining command is re-checked at its encode; a submission made while a handler is handed
     an input's events is attributed to that input, on whichever session; a ladder command never
@@ -637,7 +638,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     session ends or its drain begins is handed back with its account and request id
     (`Decide::withdrawn`, `LadderWithdrawal`, by default to `Decide::unsubmitted`; 0167,
     `tests/ladder_ids.rs`); a member's error ends the run and every dropped member's orders
-    (`tests/shard_host.rs`);
+    (`tests/shard_host.rs`); it runs in any task of a current-thread runtime, spawned or not, the
+    wait ended by the scheduler's own wake after its driver poll and by no other
+    (`src/driver_turn.rs`), and refuses, `ShardError::Undriven` with no member polled, a
+    multi-thread runtime or a thread that drives none (FBC-y0cj);
     `ConsumerInputs` carries the consumer's own inputs into the shard (0103): a bounded ring
     (`InputSender`, `Send` and `Sync`, from the consumer's capacity with no default) its other
     threads push opaque operator commands and reloads into, which refuses a push when full

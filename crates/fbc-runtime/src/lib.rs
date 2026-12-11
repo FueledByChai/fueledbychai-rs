@@ -100,10 +100,11 @@
 //! what a `Degraded` span may explain ([`ExactReport`]).
 //!
 //! [`ShardHost`] is the shard host (FBC-ct0, decisions 0002, 0100): one loop over a shard's
-//! sessions, run as its [`Member`]s on one task, that drains every input they have ready, journals
-//! a `Cycle` record, runs the consumer's [`Decide`] pass and submits the [`Ladder`] it decides one
-//! command at a time, polling every session between two, so a command a handler submits
-//! meanwhile goes ahead of the ladder's remaining ones and waits for at most the one in progress.
+//! sessions, run as its [`Member`]s on one task of a current-thread runtime, that drains every
+//! input they have ready, journals a `Cycle` record, runs the consumer's [`Decide`] pass and
+//! submits the [`Ladder`] it decides one command at a time, polling every session between two, so
+//! a command a handler submits meanwhile goes ahead of the ladder's remaining ones and waits for
+//! at most the one in progress.
 //!
 //! [`ExecSession::in_process`] runs an order-entry session over an [`InProcessStream`] in place
 //! of the venue's planned WebSocket (FBC-6mf, decision 0104): no socket opens, and the stream's
@@ -130,6 +131,7 @@ mod books;
 mod bounds;
 mod connector;
 mod drain_bound;
+mod driver_turn;
 mod epoch;
 mod error;
 mod exact;
