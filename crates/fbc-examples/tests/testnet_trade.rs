@@ -4958,8 +4958,8 @@ async fn a_connection_the_venue_closed_is_named_and_the_run_goes_on_on_the_next(
     assert!(
         printed.contains(
             "NOTE the order socket's connection ConnKey { conn: 0, epoch: 0 } ended: the socket \
-             closed or failed, a write stalled, or the login could not be signed (fbc-runtime \
-             does not say which yet, FBC-dmlw)"
+             closed or failed, a write stalled, or the session ended it with no reason told \
+             (fbc-runtime does not say which yet, FBC-dmlw)"
         ),
         "{printed}"
     );
@@ -4967,6 +4967,78 @@ async fn a_connection_the_venue_closed_is_named_and_the_run_goes_on_on_the_next(
     assert_eq!(
         (report.places_sent, report.cancels_sent),
         (1, 1),
+        "{printed}"
+    );
+}
+
+#[tokio::test]
+async fn a_connections_end_names_a_venue_error_only_when_the_codec_closed_on_it() {
+    // FBC-mecp: three connections, each authenticated. On the first the venue refuses the first
+    // private channel, on which the codec closes the connection, so its end names the refusal.
+    // On the second the venue sends an error frame with no id, which the codec reports with the
+    // connection kept open, and then closes the socket: the error is told as it comes, and the
+    // end names no reason. On the third the run arms and resyncs, and places nothing, since a
+    // venue error after the login leaves it uncertain.
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let with = responder(Arc::clone(&placed));
+    let refuse = Responder::new(|frame| {
+        let Frame::Text(text) = frame else {
+            return Err("a binary frame".to_owned());
+        };
+        let req: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if req["method"] != "subscribe" {
+            return Err(format!("{} where a subscribe was due", req["method"]));
+        }
+        let error = json!({"code": -32602, "message": "no such channel"});
+        let refused = json!({"jsonrpc": "2.0", "error": error, "id": req["id"]});
+        Ok(vec![Frame::text(refused.to_string())])
+    });
+    let error = json!({"code": -32700, "message": "Parse error"});
+    let unasked = json!({"jsonrpc": "2.0", "error": error}).to_string();
+    let answer = |conn| Step::Respond {
+        conn,
+        with: with.clone(),
+    };
+    let mut script = vec![
+        Step::Accept,
+        answer(0),
+        Step::Respond {
+            conn: 0,
+            with: refuse,
+        },
+        Step::Accept,
+        answer(1),
+        Step::Push {
+            conn: 1,
+            frame: Frame::text(unasked),
+        },
+        Step::Close { conn: 1 },
+        Step::Accept,
+    ];
+    // The auth, the four subscriptions and the arm.
+    script.extend((0..6).map(|_| answer(2)));
+    let stub = StubServer::start(WsScript::new(script), routes())
+        .await
+        .unwrap();
+    let opts = options(&stub, "10");
+    let (report, printed) = run_against(&opts).await;
+    stub.finished().await.unwrap();
+    let ended = |epoch: u32| {
+        let line = format!("connection ConnKey {{ conn: 0, epoch: {epoch} }} ended: ");
+        let at = printed
+            .find(&line)
+            .unwrap_or_else(|| panic!("no {line}:\n{printed}"));
+        let why = &printed[at + line.len()..];
+        (at, &why[..why.find("; the session").unwrap()])
+    };
+    assert_eq!(ended(0).1, "-32602: no such channel", "{printed}");
+    let (end, why) = ended(1);
+    assert_eq!(why, link::ENDED_UNSAID, "{printed}");
+    let told = "venue error naming no request: Other, -32700: Parse error\n";
+    assert!(printed[..end].contains(told), "{printed}");
+    assert_eq!(
+        (report.places_sent, report.cancels_sent),
+        (0, 0),
         "{printed}"
     );
 }

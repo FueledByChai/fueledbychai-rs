@@ -1,7 +1,9 @@
 //! The link's paths a consumer's session walks that no sample's test reaches on every run: what it
-//! notes for an event out of its place, a venue error after the login, an epoch the codec closed, a
-//! request the link never submitted, an amend reported sent, a request reported twice, an outcome
-//! naming no item of its request, a fill the registry refuses, an unprotected order it cannot
+//! notes for an event out of its place, a venue error after the login, an epoch the codec closed,
+//! what a connection's end names (a login refused that no login followed, or the error the codec
+//! closed the connection on, never one after the login that left it open, FBC-mecp), a request the
+//! link never submitted, an amend reported sent, a request reported twice, an outcome naming no
+//! item of its request, a fill the registry refuses, an unprotected order it cannot
 //! cancel (decision 0155 item 9), a place reported not sent (FBC-y7lq), which a sample's test
 //! reaches only when it loses its connection at the right moment, and the cancels not ours that
 //! make `Link::cancels_not_ours_seen` hold, through `Link::forget` too (FBC-21g6, decision 0155
@@ -37,7 +39,7 @@ use fbc_core::{
     VenueFactory, VenueMode, VenueOrderId, VenueOrderSnapshot, VenueOrderState, WallNs,
     dispatch_market_data,
 };
-use fbc_live::link::{CODEC_CLOSED, Link, LinkHandler, Note};
+use fbc_live::link::{CODEC_CLOSED, ENDED_UNSAID, Link, LinkHandler, Note};
 use fbc_live::sweep::{RateHold, Sweep, SweepEnd, SweepState};
 use fbc_oms::{
     CancelChoice, CancelEverything, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig,
@@ -410,7 +412,7 @@ fn events_out_of_their_place_and_a_venue_error_after_the_login_are_noted_as_prob
     assert_eq!(link.notes().len(), held);
 
     // A venue error naming no request after the login is a problem, not a refused login, and
-    // the epoch's end says it.
+    // the epoch's end, which it did not cause, does not name it (FBC-mecp).
     link.on_exec(env(4, 104, conn(ConnState::Authenticated)));
     link.on_exec(env(
         5,
@@ -425,7 +427,7 @@ fn events_out_of_their_place_and_a_venue_error_after_the_login_are_noted_as_prob
     link.on_epoch_end(KEY);
     assert!(matches!(
         link.notes().last(),
-        Some(Note::EpochEnd { key, why }) if *key == KEY && why == "the venue is busy"
+        Some(Note::EpochEnd { key, why }) if *key == KEY && why == ENDED_UNSAID
     ));
 
     // An epoch the codec closed, with no venue error, ends saying so.
@@ -461,6 +463,89 @@ fn events_out_of_their_place_and_a_venue_error_after_the_login_are_noted_as_prob
     ));
     assert_eq!(link.sent_counts(), (0, 0));
     assert_eq!(problems(&link).len(), 4);
+}
+
+/// The notes of one connection epoch that hands a fresh link `inputs`, the events of each one
+/// pushed by one codec call and so stamped alike, and then ends.
+fn notes_of_an_epoch(inputs: Vec<Vec<ExecEvent>>) -> Vec<Note> {
+    let mut link = link_over(Registry::new());
+    for (seq, events) in (0u64..).zip(inputs) {
+        for event in events {
+            link.on_exec(env(seq, 100 + seq, event));
+        }
+    }
+    link.on_epoch_end(KEY);
+    link.forget(usize::MAX)
+}
+
+/// Why the epoch whose notes these are ended, as its last note says.
+fn end_of(notes: &[Note]) -> &str {
+    match notes.last() {
+        Some(Note::EpochEnd { key, why }) if *key == KEY => why,
+        _ => panic!("no end noted last"),
+    }
+}
+
+#[test]
+fn an_end_names_a_venue_error_after_the_login_only_when_the_codec_closed_on_it() {
+    // FBC-mecp: a codec may tell an error naming no request and keep the connection open, as
+    // Paradex's does for an error frame with no id.
+    let error = |raw| ExecEvent::UncorrelatedError(reject(raw));
+    let authenticated = || vec![conn(ConnState::Authenticated)];
+    let closed = || conn(ConnState::Closed);
+    let problem = "venue error naming no request: Other, the venue is busy";
+
+    // The socket ends later, on its own: the error is the problem noted when it came, before
+    // the end, and no part of the end.
+    let notes = notes_of_an_epoch(vec![authenticated(), vec![error("the venue is busy")]]);
+    assert!(matches!(
+        notes.as_slice(),
+        [Note::Conn(ConnState::Authenticated), Note::Problem(what), Note::EpochEnd { .. }]
+            if what == problem
+    ));
+    assert_eq!(end_of(&notes), ENDED_UNSAID);
+
+    // The codec closes the connection on a later input, with no error of its own.
+    let notes = notes_of_an_epoch(vec![
+        authenticated(),
+        vec![error("the venue is busy")],
+        vec![closed()],
+    ]);
+    assert_eq!(end_of(&notes), CODEC_CLOSED);
+
+    // The codec closes it on the error, told in the same call (Paradex's, on a private channel
+    // refused): the end names that one, and not one before it.
+    let notes = notes_of_an_epoch(vec![
+        authenticated(),
+        vec![error("the venue is busy")],
+        vec![error("the channel is refused"), closed()],
+    ]);
+    assert_eq!(end_of(&notes), "the channel is refused");
+}
+
+#[test]
+fn an_end_names_the_login_refused_on_its_connection_unless_it_authenticated_after() {
+    let refused = || ExecEvent::UncorrelatedError(reject("the key is unknown"));
+    let closed = || conn(ConnState::Closed);
+
+    // The codec closes the connection on the refusal, or the socket ends after it, or the
+    // codec closes it on a later input: no login followed the refusal, so the end names it.
+    for inputs in [
+        vec![vec![refused(), closed()]],
+        vec![vec![refused()]],
+        vec![vec![refused()], vec![closed()]],
+    ] {
+        let notes = notes_of_an_epoch(inputs);
+        assert!(matches!(&notes[0], Note::LoginRefused(why) if why == "the key is unknown"));
+        assert_eq!(end_of(&notes), "the key is unknown");
+    }
+
+    // The connection authenticated after it, so it ended nothing (FBC-mecp).
+    let authenticated = || vec![conn(ConnState::Authenticated)];
+    let notes = notes_of_an_epoch(vec![vec![refused()], authenticated()]);
+    assert_eq!(end_of(&notes), ENDED_UNSAID);
+    let notes = notes_of_an_epoch(vec![vec![refused()], authenticated(), vec![closed()]]);
+    assert_eq!(end_of(&notes), CODEC_CLOSED);
 }
 
 #[test]
