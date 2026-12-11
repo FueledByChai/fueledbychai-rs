@@ -4,7 +4,7 @@ Venue-agnostic trading connectivity for Rust: market data and order entry behind
 with one crate per venue. The Rust counterpart of
 [FueledByChaiTrading](https://github.com/FueledByChai/FueledByChaiTrading).
 
-First venues: Paradex, then Hibachi (instrument discovery, market data, trading status and the offline order signer so far); Binance USD-M futures for reference market data. QFEX public market data is in progress.
+First venues: Paradex, then Hibachi (instrument discovery, market data, trading status and the offline order signer so far); QFEX (public market data, and order entry on production for owner-supervised sessions only, decision 0166); Binance USD-M futures for reference market data.
 
 Releases: [CHANGELOG.md](CHANGELOG.md) lists what each tag from v0.0.7 on shipped, by crate,
 ticket and pull request, and the API changes a consumer meets when it moves its pin (v0.0.10:
