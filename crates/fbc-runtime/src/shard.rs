@@ -11,8 +11,20 @@
 //! one [`IngestClock`]: every input a session takes is stamped from it, which is how the host
 //! sees one taken.
 //!
-//! **A pass.** Once an input has been stamped since the last pass, the host drains: it yields
-//! to the runtime, which polls its I/O and time drivers before resuming the host, then polls
+//! **Where it runs.** On a current-thread runtime, in any task its scheduler polls:
+//! `Runtime::block_on`'s own future, a spawned task, a `LocalSet`'s or a `LocalRuntime`'s, alone
+//! or beside others in a `select!` or a `join!` (FBC-y0cj). Between its polls of the members the
+//! host waits until the runtime has polled its I/O and time drivers (a driver turn), which it
+//! learns from the scheduler itself, so a wake of its task from elsewhere never cuts the wait
+//! short (the `driver_turn` module says how, and why one `yield_now` is not enough off
+//! `block_on`). The host refuses to run, [`ShardError::Undriven`], no member polled, where no
+//! turn can be waited for: on a multi-thread runtime, whose workers share one driver, and in
+//! `Handle::block_on`, or a `Runtime::block_on` another thread got to first, whose thread polls
+//! no driver. A run begun where it may run and then moved to such a thread ends with the same
+//! error at its next turn. [`ShardHost`] says what the host cannot guard against.
+//!
+//! **A pass.** Once an input has been stamped since the last pass, the host drains: it waits for
+//! a driver turn, then polls
 //! every member once (again while such a round ends with the task's coop budget spent, since
 //! the members share one task poll's budget), until such a round stamps no input. It then journals
 //! [`Record::Cycle`](fbc_journal::Record::Cycle) under Normal, with the last ingest sequence the
@@ -25,7 +37,7 @@
 //! [`Authorization`] for an order-entry session's [`ExecOrders`], or a [`ControlCommand`], in the
 //! order pushed. The host submits one once every order-entry member's session holds nothing,
 //! lets the members run until they again hold nothing (the command encoded, signed and written,
-//! or reported not sent), yields to the runtime and
+//! or reported not sent), waits for a driver turn and
 //! polls every member once, again while the round ends with the coop budget spent (the
 //! between-command poll: frames the kernel has delivered are read and handed to the handlers),
 //! and only then submits the next. A command a handler submits
@@ -63,11 +75,13 @@
 //! ([`ShardHost::unsubmitted`]); nothing of either reached a codec. A consumer that drops the
 //! run while a ladder goes out is handed back the same.
 //!
-//! **Fairness.** The members share the coop budget of the task poll they are polled in. When it
-//! runs out, the next poll of every member starts at the first member it ran out before, so a
-//! member that spends every budget it is given starves no other; the drain's and the
-//! between-command rounds go on until every member has had a poll that left budget, or one
-//! with the budget whole.
+//! **Fairness.** The members share the coop budget of the task poll they are polled in, with one
+//! another and with whatever else the task polls. When it runs out, the next poll of every member
+//! starts at the first member it ran out before, so a member that spends every budget it is given
+//! starves no other; the drain's and the between-command rounds go on until every member has had
+//! a poll that left budget, or one whose budget it was the first to spend: all of it, less what a
+//! sibling of the host's in a `select!` or a `join!` spent before the host was polled. Where that
+//! was the whole, the round read nothing and is run again.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -81,6 +95,7 @@ use fbc_core::{AccountKey, InstrumentId, RpcId, TrafficClass, VenueCommand};
 use fbc_journal::Record;
 use fbc_oms::{Authorization, ControlCommand};
 
+use crate::driver_turn::{can_turn, driver_turn};
 use crate::exec_orders::{ExecOrders, Submitted};
 use crate::exec_session::{ExecHandler, ExecSession, ExecSessionError};
 use crate::inputs::{ConsumerInputs, InputHandler};
@@ -90,9 +105,15 @@ use crate::replay::{ClosedLoop, MdReplay, ReplayFailure};
 use crate::session::{MdHandler, MdSession, SessionError};
 use crate::session_core::IngestClock;
 
-/// Why a shard's run ended in an error: the error of the member that failed.
+/// Why a shard's run ended in an error: the error of the member that failed, or that the host
+/// was run where it may not be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShardError {
+    /// The run was polled where it cannot wait for the runtime to poll its I/O driver: on a
+    /// multi-thread runtime, or on a thread that drives no runtime (`Handle::block_on`). The
+    /// answers to a ladder's commands would go unread until the whole ladder was out (decision
+    /// 0100 items 2 and 4).
+    Undriven,
     /// A market-data session or venue failed.
     Md(SessionError),
     /// An order-entry session failed.
@@ -104,6 +125,10 @@ pub enum ShardError {
 impl fmt::Display for ShardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ShardError::Undriven => f.write_str(
+                "the shard host was not run by a current-thread runtime, so it cannot read what \
+                 arrived between two commands",
+            ),
             ShardError::Md(e) => write!(f, "a market-data session failed: {e}"),
             ShardError::Exec(e) => write!(f, "an order-entry session failed: {e}"),
             ShardError::Replay(e) => write!(f, "a closed-loop replay stopped: {e}"),
@@ -466,6 +491,24 @@ impl<F: FnMut(&[InstrumentId], &mut Ladder)> Decide for F {
 }
 
 /// One shard's loop over its sessions (decision 0100), driven by [`ShardHost::run`].
+///
+/// **Where it may run.** In any task of a current-thread runtime: `Runtime::block_on`'s own
+/// future, a `tokio::spawn`ed task, a `LocalSet`'s or a `LocalRuntime`'s `spawn_local`, alone or
+/// beside others in a `select!` or a `join!`. In each, a frame the kernel holds before a ladder
+/// command's turn is read and handed on before that command is submitted, whatever else wakes
+/// the task; of a backlog longer than a member's share of the task's coop budget (the module's
+/// fairness rule), that share is. Nowhere else: on a multi-thread runtime, in
+/// `Handle::block_on`, or in a `Runtime::block_on` while another thread drives that runtime, the
+/// host cannot tell when the I/O driver was polled, and its run is refused
+/// ([`ShardError::Undriven`]).
+///
+/// **What it cannot guard against.** A sibling in the host's own task that is polled before it
+/// every time and always spends the whole budget (a busy branch ahead of it in a `biased`
+/// `select!`) leaves its sessions none to read or write with, so the host waits for as long as
+/// that lasts: give it a task of its own there. And the run goes by the runtime entered on its
+/// thread: polled under the `Handle::enter` guard of another current-thread runtime it is not
+/// refused, but its sessions' sockets register with that runtime, whose driver may not have
+/// been polled, so the read between two commands is not promised.
 pub struct ShardHost {
     clock: IngestClock,
     changed: Changed,
@@ -521,6 +564,10 @@ impl ShardHost {
     /// Drives `members` until every one has ended, or one fails, running a decide pass through
     /// `decide` after each drain and submitting what it decides one command at a time (the
     /// module docs say how).
+    ///
+    /// Polled first where it may not run ([`ShardHost`] says where), it returns
+    /// [`ShardError::Undriven`] with no member polled and their orders ended, as every return
+    /// ends them.
     pub async fn run<D: Decide + ?Sized>(
         &mut self,
         members: Vec<Member<'_>>,
@@ -548,6 +595,9 @@ impl ShardHost {
             execs,
             start: 0,
         };
+        if !can_turn() {
+            return Err(ShardError::Undriven);
+        }
         // The next ingest sequence as the last pass began: an input stamped since calls for one.
         let mut decided = clock.next_seq();
         // What was stamped before the run is no pass's to decide.
@@ -702,14 +752,18 @@ impl Running<'_> {
     /// at the first member polled with none left, or, when the first member polled spent it,
     /// at the member after that one, so a member that spends every budget it is given starves
     /// no other (Codex P1 r4309505785 on PR #164). `served` marks each member whose poll left
-    /// budget, or that was polled first, its budget the poll's whole one.
+    /// budget, or that was polled first with budget to spend: the poll's whole one, less what
+    /// any sibling of the host's polled before it took. Where such a sibling took it all, no
+    /// member's poll read anything: none is marked, and the next starts at the same member
+    /// (FBC-y0cj).
     fn poll_all(
         &mut self,
         cx: &mut Context<'_>,
         mut served: Option<&mut [bool]>,
     ) -> Result<bool, ShardError> {
         let n = self.runs.len();
-        let mut first = true;
+        // Whether the member to poll is the first that has budget to spend.
+        let mut first = tokio::task::coop::has_budget_remaining();
         let mut next = None;
         for k in 0..n {
             let at = (self.start + k) % n;
@@ -767,18 +821,22 @@ impl Running<'_> {
         .await
     }
 
-    /// A round: yields to the runtime, which polls its I/O and time drivers, then polls every
+    /// A round: waits until the runtime has polled its I/O and time drivers, then polls every
     /// member once, and again until every member still running has had a poll that left coop
-    /// budget, or one that began the task poll, its budget whole. The members share the budget
-    /// of the one task poll, so a member with a backlog can spend it and leave a later member's
-    /// resource reporting nothing ready though its frame was delivered; a member whose poll
-    /// left budget read all it had ready (Reviewer B RB-ct0-1 on PR #164), and one given a
-    /// whole budget had its share, so a member that never runs dry ends no round late (Codex
-    /// P1 r4309505785). False once none is running, or the first error.
+    /// budget, or was the first polled with budget to spend ([`Running::poll_all`]). The members
+    /// share the budget of the one task poll, so a member with a backlog, or a sibling of the
+    /// host's polled before it, can spend it and leave a later member's resource reporting
+    /// nothing ready though its frame was delivered; a member whose poll left budget read all it
+    /// had ready (Reviewer B RB-ct0-1 on PR #164), and one polled first had its share, so a
+    /// member that never runs dry ends no round late (Codex P1 r4309505785). False once none is
+    /// running, or the first error.
     async fn round(&mut self) -> Result<bool, ShardError> {
         let mut served = vec![false; self.runs.len()];
         loop {
-            tokio::task::yield_now().await;
+            if !driver_turn().await {
+                self.abort();
+                return Err(ShardError::Undriven);
+            }
             let polled = poll_fn(|cx| Poll::Ready(self.poll_all(cx, Some(&mut served))));
             if !polled.await? {
                 return Ok(false);
@@ -1058,6 +1116,112 @@ mod tests {
         let ran = host.run(vec![member], &mut decide).await;
         let calls = calls.take();
         ((ran, host.passes(), host.unsubmitted()), calls)
+    }
+
+    /// Runs a host whose one member fails as soon as it is polled: the run's result, and whether
+    /// the member's orders take no more after it.
+    async fn run_of_a_failing_member() -> (Result<(), ShardError>, bool) {
+        let clock = IngestClock::new();
+        let (shared, orders) = session_orders(2, &clock);
+        let mut member = scripted(&clock, &shared, &[Act::Fail]);
+        member.orders = Some(orders.clone());
+        let mut host = ShardHost::new(clock);
+        let mut decide = |_: &[InstrumentId], _: &mut Ladder| {};
+        let ran = host.run(vec![member], &mut decide).await;
+        (ran, orders.ended())
+    }
+
+    /// Where the host cannot wait for the runtime to poll its I/O driver it is refused, no
+    /// member polled, which would have failed the run otherwise, and their orders ended
+    /// (FBC-y0cj): on a multi-thread runtime, in its `block_on` or a worker's task, and on a
+    /// thread that drives no runtime, in `Handle::block_on` or in the `block_on` of a
+    /// current-thread runtime another thread is driving.
+    #[test]
+    fn a_host_run_where_no_driver_turn_can_be_waited_for_is_refused_with_no_member_polled() {
+        use tokio::runtime::Builder;
+        let refused = (Err(ShardError::Undriven), true);
+        let single = Builder::new_current_thread().build().unwrap();
+        let failed = Err(ShardError::Md(SessionError::NoConnectionLeft));
+        assert_eq!(single.block_on(run_of_a_failing_member()), (failed, true));
+
+        let multi = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        assert_eq!(multi.block_on(run_of_a_failing_member()), refused);
+        // The run is not `Send`: the task makes it and polls it once, on its worker.
+        let once = poll_fn(|cx| {
+            let polled = std::pin::pin!(run_of_a_failing_member()).poll(cx);
+            Poll::Ready(polled)
+        });
+        let polled = multi.block_on(async { tokio::spawn(once).await.unwrap() });
+        assert_eq!(polled, Poll::Ready(refused.clone()));
+
+        let handle = single.handle();
+        assert_eq!(handle.block_on(run_of_a_failing_member()), refused);
+        let (drives, driven) = std::sync::mpsc::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let contended = std::thread::scope(|threads| {
+            let single = &single;
+            threads.spawn(move || {
+                single.block_on(async {
+                    drives.send(()).unwrap();
+                    let _ = released.await;
+                });
+            });
+            driven.recv().unwrap();
+            let ran = single.block_on(run_of_a_failing_member());
+            drop(release);
+            ran
+        });
+        assert_eq!(contended, refused);
+    }
+
+    /// A run begun where it may run, then polled by a thread that drives no runtime, ends at its
+    /// next turn rather than go on with no driver polled between its commands (FBC-y0cj). As at
+    /// a member's error, its sessions take no more before the rest of the ladder is handed back.
+    #[test]
+    fn a_run_moved_between_two_commands_to_a_thread_that_drives_no_runtime_ends_there() {
+        use Act::{End, Stamp, Take, Wait};
+        /// Plans two commands, and notes of each handed back whether its session takes no more.
+        struct Two(ExecOrders, Rc<RefCell<Vec<bool>>>);
+        impl Decide for Two {
+            fn decide(&mut self, _: &[InstrumentId], ladder: &mut Ladder) {
+                ladder.push_control(&self.0, ControlCommand::FeeQuery);
+                ladder.push_control(&self.0, ControlCommand::FeeQuery);
+            }
+
+            fn unsubmitted(&mut self, _: Unsubmitted) {
+                self.1.borrow_mut().push(self.0.ended());
+            }
+        }
+        let clock = IngestClock::new();
+        let (shared, orders) = session_orders(2, &clock);
+        let taken = Calls::default();
+        // Polled: the wait for an input, the drain's round, then twice for the first command.
+        let acts = [Stamp, Wait, Wait, Take, End];
+        let mut member = scripted_as("", &taken, &clock, &shared, &acts);
+        member.orders = Some(orders.clone());
+        let back = Rc::default();
+        let mut decide = Two(orders, Rc::clone(&back));
+        let mut host = ShardHost::new(clock);
+        let mut run = Box::pin(host.run(vec![member], &mut decide));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for _ in 0..1_000 {
+                assert!(futures_util::FutureExt::now_or_never(&mut run).is_none());
+                if !taken.borrow().is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        assert_eq!(took(&taken), [("", RpcId(1))]);
+        let ran = runtime.handle().block_on(run);
+        assert_eq!(ran, Err(ShardError::Undriven));
+        assert_eq!(*back.borrow(), [true]);
     }
 
     #[tokio::test]
@@ -1464,6 +1628,43 @@ mod tests {
         assert_eq!(log[..4], ["pass", "cmd", "ref", "cmd"]);
     }
 
+    /// A poll of the members begun with the task's coop budget already spent, by a sibling of the
+    /// host's, is no member's turn (FBC-y0cj): none of them is served by it, and the next one
+    /// starts at the same member, which would otherwise be passed over whenever its turn met such
+    /// a poll.
+    #[tokio::test]
+    async fn a_poll_of_the_members_with_no_budget_left_to_it_serves_none_and_skips_none() {
+        let clock = IngestClock::new();
+        let log = Log::default();
+        let mut runs = Vec::new();
+        let mut sends = Vec::new();
+        for name in ["a", "b"] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(()).unwrap();
+            sends.push(tx);
+            runs.push(Some(reader(rx, Some((name, &log, &clock)), None).run));
+        }
+        let (execs, start) = (Vec::new(), 0);
+        let mut running = Running { runs, execs, start };
+        let mut served = [false; 2];
+        poll_fn(|cx| {
+            while tokio::task::coop::has_budget_remaining() {
+                let spent = tokio::task::coop::consume_budget();
+                let _ = futures_util::FutureExt::now_or_never(spent);
+            }
+            Poll::Ready(running.poll_all(cx, Some(&mut served)))
+        })
+        .await
+        .unwrap();
+        assert_eq!((served, running.start), ([false; 2], 0));
+        assert!(log.borrow().is_empty());
+        tokio::task::yield_now().await;
+        poll_fn(|cx| Poll::Ready(running.poll_all(cx, Some(&mut served))))
+            .await
+            .unwrap();
+        assert_eq!((served, &log.borrow()[..]), ([true; 2], &["a", "b"][..]));
+    }
+
     /// Codex P1 r4309505789 on PR #164: a consumer that drops the run while a ladder goes out
     /// is handed back the command its session had not taken and every one not yet submitted. A
     /// consumer that implements neither `submitted` nor `withdrawn` is handed both through
@@ -1557,6 +1758,11 @@ mod tests {
         assert_eq!(
             exec.to_string(),
             "an order-entry session failed: the session has run; it runs once"
+        );
+        assert_eq!(
+            ShardError::Undriven.to_string(),
+            "the shard host was not run by a current-thread runtime, so it cannot read what \
+             arrived between two commands"
         );
         let host = ShardHost::new(IngestClock::new());
         assert!(format!("{host:?}").starts_with("ShardHost"));

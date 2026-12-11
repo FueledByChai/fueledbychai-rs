@@ -33,8 +33,10 @@ log = { workspace = true, features = ["max_level_debug"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 nix.workspace = true
 
+# rt-multi-thread is for one test: that the shard host refuses to run on a multi-thread runtime
+# (FBC-y0cj). Nothing else here runs on one (design §5.1).
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "net", "io-util", "macros", "sync", "time", "test-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "macros", "sync", "time", "test-util"] }
 tokio-tungstenite.workspace = true
 rust_decimal.workspace = true
 rcgen.workspace = true
