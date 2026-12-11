@@ -3,6 +3,15 @@
 //! It holds what the owner-run samples in `crates/fbc-examples` proved on a venue, so a 24/7
 //! consumer depends on it by tag rather than rebuilding each piece. So far:
 //!
+//! - [`exit`]: the Exit path (decision 0172), which on a market in Exit cancels each order of ours
+//!   the consumer's planner does not hold that Exit's admission refuses as it rests, and leaves
+//!   the rest: [`build_unheld`](exit::build_unheld) gives the authorized cancels for the shard
+//!   host's ladder, [`cancel_unheld`](exit::cancel_unheld) submits them through the link. Neither
+//!   names an order whose cancel is in flight
+//!   ([`Link::cancel_in_flight`](link::Link::cancel_in_flight)) or builds a cancel-all, and both
+//!   say where each order they left out went. The consumer runs it from its own turn, never inside
+//!   a session's handler call or the wake, last in the turn: after the sweep, the cancels
+//!   `Registry::cancels_due` names and `Registry::cancel_orphans`.
 //! - [`link`]: the glue between one account's order-entry session and its fbc-oms registry. Its
 //!   [`Link`](link::Link) routes every event the session hands it into the registry, through the
 //!   fill ledger, and is the one path the commands the link sends take to the session; a command a
@@ -64,6 +73,7 @@
 //! submitted a ladder command it recorded through ([`Link::now`](link::Link::now)), and the crate's
 //! `clippy.toml` refuses a std clock read.
 
+pub mod exit;
 pub mod link;
 pub mod not_ours;
 pub mod positions;

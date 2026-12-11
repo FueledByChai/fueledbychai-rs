@@ -12,7 +12,10 @@
 //! and 5), and the placement nonces a receipt names that the link records for a place's or a
 //! batch place item's order, none for a place not sent, an amend or a cancel, and a refusal noted
 //! (FBC-o0f0, decisions 0057 and 0155), and the receive time of the first event, an order event or
-//! an outcome, that shows a place acknowledged, which the link has fbc-oms record (decision 0156).
+//! an outcome, that shows a place acknowledged, which the link has fbc-oms record (decision 0156),
+//! and which cancels `Link::cancel_in_flight` counts for an order (FBC-aaeu, decision 0172 item 2):
+//! each answer, whatever was released or forgotten since, its session ended or not, and the link's
+//! intent timeout passed or not.
 //! Every command goes through an fbc-oms authorization and a real `ExecSession`'s `ExecOrders`,
 //! on the conformance toy, the session never run: its submissions are queued, and the test hands
 //! the link what the session would report.
@@ -1553,4 +1556,198 @@ fn a_placement_nonce_the_registry_refuses_is_noted_as_a_problem_and_the_first_ke
         rig.link.notes().last(),
         Some(Note::Outcome { rpc, ours: true, .. }) if *rpc == place
     ));
+}
+
+/// Runs `scenario` on a paused runtime: a rig built there stamps on its clock, which only the
+/// scenario moves.
+fn paused(scenario: impl AsyncFnOnce()) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(scenario());
+}
+
+/// How far past a cancel's submission the test hands over its report, and the link's intent
+/// timeout ([`Rig::started`]).
+const LATER: Duration = Duration::from_secs(5);
+const INTENT: Duration = Duration::from_secs(5);
+
+/// An instant no bound reaches.
+const FAR: MonoNs = MonoNs(u64::MAX);
+
+/// [`cancel_both`] on a rig of its own.
+async fn both_cancelled() -> (Rig, [ClientOrderId; 2], RpcId) {
+    cancel_both(Rig::started(order_caps())).await
+}
+
+/// Two orders of ours placed, accepted and open, and one cancel-many of both submitted through
+/// `rig`'s orders, then [`LATER`] passed with no report of it: the rig, the two and the request.
+async fn cancel_both(mut rig: Rig) -> (Rig, [ClientOrderId; 2], RpcId) {
+    let (cids, batch) = rig.place_batch(2);
+    rig.link.on_submitted(sent(batch));
+    for (i, cid) in (0u16..).zip(&cids) {
+        let seq = 10 + 2 * u64::from(i);
+        answer_item(&mut rig.link, seq, batch, i, *cid, accepted());
+        let shown = open(*cid, &format!("v-{i}"));
+        rig.link.on_exec(env(seq + 1, 3_000 + seq, shown));
+    }
+    let mut plan = rig.link.reg().cancel_many(&cids, &order_caps());
+    assert_eq!(plan.commands.len(), 1, "one cancel-many of both");
+    let auth = rig.link.reg().authorize(ACCT, plan.commands.remove(0));
+    let rpc = rig.link.submit(&rig.orders, auth.unwrap()).unwrap();
+    tokio::time::advance(LATER).await;
+    (rig, [cids[0], cids[1]], rpc)
+}
+
+/// [`both_cancelled`], the cancel then reported sent: with the instant of that report, on the
+/// link's clock, and the last one before its intent timeout has passed since.
+async fn both_reported() -> (Rig, [ClientOrderId; 2], RpcId, MonoNs, MonoNs) {
+    let (mut rig, cids, rpc) = both_cancelled().await;
+    rig.link.on_submitted(sent(rpc));
+    let due = rig.link.now().unwrap().0 + INTENT;
+    (rig, cids, rpc, due, MonoNs(due.0 - 1))
+}
+
+/// Whether a cancel of ours may still end each of `cids` at `now`, as `link` reads it.
+fn flying(link: &Link, cids: [ClientOrderId; 2], now: MonoNs) -> [bool; 2] {
+    cids.map(|cid| link.cancel_in_flight(cid, now))
+}
+
+#[test]
+fn a_cancel_not_yet_reported_is_in_flight_released_or_not_until_its_session_ends() {
+    paused(async || {
+        let (mut rig, cids, rpc) = both_cancelled().await;
+        assert_eq!(flying(&rig.link, cids, FAR), [true; 2]);
+        // Released, its report still to come.
+        rig.link.release(rpc);
+        assert_eq!(flying(&rig.link, cids, FAR), [true; 2]);
+        // Its session dropped: no report ever comes, and nothing of it was written.
+        drop(rig._session);
+        assert!(rig.orders.ended());
+        assert_eq!(flying(&rig.link, cids, MonoNs(0)), [false; 2]);
+
+        // Reported not sent.
+        let (mut rig, cids, rpc) = both_cancelled().await;
+        rig.link.on_submitted(SubmitHandle {
+            rpc,
+            receipt: Err(NotSentReason::Disconnected),
+        });
+        assert_eq!(flying(&rig.link, cids, MonoNs(0)), [false; 2]);
+
+        // The session a cancel went through decides, not the one the link is attached to.
+        let mut rig = Rig::started(order_caps());
+        let attached = session(LinkHandler {
+            link: Rc::new(RefCell::new(link_over(Registry::new()))),
+            wake: Box::new(|| {}),
+        });
+        rig.link.attach(attached.0.orders(), ACCT);
+        let (rig, cids, _) = cancel_both(rig).await;
+        assert_eq!(flying(&rig.link, cids, FAR), [true; 2]);
+        drop(rig._session);
+        assert!(!attached.0.orders().ended());
+        assert_eq!(flying(&rig.link, cids, MonoNs(0)), [false; 2]);
+    });
+}
+
+#[test]
+fn a_cancel_sent_and_unanswered_is_in_flight_while_held_live_and_within_the_intent_timeout() {
+    paused(async || {
+        // The timeout is counted from its report, not from its submission.
+        let (mut rig, cids, rpc, due, before) = both_reported().await;
+        assert_eq!(flying(&rig.link, cids, before), [true; 2]);
+        assert_eq!(flying(&rig.link, cids, due), [false; 2]);
+        // Released: no answer to it reaches the link any more.
+        rig.link.release(rpc);
+        assert_eq!(flying(&rig.link, cids, before), [false; 2]);
+
+        // Its session dropped: no answer comes.
+        let (rig, cids, _, _, before) = both_reported().await;
+        assert_eq!(flying(&rig.link, cids, before), [true; 2]);
+        drop(rig._session);
+        assert_eq!(flying(&rig.link, cids, before), [false; 2]);
+
+        // Released before its report, so in flight only until that report.
+        let (mut rig, cids, rpc) = both_cancelled().await;
+        rig.link.release(rpc);
+        assert_eq!(flying(&rig.link, cids, FAR), [true; 2]);
+        rig.link.on_submitted(sent(rpc));
+        assert_eq!(flying(&rig.link, cids, MonoNs(0)), [false; 2]);
+    });
+}
+
+#[test]
+fn an_accepted_cancel_is_in_flight_until_the_intent_timeout_released_forgotten_or_session_gone() {
+    paused(async || {
+        // Accepted for both, then released, then the session dropped.
+        let (mut rig, cids, rpc, due, before) = both_reported().await;
+        for (i, cid) in (0u16..).zip(cids) {
+            answer_item(&mut rig.link, 20 + u64::from(i), rpc, i, cid, accepted());
+        }
+        assert_eq!(flying(&rig.link, cids, before), [true; 2]);
+        assert_eq!(flying(&rig.link, cids, due), [false; 2]);
+        rig.link.release(rpc);
+        assert_eq!(flying(&rig.link, cids, before), [true; 2]);
+        drop(rig._session);
+        assert_eq!(flying(&rig.link, cids, before), [true; 2]);
+        assert_eq!(flying(&rig.link, cids, due), [false; 2]);
+
+        // Accepted for both, then dropped by the consumer's forgets.
+        let (mut rig, cids, rpc, due, before) = both_reported().await;
+        for (i, cid) in (0u16..).zip(cids) {
+            answer_item(&mut rig.link, 20 + u64::from(i), rpc, i, cid, accepted());
+        }
+        forget_twice(&mut rig.link);
+        assert_eq!(rig.link.requests_held(), 0);
+        assert_eq!(flying(&rig.link, cids, before), [true; 2]);
+        assert_eq!(flying(&rig.link, cids, due), [false; 2]);
+
+        // Accepted for the first alone, then released: no answer for the second ever comes.
+        let (mut rig, cids, rpc, _, before) = both_reported().await;
+        answer_item(&mut rig.link, 20, rpc, 0, cids[0], accepted());
+        rig.link.release(rpc);
+        assert_eq!(flying(&rig.link, cids, before), [true, false]);
+    });
+}
+
+#[test]
+fn a_refusal_and_an_unknown_answer_end_a_cancels_count_for_their_own_order_alone() {
+    paused(async || {
+        for ends in [
+            SubmitOutcome::Rejected(reject("refused")),
+            SubmitOutcome::Unknown,
+        ] {
+            let (mut rig, cids, rpc, _, before) = both_reported().await;
+            answer_item(&mut rig.link, 20, rpc, 0, cids[0], ends);
+            assert_eq!(flying(&rig.link, cids, before), [false, true]);
+        }
+
+        // The last answer decides: accepted then Unknown ends it, Unknown then accepted counts.
+        let (mut rig, cids, rpc, _, before) = both_reported().await;
+        answer_item(&mut rig.link, 20, rpc, 0, cids[0], accepted());
+        answer_item(&mut rig.link, 21, rpc, 0, cids[0], SubmitOutcome::Unknown);
+        assert_eq!(flying(&rig.link, cids, before), [false, true]);
+        answer_item(&mut rig.link, 22, rpc, 0, cids[0], accepted());
+        assert_eq!(flying(&rig.link, cids, before), [true, true]);
+    });
+}
+
+#[test]
+fn no_cancel_is_in_flight_for_an_order_that_ended_or_one_the_registry_never_held() {
+    paused(async || {
+        // The first ended while its cancel waits for its report, the second once accepted.
+        let (mut rig, cids, rpc) = both_cancelled().await;
+        rig.link
+            .on_exec(env(20, 4_000, venue_cancelled(cids[0], "v-0")));
+        assert_eq!(flying(&rig.link, cids, MonoNs(0)), [false, true]);
+        rig.link.on_submitted(sent(rpc));
+        answer_item(&mut rig.link, 21, rpc, 1, cids[1], accepted());
+        assert_eq!(flying(&rig.link, cids, MonoNs(0)), [false, true]);
+        rig.link
+            .on_exec(env(22, 4_001, user_cancelled(cids[1], "v-1")));
+        assert_eq!(flying(&rig.link, cids, MonoNs(0)), [false; 2]);
+        let never = rig.mint.mint().unwrap();
+        assert!(!rig.link.cancel_in_flight(never, MonoNs(0)));
+    });
 }

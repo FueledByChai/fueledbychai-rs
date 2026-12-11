@@ -374,7 +374,7 @@ holds two of them for one pull request. The rules after the three roles bind all
   from `Secrets` by `src/auth`), `crates/fbc-live` with its link, its classifier of cancels not
   ours, its sizing, its sweep, its positions comparison and its stream check (`src/link.rs`,
   `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`, `src/reconcile.rs`, the
-  samples' glue moved there, 0155), and
+  samples' glue moved there, 0155) and its Exit path (`src/exit.rs`, 0172), and
   `crates/fbc-examples` with the owner-run samples; the rest are planned.
   Members are the `crates/fbc-*` and `crates/venues/fbc-*` globs, and `fixtures/` is excluded
   from the workspace:
@@ -532,7 +532,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     whether another session stamps on the same clock (`ExecOrders::shares_clock`), 0155 item 3,
     unit-tested in `src/exec_orders.rs`, and from the session's end or its drain's beginning
     refuses every command `Ended` and reads no place (`may_place`, `may_place_on`) and no order
-    held unprotected (0169 item 5); commands reach its
+    held unprotected (0169 item 5), the session's end being its run's return, the drop of its run
+    once polled, off a shard host as on it, or its own drop, `ExecOrders::ended` saying so
+    (FBC-aaeu, 0172 item 2; `tests/exec_endpoints.rs`, `tests/exec_authorized.rs`,
+    `tests/exec_unprotected.rs`); commands reach its
     codec only through its `ExecOrders`, as an fbc-oms `Authorization` for its account or a
     `ControlCommand` (an authorization taken over at its turn or as it is refused for want of
     room, and dropped unspent, so released, when refused for another account or an ended session
@@ -776,7 +779,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     or reducing-classified orders, on a market armed under lease names declaring the reduce-only
     flag only those carrying it (one classified reducing without it refused
     `ExitRefusal::Unflagged`), on the side that reduces the position, the position plus that
-    side's orders never crossing zero, every cap still applied, nothing once flat; the
+    side's orders never crossing zero, every cap still applied, nothing once flat, with
+    `Registry::exit_refused_on` listing each order of ours it refuses as it rests on a market in
+    Exit, and why, and `Registry::cancel_can_name` saying whether a cancel built now could name an
+    order, marking nothing (FBC-aaeu, 0172 item 2); the
     `ExecutionPlanner` (0005, 0065, 0068; `src/planner.rs`, `tests/planner.rs`): the
     consumer's `DesiredBook` diffed per side and level against the orders it placed for that
     account (each account's apart, planned through the one registry the account is bound to),
@@ -785,7 +791,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     refusal would refuse the order as it rests, a cancel
     then, once the old order is terminal, a place, a PendingNew, Unknown or in-flight order
     occupying its level, each slot pinning its order through a handle until the planner frees
-    the slot or is dropped (0157), every command built through the one pre-trade path and the
+    the slot or is dropped (0157), `ExecutionPlanner::holds` saying whether a slot of a market holds
+    an order (0172 item 2), every command built through the one pre-trade path and the
     permits and emitted as an
     `Authorization`, cancels then reducing orders then amends then adds, in Exit every order it
     holds that Exit's admission would refuse as it rests (on the side that adds, the position flat
@@ -992,6 +999,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     or a cancel-many naming an order of ours on it, ended since or not, by the market fbc-oms built
     the cancel from, or a cancel-all of it, which the link records at submit or at
     `Link::host_submitted`), its Safety cancels included, false once released or dropped, FBC-132g;
+    `Link::cancel_in_flight(cid, now)`, whether a cancel of ours may still end an order, from the
+    session each cancel went through, when that session reported it sent and what answered it:
+    pending until that report while the session has not ended, then, within the intent timeout of
+    it, accepted for the order, or unanswered while the link holds it and its session has not
+    ended, never once refused, nor while its last answer is `Unknown` (FBC-aaeu, 0172 item 2);
     each request's items held until `Link::release` (or `Link::host_withdrew`, for a ladder command
     the host took back), or dropped by `Link::forget` once every item is answered for good (accepted
     at `Final`, refused or not sent) or answered once its order ended (a cancel-all by
@@ -1065,9 +1077,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     the same, and a session's answer read by `resync_reading` against the inventory and read again
     at the watch's time, and on built envelopes a snapshot no ask explains, a failed read, an
     unwritten one and a lapsed one; 0171 item 10), `tests/paths.rs` (the paths no sample walks,
-    through a toy `ExecSession`'s `ExecOrders` it never runs), unit tests of the kinds it names
-    and of the host's recording, which refuses a cancel or amend by a venue id the registry does
-    not map (PR #329's review),
+    through a toy `ExecSession`'s `ExecOrders` it never runs), unit tests of the kinds it names,
+    of the host's recording, which refuses a cancel or amend by a venue id the registry does
+    not map (PR #329's review), and of the `Coverage` keeping no request nothing names,
     `tests/manifest.rs`, which holds its normal dependencies to those three (0155 item 1),
     `tests/link_clock.rs` (sends timed on the session's stamps on a paused runtime against the
     conformance stub, and a second clock noted), `tests/shard_ladder.rs` (on a paused runtime
@@ -1078,7 +1090,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     waits behind when the decide pass sends through `Link::submit`, a ladder place reported not
     sent after a kill switch, a control command and another account's place left unrecorded,
     that account's request id one the link holds, each handed back whole when taken back, and a
-    place taken back undone; FBC-0vjl, 0167), `tests/replay_clock.rs` (two closed-loop replays
+    place taken back undone; FBC-0vjl, 0167; and the Exit path's cancels pushed on the ladder, each
+    in flight from `Link::host_submitted`, their orders left out of the next pass, one cancel an
+    order; FBC-aaeu, 0172), `tests/replay_clock.rs` (two closed-loop replays
     through a `Link`, on SimVenue, with the same send times and notes, and the same orders
     forgotten at the same passes of `Link::retain_ended` (0157); 0155 item 4),
     `tests/retention.rs` (an ended order behind on its fills kept for the stream check, a
@@ -1129,7 +1143,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     routes as ours, a cancel gone Unknown until its order ends and a request answered only for an
     item it does not have, a later answer to a dropped request the session's own, `sent_counts`
     across the drops, `Link::release` still dropping at once, and a sweep reading a rate refusal a
-    forget handed over as a cancel on its market. And
+    forget handed over as a cancel on its market; and, there too (FBC-aaeu, 0172), what
+    `Link::cancel_in_flight` counts for an order through each answer, release and forget, its
+    session's end, the intent timeout and the order's own end. And
     `src/sizing.rs` (FBC-6r81, 0155 items 2, 6 and 8), mark-aware sizing moved from the samples
     with its results: `cap_lots` and `inventory_price` (`testnet.rs` re-exporting both),
     `at_market`, the operator's `UsdCaps::new(resting, inventory)` (each cap refused when not
@@ -1168,7 +1184,33 @@ holds two of them for one pull request. The rules after the three roles bind all
     the consumer's. Its test, `tests/reconcile.rs`, holds a streamed position that differs, none
     streamed yet, an order's fills behind until both fills are read, the watched orders before
     the ended ones, each ended one dropped once not behind or not held, and the list left as it
-    is while the positions differ.
+    is while the positions differ. And `src/exit.rs` (FBC-aaeu, 0172), the Exit path: on a market in
+    Exit it cancels each order of ours the `ExecutionPlanner` it is given does not hold that Exit's
+    admission refuses as it rests (`Registry::exit_refused_on`), and leaves one it admits,
+    `build_unheld` giving the authorized cancels for the shard host's ladder and `cancel_unheld`
+    submitting each through `Link::submit`, both judging alike under the consumer's `ExitCall` (its
+    account, market, `RateHold`, `now` and `skip`, the orders its other cancels of the turn name)
+    and both saying, in an `ExitBuild` or an `ExitRound`, which orders are to end and where each
+    one left out went: while the session does not place it builds nothing; a cancel of it in flight
+    (in the registry or `Link::cancel_in_flight`); in `skip`; its place not reported sent; no cancel
+    able to name it yet; or, while the hold holds, its cancel a resend. It builds explicit cancels
+    alone, through `Registry::cancel_many`, never a cancel-all, no cap, kill switch or lease asked,
+    and stops at the first not authorized or not submitted; it keeps no state and reads no clock.
+    The consumer runs it from its own turn, never inside a session's handler call or the wake, on
+    each market in Exit at Flatten or Wind-down, with each planner pass, after each `on_fill` and
+    after each resync applied, last in the turn: after the sweep, the cancels due and
+    `cancel_orphans` (0172 items 5 and 8). Its test, `tests/exit.rs`, on a paused runtime against
+    the conformance stub's serving script, its venue the toy with an arm covering the orders already
+    open but where the Safety cancels are tested, holds an order a resync registered and a
+    consumer's unmarked one cancelled and an admitted one left, the planner's level and a crossing
+    intent placed again once they ended, whichever ran first, each reason an order is left out
+    beside one the same call cancels, the first that fits it taken, a cancel-all no longer counted
+    past the intent timeout, once answered `Unknown` or once released unanswered, a cancel a dropped
+    run never took built again on the next session, nothing built before an epoch places, while
+    reconnecting or once draining, no path cancel beside a Safety cancel, no order not ours, no
+    other market's order and no cancel-all named, nothing named outside Exit, a call ended by its
+    first cancel not handed over, every refused order cancelled with no planner, and a venue's fill
+    and an on-demand orphan acted on at the next call.
   - `crates/fbc-examples`: sample programs the owner runs by hand, never CI (FBC-u4so). Its
     library target is empty and every dependency is a dev-dependency, so it is outside
     `crates/venues/` yet wires concrete venues without a normal dependency on one; each sample is

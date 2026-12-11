@@ -182,8 +182,8 @@ pub enum Why {
     Refused(CancelAllRefusal),
 }
 
-/// A request the sweep sent: its request id, and the orders it names, in its items' order (none
-/// for an instrument cancel-all).
+/// A request the sweep, or the Exit path ([`crate::exit`]), sent: its request id, and the orders
+/// it names, in its items' order (none for an instrument cancel-all).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sent {
     pub rpc: RpcId,
@@ -193,7 +193,7 @@ pub struct Sent {
 /// Why a cancel fbc-oms built was not handed to the session.
 #[derive(Debug)]
 pub enum SendError {
-    /// fbc-oms did not authorize it for the sweep's account.
+    /// fbc-oms did not authorize it for the caller's account.
     Unauthorized(IssueRefusal),
     /// The link did not submit it: the session refused it, or the link models no such command.
     Unsubmitted(String),
@@ -507,26 +507,39 @@ impl Sweep {
         link.reg().cancel_many(&open, caps).commands
     }
 
-    /// Authorizes `cmd` for the sweep's account and submits it through the link: what was sent.
+    /// Sends `cmd` for the sweep's account ([`send_cancel`]) and waits on its answers: what was
+    /// sent.
     fn send(
         &mut self,
         link: &mut Link,
         orders: &ExecOrders,
         cmd: PermittedCommand,
     ) -> Result<Sent, SendError> {
-        let auth = link
-            .reg()
-            .authorize(self.acct, cmd)
-            .map_err(SendError::Unauthorized)?;
-        let rpc = link.submit(orders, auth).map_err(SendError::Unsubmitted)?;
-        let names = link.cids_of(rpc);
+        let sent = send_cancel(link, orders, self.acct, cmd)?;
         let answers = Answers {
-            items: names.len().max(1),
+            items: sent.names.len().max(1),
             whole: None,
             by_item: BTreeMap::new(),
         };
-        self.answers.insert(rpc, answers);
-        self.sent.push(rpc);
-        Ok(Sent { rpc, names })
+        self.answers.insert(sent.rpc, answers);
+        self.sent.push(sent.rpc);
+        Ok(sent)
     }
+}
+
+/// Authorizes `cmd`, a cancel fbc-oms built, for `acct` and submits it through the link to the
+/// session `orders` reaches: what was sent.
+pub(crate) fn send_cancel(
+    link: &mut Link,
+    orders: &ExecOrders,
+    acct: AccountKey,
+    cmd: PermittedCommand,
+) -> Result<Sent, SendError> {
+    let auth = link
+        .reg()
+        .authorize(acct, cmd)
+        .map_err(SendError::Unauthorized)?;
+    let rpc = link.submit(orders, auth).map_err(SendError::Unsubmitted)?;
+    let names = link.cids_of(rpc);
+    Ok(Sent { rpc, names })
 }

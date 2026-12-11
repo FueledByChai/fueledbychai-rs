@@ -1039,6 +1039,15 @@ impl ExecutionPlanner {
             .map(|s| s.cid)
     }
 
+    /// Whether the planner holds our order `cid` for `acct` at a level or a crossing intent of
+    /// `market`, as [`ExecutionPlanner::order_at`] or [`ExecutionPlanner::crossing_order`] names
+    /// it, until a pass or [`ExecutionPlanner::on_fill`] frees its slot (decision 0172 item 2).
+    pub fn holds(&self, acct: AccountKey, market: InstrumentId, cid: ClientOrderId) -> bool {
+        self.slots
+            .get(&(acct, market))
+            .is_some_and(|slots| slots.values().any(|slot| slot.cid == cid))
+    }
+
     /// One pass over `desired`'s market at `now`: decides each level, then builds, in 0005's
     /// order, each command through `reg` (places with client ids from `mint`, amends from
     /// [`Live`](crate::Live) permits, cancels from [`Cancellable`](crate::Cancellable) ones,

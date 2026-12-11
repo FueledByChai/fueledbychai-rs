@@ -56,8 +56,8 @@ use crate::session_core::IngestClock;
 pub enum SubmitRefusal {
     /// The authorization is for another account than the session's.
     OtherAccount,
-    /// The session has run, was dropped, or its drain has begun (decision 0169): it takes no
-    /// more commands.
+    /// The session has run, its run included dropped once polled, or was dropped, or its drain has
+    /// begun ([`ExecOrders::ended`]; decisions 0169, 0172 item 2): it takes no more commands.
     Ended,
     /// Not sent, `NotSent(Backpressure)`: the commands already waiting for the connection fill
     /// the bound its class may use (design §5.4, decision 0105). Nothing of it reached the
@@ -91,7 +91,8 @@ impl std::error::Error for SubmitRefusal {}
 /// Nothing of it was kept.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum ResyncRefusal {
-    /// The session has run or was dropped, or its drain has begun (decision 0169 item 5).
+    /// The session has run, its run included dropped once polled, or was dropped, or its drain has
+    /// begun ([`ExecOrders::ended`]; decisions 0169 item 5, 0172 item 2).
     Ended,
     /// The venue's caps declare no on-demand resync (`OrderCaps::resync_on_demand`).
     Unsupported,
@@ -587,8 +588,12 @@ impl ExecOrders {
         self.shared.idle()
     }
 
-    /// Whether the session has run or dropped, or its drain has begun, taking no more commands.
-    pub(crate) fn ended(&self) -> bool {
+    /// Whether the session has ended, so it takes no more commands (decision 0172 item 2): its
+    /// run returned or was dropped, the session dropped, or its drain began (decision 0169 item
+    /// 5). Never false again. A run's future dropped before its first poll started no run, so it
+    /// stays false until the session runs and ends, or drops; under a shard host the same holds
+    /// of the host's run.
+    pub fn ended(&self) -> bool {
         self.shared.ended.get()
     }
 
@@ -751,6 +756,17 @@ pub(crate) struct GiveBack(Rc<Places>);
 impl Drop for GiveBack {
     fn drop(&mut self) {
         self.0.give_back_all();
+    }
+}
+
+/// Held by a session's run, in its future: dropped, as the run ends or its future is dropped
+/// once polled, it ends the session's orders ([`Shared::end`]), since the session runs once and
+/// never sends what waits (decisions 0053, 0172 item 2).
+pub(crate) struct EndOnDrop(pub(crate) Rc<Shared>);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end();
     }
 }
 

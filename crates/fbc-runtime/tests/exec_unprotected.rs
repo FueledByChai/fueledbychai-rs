@@ -378,3 +378,29 @@ async fn an_order_a_lagging_snapshot_shows_resting_is_released_by_a_query_answer
     assert!(seen.handles.borrow().iter().all(|h| h.receipt.is_ok()));
     assert_eq!(session.counters().unprotected_refusals, 0);
 }
+
+/// FBC-aaeu, decision 0172 item 2: a run dropped while its epoch holds an order unprotected shows
+/// none and places nothing from then on, so nothing builds a cancel the run-once session could
+/// never send.
+#[tokio::test(start_paused = true)]
+async fn a_run_dropped_holding_an_unprotected_order_shows_none() {
+    let (thaw, frozen) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || frozen.recv());
+    let mut server = ScriptedWs::start().await;
+    let (mut session, _control, orders, seen) = session(&HELD, &server.url());
+    tokio::select! {
+        _ = session.run() => panic!("the run ended"),
+        () = async {
+            let (cid, _peer) =
+                placed_then_dropped(&mut server, &orders, &seen.oms, &seen.events).await;
+            let shown = orders.unprotected();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].cid, Some(CidMatch::Ours(cid)));
+            assert!(orders.may_place());
+            assert!(!orders.may_place_on(INST_A));
+        } => {}
+    }
+    drop(thaw);
+    assert!(orders.unprotected().is_empty());
+    assert!(!orders.may_place());
+}

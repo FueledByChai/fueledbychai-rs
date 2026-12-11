@@ -283,6 +283,10 @@
 //! ([`PlanRefusal`]). In Exit it cancels each order it holds that Exit's admission would refuse
 //! as it rests, at each pass and in [`ExecutionPlanner::on_fill`] (decision 0168; on a market
 //! armed under names declaring the venue's flag, every one placed without it, decision 0170).
+//! The orders it does not hold are the consumer's, whose Exit path (fbc-live's, decision 0172)
+//! reads [`Registry::exit_refused_on`] (the orders of ours on a market Exit's admission would
+//! refuse as they rest), [`Registry::cancel_can_name`] (whether a cancel could name one now) and
+//! [`ExecutionPlanner::holds`] (whether the planner holds one).
 //! Each side's [`CrossingIntent`] is one order at its cap, reduce-only where the venue has the
 //! flag (decision 0110) and otherwise unflagged, classified reducing and sized against every
 //! other order of ours on its side, its venue IOC's remainder cancelled once a fill is reported

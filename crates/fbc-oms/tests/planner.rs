@@ -35,11 +35,11 @@ use fbc_core::{
     TagSet, Ticks, Tif, VenueCommand, VenueFillKind, VenueOrderState, WallNs,
 };
 use fbc_oms::{
-    Admission, AmendRefusal, CapRefusal, DesiredBook, DesiredQuote, ExecutionPlanner, ExitRefusal,
-    FillLedger, FillRouted, FillTime, HeldReason, Intent, LadderConfig, LedgerConfig,
-    MarketCapsConfig, OmsError, OrdState, OrderKey, OrderOp, Plan, PlanError, PlanRefusal,
-    PlannerConfig, PlannerConfigError, PreTradeCaps, ReduceFallback, Refused, Registry,
-    ResyncSnapshot, Stage, StateRefusal, TestnetRun,
+    Admission, AmendRefusal, CapRefusal, CrossingIntent, DesiredBook, DesiredQuote,
+    ExecutionPlanner, ExitRefusal, FillLedger, FillRouted, FillTime, HeldReason, Intent,
+    LadderConfig, LedgerConfig, MarketCapsConfig, OmsError, OrdState, OrderKey, OrderOp, Plan,
+    PlanError, PlanRefusal, PlannerConfig, PlannerConfigError, PreTradeCaps, ReduceFallback,
+    Refused, Registry, ResyncSnapshot, Stage, StateRefusal, TestnetRun,
 };
 
 const INST: InstrumentId = InstrumentId::new(1);
@@ -2742,4 +2742,109 @@ fn a_planner_refuses_a_registry_bound_to_another_account() {
         )
         .unwrap();
     assert_eq!(plan.commands.len(), 1);
+}
+
+/// Decision 0172 item 2: the planner holds a level's order and a crossing intent's, for the
+/// account and on the market it planned them, and no other; it holds each until a pass or
+/// `on_fill` frees its slot, its end notwithstanding.
+#[test]
+fn holds_is_true_of_the_planners_own_orders_until_their_slot_is_freed() {
+    for freed_by_on_fill in [false, true] {
+        let mut reg = quoting(WIDE, 20);
+        let mut mint = mint();
+        let (mut p, mut other) = (planner(), planner());
+        let caps = OrderCaps {
+            tifs: TagSet::of(&[Tif::Gtc, Tif::Ioc]),
+            ..amending()
+        };
+        let wanted = book()
+            .with(Side::Sell, 0, reducing(quote(10_010, 5)))
+            .with_crossing(
+                Side::Sell,
+                CrossingIntent {
+                    cap: Ticks(10_000),
+                    qty: lots(5),
+                    tag: 7,
+                    attempt: 1,
+                },
+            );
+        let placed = plan_and_send(&mut p, &wanted, &mut reg, &caps, &mut mint, MonoNs(0));
+        assert_eq!(placed.commands.len(), 2, "{:?}", shape(&placed));
+        let level = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+        let crossing = p.crossing_order(ACCT, INST, Side::Sell).unwrap();
+        // The consumer's own order, and one another planner placed through another registry.
+        let direct = cid();
+        place_issued(&mut reg, placement(direct, 9_000, 1));
+        let mut theirs = quoting(WIDE, 20);
+        let quoted = book().with(Side::Buy, 0, quote(9_990, 1));
+        let placed = plan_and_send(&mut other, &quoted, &mut theirs, &caps, &mut mint, LATER);
+        let elsewhere = placed.commands[0].cid;
+
+        for c in [level, crossing] {
+            assert!(p.holds(ACCT, INST, c));
+            assert!(!p.holds(AccountKey::new(7), INST, c));
+            assert!(!p.holds(ACCT, InstrumentId::new(2), c));
+            assert!(!other.holds(ACCT, INST, c));
+        }
+        assert!(other.holds(ACCT, INST, elsewhere));
+        for c in [direct, elsewhere] {
+            assert!(!p.holds(ACCT, INST, c));
+        }
+
+        ack(&mut reg, level, "v-level");
+        ack(&mut reg, crossing, "v-cross");
+        cancelled(&mut reg, level, Side::Sell, "v-level", 10);
+        cancelled(&mut reg, crossing, Side::Sell, "v-cross", 11);
+        assert!(p.holds(ACCT, INST, level) && p.holds(ACCT, INST, crossing));
+        if freed_by_on_fill {
+            p.on_fill(&mut reg, &caps, ACCT, INST).unwrap();
+        } else {
+            plan_and_send(&mut p, &book(), &mut reg, &caps, &mut mint, LATER);
+        }
+        assert!(!p.holds(ACCT, INST, level) && !p.holds(ACCT, INST, crossing));
+    }
+}
+
+/// Decision 0168 items 2 and 3 (FBC-aaeu, from PR #330's review): an Exit cancel counts the
+/// cancels its order was sent, as a replace's does. A replace whose cancel the venue refused,
+/// then, in Exit, `on_fill`'s cancel of the same order, not reported sent before the next pass:
+/// the replace is not taken as over, so once a cancel is in flight the level is held as
+/// replacing, not left unsaid.
+#[test]
+fn an_exit_cancel_after_a_refused_replace_keeps_the_level_held_replacing() {
+    let mut reg = quoting(WIDE, 10);
+    let mut l = ledger();
+    let mut mint = mint();
+    let mut p = planner();
+    let caps = order_caps();
+    let quoted = book().with(Side::Sell, 0, reducing(quote(10_010, 10)));
+    open_book(&mut p, &quoted, &mut reg, &caps, &mut mint);
+    let ours = p.order_at(ACCT, INST, Side::Sell, 0).unwrap();
+    // The price moved, on a venue that amends nothing: the replace's cancel, which the venue
+    // refuses.
+    let moved = book().with(Side::Sell, 0, reducing(quote(10_050, 10)));
+    let replace = plan_and_send(&mut p, &moved, &mut reg, &caps, &mut mint, LATER);
+    assert_eq!(
+        shape(&replace),
+        vec![(Stage::Cancel, "cancel", Side::Sell, 0)]
+    );
+    refuse_cancel(&mut reg, ours, RpcId(1_000), &cancel_rejected());
+    assert_eq!(reg.get(ours).unwrap().cancels_sent(), 1);
+    // In Exit, a liquidation leaves the order past the long 8: `on_fill` cancels it, and the
+    // pass before that cancel is reported sent cancels it again.
+    flatten(&mut reg);
+    apply_after_seed(&mut reg, &mut l, &liquidation("LIQUIDATION:1", 2));
+    let exit = vec![(Stage::Cancel, "cancel", Side::Sell, 0)];
+    let plan = p.on_fill(&mut reg, &caps, ACCT, INST).unwrap();
+    assert_eq!(shape(&plan), exit);
+    let plan = p
+        .plan(&moved, &mut reg, &venue::of(&caps), ACCT, &mut mint, LATER)
+        .unwrap();
+    assert_eq!(shape(&plan), exit);
+    assert_eq!(held(&plan), vec![]);
+    // One of them is reported sent: the level waits for the order's end.
+    assert!(reg.cancel_sent(ours, RpcId(50), LATER).unwrap());
+    let plan = plan_and_send(&mut p, &moved, &mut reg, &caps, &mut mint, LATER);
+    assert!(plan.commands.is_empty(), "{:?}", shape(&plan));
+    assert_eq!(held(&plan), vec![(Side::Sell, 0, HeldReason::Replacing)]);
 }

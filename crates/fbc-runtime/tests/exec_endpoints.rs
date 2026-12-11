@@ -34,19 +34,21 @@ use fbc_core::{
     AccountSummary, AssetKey, ConfigError, ConnKey, ConnState, CtxCall, DecodeError, DecodeScope,
     Effect, Effects, EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint,
     ExecEvent, ExecSink, FieldSpec, HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse,
-    HttpTag, Inbound, InboundSpans, InstrumentSpecDraft, LimitScope, MdCodec, ModeScope, MonoNs,
-    NonceBlock, NonceRefused, NonceSource, NotSentReason, OpKind, PathStamps, RateCharge,
-    RateLimit, RawFrame, RpcId, Secrets, SpecTable, StreamId, SubmitHandle, SubmitOutcome,
-    Subscription, SymbolError, TagSet, TimerTag, TrafficClass, VenueCaps, VenueCommand,
-    VenueConfig, VenueError, VenueFactory, VenueMeta, VenueMode, WallNs, WireSlice, WireUrl,
+    HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentSpecDraft, LimitScope, MdCodec,
+    ModeScope, MonoNs, NonceBlock, NonceRefused, NonceSource, NotSentReason, OpKind, PathStamps,
+    RateCharge, RateLimit, RawFrame, RpcId, Secrets, SpecTable, StreamId, SubmitHandle,
+    SubmitOutcome, Subscription, SymbolError, TagSet, TimerTag, TrafficClass, VenueCaps,
+    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueMode, WallNs, WireSlice,
+    WireUrl,
 };
 use fbc_journal::{ControlEvent, JournalSink, Record, RecordRef, Recorded};
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
     BucketKey, Connector, DrainBound, ExecControl, ExecHandler, ExecOrders, ExecReplay,
     ExecReplayConfig, ExecReplayCounters, ExecSession, ExecSessionConfig, ExecSessionError,
-    InProcessStream, IngestClock, Input, Journal, OrderEntryPeer, ProxyConfig, RateLimiter,
-    ReconnectPacing, SafetyReserve, SessionError, SubmitRefusal, WriteStall,
+    InProcessStream, IngestClock, Input, Journal, Ladder, Member, OrderEntryPeer, ProxyConfig,
+    RateLimiter, ReconnectPacing, ResyncRefusal, SafetyReserve, SessionError, ShardHost,
+    SubmitRefusal, WriteStall,
 };
 use futures_util::{FutureExt, StreamExt};
 use tokio::net::TcpListener;
@@ -1261,6 +1263,181 @@ async fn a_run_dropped_with_both_endpoints_open_has_their_epochs_ended_once() {
         })
         .collect();
     assert_eq!(closed, [key(0), acct(0)]);
+}
+
+/// Hands each call on to a [`Drains`], keeping what called and what
+/// [`ExecOrders::ended`] read then (decision 0172 item 2).
+struct ReadsEnded {
+    on: Drains,
+    read: Rc<RefCell<Vec<(&'static str, bool)>>>,
+}
+
+impl ReadsEnded {
+    fn note(&self, call: &'static str) {
+        let orders = self.on.orders.borrow();
+        let ended = orders.as_ref().expect("the session's orders").ended();
+        self.read.borrow_mut().push((call, ended));
+    }
+}
+
+impl ExecHandler for ReadsEnded {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.on.on_exec(env);
+        self.note("event");
+    }
+
+    fn on_epoch_end(&mut self, key: ConnKey) {
+        self.on.on_epoch_end(key);
+        self.note("epoch end");
+    }
+
+    fn on_submitted(&mut self, handle: SubmitHandle) {
+        self.on.on_submitted(handle);
+        self.note("report");
+    }
+}
+
+/// FBC-aaeu, decision 0172 item 2: the orders of a session say it has ended once its run is
+/// dropped after a poll, before the session is run again, given a journal or dropped, and refuse
+/// what comes after; a command that waited is never reported; each epoch's end is told as before,
+/// once the session drops. A run dropped before its first poll started no run: its session's
+/// orders have not ended, and it runs later.
+#[tokio::test]
+async fn a_run_dropped_after_a_poll_ends_its_orders_and_one_never_polled_does_not() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let handler = Drains::new(&log, Vec::new());
+    let reports = Rc::clone(&handler.reports);
+    let (mut session, _control) = ExecSession::new(config, handler).unwrap();
+    let orders = session.orders();
+    assert!(!orders.ended());
+    drop(session.run());
+    assert!(!orders.ended(), "a run never polled ended the orders");
+    let (watch, held) = (Rc::clone(&log), orders.clone());
+    tokio::select! {
+        _ = session.run() => panic!("the run ended"),
+        () = async {
+            let mut t = trade.accept().await;
+            let mut a = account.accept().await;
+            let _ = (t.recv().await, a.recv().await);
+            a.send("mode|m=halted");
+            until(|| events(&watch).len() == 1).await;
+            assert!(!held.ended());
+            // Waiting as the run drops: the session had no turn since.
+            held.submit_control(ControlCommand::FeeQuery).unwrap();
+        } => {}
+    }
+    assert!(orders.ended());
+    assert_eq!(orders.resync(), Err(ResyncRefusal::Ended));
+    let refused = orders.submit_control(ControlCommand::FeeQuery);
+    assert_eq!(refused, Err(SubmitRefusal::Ended));
+    // Neither epoch's end is told yet, only as the session drops; the command never is.
+    assert!(ends(&log).is_empty());
+    drop(session);
+    assert_eq!(ends(&log), [(1, key(0)), (1, acct(0))]);
+    assert!(reports.borrow().is_empty());
+}
+
+/// FBC-aaeu, decision 0172 item 2: the orders say the session has ended once its run returned,
+/// once the session dropped with no run, and from a drain's beginning (0169 item 5), not from
+/// the ask.
+#[tokio::test]
+async fn ended_is_true_once_a_run_returned_and_once_its_session_dropped() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let config = || setup(Two::leak(), &trade.url(), &account.url(), floor(10)).0;
+    // A session dropped with no run.
+    let (session, _control) = ExecSession::new(config(), Keep::new(&Log::default())).unwrap();
+    let orders = session.orders();
+    assert!(!orders.ended());
+    drop(session);
+    assert!(orders.ended());
+
+    // A run that returned as its control dropped.
+    let (mut session, control) = ExecSession::new(config(), Keep::new(&Log::default())).unwrap();
+    let orders = session.orders();
+    drop(control);
+    assert!(!orders.ended());
+    session.run().await.unwrap();
+    assert!(orders.ended());
+
+    // A drain: the event that asks it, then the command waiting reported as the drain begins,
+    // before either epoch ends.
+    let log = Log::default();
+    let on = Drains::new(&log, vec![(VenueMode::Halted, Hook::SubmitThenDrain(1))]);
+    let (slot, hold, read) = (
+        Rc::clone(&on.orders),
+        Rc::clone(&on.keep.control),
+        Rc::default(),
+    );
+    let handler = ReadsEnded {
+        on,
+        read: Rc::clone(&read),
+    };
+    let (mut session, control) = ExecSession::new(config(), handler).unwrap();
+    *slot.borrow_mut() = Some(session.orders());
+    *hold.borrow_mut() = Some(control);
+    let script = async {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        a.send("mode|m=halted");
+        (t, a)
+    };
+    let (ran, _peers) = tokio::join!(session.run(), script);
+    ran.unwrap();
+    let told = [
+        ("event", false),
+        ("report", true),
+        ("epoch end", true),
+        ("epoch end", true),
+    ];
+    assert_eq!(*read.borrow(), told);
+}
+
+/// FBC-aaeu, decision 0172 item 2: under a shard host the orders of an order-entry member say
+/// its session has ended once the host's run returned or was dropped after a poll of it, and
+/// not before.
+#[tokio::test]
+async fn ended_is_true_once_a_shard_hosts_run_returned_or_dropped() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let mut decide = |_: &[InstrumentId], _: &mut Ladder| {};
+    // Dropped, its member connected and an event heard.
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let mut host = ShardHost::new(config.clock.clone());
+    let log = Log::default();
+    let (mut session, _control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let orders = session.orders();
+    drop(host.run(vec![Member::exec(&mut session)], &mut decide));
+    assert!(
+        !orders.ended(),
+        "a host's run never polled ended the orders"
+    );
+    tokio::select! {
+        _ = host.run(vec![Member::exec(&mut session)], &mut decide) => panic!("the run ended"),
+        () = async {
+            let mut t = trade.accept().await;
+            let mut a = account.accept().await;
+            let _ = (t.recv().await, a.recv().await);
+            a.send("mode|m=halted");
+            until(|| events(&log).len() == 1).await;
+            assert!(!orders.ended());
+        } => {}
+    }
+    assert!(orders.ended());
+
+    // Returned, as its member's control dropped.
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let mut host = ShardHost::new(config.clock.clone());
+    let (mut session, control) = ExecSession::new(config, Keep::new(&Log::default())).unwrap();
+    let orders = session.orders();
+    drop(control);
+    assert!(!orders.ended());
+    let ran = host
+        .run(vec![Member::exec(&mut session)], &mut decide)
+        .await;
+    assert_eq!(ran, Ok(()));
+    assert!(orders.ended());
 }
 
 /// A handler whose every call panics, counting its calls.

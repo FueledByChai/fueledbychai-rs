@@ -23,9 +23,10 @@ use std::time::Duration;
 use arm::{TEST_ACCT, leases, named, named_without_flag, start};
 use common::{cid, fill, fill_id, ident, lots, no_flag, order_caps, placement, update, vid};
 use fbc_core::{
-    AckLevel, AmendAck, AmendCaps, AmendQty, ClientOrderId, FillIdent, InstrumentId, ItemRef,
-    MonoNs, NewOrder, OrderCaps, OrderKind, RefKind, Side, SignedLots, SnapshotSource,
-    SubmitOutcome, Support, TagSet, Ticks, Tif, VenueCommand, VenueOrderState, WallNs,
+    AckLevel, AmendAck, AmendCaps, AmendQty, CancelBatch, ClientOrderId, FillIdent, InstrumentId,
+    ItemRef, MonoNs, NewOrder, OrderCaps, OrderKind, RefKind, Reject, RejectKind, RpcId, Side,
+    SignedLots, SnapshotSource, SubmitOutcome, Support, TagSet, Ticks, Tif, VenueCommand,
+    VenueOrderState, WallNs,
 };
 use fbc_oms::{
     Admission, AmendRefusal, ArmRefusal, CancelAllRefusal, CancelChoice, CancelEverything,
@@ -1121,4 +1122,413 @@ fn every_exit_refusal_says_what_refused_it() {
     }
     let unique: std::collections::HashSet<&String> = texts.iter().collect();
     assert_eq!(unique.len(), texts.len(), "{texts:?}");
+}
+
+// ---- the orders of ours Exit refuses as they rest, and whether a cancel can name one (0172) ----
+
+/// Decision 0172 item 2: in Exit, every order of ours resting on the market that Exit's
+/// admission refuses as it rests, with why, by either of the owner's exits. On a venue without
+/// the reduce-only flag the side that reduces is long 20's asks: an unmarked one is ordinary,
+/// each marked one past the position with the side's every order crosses zero, and a bid adds;
+/// once the side is back within the position its marked ask is not named. Flat, or while the
+/// position is unknown, every order is. On a venue with the flag one classified reducing without
+/// it is named, and one carrying it within the position is not.
+#[test]
+fn exit_refused_on_lists_each_resting_order_exit_refuses_and_why() {
+    for call in exits() {
+        let mut reg = seeded_on(false, POS);
+        start(&mut reg, INST);
+        let unmarked = open(&mut reg, order(Side::Sell, 2, 101), "u");
+        let first = open(&mut reg, classified(order(Side::Sell, 15, 101)), "m1");
+        let second = open(&mut reg, classified(order(Side::Sell, 6, 101)), "m2");
+        let adding = open(&mut reg, classified(order(Side::Buy, 3, 100)), "a");
+        into_exit(&mut reg, INST, call);
+        let adds = ExitRefusal::Increasing {
+            inst: INST,
+            side: Side::Buy,
+        };
+        let ordinary = ExitRefusal::Ordinary {
+            inst: INST,
+            side: Side::Sell,
+        };
+        assert_eq!(
+            reg.exit_refused_on(INST),
+            vec![
+                (unmarked, ordinary),
+                (first, crosses(Side::Sell, 23, POS)),
+                (second, crosses(Side::Sell, 23, POS)),
+                (adding, adds),
+            ]
+        );
+        // The second marked ask ended: 2 and 15 are within the long 20, so the first is admitted.
+        reg.apply_update(&update(Some(second), common::canceled(), 0), key(9));
+        assert_eq!(
+            reg.exit_refused_on(INST),
+            vec![(unmarked, ordinary), (adding, adds)]
+        );
+    }
+
+    // Flat: an exit order placed before the position closed is refused.
+    let mut reg = seeded(0);
+    start(&mut reg, INST);
+    let flat = open(&mut reg, exit_of(Side::Sell, 1), "f");
+    into_exit(&mut reg, INST, exits()[0]);
+    assert_eq!(
+        reg.exit_refused_on(INST),
+        vec![(flat, ExitRefusal::Flat(INST))]
+    );
+
+    // A position that became unknown after the seed: every order is refused.
+    let mut reg = registry(CAP, WIDE);
+    let straddled = seeded_then_unknown(&mut reg);
+    assert_eq!(reg.position(INST), None);
+    let unknown = ExitRefusal::PositionUnknown(INST);
+    let resting = reg.insert(exit_of(Side::Sell, 1)).unwrap().cid();
+    let mut all = vec![(straddled, unknown), (resting, unknown)];
+    all.sort_by_key(|(c, _)| *c);
+    assert_eq!(reg.exit_refused_on(INST), all);
+
+    // A venue with the flag (0170): the classification alone marks no exit there.
+    let mut reg = seeded_on(true, POS);
+    start(&mut reg, INST);
+    let alone = open(&mut reg, classified(order(Side::Sell, 3, 101)), "c");
+    let flagged = open(&mut reg, exit_of(Side::Sell, 5), "x");
+    into_exit(&mut reg, INST, exits()[0]);
+    assert_eq!(
+        reg.exit_refused_on(INST),
+        vec![(alone, unflagged(Side::Sell))]
+    );
+    assert!(!reg.get(flagged).unwrap().state().is_terminal());
+}
+
+/// Seeds `INST` long 20 by a resync, moves it to Exit by the owner's Flatten, and applies a fill
+/// that falls between the resync's request and its answer, of an order the snapshot does not
+/// show: the market's position is unknown from then on (decision 0055). The order filled.
+fn seeded_then_unknown(reg: &mut Registry) -> ClientOrderId {
+    let early = reg.insert(placement(cid(), 100, 8)).unwrap().cid();
+    let snap = ResyncSnapshot {
+        watermark: WallNs(1_000),
+        requested_at: MonoNs(1_000),
+        orders: vec![],
+        positions: vec![(INST, SignedLots(POS))],
+    };
+    let cfg = LadderConfig::new(
+        Duration::from_secs(1),
+        Duration::ZERO,
+        Duration::from_secs(10),
+        1,
+    )
+    .unwrap();
+    reg.resync(&cfg, &order_caps(), &snap, key(1)).unwrap();
+    into_exit(reg, INST, exits()[0]);
+    let straddling = fill(
+        Some(early),
+        FillIdent::Venue {
+            fill: fill_id("s"),
+            vid: Some(vid("e")),
+            cum_after: Some(lots(5)),
+        },
+        Side::Buy,
+        5,
+        false,
+    );
+    let time = Some(FillTime {
+        exch: fbc_core::ExchNs(1_500),
+        kind: fbc_core::ExchTsKind::MatchingEngine,
+        aligned: WallNs(1_500),
+    });
+    let mut l = ledger();
+    let Admission::Apply(a) = l.admit(&straddling, time, MonoNs(1_100)) else {
+        panic!("a live fill is admitted")
+    };
+    assert_eq!(reg.apply_fill(a), Ok(FillRouted::Unsettled(early)));
+    early
+}
+
+/// Decision 0172 item 2: nothing is named while the market is not in Exit, whatever rests there
+/// that Exit would refuse, nor an order that has ended.
+#[test]
+fn exit_refused_on_names_nothing_outside_exit_and_no_ended_order() {
+    let mut reg = seeded_on(false, POS);
+    start(&mut reg, INST);
+    let ended = open(&mut reg, order(Side::Sell, 2, 101), "e");
+    let live = open(&mut reg, order(Side::Sell, 2, 101), "l");
+    assert_eq!(reg.entry(INST).state(), EntryState::Quoting);
+    assert_eq!(reg.exit_refused_on(INST), vec![]);
+    reg.disarm(INST);
+    assert_eq!(reg.entry(INST).state(), EntryState::CancelOnly);
+    assert_eq!(reg.exit_refused_on(INST), vec![]);
+    reg.kill(INST);
+    assert_eq!(reg.entry(INST).state(), EntryState::Killed);
+    assert_eq!(reg.exit_refused_on(INST), vec![]);
+    reg.lift_kill(INST);
+
+    into_exit(&mut reg, INST, exits()[0]);
+    let ordinary = ExitRefusal::Ordinary {
+        inst: INST,
+        side: Side::Sell,
+    };
+    assert_eq!(
+        reg.exit_refused_on(INST),
+        vec![(ended, ordinary), (live, ordinary)]
+    );
+    reg.apply_update(&update(Some(ended), common::canceled(), 0), key(9));
+    assert_eq!(reg.exit_refused_on(INST), vec![(live, ordinary)]);
+}
+
+/// Decision 0172 item 2: with two markets in Exit each call names its own market's orders alone,
+/// in client id order whatever order they were registered in.
+#[test]
+fn exit_refused_on_gives_client_id_order_and_each_markets_orders_alone() {
+    let mut reg = registry_on(false, CAP, WIDE);
+    arm::seed(&mut reg, &[(INST, POS), (OTHER, POS)]);
+    let mut cids: Vec<ClientOrderId> = (0..12).map(|_| cid()).collect();
+    cids.sort();
+    for (n, &c) in cids.iter().enumerate().rev() {
+        let placed = NewOrder {
+            cid: c,
+            inst: [INST, OTHER][n % 2],
+            ..order(Side::Sell, 1, 101)
+        };
+        reg.insert(placed).unwrap();
+    }
+    for market in [INST, OTHER] {
+        into_exit(&mut reg, market, exits()[0]);
+    }
+    for (m, market) in [INST, OTHER].into_iter().enumerate() {
+        let why = ExitRefusal::Ordinary {
+            inst: market,
+            side: Side::Sell,
+        };
+        let expected: Vec<_> = cids.iter().skip(m).step_by(2).map(|&c| (c, why)).collect();
+        assert_eq!(expected.len(), 6);
+        assert_eq!(reg.exit_refused_on(market), expected);
+    }
+}
+
+/// Decision 0172 item 2: the read first releases what commands dropped since the registry's last
+/// mutating call held (0084), as every mutating call does. Long 5 in Exit: an exit of 3 resting, a
+/// place of 2 its command holds, and another exit of 2 registered, 7 past the position, so all
+/// three are named. The command dropped, with no call between, 5 is within it and none is.
+#[test]
+fn exit_refused_on_reaps_a_dropped_place_first() {
+    let mut reg = seeded(5);
+    into_exit(&mut reg, INST, exits()[0]);
+    let resting = open(&mut reg, exit_of(Side::Sell, 3), "r");
+    let place = exit_of(Side::Sell, 2);
+    let built = place.cid;
+    let held = reg.place(place).unwrap();
+    let beside = reg.insert(exit_of(Side::Sell, 2)).unwrap().cid();
+    let why = crosses(Side::Sell, 7, 5);
+    let mut all = vec![(resting, why), (built, why), (beside, why)];
+    all.sort_by_key(|(c, _)| *c);
+    assert_eq!(reg.exit_refused_on(INST), all);
+    drop(held);
+    assert_eq!(reg.exit_refused_on(INST), vec![]);
+    assert!(reg.get(built).unwrap().state().is_terminal());
+}
+
+/// The synthetic venue's caps with single cancels by `refs`, no cancel before the
+/// acknowledgement.
+fn named_by(refs: &[RefKind]) -> OrderCaps {
+    OrderCaps {
+        cancel_refs: TagSet::of(refs),
+        ..order_caps()
+    }
+}
+
+/// `caps` with a cancel-many of at most `max_items` by `refs`.
+fn batched(caps: OrderCaps, max_items: u16, refs: &[RefKind]) -> OrderCaps {
+    OrderCaps {
+        batch_cancel: Some(CancelBatch {
+            max_items,
+            refs: TagSet::of(refs),
+        }),
+        ..caps
+    }
+}
+
+/// `caps` on a venue whose amend keeps the venue id when `keeps`.
+fn amending(caps: OrderCaps, keeps: bool) -> OrderCaps {
+    OrderCaps {
+        amend: venue(!keeps).amend,
+        ..caps
+    }
+}
+
+/// The placement's acknowledgement of `c`, under the venue id `v` when it names one.
+fn acked(reg: &mut Registry, c: ClientOrderId, v: Option<&str>) {
+    let item = ItemRef {
+        idx: 0,
+        cid: None,
+        vid: v.map(vid),
+    };
+    reg.on_outcome(c, OrderOp::Place, &item, &accepted(), MonoNs(1))
+        .unwrap();
+}
+
+/// An amend of `c` sent under request 5, then answered as `answer` says.
+fn amended(reg: &mut Registry, c: ClientOrderId, answer: Answered) {
+    reg.amend_sent(c, Ticks(102), lots(10), RpcId(5), MonoNs(2))
+        .unwrap();
+    let item = ItemRef {
+        idx: 0,
+        cid: None,
+        vid: None,
+    };
+    match answer {
+        Answered::Not => {}
+        Answered::Refused => {
+            let refused = SubmitOutcome::Rejected(Reject {
+                kind: RejectKind::Other,
+                venue_code: None,
+                raw: "refused".into(),
+            });
+            reg.on_outcome(c, OrderOp::Amend(RpcId(5)), &item, &refused, MonoNs(3))
+                .unwrap();
+        }
+        Answered::Confirmed(new) => {
+            let new_vid = new.map(vid);
+            let mut u = update(Some(c), VenueOrderState::Amended { new_vid }, 0);
+            u.vid = Some(vid("v1"));
+            u.px = Some(Ticks(102));
+            u.qty = Some(lots(10));
+            let at = OrderKey {
+                venue: Some(5),
+                ingest: 2,
+            };
+            reg.apply_update(&u, at);
+        }
+    }
+}
+
+/// How an amend was answered.
+#[derive(Copy, Clone)]
+enum Answered {
+    Not,
+    Refused,
+    /// Confirmed, naming the order's new venue id or none.
+    Confirmed(Option<&'static str>),
+}
+
+/// Whether a cancel of one order, registered and brought to a state by `to`, can name it under
+/// `caps` ([`Registry::cancel_can_name`]): the same on a twin registry as whether
+/// [`Registry::cancel_many`] builds its cancel, which otherwise leaves it waiting for the
+/// acknowledgement; and the read marks nothing.
+fn nameable(caps: &OrderCaps, to: impl Fn(&mut Registry, ClientOrderId)) -> bool {
+    let placed = order(Side::Sell, 10, 101);
+    let c = placed.cid;
+    let [reg, mut twin] = [(); 2].map(|()| {
+        let mut reg = seeded(POS);
+        reg.insert(placed.clone()).unwrap();
+        to(&mut reg, c);
+        reg
+    });
+    let named = reg.cancel_can_name(c, caps);
+    assert!(!reg.get(c).unwrap().cancel_awaits_ack());
+    assert_eq!(reg.cancels_due(caps), vec![]);
+    let plan = twin.cancel_many(&[c], caps);
+    let waits = if named { vec![] } else { vec![c] };
+    assert_eq!(plan.awaiting_ack, waits);
+    assert_eq!(plan.commands.len(), usize::from(named));
+    assert!(plan.refused.is_empty());
+    assert_eq!(twin.get(c).unwrap().cancel_awaits_ack(), !named);
+    named
+}
+
+/// Decision 0172 item 2: whether a cancel built now could name our order, chosen as a
+/// cancel-many chooses, first as an item of the venue's batch, then as a single cancel.
+#[test]
+fn cancel_can_name_answers_as_cancel_many_builds() {
+    use RefKind::{Client, PlacementNonce, Venue};
+    // Not acknowledged: no venue id, and the venue takes no cancel by client id before it.
+    for refs in [&[Venue][..], &[Client], &[Venue, Client]] {
+        assert!(!nameable(&named_by(refs), |_, _| {}), "{refs:?}");
+    }
+    // Acknowledged: under its venue id, or, the venue naming none, by our client id.
+    assert!(nameable(&named_by(&[Venue]), |r, c| acked(
+        r,
+        c,
+        Some("v1")
+    )));
+    assert!(!nameable(&named_by(&[Venue]), |r, c| acked(r, c, None)));
+    assert!(nameable(&named_by(&[Client]), |r, c| acked(r, c, None)));
+    let early = OrderCaps {
+        cancel_before_ack: true,
+        ..named_by(&[Client])
+    };
+    assert!(nameable(&early, |_, _| {}));
+
+    // By a reference only the batch declares; a batch with no room for an item is no batch.
+    let by_batch = |max| batched(named_by(&[Venue]), max, &[Client]);
+    assert!(nameable(&by_batch(2), |r, c| acked(r, c, None)));
+    assert!(!nameable(&by_batch(0), |r, c| acked(r, c, None)));
+
+    // FBC-03fi: our client id comes before the nonce in what the cancel names, so it waits for
+    // the acknowledgement though a nonce is recorded and declared; by nonce alone it goes.
+    let nonce = |r: &mut Registry, c| r.placement_nonce_used(c, 77).unwrap();
+    let both = batched(named_by(&[Client, PlacementNonce]), 2, &[Venue]);
+    assert!(!nameable(&both, nonce));
+    let alone = batched(named_by(&[PlacementNonce]), 2, &[Venue]);
+    assert!(nameable(&alone, nonce));
+
+    // An amend that may have moved the venue id, on a venue that names by it alone.
+    let moves = amending(named_by(&[Venue]), false);
+    let after = |answer| {
+        move |r: &mut Registry, c| {
+            acked(r, c, Some("v1"));
+            amended(r, c, answer);
+        }
+    };
+    assert!(!nameable(&moves, after(Answered::Not)));
+    assert!(nameable(&moves, after(Answered::Refused)));
+    assert!(nameable(&moves, after(Answered::Confirmed(Some("v2")))));
+    assert!(!nameable(&moves, after(Answered::Confirmed(None))));
+    let keeps = amending(named_by(&[Venue]), true);
+    assert!(nameable(&keeps, after(Answered::Not)));
+
+    // An order the registry does not hold, and one that ended: no cancel.
+    let mut reg = seeded(POS);
+    assert!(!reg.cancel_can_name(cid(), &early));
+    start(&mut reg, INST);
+    let ended = open(&mut reg, order(Side::Sell, 1, 101), "z");
+    assert!(reg.cancel_can_name(ended, &early));
+    reg.apply_update(&update(Some(ended), common::canceled(), 0), key(9));
+    assert!(!reg.cancel_can_name(ended, &early));
+}
+
+/// Decision 0172 item 2 and its falsifier: a cancel-many given only the orders a cancel can name
+/// leaves none marked as waiting for its acknowledgement; given the others it marks them.
+#[test]
+fn cancel_many_given_only_orders_a_cancel_can_name_marks_nothing() {
+    let caps = batched(
+        named_by(&[RefKind::Venue, RefKind::Client]),
+        2,
+        &[RefKind::Venue],
+    );
+    let mut reg = seeded(POS);
+    let all: Vec<ClientOrderId> = (0..4)
+        .map(|_| reg.insert(order(Side::Sell, 1, 101)).unwrap().cid())
+        .collect();
+    acked(&mut reg, all[0], Some("a"));
+    acked(&mut reg, all[2], None);
+    let named: Vec<ClientOrderId> = all
+        .iter()
+        .copied()
+        .filter(|c| reg.cancel_can_name(*c, &caps))
+        .collect();
+    assert_eq!(named, vec![all[0], all[2]]);
+    let plan = reg.cancel_many(&named, &caps);
+    assert_eq!(plan.commands.len(), 2);
+    assert!(plan.awaiting_ack.is_empty() && plan.refused.is_empty());
+    let marked = |reg: &Registry| -> Vec<ClientOrderId> {
+        let waits = |c: &&ClientOrderId| reg.get(**c).unwrap().cancel_awaits_ack();
+        all.iter().filter(waits).copied().collect()
+    };
+    assert_eq!(marked(&reg), vec![]);
+    assert_eq!(
+        reg.cancel_many(&all, &caps).awaiting_ack,
+        vec![all[1], all[3]]
+    );
+    assert_eq!(marked(&reg), vec![all[1], all[3]]);
 }
