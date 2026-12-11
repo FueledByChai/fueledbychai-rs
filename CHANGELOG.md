@@ -3,6 +3,348 @@
 What shipped, by release: the commits that carry a ticket id between two tags, with the
 ticket text read from Beads (scripts/release-notes.sh --archive).
 
+## v0.0.10 — 2026-12-11 (v0.0.9..735906ef)
+
+6 tickets, PRs #342 to #345, #346 and #347. No decision record is new or changed, and no crate
+is new. Most of this release is for a consumer running a supervised QFEX session (decision 0166):
+more of QFEX's refusals are now read as refusals. QFEX's adapter maps 16 more refusal statuses, so
+one of them as a place's first answer ends that order and nothing else. v0.0.9 could not decode such
+a frame, on which 0166's run rules stop the session. And a QFEX refusal that answers no place, which
+v0.0.9 only counted or could not decode, is told to the consumer. A consumer that runs the shard
+host reads fbc-runtime's entry first. The host now refuses a multi-thread runtime, and in any task
+of a current-thread one it reads what has arrived before each decide pass and between two ladder
+commands (0100). Two more faults around a session are fixed. A command that waits while the order
+connection reconnects is settled by its report alone (0152). And fbc-live no longer gives an old
+venue error as the reason an authenticated connection ended. The owner-run samples `testnet_trade`
+and `mainnet_smoke` ask Paradex about a place it never acknowledged before they close. The owner
+cuts the tag; agents never push a tag or create a GitHub release.
+
+### Pin bump from v0.0.9
+
+What a consumer meets when it moves its pin from v0.0.9 to v0.0.10, crate by crate. No field,
+argument or trait method is newly required, nothing public is removed, no function's signature
+changed, and no dependency version or Cargo feature moved. Two changes can stop a build: the new
+variant `ShardError::Undriven`, in an exhaustive enum, so a `match` over it needs the new arm; and
+the length of the public array `fbc_venue_qfex::exec::REJECTS`. One can stop a program that still
+builds: a shard host on a multi-thread runtime is refused (fbc-runtime). The rest is behaviour, most
+of it under fbc-venue-qfex. A consumer on an earlier pin applies each earlier entry's pin bump
+first; this section does not repeat them.
+
+#### fbc-core
+
+- **Documentation only** (FBC-valg, PR #345): `ExecEvent::UncorrelatedError` is an error that
+  answers no request and is tied to no order, whether it names none or names one the codec awaits no
+  answer about. The type is unchanged, and so is every other item of the crate.
+
+#### fbc-runtime
+
+- **New variant: `ShardError::Undriven`** (FBC-y0cj, PR #346, decision 0100): the shard host was
+  run where it may not run (below). A `match` on `ShardError` with no fallback arm needs it. Its
+  text is "the shard host was not run by a current-thread runtime, so it cannot read what arrived
+  between two commands".
+- **Where the shard host may run** (FBC-y0cj, PR #346, decision 0100). `ShardHost::run` runs in
+  any task of a current-thread runtime: `Runtime::block_on`'s own future, a spawned task, or a
+  `LocalSet`'s or a `LocalRuntime`'s, alone or beside others in a `select!` or a `join!`. It refuses
+  everywhere else with `Undriven`: no member is polled, so nothing connects, and its sessions take
+  no command after (`ExecOrders::ended`). That is:
+  - on a multi-thread runtime, in its `block_on` or on a worker. `#[tokio::main]` starts one unless
+    told otherwise, so a consumer that ran the host there, which v0.0.9 let it do, now writes
+    `#[tokio::main(flavor = "current_thread")]` or builds a current-thread runtime;
+  - in `Handle::block_on`, or in a `Runtime::block_on` while another thread drives that runtime.
+
+  A run that began well and is then moved to such a thread ends with the same error at its next
+  turn: its sessions take no more commands, and the rest of the ladder is handed back through
+  `Decide::unsubmitted`. A closed-loop replay runs on the host, so the same holds of it.
+- **What the host reads before each decide pass and between two ladder commands** (FBC-y0cj, PR
+  #346, decision 0100). What the kernel already holds, an answer, a fill or a touch, is read and
+  handed on before `Decide::decide` runs, and again before each ladder command is submitted. So a
+  pass decides with it, and a kill or a moved position it brings refuses each place, batch and amend
+  left on the ladder (`NotSent(StaleAuthorization)`), while the cancels left still go out.
+  - In v0.0.9 that held only when the host was `Runtime::block_on`'s own future. In a spawned task a
+    pass could decide on an older book, or before a fill that had already arrived, and the whole
+    ladder could go out before an answer was read.
+  - A second fault showed on `block_on` too. Where a sibling in the host's own `select!` or `join!`
+    had already spent the task's coop budget, the host's turn read nothing, and v0.0.9 still counted
+    it as one session's read. It is now made again. Beside no such sibling the host is polled on
+    `block_on` at the same points as before, so replay order and a protective cancel's latency do
+    not change there.
+  - Three limits stay, which `ShardHost`'s documentation gives. Of a backlog longer than a session's
+    share of the task's coop budget, only that share is read before the next ladder command. A
+    sibling in the host's own task that is polled first every time and always spends the whole
+    budget, such as a busy branch ahead of the host in a `biased` `select!`, starves it: give the
+    host a task of its own. And under another current-thread runtime's `Handle::enter` guard the run
+    is not refused, but these reads are not promised.
+  - What is read is what the kernel held as the runtime last polled its I/O driver. On `block_on`
+    the host runs right after that poll. In a spawned task the runtime may run other ready tasks in
+    between, and a frame that arrives in that gap is read a round later, so one more command can go
+    first. A consumer that wants the shortest gap keeps the host on `block_on`.
+  - A supervised QFEX session never uses the ladder (0166 item 10 (b)). Run on a shard host, it
+    meets two of these changes: where the host may run, and the read before each pass. Run by
+    itself, it meets neither.
+- **A command taken while the order connection waits to connect or reconnect** (FBC-y065, PR #342,
+  decision 0152). What it gets is as before. Each place, batch, amend, cancel or control command is
+  told through `ExecHandler::on_submitted` under its own request id, with
+  `Err(NotSentReason::Disconnected)`; nothing of it is written, and none is kept for the next epoch,
+  a cancel included. What changed is who settles the order. The session now takes the authorization
+  over before it reports, so the report alone settles it. In v0.0.9 the session dropped the
+  authorization untaken after the report, so a consumer that applied the report later could find the
+  order already released, as `StaleAuthorization`, by the registry's next mutating call. fbc-live's
+  `Link::on_submitted` applies the report at once, so a consumer on the link changes nothing. A
+  consumer with glue of its own must apply every such report to its registry (`Registry::on_outcome`
+  with `SubmitOutcome::NotSent`): an order whose report it skips goes on counting as resting. A
+  command still waiting when the session ends is dropped unreported and released, as before. Under
+  0166 item 10 (a) a supervised QFEX session makes no second attempt, so this is what each command
+  gets from the connection's end until the consumer ends the session.
+
+#### fbc-live
+
+- **What `Note::EpochEnd { key, why }` says** (FBC-mecp, PR #347, decisions 0155 and 0160). The
+  type is unchanged, and a match on it needs no edit. `why` names a venue error in two cases only:
+  the connection never authenticated after that error (a refused login), or the codec closed the
+  connection on it, in the call that reported it (Paradex refusing a private channel, say).
+  Otherwise `why` is one of two constants of `link`, whose texts both changed:
+  - `CODEC_CLOSED`, "the session closed it to log in again, naming no venue error";
+  - `ENDED_UNSAID`, "the socket closed or failed, a write stalled, or the session ended it with no
+    reason told (fbc-runtime does not say which yet, FBC-dmlw)". That covers a silence, a rotation,
+    the resync deadline, a stop, a codec's reconnect with no event, and a venue that closes the
+    socket over an error it sent.
+
+  In v0.0.9 the end named the connection's last venue error that answered no request, even one that
+  came long before and had ended nothing. Any such error after the login is still a `Note::Problem`
+  made as it came, so a consumer that wants it reads the notes before the end. Compare `why` with
+  the constants, never with their text. No order state depends on it. Decision 0160 says that the
+  end of a silent or rotated connection may carry an earlier venue error; that now holds only where
+  the connection never authenticated after the error.
+
+  On QFEX `why` is always `ENDED_UNSAID`, as in v0.0.9 but for its text: the codec reports no close
+  of its own, and tells a venue error only once the connection has authenticated. So a refused QFEX
+  login gives no `Note::LoginRefused`. It is an end with no `Note::Conn(ConnState::Authenticated)`
+  since the connection opened.
+
+#### fbc-venue-qfex
+
+Everything here holds in every mode that decodes: `production_supervised`, both probe modes, and the
+codec with no mode. Nothing that is sent changed: the capabilities, the configuration keys, the
+encoding and the three fences of `production_supervised` are v0.0.9's.
+
+- **16 more statuses refuse an order** (FBC-e0mj, PR #344, decision 0132 item 8). QFEX's enums page
+  now describes them, so each rejects the place it answers, beside the 13 that did:
+  - `RejectKind::InvalidPrice`: `PRICE_LESS_THAN_MIN_PRICE`, `PRICE_GREATER_THAN_MAX_PRICE`,
+    `INVALID_TICK_SIZE_PRECISION_PRICE`, `REJECTED_GREATER_THAN_MAX_PRICE_BAND` and
+    `REJECTED_LESS_THAN_MIN_PRICE_BAND`;
+  - `RejectKind::InvalidQty`: `INVALID_TICK_SIZE_PRECISION_QUANTITY`,
+    `QUANTITY_LESS_THAN_MIN_QUANTITY` and `QUANTITY_GREATER_THAN_MAX_QUANTITY`;
+  - `RejectKind::Other`: `REJECTED_WOULD_BREACH_MAX_POSITION`, `REJECTED_WOULD_BREACH_MAX_NOTIONAL`,
+    `USER_IN_LIQUIDATION`, `INVALID_TAKE_PROFIT_PRICE`, `INVALID_STOP_LOSS_PRICE`,
+    `REJECTED_TOO_MANY_OPEN_ORDERS`, `REJECTED_OPEN_INTEREST_LIMIT` and
+    `REJECTED_TOTAL_OPEN_INTEREST_LIMIT`.
+
+  The 13 keep their kinds: `INVALID_PRICE` is `InvalidPrice`; `INVALID_QUANTITY` `InvalidQty`;
+  `FAILED_MARGIN_CHECK` `Margin`; `REJECTED_LESS_THAN_MIN_NOTIONAL` `MinNotional`;
+  `REJECTED_MARKET_CLOSED` `VenueMode(Halted)`; `INVALID_ORDER_TYPE` and `INVALID_TIME_IN_FORCE`
+  `Unsupported`; and `REJECTED`, `USER_NOT_FOUND`, `PERMISSION_DENIED`, `BAD_SYMBOL`,
+  `REJECTED_FAILED_TO_PROCESS` and `INVALID_CLIENT_ORDER_ID` `Other`.
+- **What such a refusal does** (FBC-e0mj, PR #344, decisions 0132 item 8, 0162).
+  - As the place's first answer it ends that order and nothing else. It is `ExecEvent::Outcome` with
+    `SubmitOutcome::Rejected(reject)`, which fbc-live's link notes as `Note::Outcome`. The order is
+    `Terminal(Rejected(kind))`, nothing of it counts as resting, the connection stays open and the
+    next order goes out on it. In v0.0.9 one of the 16 was a decode error: the place ended `Unknown`
+    at its deadline, kept counting as resting, and 0166 item 10 (c) stopped the session.
+  - After the place's `ACK`, while its second phase is awaited, it is `ExecEvent::AsyncReject`,
+    which the link notes as `Note::AsyncReject`, with the same kind and code. No order update
+    follows, and fbc-oms ends no order on it: the order stays open, counts as resting and keeps its
+    level in the planner. A cancel that QFEX answers `NO_SUCH_ORDER` does not end it either. So
+    Stop's sweep (`SweepEnd::AtStop`) does not end while the order is held so, and the consumer's
+    own wait bounds it. 0166 item 10 does not list such a refusal as a stop, so the consumer
+    decides. In v0.0.9 one of the 16 was a decode error here too, and so a stop; the 13 were as now.
+  - Tell it from a place that QFEX itself cancels unfilled after its `ACK`, a crossing post-only
+    say, which is a `Note::AsyncReject` too, as in v0.0.9. That one has no `venue_code`, and the
+    order update that ends the order follows it at once. One of the 29 has its status in
+    `venue_code`.
+- **A consumer that must stop on one of these reads the code** (FBC-e0mj, PR #344, decision 0166
+  item 10). None of the 29 is a decode error, so 0166 item 10 (c) no longer stops a session on any
+  of them, `USER_IN_LIQUIDATION` among them, and nothing in the library stops it instead. `Other`
+  covers many causes, so the kind is not enough. QFEX's own word is in `Reject::venue_code`:
+  `reject.venue_code.as_deref() == Some("USER_IN_LIQUIDATION")` tells that one. `Reject::raw`
+  repeats it. Read it from the event or the note, since fbc-oms's order record keeps the kind alone;
+  a `Reject`'s `Debug` gives the code's length and not the code, and fbc-live's
+  `link::described(&reject)` prints it. Look in all three places a refusal can come: the outcome,
+  the asynchronous reject, and the error that answers no place (below).
+- **Act on a rejected quote** (FBC-e0mj, PR #344, decisions 0110 and 0166 item 10 (i)). Once a
+  refusal has ended a quote's order, the planner places the quote again at its next pass, with no
+  wait, while the consumer still wants it. In v0.0.9 an order refused by one of the 16 went
+  `Unknown` and held its level. So withhold or reprice the quote on a reject, and count the rejects:
+  item 10 (i) makes repeated ones a stop, and no crate counts them for it. A crossing intent whose
+  order ended so is not tried again: its attempt is spent, so give it a new one to cross again.
+- **A refusal that answers no place is told** (FBC-valg, PR #345, decisions 0162 item 3, 0166). One
+  of the 29 that names no order, names one inexactly (the client id in another case or escaped, or
+  another symbol), or names a place already answered, past its deadline, made final by a position,
+  or not sent on this connection is now pushed as `ExecEvent::UncorrelatedError(reject)`, with its
+  kind and code. v0.0.9 only counted one of the 13 inside the codec
+  (`QfexExecCounts::rejects_unmatched`, which now counts all 29). One of the 16 was a decode error,
+  on which 0166 item 10 (c) stopped the session. So for those 16, `USER_IN_LIQUIDATION` among them,
+  this takes the place of a stop.
+  - It settles nothing, ends no order and leaves the connection open.
+  - Through fbc-live's link it is a `Note::Problem`, a text giving the kind and the status:
+    `venue error naming no request: Other, USER_IN_LIQUIDATION`. It names no order, by client id,
+    venue id or symbol, so the consumer cannot tell from it which order QFEX meant. A consumer that
+    wants the `Reject` itself reads the event in its own `ExecHandler` before it hands the event to
+    the link. 0166 item 10 does not list it as a stop, so the consumer judges it; one that stops on
+    every `Note::Problem` now stops on this too.
+  - An order of ours that fbc-oms still holds open, and that it may mean, goes on counting as
+    resting until an order event or an accepted cancel ends it. A cancel QFEX answers
+    `NO_SUCH_ORDER` does not.
+  - Before the connection is authenticated it is held, and pushed right after
+    `Conn { Authenticated }`, so the link never reads it as a refused login; an epoch that ends
+    first drops it. One on a symbol the codec's spec table does not hold is only counted.
+- **Still unmapped, and still a stop** (FBC-e0mj, PR #344, decisions 0132 item 8, 0166 item 10 (c)):
+  `MODIFIED`, the `CANNOT_MODIFY_*` statuses, `REJECTED_MUST_CHANGE_VALUE_MODIFY`,
+  `NO_CHANGE_NO_UPDATE`, `NOT_FOUND`, `CANCELLED_STP` and `EXPIRED`, and any status QFEX adds. Each
+  is a decode error: `ExecHandler::on_decode_error`, counted in `ExecCounters::decode_errors`, and a
+  `Note::Problem` through the link. It settles nothing and the connection stays open; a place
+  nothing else answers ends `Unknown` at its deadline and counts as resting. QFEX sends `MODIFIED`
+  unasked for a resting order it makes reduce-only in soft liquidation, so that decode error is the
+  consumer's one sign of it. Neither the call nor the note names the status or the order: the call
+  gives the connection alone, and the note says "a frame or HTTP answer the codec could not decode".
+  To learn which status it was, read the frame in the session's journal. `RATE_LIMITED`, a hold of
+  the rate budget, and `NO_SUCH_ORDER`, a cancel's `Rejected(NotFound)`, are as in v0.0.9.
+- **What is not known.** No capture shows QFEX answering a place with any of the 29: the list is
+  QFEX's enums page as read on 2026-12-10. QFEX may also refuse a place by an `err` frame: its
+  errors page shows one for a price outside the price bands, answering a modify. An `err` settles no
+  place, so that place ends `Unknown` at its deadline, as in v0.0.9 (0132 item 8), which is still a
+  stop under 0166 item 10 (c).
+- **Changed type: `exec::REJECTS`** (FBC-e0mj, PR #344) is `[(&str, RejectKind); 29]`, where it was
+  `[(&str, RejectKind); 13]`, and its rows are in the enums page's order. Code that iterates it
+  builds as before; code that names its length does not build, and code that takes a row by its
+  position may find another.
+
+#### The crates with no source change
+
+- **fbc-oms, fbc-journal, fbc-book, fbc-sim, fbc-conformance, fbc-venue-paradex, fbc-venue-hibachi
+  and fbc-venue-binance-usdm: no source changed since v0.0.9.** fbc-journal's format version stays
+  10 and its reader still reads 2 to 10, so a tool that only reads journals need not move its pin.
+  Paradex's codec is unchanged; what its consumer sees differently is fbc-runtime's and fbc-live's
+  changes, above. A market-data-only consumer, of Hibachi or Binance USD-M say, meets only the
+  shard host's changes.
+
+#### fbc-examples (owner-run samples, never run by CI against a venue)
+
+- `testnet_trade` and `mainnet_smoke` ask Paradex about a place it never acknowledged (FBC-gkdz, PR
+  #343, decision 0005). Stop runs the Unknown ladder (`Link::ladder`) before the session closes, for
+  at most the step timeout, and asks once, by client id. An order the answer shows resting is
+  cancelled by venue id and waited on until it ends; one shown ended needs nothing; and one left in
+  doubt is named in a `NOTE` as possibly live on Paradex, with its side, size, price and client id,
+  for the owner to check and cancel by hand. The run ends `DONE failed` whatever the answer, and
+  nothing is placed again. In v0.0.9 such an order was left to cancel-on-disconnect, which the
+  session's graceful close may not set off. The driver in `trade.rs` shows the wiring.
+- The same two wait at Stop for Paradex's answer about an order of ours that had ended here and that
+  a reconnect's resync shows resting (FBC-gkdz, PR #343). It is named as possibly live, which fails
+  the run, unless an answer shows it ended.
+- `qfex_preprod_probe` reads the longer `REJECTS` (FBC-e0mj, PR #344). Its report now gives a
+  crossing post-only that one of the 16 statuses answers as rejected, where v0.0.9 called the status
+  one the adapter does not map, and no longer marks the 16 so in its lists of statuses. An order
+  refused so has ended, so it no longer stops the run as one counted resting.
+
+### By crate
+
+Each ticket is listed under the crate it mainly changed. A decision in parentheses is one the ticket
+works under but did not add.
+
+| Crate | Ticket | PR | What | Decision |
+| --- | --- | --- | --- | --- |
+| fbc-venue-qfex | FBC-e0mj | #344 | 16 more QFEX statuses reject their place instead of failing to decode | (0132) |
+| fbc-venue-qfex | FBC-valg | #345 | A QFEX refusal that answers no place is told to the consumer | (0162, 0166) |
+| fbc-runtime | FBC-y0cj | #346 | The shard host reads what has arrived before each decide pass and between two ladder commands in any task of a current-thread runtime, and refuses to run elsewhere | (0100) |
+| fbc-runtime | FBC-y065 | #342 | A command waiting while the order connection reconnects is taken over before it is reported `Disconnected` | (0152) |
+| fbc-live | FBC-mecp | #347 | An authenticated connection's end names a venue error only when the codec closed on it | (0155, 0160) |
+| fbc-examples | FBC-gkdz | #343 | `testnet_trade` and `mainnet_smoke` ask Paradex about a place never acknowledged before they close | (0005) |
+
+### Every ticket, in landing order (scripts/release-notes.sh)
+
+The generated list: each ticket's first commit, date and title.
+
+- **FBC-y065** fbc-runtime: Between::apply reports a waiting command NotSent(Disconnected) before it takes the command's authorization over (0152) — 2026-12-10 · ebbf8b60 (take a command over before reporting it Disconnected while the session reconnects (0152))
+- **FBC-gkdz** testnet_trade: resolve an order whose place acknowledgement never came before the session closes (query, then explicit cancel) — 2026-12-10 · e180538f (testnet_trade asks Paradex about a place never acknowledged before its session closes)
+- **FBC-e0mj** fbc-venue-qfex: the order refusals QFEX's enums page now describes (price band, tick, size, position and open-order limits, liquidation) reject their place instead of going undecoded (0132 item 8) — 2026-12-10 · aeb709a2 (map the 16 order refusals QFEX's enums page now describes to a reject (0132 item 8))
+- **FBC-valg** fbc-venue-qfex: a QFEX refusal that matches no place in flight or awaiting is told to the consumer, not only counted (0162 item 3, 0166 item 10) — 2026-12-11 · f7dee7bf (tell the consumer of a QFEX refusal that answers no place (0162 item 3, 0166 item 10))
+- **FBC-y0cj** fbc-runtime: the shard host's poll between ladder commands misses answers already in the kernel when the host runs in a spawned task (0100 items 2 and 4) — 2026-12-11 · 067f7708 (the shard host reads what the kernel holds between two commands in any task (0100))
+- **FBC-mecp** fbc-live: a connection end is not reported with an earlier venue error that did not end it as its reason — 2026-12-11 · 735906ef (an authenticated connection's end names a venue error only if the codec closed on it)
+
+### Archived tickets: the text of each ticket, from Beads
+
+Each ticket's text as Beads holds it.
+
+#### FBC-y065 fbc-runtime: Between::apply reports a waiting command NotSent(Disconnected) before it takes the command's authorization over (0152) — 2026-12-10 · ebbf8b60
+
+While the order connection reconnects, Between::apply reports each command waiting as NotSent(Disconnected) and drops it. Decision 0152 asks the session to take an authorization over before it reports it not sent, so the registry sees it released exactly once, after the report. begin_drain does this (FBC-s3p2). Between::apply predates it and does not. Take each authorization over before the report, as begin_drain does. Decisions: 0152, 0169.
+
+**Done when:** An fbc-runtime test shows a command waiting while the order connection reconnects reported NotSent(Disconnected), with its authorization taken over before the report and released exactly once after it. The test fails on the code before the change. scripts/check.sh passes.
+
+#### FBC-gkdz testnet_trade: resolve an order whose place acknowledgement never came before the session closes (query, then explicit cancel) — 2026-12-10 · e180538f
+
+Codex r4226645795 (P1) on PR #114 at 08a3673. When a place times out unacknowledged, Stop waits up to the step timeout for the ack. If none comes it leaves the order to Paradex's cancel-on-disconnect, but dropping ExecControl closes the socket gracefully (exec_session.rs close, session_core.rs close frame). Paradex documents cancellation only for an unexpected disconnect, and decision 0054 leaves open whether a local close counts, so the order may stay live. FBC-m8vm (fbc-runtime HTTP-carried ControlCommand::Query) is now on main, so the sample can query the order. Also covers on_unprotected's case of an order the registry holds ended (currently left held).
+
+**Done when:** Done when a testnet_trade integration test against the stub shows a place whose ack never arrives being queried before the socket closes (ControlCommand::Query through the session, by fbc-live's Link::ladder or as it does), and, if the answer shows it resting, an explicit authorized cancel acknowledged and the order shown ended before the close. Also done when a run in which the query fails ends DONE failed, naming the order as possibly live. Carries FBC-ez13's done line: testnet_trade's and mainnet_smoke's texts (unknown_note, the Driver::stop doc, the NOTE about orders still unacknowledged, the README) say that an order unacknowledged at Stop may rest, since a stop closes each connection with a close frame that a venue may read as a graceful close cancelling nothing (0160, 0169), and ask the owner to check the venue and cancel it by hand; the help's Ctrl-C line stays; the test an_unanswered_place_times_out_and_stop_leaves_it_to_cancel_on_disconnect is renamed and asserts the new text. scripts/check.sh passes.
+
+#### FBC-e0mj fbc-venue-qfex: the order refusals QFEX's enums page now describes (price band, tick, size, position and open-order limits, liquidation) reject their place instead of going undecoded (0132 item 8) — 2026-12-10 · aeb709a2
+
+Intent: QFEX can refuse a new order under about 16 order_response statuses this adapter does not map (crates/venues/fbc-venue-qfex/src/exec/private.rs, REJECTS and the list under "Not here"), among them a price outside its price band (REJECTED_LESS_THAN_MIN_PRICE_BAND, REJECTED_GREATER_THAN_MAX_PRICE_BAND), a wrong tick or lot (INVALID_TICK_SIZE_PRECISION_*), a size outside its limits, the position, notional, open-order and open-interest limits, and USER_IN_LIQUIDATION. Each is a decode error today that settles nothing: the place ends Unknown at its deadline and goes on counting as resting, with no resync in that session to clear it, and decision 0166 item 10's rule (c) has the consumer end the session on a message it cannot decode. So one quote or flatten order priced outside the band ends a supervised session, when QFEX only refused an order.
+
+They were left out because the enums page (https://docs.qfex.com/api-reference/enums) listed them with no description when it was read on 2026-12-02. It describes each of them now (read 2026-12-10). Decision 0132 item 8 already decides this case: "A status that QFEX's enums page describes as refusing a new order rejects it", each mapped status citing that page. No new record is needed.
+
+Work: map every status the page now describes as refusing a new order to the closest RejectKind, as the 13 of today are; keep unmapped what item 8 keeps unmapped (a status that refuses only a modify or a cancel, NOT_FOUND, and CANCELLED_STP, which ends an order and does not refuse one), and say so in the list; correct the texts that call the page silent, the reject_coverage fixture's header included. A refusal after an ACK is the AsyncReject it already is for the mapped ones. RATE_LIMITED stays as 0126 has it. No capture shows any of these statuses, and the texts keep saying so.
+
+Decisions: 0126, 0132 (item 8), 0166 (items 5 and 10).
+
+**Done when:** 1. fixtures/qfex/conformance/reject_coverage/table.txt lists every status the enums page describes as refusing a new order, each with its kind, and the suite's reject_coverage passes on it and fails when one is taken out of REJECTS.
+2. A crate test shows, for each newly mapped status, the place it names rejected with that kind, before an ACK and after one, the epoch kept open and no decode error counted, under production_supervised and in the other modes that decode; and a status still unmapped settling nothing, as today.
+3. A supervised session on the conformance stub has one quote refused for the price band and goes on: its order is ended, nothing of it counts as resting, and the next place is sent.
+4. private.rs's list, the fixture's header, README and AGENTS.md's Layout say what is mapped now and that no capture shows these statuses.
+5. tests/exec_recorded.rs passes unedited, and scripts/check.sh passes.
+
+#### FBC-valg fbc-venue-qfex: a QFEX refusal that matches no place in flight or awaiting is told to the consumer, not only counted (0162 item 3, 0166 item 10) — 2026-12-11 · f7dee7bf
+
+Intent: an order_response with a status of REJECTS that matches no place of ours in flight, and none awaiting its second phase, is only counted by the QFEX codec (rejects_unmatched in crates/venues/fbc-venue-qfex/src/exec/mod.rs, refused_after_ack). That is the case for a refusal naming an order a position has already made final (decision 0162 item 3), and for one that does not echo our client id and symbol exactly. Nothing reaches the consumer. fbc-oms ends no order on it, rightly, so the order it names goes on counting as resting and nobody is told that QFEX said otherwise. Before FBC-e0mj mapped them, 16 of these statuses were decode errors, on which decision 0166 item 10 (c) has the consumer end a supervised session; mapping them made this case silent, as it already was for the 13 older ones.
+
+Work: beside the count, push the refusal as ExecEvent::UncorrelatedError with its kind and status (an event fbc-core has and fbc-live already notes as a problem once the connection has authenticated), settling nothing and ending no order, so 0162 item 3 and 0132 item 8 hold as they are. Check what each reader of that event does with it: fbc-live's link, the owner-run probe under fbc-examples, the conformance kit. A refusal after an ACK that still names an awaiting place stays the AsyncReject it is.
+
+Decisions: 0132 (item 8), 0162 (items 2 and 3), 0166 (item 10).
+
+**Done when:** 1. A crate test shows, in each mode that decodes, a reject status after a place's ACK and its instrument's position_response, and one echoing another client id, another symbol the spec table holds or none (one on a symbol it does not hold is counted alone, decision 0147 item 2), each pushing exactly one ExecEvent::UncorrelatedError with the mapped kind and the status as its code, counted as today, no outcome, no AsyncReject, no order update and no decode error, the epoch open.
+2. A supervised session on the conformance stub, through fbc-live's link, shows such a refusal noted as a problem naming the status, while the order it names still counts as resting in fbc-oms and can still be cancelled.
+3. A refusal that answers a place in flight, and one naming an awaiting place after its ACK, reach the sink exactly as today.
+4. exec/mod.rs's and private.rs's documentation say what the consumer is told; AGENTS.md's Layout where a sentence would otherwise be wrong; tests/exec_recorded.rs passes unedited; scripts/check.sh passes.
+
+#### FBC-y0cj fbc-runtime: the shard host's poll between ladder commands misses answers already in the kernel when the host runs in a spawned task (0100 items 2 and 4) — 2026-12-11 · 067f7708
+
+Intent: decision 0100 items 2 and 4 promise that between two ladder commands the shard host yields to the runtime, which polls the I/O driver before it resumes the host, so frames already in the kernel are read, decoded and applied before the next command goes. That holds when ShardHost::run is the runtime's root future (Runtime::block_on). It does not hold when the host runs in a spawned task (tokio::spawn or LocalSet's spawn_local) that is already awake as it yields: the pinned tokio may resume the task before it polls the driver, so the round reads nothing new.
+
+Found while studying how an account's order entry can start over beside running market data. On a throwaway test with the conformance toy, on macOS, the venue's answer was already in the kernel when the host moved to the next ladder command: in a spawned task 120 of 120 ladder places went out before that answer was handled, on block_on 0 of 120. Nothing is lost: the answer is handled a little later. What is weakened is 0100's point that a kill switch or a fill which has already arrived refuses the ladder's remaining places.
+
+tests/shard_host.rs pins the yield's behaviour on the root future alone, and neither the module documentation nor 0100 says where the host must run.
+
+Work: make the promise hold wherever the host runs, or make the requirement explicit and refuse or report the other case. Two yields per round gave 0 of 120 in both places in the same study; whoever takes this shows why the number chosen is enough for the pinned tokio (0019) on a current-thread and a multi-thread runtime, or chooses another way. Until it lands, a consumer runs the shard host on block_on.
+
+Related: FBC-tpyv, FBC-0vjl (the ladder's hand-over). Decisions: 0019, 0100.
+
+**Done when:** 1. A test in crates/fbc-runtime/tests/shard_host.rs runs the host on block_on, in tokio::spawn and in LocalSet's spawn_local, with an answer in the kernel before the next ladder command's turn, and shows the answer handled before that command is submitted in each; the spawned cases fail before the change.
+2. If the host is instead restricted to the root future, a host run elsewhere is refused or reported, held by a test, and the module documentation and a decision record augmenting 0100 say so.
+3. ShardHost's documentation says where it may run.
+4. No existing shard-host test changes its expectation, and the clustered-move benchmarks still pass.
+5. scripts/check.sh passes.
+
+#### FBC-mecp fbc-live: a connection end is not reported with an earlier venue error that did not end it as its reason — 2026-12-11 · 735906ef
+
+Intent: fbc-live's link keeps the last ExecEvent::UncorrelatedError of a connection as the reason that connection ended (epoch_error in crates/fbc-live/src/link.rs), so a later Note::EpochEnd names a venue error that ended nothing. Since FBC-valg, QFEX's codec pushes that event for a refusal that answers no place and leaves the connection open, so a drop minutes or an hour later would be reported with that refusal as its cause. Paradex's codec also pushes it for an error frame with no id and keeps the connection open. No order state depends on it; the owner and the consumer's log are misled about why a connection ended.
+
+Work: give an epoch's end the venue error as its reason only where the error ended the connection, or state it as the last error before the end, with its time, and not as the cause. A login refused before authentication keeps its reason as today. Check what reads the text: the samples, the tests and the module documentation.
+
+Decisions: 0155.
+
+**Done when:** 1. A crates/fbc-live test shows an UncorrelatedError after authentication, then a connection end with no error of its own, reported without that error as its cause (or as an earlier error with its time, if that form is chosen); a refused login still gives its reason.
+2. The module documentation and tests/paths.rs say what holds; the samples' lines that print the note read true.
+3. scripts/check.sh passes.
+
 ## v0.0.9 — 2026-12-10 (v0.0.8..ba4df75b)
 
 13 tickets, PRs #328 to #340, decision records 0167 to 0174. No crate is new. Most of this
