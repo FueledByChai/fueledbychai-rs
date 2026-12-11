@@ -140,8 +140,11 @@
 //!   - *The bound* (item 9): one resync asks at most the sum, over its read list, of
 //!     `floor(q / L) + 1` trades pages, whatever the account's history.
 //! - **One read of a kind.** The resync sends a page only while no other read of it is in
-//!   flight, and while its orders' pages run the codec refuses a `get_order` query, whose answer
-//!   is also an `all_orders_response`, `NotSent(Backpressure)` with nothing written. An
+//!   flight, and while its orders' pages run the codec refuses a `get_order` query,
+//!   `NotSent(Backpressure)` with nothing written: item 5 takes a query's answer for an
+//!   `all_orders_response` too. QFEX's pages now give it as a `get_order_response`, which is no
+//!   page and which a resync or a history read in flight passes over (FBC-1ef2), but no capture
+//!   shows it, so the refusal stands until a record changes it (FBC-39up). An
 //!   `all_orders_response` or a trade page that arrives while no page of its kind is asked for
 //!   is not read as one.
 //! - **Its own deadline.** A timer of `qfex.exec.resync_timeout` asks to reconnect when it fires

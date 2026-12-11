@@ -748,7 +748,8 @@ fn one_reply_of_a_kind_is_in_flight() {
     authenticate(&mut codec, 1);
     assert!(encode(&mut codec, &gtc_place(), 3).result.is_ok());
     resync(&mut codec, 5);
-    // While the orders' pages run, a query, answered by a page's frame, is refused unwritten.
+    // While the orders' pages run, a query is refused unwritten: item 5 takes its answer for a
+    // page's frame (`tests/order_answer.rs` holds the envelope QFEX's pages now give it).
     assert_eq!(
         encode(&mut codec, &query(ORDER), 6),
         refused(NotSentReason::Backpressure)
@@ -775,12 +776,18 @@ fn one_reply_of_a_kind_is_in_flight() {
         Out::effects(vec![trades_ask(1_760_000_003, 1000, 0)])
     );
     assert!(encode(&mut codec, &query(ORDER), 7).result.is_ok());
-    // Its answer is not read as a page of the resync.
+    // Neither envelope its answer may come in is read as a page of the resync.
     assert_eq!(
         text(&mut codec, &fixture("all_orders_response.json")),
         Out::quiet()
     );
     assert_eq!(codec.counts().pages_unasked, 2);
+    assert_eq!(
+        text(&mut codec, &fixture("get_order_response.json")),
+        Out::quiet()
+    );
+    assert_eq!(codec.counts().pages_unasked, 2);
+    assert_eq!(codec.counts().order_answers, 1);
 
     // While a page is in flight the arm is not the only request in flight, so the arm's window
     // is closed: an escaped err is kept whole (0134 item 2), as outside it; the arm's own echo

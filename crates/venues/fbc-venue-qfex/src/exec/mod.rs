@@ -189,7 +189,9 @@
 //!   as a run of `2`s), is refused (`DecodeError::Malformed`) and ends the epoch, in every state
 //!   (0134 item 6). So does a frame that repeats a member or matches two envelopes.
 //! - **Private state.** An `order_response` whose status is `RATE_LIMITED` holds every frame
-//!   budget, as an echo naming no bucket does. Recording-only, every other private state frame
+//!   budget, cancels included, and so, in the modes that decode, does a `get_order_response`
+//!   with that status: only a request's echo names a bucket (0126), and neither frame carries
+//!   one, though the second answers queries alone. Recording-only, every other private state frame
 //!   is inspected, each number exactly ([`PrivateState`]), with no event, and ends the epoch
 //!   (FBC-zeb0), and a resync asks to reconnect. In a probe mode, where FBC-zeb0's rule no
 //!   longer holds (decision 0143 item 4), and in the codec with no probe mode (FBC-aecm, where
@@ -199,11 +201,29 @@
 //!   and reduce-only flags where it echoes them (FBC-jdj7); one of a reject status into no
 //!   update, but the refusal of the place it names or an error no request carries, as the
 //!   commands' paragraphs below say; a `fill_response` into a fill keyed by its `trade_id`; a
-//!   `position_response` into the account's position; a page no read asked for into nothing; and
-//!   one on a symbol the spec table does not hold into nothing, counted (decision 0147 item 2).
+//!   `position_response` into the account's position; a page no read asked for into nothing; a
+//!   `get_order_response` into nothing, as the next paragraph says; and one on a symbol the spec
+//!   table does not hold into nothing, counted (decision 0147 item 2).
 //!   Each event carries no venue time. A frame not as documented, an unmapped status among them,
 //!   is a decode error and pushes nothing; only a frame the codec does not recognise ends the
 //!   epoch. A page the resync asked for is read by the resync (`resync.rs`).
+//! - **The answer to a query (FBC-1ef2).** QFEX's
+//!   [get_order page](https://docs.qfex.com/websocket/channels/trade/get_order) and trade
+//!   AsyncAPI, read 2026-12-11, answer a `get_order` in an envelope of its own, a
+//!   `get_order_response` holding an `order_response`'s members. No capture shows this answer:
+//!   the probe, which took the captures, sends no `get_order`. In every mode that decodes it is
+//!   held to an `order_response`'s shape (`private.rs` says where more loosely), counted
+//!   (`order_answers`) and pushes nothing, asked for or not, with the epoch kept open; one not
+//!   as documented is a decode error, as above. So a query still ends `Unknown` at its deadline
+//!   and leaves its order to fbc-oms's Unknown ladder as it was (decision 0156's Consequences).
+//!   The answer ends, revives and shrinks no order, settles no cancel or place, and holds no
+//!   query as answered, whatever it states: the records do not say which query it answers, what
+//!   its `status` and `quantity_remaining` mean or how QFEX answers for an order that has ended
+//!   (FBC-39up). Until its deadline, then, the query counts as in flight, answered or not, and a
+//!   cancel of the same order sent meanwhile is settled by no reply, as the cancels' paragraph
+//!   below says: a `CANCELLED` ends the order, and the cancel ends `Unknown`. The recording-only
+//!   codec does not recognise the answer and ends its epoch on it, as it does on every private
+//!   state frame.
 //! - **Commands.** A limit GTC, ALO (post-only) or limit IOC place, and a cancel or an order
 //!   query by the venue's order UUID, each one frame naming its request with the consumer's
 //!   deadline and labelled with its command's traffic class, sent only on an authenticated
@@ -212,9 +232,11 @@
 //!   with `qfex.exec.production_places` every place but the place stages' two shapes at the
 //!   minimum (`order::staged`, decision 0148 item 4), but the probe's one arm per epoch, [`ARM`],
 //!   charged as the rate page's 0.1 for `cancel_on_disconnect` under `Control`, which charges both
-//!   buckets since the page names none for it. While the resync's open-order pages run, a query,
-//!   answered in the same kind of frame, is refused `NotSent(Backpressure)` with nothing written
-//!   (item 5).
+//!   buckets since the page names none for it. While the resync's open-order pages run, a query
+//!   is refused `NotSent(Backpressure)` with nothing written: item 5 allows one reply of a kind
+//!   in flight and takes a query's answer for an `all_orders_response`, as the pages'. QFEX's
+//!   pages now give each an envelope of its own, so by them neither could be read as the other,
+//!   but no capture shows it, and the refusal stands until a record changes it (FBC-39up).
 //!   No reply settles a request but the probe's arm, as above, its cancels and its places
 //!   (decision 0132 item 8), each answer pushed before the order's update:
 //!   - **A cancel.** A `CANCELLED` `order_response` naming a cancel's order accepts it at
@@ -376,6 +398,12 @@ pub struct QfexExecCounts {
     /// codec asked for, and with no mode a trades page of the history's that came after its
     /// deadline (decision 0174 item 4): each was inspected and pushed nothing.
     pub pages_unasked: u64,
+    /// In every mode that decodes, `get_order_response` frames read, the documented answer to a
+    /// `get_order` query, which no capture shows (FBC-1ef2), one refusing the query included:
+    /// each pushed nothing and settled nothing, whether a query of its order was in flight or not
+    /// (decision 0156's Consequences). One whose status is `RATE_LIMITED` is counted in
+    /// `rate_holds` alone, and one not as documented is a decode error, not counted here.
+    pub order_answers: u64,
     /// Cancels accepted, each by a `CANCELLED` `order_response` naming its order (decision
     /// 0132 item 8).
     pub cancels_accepted: u64,
@@ -402,7 +430,8 @@ pub struct QfexExecCounts {
     /// echoing the place exactly.
     pub places_refused: u64,
     /// `CANCELLED` and `NO_SUCH_ORDER` frames naming an order more than one request in flight
-    /// names, a cancel or a query: each settled nothing (decision 0132 item 8).
+    /// names, a cancel or a query, one whose answer was read included: each settled nothing
+    /// (decision 0132 item 8).
     pub replies_naming_several: u64,
     /// Frames refused as not a JSON object, a repeated member, or two envelopes at once.
     pub undecodable: u64,
@@ -1300,19 +1329,21 @@ impl QfexExec {
                 _ => {}
             }
         }
+        let decodes = self.mode.settings().is_some();
         if let [(name, value)] = top
-            && name == "order_response"
+            && (name == "order_response" || decodes && name == private::ORDER_ANSWER)
             && value
                 .members()
                 .and_then(|order| json::get(order, "status"))
                 .and_then(Node::str)
                 == Some("RATE_LIMITED")
         {
-            // The order's state echoes no request, so it names no bucket: hold them all.
+            // Only a request's echo names a bucket (0126), and neither frame carries one: hold
+            // them all.
             self.hold(None, None, fx);
             return Ok(());
         }
-        if self.mode.settings().is_some() {
+        if decodes {
             if let Some(read) = self.on_resync_page(top, scope, specs, sink, fx) {
                 return read;
             }
@@ -1447,6 +1478,9 @@ impl QfexExec {
                 );
             }
             Decoded::Page => self.counts.pages_unasked += 1,
+            // It answers no request in flight: a query of the order stands until its deadline,
+            // and until then no reply settles a cancel of the same order.
+            Decoded::Answer => self.counts.order_answers += 1,
             Decoded::Unheld => self.counts.unheld += 1,
         }
         Ok(())
@@ -1643,7 +1677,8 @@ impl ExecCodec for QfexExec {
         if self.phase != Phase::Authenticated {
             return Err(NotSentReason::Disconnected);
         }
-        // One reply of a kind in flight: a query answers in the resync's pages' frame.
+        // One reply of a kind in flight (decision 0132 item 5), which takes a query's answer for
+        // a frame of the resync's pages: refused while they run, until a record changes it.
         if matches!(cmd, VenueCommand::Query(_)) && self.orders_paging() {
             return Err(NotSentReason::Backpressure);
         }

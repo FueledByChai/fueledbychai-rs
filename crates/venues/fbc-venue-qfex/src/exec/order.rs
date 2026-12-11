@@ -25,7 +25,8 @@
 //!   `order_id`, which "cancels exactly one order"
 //!   ([cancel_order](https://docs.qfex.com/websocket/channels/trade/cancel_order)).
 //! - **A query**, `get_order` by the venue's order UUID, the only reference its page documents
-//!   ([get_order](https://docs.qfex.com/websocket/channels/trade/get_order)).
+//!   ([get_order](https://docs.qfex.com/websocket/channels/trade/get_order)). Its documented
+//!   answer, which no capture shows, settles nothing (`mod.rs`, FBC-1ef2).
 //!
 //! What is refused, with nothing written: what QFEX leaves undocumented or contradictory, rather
 //! than guessed.
