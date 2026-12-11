@@ -3,6 +3,765 @@
 What shipped, by release: the commits that carry a ticket id between two tags, with the
 ticket text read from Beads (scripts/release-notes.sh --archive).
 
+## v0.0.9 — 2026-12-10 (v0.0.8..ba4df75b)
+
+13 tickets, PRs #328 to #340, decision records 0167 to 0174. No crate is new. Most of this
+release changes how a consumer exits, checks and stops live order entry. On a venue with a
+reduce-only flag, as Paradex has, every place, batch item and amend built in Exit carries it
+(0170), and on every venue the planner cancels each order it holds that Exit's admission would
+refuse as it rests, at every pass and at every `on_fill` the consumer runs (0168). fbc-live's
+new Exit path, which the consumer must call, does the same for the orders of ours the planner
+does not hold (0172). Where the venue declares it, as Paradex does, the consumer asks its
+order-entry session for a resync mid-epoch, on the session's own login and without a reconnect,
+so positions are checked while it trades (0171). An order-entry session can hand on what it has
+already received and then stop, so an account is audited after its last events (0169). The shard
+host hands the consumer each ladder command with its account and request id (0167), and
+fbc-live's link records as its own each one the consumer passes on to it, and names the markets
+a fill moved. Also: fbc-oms crosses on a venue with no reduce-only flag by one capped order
+(0156), and QFEX's codec holds an order reported filled before its fill under the probe's modes
+(0173) and, with no mode, can end an order the venue's history lists cancelled (0174). The owner
+cuts the tag; agents never push a tag or create a GitHub release.
+
+### Pin bump from v0.0.8
+
+What a consumer meets when it moves its pin from v0.0.8 to v0.0.9, crate by crate. "Required"
+means a new field or argument with no default (0009): the build breaks until the consumer gives
+a value. The enums named under "new variant" are exhaustive, so a `match` over one needs the new
+arms. A consumer on an earlier pin applies each earlier entry's pin bump first; this section
+does not repeat them.
+
+#### fbc-core
+
+- **Required: `OrderCaps::resync_on_demand: Support`** (FBC-rqz0, PR #333, decision 0171):
+  whether an order-entry session may ask the venue's codec for a further resync on an epoch
+  whose own resync has ended. Every `OrderCaps` literal needs it, a consumer's own for a
+  SimVenue or a test included: `Unsupported` keeps v0.0.8's behaviour, and `Native` promises
+  the contract below. Paradex and the conformance toy declare `Native`; QFEX declares
+  `Unsupported` in every order-entry mode.
+- **New variant: `ExecEvent::ResyncFailed { watermark: WallNs }`** (FBC-rqz0, PR #333, decision
+  0171): an on-demand resync ended with no snapshot, because an HTTP read of it failed or came
+  back with a status other than success. `watermark` is the one its `ResyncBegin` would have
+  carried. Only a codec whose caps declare `resync_on_demand` `Native` pushes it, once per
+  failed on-demand resync. It answers no request, nothing is applied and the epoch goes on.
+- **`ExecCodec::resync`'s contract on a second call in one epoch**, for venue adapter authors
+  (FBC-rqz0, PR #333, decision 0171). The signature is unchanged. On a venue declaring `Native`
+  the session may call it again once the epoch's first `ResyncEnd` has been pushed. The codec
+  then replaces any resync it holds unanswered, and never takes an answer to that one for the
+  later one's; asks at least one read at once, all frames on the order connection or all HTTP
+  requests, none with a request id, and nothing later for it (no retry, no next page); and
+  pushes its answer whole, from one input, under that call's `ctx.wall` as watermark. A failed
+  or refused HTTP read pushes one `ResyncFailed` and asks no reconnect, and the answers to its
+  other reads are then ignored, not decode errors; an answer that does not decode is a decode
+  error with nothing pushed. The codec forgets none of its orders when the resync ends, and
+  holds nothing that acts later of a read the session never wrote, since the buckets may refuse
+  the reads. A codec declaring `Unsupported` is called once per epoch, as before.
+
+#### fbc-oms
+
+- **Removed: `PlanRefusal::ReduceOnlyUnsupported`** (FBC-a4wm, PR #335, decision 0156): the
+  planner now plans a crossing intent on a venue with no reduce-only flag (below). Drop its
+  arm from any match that names it.
+- **New field: `ResyncReport::on_demand: bool`** (FBC-rqz0, PR #333, decision 0171), true for a
+  snapshot applied by `Registry::resync_on_demand`. A literal naming every field, or a pattern
+  without `..`, needs it; a literal ending in `..ResyncReport::default()` still builds.
+- **New variants:** `ExitRefusal::Unflagged { inst, side }` and
+  `ArmRefusal::ReduceOnlyChanged(InstrumentId)` (FBC-zsfz, PR #331, decision 0170), and
+  `Downgrade::NoReduceOnly` (FBC-a4wm, PR #335, decision 0156), each explained below.
+- **Exit on a venue with a reduce-only flag** (FBC-zsfz, PR #331, decision 0170). On a market
+  armed under lease names that declare the flag (`OrderCaps::reduce_only`, as Paradex does),
+  Exit builds a place, batch item or amend only when it carries the flag; an amend is judged by
+  the flag its order was placed with, which no amend changes. One only classified `reducing` is
+  refused `ExitRefusal::Unflagged`, judged after the side and before the size and both caps,
+  so a consumer's Exit quotes there set `reduce_only`. On a venue with no flag (QFEX)
+  classifying the order is still enough.
+- **`LeaseKeys` carries the venue's reduce-only fact** (FBC-zsfz, PR #331, decision 0170).
+  `LeaseKeys::new` is unchanged but also keeps `reduce_only` from the `OrderCaps` it is given,
+  read back by the new `LeaseKeys::venue_reduce_only()`. Two names are equal only with the same
+  fact, and a market keeps the fact it was armed under until it is disarmed. Names given again
+  with another fact stop covering an armed market: a place, batch or amend built before is
+  refused at submit (`StaleAuthorization::StateChanged`), new places and amends are
+  `StateRefusal::Unleased`, and Start, Flatten and Wind-down return
+  `ArmRefusal::ReduceOnlyChanged` until the market is disarmed and armed again. Cancels, those
+  built before included, still go, by explicit reference only: an instrument cancel-all is
+  neither built nor, built before, let through. Build the names and `PlanVenue::caps` from the
+  same caps; nothing checks one against the other.
+- **The planner in Exit** (FBC-mfcm, PR #330, decision 0168; FBC-zsfz for the flag).
+  `ExecutionPlanner::plan` cancels every order the planner holds that Exit's admission would
+  refuse as it rests: one on the side that adds, any while the position is flat or unknown, one
+  not marked reducing (under names declaring the flag, one placed without it), and every one it
+  holds on a side whose orders together pass the position. It does so whether or not the level
+  is still wanted, and never amends such an order; a level still wanted is placed again by a
+  pass after its order has ended. Orders the planner does not hold are left to the consumer,
+  which runs fbc-live's Exit path to cancel each one Exit's admission refuses as it rests
+  (0172).
+- **`ExecutionPlanner::on_fill` in Exit** (FBC-mfcm, PR #330, decision 0168) builds those
+  cancels too, before its check for emulated reduce-only orders. For a market in Exit, run it
+  after every fill there and every order update that reports one, and submit what it returns,
+  unless the same turn runs `plan` on that market: a pass makes the same checks, and each builds
+  again a cancel not yet reported sent. A consumer that cannot tell which market moved runs it
+  for every market of the account in Exit. fbc-live names the markets
+  (`Link::take_markets_filled`).
+- **`ReduceFallback::EmulateReduceOnly` in Exit** (FBC-zsfz, PR #331, decision 0170): on a
+  market armed under names declaring the flag, an emulated reduce-only order is refused
+  `ExitRefusal::Unflagged`, and one already resting is cancelled at the first pass or
+  `on_fill`. A maker exit there is a post-only quote carrying the flag; where the venue refuses
+  that pair, `ReduceFallback::KeepReduceOnly` keeps the flag and drops post-only, so its order
+  can take.
+- **`CrossingIntent` on a venue with no reduce-only flag** (FBC-a4wm, PR #335, decision 0156),
+  which v0.0.8 refused, is now one limit order at the intent's cap, without the flag and
+  classified reducing: an IOC where the caps take one, a synthetic IOC otherwise, at most one
+  per attempt. It is reported `Downgrade::NoReduceOnly`, before `SynthIoc` where both apply. It
+  is sized within the position less every other order of ours on that side, waits for emulated
+  orders there to be cancelled, and gets no exemption from the inventory cap. The remainder of
+  a venue IOC is cancelled at a pass once a fill is reported on it or the venue's risk-reject
+  window has passed since its acknowledgement, so keep planning the market until it has ended;
+  a consumer that drops the planner first cancels it itself. Withdrawing the intent, or setting
+  its quantity to zero, cancels the order at the next pass, inside that window too, and a
+  cancel then waiting for the order's acknowledgement still goes out if the intent is set again
+  meanwhile. It needs a single cancel by venue id or client id, otherwise
+  `PlanRefusal::NoSyntheticIoc`.
+- **A live crossing order in Exit** (FBC-mfcm, PR #330, decision 0168), on every venue: one that
+  Exit's admission would refuse as it rests, after a fill moved the position, say, is cancelled
+  at the next pass or `on_fill`, and its attempt stays spent, so give the intent a new attempt
+  to cross again. An intent kept out by an ordinary order on its side is built, for the same
+  attempt, once that order has been cancelled and has ended: the planner cancels one it holds,
+  and fbc-live's Exit path one it does not (0172). An intent built beside an order still being
+  cancelled may be sized down by it and still spends its attempt, so give it a new attempt for
+  the rest once that order has ended.
+- **New: `Registry::apply_update_at(&OrderUpdate, OrderKey, now: MonoNs) -> Routed`** and
+  `OrderRecord::acked_at()` (FBC-a4wm, PR #335, decision 0156): the first applies an order
+  event and records its receive time as the order's acknowledgement, unless one is recorded. A
+  consumer that applies order events itself on a venue with no reduce-only flag should call it
+  with the envelope's `recv_mono`, since the planner measures a crossing IOC's risk-reject
+  window from that time. `apply_update` still works: the window then starts at the place's
+  accepted outcome, whose time the registry records either way, or, where none has been
+  applied, at the first pass that sees the order acknowledged with nothing filled.
+- **New: `Registry::resync_on_demand`** (FBC-rqz0, PR #333, decision 0171) applies the snapshot
+  of a resync asked mid-epoch, with `resync`'s arguments and result. It compares, seeds and
+  runs the Unknown ladder as `resync` does, but never views the account's open orders, so it
+  never readies an instrument cancel-all, and it moves no price, total or ordering key of an
+  order the registry holds off the ladder unless the row ends it or registers it again as an
+  orphan. From a trustworthy source, each such snapshot counts toward the Unknown ladder's
+  absent snapshots for an order on the ladder that it does not show, when its watermark is at
+  least `LadderConfig::absence_settle` (the consumer's settle time or the venue's snapshot lag
+  bound, whichever is longer) after the order's send. So frequent asks reach that count sooner,
+  and may reach it while the connection that carried the order is still open: before asking
+  any, check that `absence_settle` also covers the time from a send to the venue's receipt.
+- **New: `Registry::exit_refused_on(&mut self, InstrumentId) -> Vec<(ClientOrderId, ExitRefusal)>`,
+  `Registry::cancel_can_name(&self, ClientOrderId, &OrderCaps) -> bool` and
+  `ExecutionPlanner::holds(AccountKey, InstrumentId, ClientOrderId) -> bool`** (FBC-aaeu, PR
+  #340, decision 0172): every order of ours on a market in Exit that Exit's admission refuses
+  as it rests, with why; whether a cancel built now could name an order, marking nothing; and
+  whether the planner holds one. fbc-live's Exit path is built on them. `cancel_many` builds
+  what it did.
+
+#### fbc-runtime
+
+- **New fields on counters:** `ExecCounters::{on_demand_resyncs, on_demand_unwritten,
+  on_demand_timeouts}` and `ExecReplayCounters::on_demand_resyncs` (FBC-rqz0, PR #333,
+  decision 0171), and `ExecCounters::{drained, drains_cut}` (FBC-s3p2, PR #332, decision
+  0169). A literal or an exhaustive pattern of either struct needs them; both still derive
+  `Default`. The first three count the on-demand resyncs asked, those with nothing of them
+  written, and the epochs ended because one went unanswered; `drained` counts the messages and
+  HTTP results drains took, and `drains_cut` the drains whose bound passed before everything
+  received was read. `ExecReplayCounters::resyncs` includes the on-demand ones.
+- **New: `ExecControl::drain_then_stop(bound: DrainBound)`** (FBC-s3p2, PR #332, decision 0169)
+  asks an order-entry session to hand on what each connection has already received, then stop,
+  so a consumer can audit its account after its last events. The session reads every open
+  connection up to a read that would wait, the order connection first, takes each HTTP result
+  that has come back, journals and decodes each as any turn does, and then ends every epoch as
+  at a stop; `ExecSession::run` returns `Ok(())`. `DrainBound::new(Duration)` refuses zero
+  (`DrainBoundError::Zero`) and has no default, `after()` reads it back, and the first call's
+  bound counts. The call returns at once, from the handler, another task or another thread.
+  Dropping the control still stops the session at once, a drain under way included.
+- **What a drain does with commands and requests** (FBC-s3p2, PR #332, decision 0169). When it
+  begins, every command still waiting, cancels included, is reported `NotSent(Disconnected)`
+  with nothing written (the shard host's own is handed back through `Decide::withdrawn`), so
+  cancel and wait for the answers before asking it. From then on `ExecOrders::submit` and
+  `submit_control` refuse `SubmitRefusal::Ended`, a Safety cancel submitted from an
+  `on_unprotected` told during the drain included, `may_place` and `may_place_on` read false
+  and `unprotected` reads empty, as they already do once a session has ended. A command already
+  reported sent is written, but an answer that has not come back by then is never handed on,
+  so the request stays unresolved until the venue is read again.
+- **New: `ExecOrders::resync() -> Result<(), ResyncRefusal>`** (FBC-rqz0, PR #333, decision
+  0171) asks the session for a resync on its current epoch, on the session's own login, without
+  a reconnect, on a venue that declares `resync_on_demand` `Native`. It is not a command: it has
+  no request id or outcome, and it holds no place or amend while it runs. It is refused at once,
+  nothing kept, as `Ended`, `Unsupported`, `NotReady` (the epoch does not place), `InFlight`
+  (one at a time) or `RateBudget`. The session asks it at the end of a turn, after the commands
+  waiting, so a cancel submitted to that session with the request goes out before its reads. A
+  command on the shard host's ladder is not waiting in the session yet, so the reads of a
+  request made in `Decide::decide` may go before that pass's ladder commands: to have one
+  written first, make the request from `Decide::submitted`, when the host hands that command
+  over.
+- **New trait method with a default: `ExecHandler::on_resync(OnDemandResync)`** (FBC-rqz0, PR
+  #333, decision 0171) says what became of each on-demand resync the session asked, unless the
+  session stopped first: `OnDemandResync::Asked { at, wall }` as its first read is journaled,
+  `at` being the request time fbc-oms's `Registry::resync_on_demand` takes and `wall` the
+  snapshot's watermark, or `Unwritten` when nothing of it was written. The answer then comes
+  through `on_exec` as `ResyncBegin`, its rows and `ResyncEnd`, or as `ResyncFailed`. It does
+  nothing by default, so existing handlers still build, but a handler that wraps another must
+  forward it (see fbc-live).
+- **An on-demand resync's rate charge and deadline** (FBC-rqz0, PR #333, decision 0171). Its
+  reads are charged together as Normal traffic, whatever the codec's label, so they stop at the
+  safety reserve. When the buckets refuse them the epoch goes on, the handler is told
+  `Unwritten`, and `ExecOrders::resync` is refused `RateBudget` until the buckets would admit
+  those reads, or for the rest of the session where they never could.
+  `ExecSessionConfig::resync_deadline` now bounds each on-demand resync too: one unanswered at
+  the deadline ends its epoch as a drop, counted in `on_demand_timeouts`, so keep the venue's
+  HTTP read timeout below it and a hanging read fails first. `resync_timeouts` still counts the
+  epoch's own resync alone.
+- **New trait methods with defaults: `Decide::submitted(LadderSubmission)` and
+  `Decide::withdrawn(LadderWithdrawal)`** (FBC-tpyv, PR #328, decision 0167). The shard host
+  hands the consumer each ladder command right after submitting it and before any member runs
+  again: `orders()`, `account()`, `rpc()` and `command()`. That is before the session encodes,
+  reports or journals anything of it, so a consumer can key the command by account and request
+  id, for fbc-live's `Link::host_submitted` or for an order-entry replay. Keep it short, since
+  the command's own write waits for it; a command submitted from it is a direct submission,
+  taken behind the ladder command on the same session. A command the host submitted and took
+  back, because its session or the run ended, or the session's drain began, before it was
+  encoded, arrives at `withdrawn` with the same `account()` and `rpc()` and the command, an
+  authorization unspent, read by `command()` or taken out by `into_command()`. By default
+  `submitted` does nothing and `withdrawn` passes the command to `Decide::unsubmitted` with no
+  id, as in v0.0.8, so existing implementors and closures still build. A closure keeps both
+  defaults, so a consumer that needs the calls, as one with fbc-live's `Link` does, implements
+  `Decide` on a type of its own. Implement both or neither, or what `submitted` recorded waits
+  for an answer that never comes. A command never submitted still goes to `unsubmitted` alone,
+  and `ShardHost::unsubmitted` counts both kinds.
+- **`ExecReplay`** (FBC-rqz0, PR #333, decision 0171; FBC-s3p2, PR #332, decision 0169).
+  Decoder replay tells an on-demand resync from the epoch's own by its place in the journal and
+  hands the handler `on_resync`, `Asked` or `Unwritten`, where the live session told it; across
+  a `Degraded` gap, or where a stop overtook the ask, it may differ. A drain needs nothing of
+  its own: what it took is journaled before each epoch's close, and `drain_then_stop` on the
+  replay's control does nothing. Exact replay counts as unwritten the reads of an on-demand
+  resync the buckets refused, and what a codec asked for that a drain left unexecuted, so read
+  `ExactReport`'s unwritten count beside the session's counters. Replay a journal holding an
+  on-demand resync with this release.
+- **A session's run dropped once polled ends its orders at once** (FBC-aaeu, PR #340, decision
+  0172). This changes `ExecSession::run` driven off the shard host: in v0.0.8 the session's
+  orders stayed open until its next `run` or `set_journal` ended the epoch the dropped run had
+  left open, or the session dropped. Now, as the run's future is dropped after its first poll,
+  what waited is dropped unreported with its authorizations released, `submit`, `submit_control`
+  and `resync` are refused `Ended`, and `may_place` and `may_place_on` read false. The epoch
+  left open is still ended when it was. A future dropped before its first poll started no run
+  and ends nothing. A shard host's dropped run already ended its sessions' orders at once, and
+  still hands back what its ladder had left.
+- **New: `ExecOrders::ended() -> bool`** (FBC-aaeu, PR #340, decision 0172), true from the
+  session's end on: its run returned or was dropped once polled, the session was dropped, or its
+  drain began.
+
+#### fbc-live
+
+- **A handler that wraps `LinkHandler` or calls the link itself** (FBC-rqz0, PR #333, decision
+  0171): the session handler has a sixth entry point, `ExecHandler::on_resync`. `LinkHandler`
+  hands it to the link and then calls the wake, but a consumer's own handler must forward it
+  to `Link::on_resync`. Its default does nothing, so leaving it out still compiles, and every
+  on-demand snapshot is then noted as a problem and not applied.
+- **Which snapshots the link applies** (FBC-rqz0, PR #333, decision 0171): the first after the
+  order connection's authentication through `Registry::resync`, as before; a later one on the
+  same epoch through `Registry::resync_on_demand`, at the ask's own time, only when it answers
+  the on-demand resync the link holds. Any other is a `Note::Problem` and changes nothing.
+- **`positions::resync_disagreements`** (FBC-rqz0, PR #333, decision 0171) leaves out a position
+  mismatch (`PositionCheck::Desync`) found by an on-demand resync, since a fill may be in
+  flight mid-epoch; an epoch's own resync, stale or unsettled checks and unsettled fills are
+  listed as before. Judge an on-demand mismatch with a `PositionWatch` fed by the new
+  `positions::resync_reading(&ResyncReport, inst, landed, registry, fills) -> Reading`,
+  reading again with a later on-demand resync. `resync_reading` turns an applied resync's
+  check of a market into the `Reading` the watch judges, so a resync can stand in for a
+  separate positions read; a check that compared nothing gives an unread reading that says
+  why.
+- **The resync bound given to `Link::retain_ended`** (FBC-rqz0, PR #333, decision 0171;
+  FBC-s3p2, PR #332, decision 0169): size `RetentionConfig`'s resync bound for on-demand resyncs
+  too. A bound that already covers the session's `ResyncDeadline` covers one answered in an open
+  epoch; where a consumer ends the session with `drain_then_stop`, it must also cover the
+  drain's bound, since the drain can hand on a late answer.
+- **New: `Link::resync(&ExecOrders)`, `Link::on_resync` and `Link::on_demand() ->
+  Option<OnDemand>`** (FBC-rqz0, PR #333, decision 0171). The first asks an on-demand resync
+  through the session, the second takes the session's report of one, and the third gives the
+  latest one's state: `Requested`, `Asked { at }`, `Answered { at, landed }`, `Failed { at }`,
+  `Unwritten` or `Lapsed`, `at` being the ask's time and `landed` the receive time of its
+  `ResyncEnd`, which `positions::resync_reading` takes. The link starts none itself, so a
+  `LadderPass` that says a resync is wanted can be answered with one. No `Note` variant is
+  added: an applied one is a `Note::Resynced` whose report has `on_demand` set. Of the venues
+  here only Paradex serves one.
+- **New: `Link::host_submitted(&LadderSubmission) -> Result<bool, String>` and
+  `Link::host_withdrew(LadderWithdrawal) -> Option<LadderWithdrawal>`** (FBC-0vjl, PR #329,
+  decision 0167). On a shard host call the first from `Decide::submitted` and the second from
+  `Decide::withdrawn`, both or neither. The link then records a ladder command as `Link::submit`
+  records its own (outcomes routed as ours, send time, placement nonce, `live_on`, a cancel's
+  coverage, `is_cancel_on`, `sent_counts`) and undoes that record if the host takes the command
+  back. `Ok(false)` means nothing was recorded, the command being a control command or another
+  account's. An `Err` is a cancel or amend by a venue id alone that the registry does not map,
+  which no command an fbc-oms registry built is; the host has already submitted it, so do not
+  send it again. `host_withdrew` is `#[must_use]`: it hands back whole what is not the link's,
+  for the consumer to pass on.
+- **New: `Link::markets_filled()` and `Link::take_markets_filled()`** (FBC-l0y7, PR #334,
+  decision 0168) name the markets a fill has moved since the last take, each once and in the
+  order first moved: fills the registry counts (the venue's own included), order updates that
+  report one first, and an Unknown-ladder answer that does. Resync rows, flagged, duplicate and
+  refused fills name none. Run `ExecutionPlanner::on_fill` on each that the same turn does not
+  plan, and submit the cancels it returns. On each one in Exit run the Exit path too (below),
+  after the `on_fill` or the pass, or at the next turn where `on_fill` ran in a handler's wake:
+  the next take no longer names it.
+- **Acknowledgement times** (FBC-a4wm, PR #335, decision 0156): the link applies each order
+  event at its envelope's receive time, so the planner measures a crossing IOC's risk-reject
+  window from the acknowledgement's arrival. A consumer that uses the link changes nothing.
+- **New: the Exit path, `fbc_live::exit`** (FBC-aaeu, PR #340, decision 0172). The planner
+  cancels only the orders it holds, so one the consumer placed itself, one an earlier run left
+  or an orphan could keep its side past the position and stall a Flatten or Wind-down. The path
+  ends each order of ours on a market in Exit that the planner given does not hold and Exit's
+  admission refuses as it rests, and leaves one it admits. Off the shard host,
+  `exit::cancel_unheld` submits each cancel through the link and lists them in
+  `ExitRound::sent`. On it, `exit::build_unheld` submits nothing: it returns the cancels
+  authorized in `ExitBuild::auths`, for the consumer to push on its `Ladder`. Both take the
+  link, the `ExecOrders` of the session that carries the account's orders, an
+  `Option<&ExecutionPlanner>` and an `ExitCall { acct, inst, hold, now, skip }`. Neither builds
+  a cancel-all.
+- **What `ExitCall` takes** (FBC-aaeu, PR #340, decision 0172). `now` is the monotonic half of
+  `Link::now()`. `hold` is the consumer's `sweep::RateHold`, in which it records each refusal
+  for its rate it reads; it delays only a resend, never an order's first cancel. `skip` names
+  the orders of the turn's other cancels that still wait on the shard host's ladder, which the
+  link does not hold yet, or every order of ours on the market where an instrument cancel-all is
+  among them. The cancels of the planner given, and those sent through `Link::submit`, the
+  sweep's included, need no entry.
+- **The consumer runs the Exit path itself** (FBC-aaeu, PR #340, decision 0172); nothing calls
+  it. Run it once per market in a turn of your own (`Decide::decide` on a shard host), never
+  inside a session handler's call or the wake, on each market in Exit: at Flatten or Wind-down,
+  with each planner pass, after each `on_fill` and after each resync applied, or, where the
+  session did not place yet, at the first turn after it does. Give it the planner that plans
+  that market for that account (`None` where none does), or it cancels that planner's orders
+  too. It cancels any order of your own that Exit refuses, whatever you meant by it, so mark
+  your own exits (`reduce_only` where the venue has the flag, classified `reducing` where it has
+  none) and keep each side, the planner's orders included, within the position.
+- **The order within a turn** (FBC-aaeu, PR #340, decisions 0168 and 0172). For a market in
+  Exit: the sweep, if one runs; the cancels `Registry::cancels_due` names, if you send them, and
+  those of `Registry::cancel_orphans`; the planner's `plan`, or its `on_fill` where the turn
+  does not plan the market; and the Exit path last. Off the shard host, submit each step's
+  commands through `Link::submit` before the path runs. On it, build in that order but push the
+  path's cancels on the `Ladder` ahead of the pass's places, and hand every ladder command to
+  `Link::host_submitted`: a cancel the link never recorded is not seen in flight, so a later
+  turn builds it again.
+- **Read what each call returns** (FBC-aaeu, PR #340, decision 0172), since the path keeps no
+  state and waits on nothing. `refused` names each order to end, with why (`ExitJudged { cid,
+  refusal }`), and `in_flight`, `skipped`, `unsent`, `unnamed` and `held` those this call left
+  out. While the session does not place, `placed` is false and nothing is built, with no bound
+  of the library's, so raise an alarm when that lasts and `refused` names orders: the sweep,
+  your own cancels and the kill switch's do not wait for it. `failed` is the first cancel not
+  authorized or not submitted; nothing after it was, and the next call builds them again.
+  `held_until` is when a resend may go: a shard host runs `decide` only after an input, so arm a
+  timer for it. An order whose cancel is never answered stays in `in_flight` until it ends, so
+  keep running `Link::ladder` on your timer. A position that becomes unknown after its seed
+  makes Exit refuse every order, flagged exits included, and nothing seeds it again before a
+  restart, so raise an alarm on `ExitRefusal::PositionUnknown`.
+- **New: `Link::cancel_in_flight(ClientOrderId, MonoNs) -> bool`** (FBC-aaeu, PR #340, decision
+  0172): whether a cancel of ours the link recorded may still end an order. Alone it does not
+  say that an order may be cancelled again: it reads false for a cancel last answered `Unknown`,
+  or reported sent longer ago than the link's intent timeout, while the registry may still hold
+  it as `Intent::PendingCancel`, which the Exit path reads too.
+- **`link::Coverage` is no longer `Send`, `Sync`, `UnwindSafe` or `RefUnwindSafe`** (FBC-aaeu,
+  PR #340, decision 0172), as `Link` already was not: for `cancel_in_flight` it keeps the
+  session each cancel went through. A consumer with a `Coverage` of its own can no longer move
+  it to another thread; its methods are unchanged.
+
+#### fbc-sim
+
+- **`SimConfig::exec` needs `OrderCaps::resync_on_demand`** (FBC-rqz0, PR #333, decision 0171)
+  where it is written out by hand; one taken from a venue's `caps()` carries it. SimVenue
+  declares what the consumer gives it: `Native` to ask a SimVenue session for an on-demand
+  resync, which its codec now serves, or `Unsupported` to have the session refuse it.
+- **`SimCodec::resync`** (FBC-rqz0, PR #333, decision 0171): a call while another is unanswered
+  now writes a new request and replaces the earlier one, whose answer is dropped whether it
+  comes before or after the later one's. In v0.0.8 the second call asked nothing.
+
+#### fbc-conformance (venue adapter authors)
+
+- **An adapter's `OrderCaps` needs `resync_on_demand`** (FBC-rqz0, PR #333, decision 0171).
+  Declare `Native` only where the codec meets `ExecCodec::resync`'s contract for a call after
+  the epoch's first `ResyncEnd`, and `Unsupported` otherwise. The named suite does not check a
+  `Native` declaration yet (FBC-k2xi, not in this release); no check, `Setup` field or stub
+  item changed.
+- **The conformance toy serves an on-demand resync** (FBC-rqz0, PR #333, decision 0171). It
+  declares `Native`, so a test that runs a session on it can ask one mid-epoch. On its frame
+  variant the answer to a resync an on-demand one replaced is skipped, where v0.0.8 refused it
+  as a decode error. On `ToyExec::rest_resync` an on-demand read that fails or comes back with
+  another status pushes `ExecEvent::ResyncFailed` and is not retried, and one that does not
+  decode is a decode error with nothing pushed; the connection's first resync is still retried
+  as before.
+
+#### fbc-venue-paradex
+
+- **No public item changed.** Paradex declares `resync_on_demand: Native` (FBC-rqz0, PR #333,
+  decision 0171), so `ExecOrders::resync` is served mid-epoch: one `GET /orders` and one
+  `GET /positions` with the session's own token, with no second login, their answers pushed
+  whole as one resync. A later request replaces an on-demand resync still unanswered, whose
+  answers are then ignored. An on-demand resync never views the account's open orders, so the
+  kill switch's cancel everything stays explicit, by venue id, as in v0.0.8.
+- **A failed on-demand read** (FBC-rqz0, PR #333, decision 0171), one that fails, times out or
+  comes back with an error status, pushes `ExecEvent::ResyncFailed` once, asks no reconnect and
+  keeps the token and the connection; the other read's answer is then ignored. One that does
+  not decode still asks for the connection again, and a failed read of the epoch's own resync
+  still ends the epoch, both as in v0.0.8. Keep `paradex.rest.timeout` below the session's
+  `ResyncDeadline`, so a hanging on-demand read ends as `ResyncFailed` instead of ending the
+  epoch at the deadline.
+- **Exit orders carry the reduce-only flag** (FBC-zsfz, PR #331, decision 0170). Paradex's caps
+  already declared the flag, and fbc-oms now reads that fact from the lease names a market was
+  armed under: set `reduce_only` on every `DesiredQuote`, and every order of your own, built for
+  Exit on Paradex, or it is refused `ExitRefusal::Unflagged`, and the planner cancels one it
+  holds (see fbc-oms). A `CrossingIntent` has no such field: the planner sets the flag on its
+  order, as in v0.0.8. Paradex's caps take post-only with the flag but not RPI with it, so the
+  planner sends an RPI quote that carries the flag to the public book, post-only, and reports
+  `Downgrade::RpiReduceOnly`, also as in v0.0.8.
+
+#### fbc-venue-qfex
+
+- **Required: `probe::Unprobed::history: Option<HistoryKeys>`** (FBC-dyo3, PR #339, decision
+  0174), so a literal or an exhaustive pattern of the struct `probe::unprobed` returns needs
+  the field. `probe::unprobed` now also refuses one history key without the other, a value
+  that is not a positive whole `<n>ms` or `<n>s`, and a reread longer than the wait. A
+  consumer that only hands the factory to a session meets neither.
+- **New optional keys, refused under every mode: `qfex.exec.history_reread` and
+  `qfex.exec.history_wait`** (FBC-dyo3, PR #339, decision 0174), listed by
+  `Qfex::config_schema()`. Leave both out of a consumer's configuration: under every value of
+  `qfex.exec.mode`, `production_supervised` included, either one is a configuration error
+  naming the key and never its value, so `caps`, `discover` and `plan_md` fail too. With no
+  mode the factory accepts them unread, and its market-data-only answer is unchanged.
+- **No on-demand resync** (FBC-rqz0, PR #333, decision 0171): QFEX declares
+  `resync_on_demand: Unsupported` in every order-entry mode, so `ExecOrders::resync` is
+  refused `ResyncRefusal::Unsupported` before any codec call, with nothing written. Under
+  `production_supervised`, decision 0166's run rule (c) therefore still stands in for an
+  on-demand read. FBC-yf1w, not in this release, would serve one under a record of its own.
+- **`production_supervised` is otherwise unchanged**: the caps are v0.0.8's but for
+  `resync_on_demand`, the codec writes and decodes as it did, and the required keys are the
+  same; the only new refusal is of the two history keys.
+- **Crossing on QFEX** (FBC-a4wm, PR #335; FBC-xf9y, PR #336; decision 0156). QFEX's caps still
+  declare no reduce-only flag, and fbc-oms's planner now plans a `CrossingIntent` there: one
+  limit IOC at the intent's cap without the flag, its remainder cancelled by venue id once a
+  fill is reported on it or the 1.5 s risk window has passed since its acknowledgement (see
+  fbc-oms). No codec change was needed. One path still holds the next attempt: an
+  `IOC_PARTIALLY_FILLED` that states a remainder leaves the order open, and the cancel's
+  `NO_SUCH_ORDER` ends nothing (FBC-bd9y, not in this release). In v0.0.8 the planner refused
+  every crossing intent on QFEX, and decision 0166 item 10's rule (d) cites that refusal. The
+  planner no longer backs the rule, and no record in this release lifts it (0168 leaves it
+  standing): under `production_supervised` the rule admits in Exit only post-only orders on the
+  reducing side, after its wait. The library does not enforce that, so the consumer sets no
+  crossing intent for a market in Exit there. Read item 10's other run rules before a
+  supervised session crosses outside Exit.
+- **The Exit path under `production_supervised`** (FBC-aaeu, PR #340, decision 0172). Decision
+  0166 item 10's run rules stand, and the consumer enforces them. Rule (b) sends every command
+  through `Link::submit`, never the shard host's ladder, so run `exit::cancel_unheld` there, not
+  `exit::build_unheld`. Rule (d) first cancels every order of ours from before Exit and sees it
+  end; the path leaves one Exit admits, so it does not meet that phase alone.
+- **The probe's modes hold an order `FILLED` before its `fill_response`** (FBC-tfxk, PR #337,
+  decision 0173). Under `preprod_probe` and `production_probe` the codec now keeps an ended
+  order while the fills it heard live fall short of the filled part a `FILLED` or
+  `IOC_PARTIALLY_FILLED` stated. If the connection drops between that status and the
+  `fill_response`, the next finished resync reads trades from no later than the order's send
+  time and replays its fill, with no venue time, so fbc-oms's ledger refuses and counts it. In
+  v0.0.8 the codec forgot the order at its end, so that resync might read no trades at all, or
+  start after the fill, and a row it did read for the fill was only counted
+  (`unplaced_trades`). `QfexExecCounts::orders_owing` now counts under the probe's modes too;
+  `production_supervised` already held such orders (0164).
+- **The codec with no mode, with both history keys** (FBC-dyo3, PR #339, decision 0174), which
+  the factory never builds and only this crate's tests run, ends an order of ours that the
+  venue cancelled while the connection was down. At its epoch's own `ResyncEnd` it watches each
+  order it holds that has a venue id, that it has not seen end and that the resync did not list
+  open, and then reads `GET /user/historic-orders` on its own timer, as Normal traffic, until
+  each has ended or `history_wait` has passed since that order's first read. An order that
+  exactly one row names, as `CANCELLED`, has its trades read again and, once that read
+  succeeds, is ended by one `Canceled(CancelReason::Venue)` update carrying its filled part;
+  one named under another status or by several rows, or whose trades read fails, stays watched.
+  Nothing is cancelled or placed and no fill is pushed. Without the keys that codec acts as in
+  v0.0.8, where such an order stayed counted as resting.
+- **New exports** (FBC-dyo3, PR #339, decision 0174): in `probe`, `KEY_HISTORY_REREAD`,
+  `KEY_HISTORY_WAIT`, `HISTORY_REREAD_FIELD`, `HISTORY_WAIT_FIELD` and `HistoryKeys`
+  (`reread()` and `wait()`, no `Default`); on `exec::QfexExec`, `history_keys()` and
+  `watched()`, how many orders the history read watches; and on `QfexExecCounts`,
+  `history_reads`, `history_failed`, `history_full`, `history_unasked`,
+  `history_other_status`, `history_repeated`, `history_trades_failed`, `history_ended` and
+  `history_expired`, all zero unless the codec with no mode runs with both keys.
+
+#### fbc-journal, fbc-book, fbc-venue-hibachi and fbc-venue-binance-usdm
+
+- **No source changed since v0.0.8.** fbc-journal's format version stays 10 and its reader
+  still reads 2 to 10, so a tool that only reads journals need not move its pin: on-demand
+  resyncs, drains and the shard host's hand-over add no record kind or field (decisions 0167,
+  0169 and 0171). Hibachi and Binance USD-M stay market data only (`exec: None`), so neither
+  has a `resync_on_demand` to declare.
+
+#### fbc-examples (owner-run samples, never run by CI against a venue)
+
+- `testnet_trade` and `mainnet_smoke` drain after Stop (FBC-s3p2, PR #332, decision 0169):
+  after `STEP stop` they end the session with `ExecControl::drain_then_stop` and run the
+  checks `DONE` reports only then, so a fill or an answer already received when Stop ended is
+  counted. A new `DRAIN` line says how many frames and HTTP answers were handed on; a drain
+  cut at its bound, or a session that did not end in time, is a `NOTE` and fails the run.
+  `drive_then_drain` in `src/testnet.rs` shows the wiring; the other samples still stop at
+  once.
+
+### By crate
+
+Each ticket is listed under the crate it mainly changed. A decision in parentheses is one the
+ticket works under but did not add.
+
+| Crate | Ticket | PR | What | Decision |
+| --- | --- | --- | --- | --- |
+| fbc-core + fbc-runtime + fbc-oms + fbc-live | FBC-rqz0 | #333 | The consumer asks its order-entry session for a resync mid-epoch; Paradex serves it | 0171 |
+| fbc-oms | FBC-mfcm | #330 | In Exit the planner cancels each order it holds that Exit would refuse as it rests | 0168 |
+| fbc-oms | FBC-zsfz | #331 | On a venue with a reduce-only flag, every Exit place, batch item and amend carries it | 0170 |
+| fbc-live + fbc-oms + fbc-runtime | FBC-aaeu | #340 | The Exit path, which the consumer calls, cancels each order of ours the planner does not hold that Exit would refuse as it rests | 0172 |
+| fbc-oms + fbc-live | FBC-a4wm | #335 | With no reduce-only flag, a crossing intent is one capped IOC, its remainder cancelled | (0156) |
+| fbc-runtime | FBC-tpyv | #328 | The shard host hands over each ladder command's account and request id | 0167 |
+| fbc-runtime + fbc-examples | FBC-s3p2 | #332 | An order-entry session drains then stops at the consumer's call | 0169 |
+| fbc-live | FBC-0vjl | #329 | The link records a shard host's ladder command under the host's request id | (0167) |
+| fbc-live | FBC-l0y7 | #334 | The link names the markets a fill moved | (0168) |
+| fbc-venue-qfex | FBC-xf9y | #336 | The crossing IOC proved end to end on the codec with no mode (test only) | (0156) |
+| fbc-venue-qfex | FBC-tfxk | #337 | Under either probe mode, an order `FILLED` before its fill is held owing | 0173 |
+| fbc-venue-qfex | FBC-dyo3 | #339 | With no mode and both history keys, an order history lists `CANCELLED` is ended | 0174 |
+| fbc-examples | FBC-ydat | #338 | The QFEX probe's timing-dependent tests ordered by events (test only) | |
+
+### Every ticket, in landing order (scripts/release-notes.sh)
+
+The generated list: each ticket's first commit, date and title.
+
+- **FBC-tpyv** fbc-runtime: the shard host hands back each ladder command's request id with the command, so a consumer can key it for order-entry replay (0138 item 4) — 2026-12-07 · 21447aa2 (shard host hands back each ladder command's account and request id when submitted (0167))
+- **FBC-0vjl** fbc-live: a Link method records a shard-host ladder command with the request id FBC-tpyv hands back, as Link::submit records its own — 2026-12-07 · bf780c85 (fbc-live's Link records a shard-host ladder command under the host's request id (0167))
+- **FBC-mfcm** Planner in Exit: a reducing-side order resting from before Exit that is unmarked or larger than the position is left as it is — 2026-12-07 · 2c80fc49 (in Exit the planner cancels each order it holds that Exit would refuse as it rests (0168))
+- **FBC-zsfz** fbc-oms: in Exit, on a venue that declares reduce-only, every exit place, batch item and amend carries the venue's reduce-only flag, so a fill racing the order in flight cannot take the position across zero — 2026-12-07 · 9fd08643 (on a reduce-only venue, every Exit place, batch item and amend must carry the flag (0170))
+- **FBC-s3p2** fbc-runtime: an order-entry consumer cannot stop a session only after the frames it already received are decoded — 2026-12-07 · 42ecf550 (an order-entry session drains then stops at the consumer's call (record 0169))
+- **FBC-rqz0** Decision and fbc-runtime: an on-demand resync through the order-entry session, compared by fbc-oms at its watermark, so a consumer reads positions with no login of its own — 2026-12-08 · 78ce4b06 (the consumer asks its order-entry session for an on-demand resync mid-epoch (record 0171))
+- **FBC-l0y7** fbc-live: say which market a fill moved, so the consumer runs ExecutionPlanner::on_fill on that market in Exit — 2026-12-08 · 0bf0c772 (fbc-live's Link names the markets a fill moved, so the consumer runs on_fill there)
+- **FBC-a4wm** fbc-oms: on a venue with no reduce-only flag, a crossing intent is one capped IOC without it, sized against every order on its side, its remainder cancelled — 2026-12-08 · ec6d69d1 (with no reduce-only flag, fbc-oms crosses by one capped IOC, remainder cancelled (0156))
+- **FBC-xf9y** fbc-venue-qfex: the no-probe codec encodes 0156's crossing IOC without reduce_only and cancels its remainder by venue id — 2026-12-09 · 02ff07f4 (prove the no-probe QFEX codec's crossing IOC end to end against the stub (0156))
+- **FBC-tfxk** QFEX probe codec: a fill whose order's final order_response arrives first is lost if the connection drops between them (0147 item 3's limit) — 2026-12-09 · 67eb8ee8 (under either probe mode, QFEX's codec holds an order FILLED before its fill owing (0173))
+- **FBC-ydat** QFEX model orders every timing-dependent probe test by the conformance stub's barrier or recorded close, never by a timer or a wider margin — 2026-12-09 · 2b96149a (order the QFEX probe's timing-dependent tests by a barrier or a recorded close)
+- **FBC-dyo3** QFEX resync ends the orders the account-wide arm cancelled while the connection was down, through GET /user/historic-orders (a record amending 0132 item 5) — 2026-12-09 · ba00db9d (with no QFEX mode and both history keys, end an order history lists CANCELLED (0174))
+- **FBC-aaeu** Exit: end the orders of ours the planner does not hold that Exit refuses as they rest (a resync's, the consumer's own) — 2026-12-10 · ba4df75b (in Exit, fbc-live cancels orders of ours the planner lacks that Exit refuses (0172))
+
+### Archived tickets: the text of each ticket, from Beads
+
+Each ticket's text as Beads holds it.
+
+#### FBC-tpyv fbc-runtime: the shard host hands back each ladder command's request id with the command, so a consumer can key it for order-entry replay (0138 item 4) — 2026-12-07 · 21447aa2
+
+Decision 0138 item 4 says a consumer that wants self-contained order-entry journals writes each command it submits as one of 0101's consumer records, keyed by account and the request id ExecOrders::submit or submit_control returned, and supplies them to ExecReplay::set_commands on replay. That covers commands the consumer submits itself. A command a decide pass pushes onto the shard host's Ladder (0100) is submitted by the host, which keeps the returned RpcId: Ladder::push and Decide return none, and the consumer hears the id only in ExecHandler::on_submitted, after the encode, in a SubmitHandle that names no command. So a consumer that decides through the ladder cannot key those commands, and a replay of its journal counts their contexts unsupplied (0138 item 2).
+
+Scope in crates/fbc-runtime: give the consumer each ladder command's account and request id together with the command it pushed, before or at its submission, without changing what the host submits or when (0100's order: one at a time, each once every order-entry session holds nothing, re-checked at encode). The shape (a return from the host's submission, a Decide callback, or a handle on the pushed entry) is the implementer's; a change to Decide's or Ladder's contract is recorded in a decision record augmenting 0100 and 0138. Update 0138's limit only by a new record, never in place. Error paths tested so coverage stays at or above coverage-floor.txt (0.2 points of slack).
+
+Serves BT-202. Decisions: 0057, 0100, 0101, 0138.
+
+**Done when:** Done when a shard-host test whose decide pass pushes places, an amend and a cancel onto the ladder learns, for each command it pushed, its account and request id with the command, journals them as 0101 annotations, and an ExecReplay of that journal supplied from those annotations alone counts no command unsupplied and hands the handler exactly what the live handler heard; a ladder command never submitted (Decide::unsubmitted) is given no request id.
+
+#### FBC-0vjl fbc-live: a Link method records a shard-host ladder command with the request id FBC-tpyv hands back, as Link::submit records its own — 2026-12-07 · bf780c85
+
+Record 0155's Consequences: the link knows only what goes through Link::submit. A command the
+shard host submits from a decide pass's ladder (0100) is to the link the session's own: it gets
+no send time, a place of it not sent or refused stays PendingNew, and its places are not among
+the link's live orders. So until this lands, a consumer using the link submits through
+Link::submit only, outside the ladder, and a protective cancel can wait behind a whole decide
+pass, giving up 0002's one-signature bound. This ticket adds a Link method that takes a ladder
+command and the request id FBC-tpyv hands back at the host's submission, before the session
+reports it sent (0100 item 3), and records it as Link::submit records a command it sends.
+Decisions: 0002, 0057, 0100, 0155.
+
+**Done when:** A test in crates/fbc-live/tests/ submits a place and a cancel through the shard host's ladder,
+hands their request ids to the link's new method, and shows their outcomes routed, the place's
+send time recorded and the place among live_on's orders, as for Link::submit; a protective
+cancel a handler submits during the pass waits for at most one command in progress (0002);
+scripts/check.sh passes.
+
+#### FBC-mfcm Planner in Exit: a reducing-side order resting from before Exit that is unmarked or larger than the position is left as it is — 2026-12-07 · 2c80fc49
+
+Found while fixing RA103-2 on PR #103 (FBC-0j3). In a market in Exit, the ExecutionPlanner now cancels every order it holds on a side that does not reduce the position (decision 0065 rule 8). An order it placed on the reducing side before Exit (an ordinary quote from Quoting) is planned as in any state: when the desired quote is unchanged it is left resting even if it is not marked reduce-only or reducing, or if its remaining quantity plus the side's other exposure exceeds the position, so a fill could cross zero. Exit's admission (0063) only judges new places and amends. Since FBC-01w (0106) the record keeps the reducing classification (OrderRecord::reduces() holds counted_reducing), so 'marked' can be read back from the record, but nothing cancels on it yet.
+
+The same gap opens inside Exit: a fill on no order of that side (a venue-initiated fill under 0120, or an own fill of an order the registry does not track, FillRouted::OursUntracked) can shrink the position under a marked order, leaving it larger than the position. And it blocks the crossing intent: a 0110 cross next to a pre-Exit ordinary order on that side is refused CrossesZero at every pass, because the planner's crossing_room counts only reducers while Exit's admission counts every order's exposure on the side.
+
+Decide whether the planner cancels (or amends to a marked, in-size order) such orders on entering Exit and when a position move inside Exit leaves one oversized.
+
+**Done when:** Done when planner tests in crates/fbc-oms/tests/ (planner.rs, and crossing.rs for the crossing intent) show that, in Exit:
+- an order the planner placed on the reducing side before Exit that is unmarked, or whose side exposure would let the position cross zero, is cancelled (or brought within Exit's admission) in the first pass;
+- a marked order that a position move inside Exit left oversized (a 0120 venue-initiated fill, or an own fill of an order the registry does not track) is cancelled or brought within Exit's admission, at the next pass and when the fill lands;
+- a 0110 crossing intent next to a pre-Exit ordinary order on that side is no longer refused CrossesZero once that order is dealt with;
+and a decision record states the rule.
+
+#### FBC-zsfz fbc-oms: in Exit, on a venue that declares reduce-only, every exit place, batch item and amend carries the venue's reduce-only flag, so a fill racing the order in flight cannot take the position across zero — 2026-12-07 · 9fd08643
+
+Codex P1 on PR #106 (FBC-pfds) at 87618ff, https://github.com/FueledByChai/fueledbychai-rs/pull/106#discussion_r4209703265: Authorization::check_at_submit (decision 0066) refuses an Exit command once a fill the process applied moved the position, but a fill can still land after the check (crates/fbc-runtime/src/exec_session.rs:1486-1497 on main aa819b77 checks, then encodes synchronously and writes), and, larger, the venue can execute a fill while the command is in flight to the matching engine, which no client-side check can see. On a venue whose OrderCaps::reduce_only is true, only the venue's reduce-only flag closes that window. Decision 0063 admits an exit marked by NewOrder::reducing alone (the 'venue flag alone' alternative was not taken), so an Exit order sent without the flag can still cross zero in that window. Proposal: in Exit, on a venue declaring reduce_only, refuse (ExitRefusal) a place, batch item or amend whose placement lacks the venue flag; venues without the flag keep 0063's classification and the 0066 check. Needs a decision record superseding part of 0063; owner may prefer to keep 0063.
+
+**Done when:** Done when a test in crates/fbc-oms/tests/ shows, on a market in Exit whose venue declares reduce_only, a place, a batch item and an amend without the venue's reduce-only flag refused with an ExitRefusal and the same with the flag built, while on a venue without the flag the reducing classification still admits them, and a decision record states the rule, including what becomes of 0106's emulated reduce-only orders in Exit on such a venue and how the registry learns the venue's flag (both put to the owner on 2026-11-17).
+
+#### FBC-s3p2 fbc-runtime: an order-entry consumer cannot stop a session only after the frames it already received are decoded — 2026-12-07 · 42ecf550
+
+Codex r4217056359 and r4217056350 on PR #114 (FBC-x69b, head 06a8c5d). The
+ticket had two parts. Part 1, a consumer that could not see a decode error
+while the session ran, landed in d75f66f6 (FBC-elg7): ExecHandler gained
+on_decode_error, and testnet_trade refuses the place on a decode error. This
+ticket is now part 2.
+
+Dropping ExecControl stops the session without decoding frames already waiting
+on the socket. On a control drop the epoch ends through take_stopped
+(crates/fbc-runtime/src/exec_session.rs), which hands no waiting frame to the
+codec, and Legs::stop (exec_session/legs.rs) does the same for each leg, as
+0053's "a stop ends the epoch at once" chose. So a consumer's final audit
+cannot cover a fill or position frame that arrived just before the stop, and
+testnet_trade's DONE ok can miss such a frame.
+
+Wanted: a drain-then-stop beside the drop (which stays the immediate stop),
+decoding and handing on every frame and HTTP result already received on every
+connection, then stopping; the drained inputs journaled before the epoch's
+end, in journal order (0006), so decoder replay (0138) feeds them to its codec.
+Options for the barrier: a drain of what is already received; that plus a
+round trip per connection; or a final REST position read by the consumer,
+which cannot meet the done line. Decisions: 0006, 0053, 0138.
+
+**Done when:** Done when a drain-then-stop decodes and hands on every frame and HTTP result
+already received, on the order connection and every leg (the paths that end
+through take_stopped and Legs::stop today), proven by a deterministic
+fbc-runtime test, then testnet_trade audits after it.
+
+#### FBC-rqz0 Decision and fbc-runtime: an on-demand resync through the order-entry session, compared by fbc-oms at its watermark, so a consumer reads positions with no login of its own — 2026-12-08 · 78ce4b06
+
+The owner's choice of 2026-11-23 on FBC-bddu, recorded in record 0155 point 7: fbc-live holds the
+positions comparison and its re-read rule, and the read itself stays the consumer's, so the 24/7
+consumer would need an authenticated REST reader of its own (the samples' src/auth_rest.rs does
+this with a second login). This ticket adds a venue-generic read instead: a resync the consumer
+asks of the session on demand, sent on the session's own login, journaled, its answer compared by
+fbc-oms at its watermark (0055). A resync in the middle of an epoch touches 0058's gate (places
+held until the epoch's resync ends), so it needs a decision record of its own, which the owner
+approves. Decisions: 0055, 0058, 0094, 0155.
+
+**Done when:** A decision record states how an on-demand resync meets 0058's gate; tests in
+crates/fbc-runtime/tests/ on the conformance toy show a resync asked mid-epoch sent on the
+session's login, journaled and replayed, and its answer compared by fbc-oms at its watermark with
+no place refused that 0058 would not refuse; fbc-live's positions comparison can take it as its
+reading; scripts/check.sh passes.
+
+#### FBC-l0y7 fbc-live: say which market a fill moved, so the consumer runs ExecutionPlanner::on_fill on that market in Exit — 2026-12-08 · 0bf0c772
+
+FBC-mfcm (its record, 0168, not yet landed) makes ExecutionPlanner::on_fill cancel, in Exit,
+each order the planner holds that Exit's admission refuses as it rests once a fill moved the
+position, and makes running on_fill the consumer's duty for the market a fill moved. fbc-live's
+Note::Fill names no market, so a consumer acting only on the link's notes must run on_fill on
+every market of the account in Exit after every fill, or leave an oversized order resting until
+the next pass. This ticket makes the link say which market a fill moved: the note names its
+instrument, or the Link hands the consumer the markets a fill moved. It covers an order's fill,
+a venue-initiated fill (0120), and an order update that reports a fill before its fill event.
+Decisions: 0012, 0063, 0120, 0155.
+
+**Done when:** Done when a test in crates/fbc-live/tests/ shows an order's fill, a venue-initiated fill (0120)
+and an order update reporting a fill before its fill event each handed to the consumer with the
+market it moved, and a consumer acting only on what the link hands it runs ExecutionPlanner::
+on_fill on that market alone and gets the cancel FBC-mfcm's record states for an order the fill
+left past the position. AGENTS.md's Layout is updated.
+
+#### FBC-a4wm fbc-oms: on a venue with no reduce-only flag, a crossing intent is one capped IOC without it, sized against every order on its side, its remainder cancelled — 2026-12-08 · ec6d69d1
+
+The build record 0156 (FBC-224w) names first; discovered from FBC-224w. On a venue whose
+OrderCaps::reduce_only is false (QFEX), the execution planner plans a crossing intent as one
+price-capped limit order without the venue flag, classified reducing, never post-only, IOC where
+the caps take it (else 0110's synthetic IOC), reported with a new Downgrade::NoReduceOnly (a public
+API change), instead of refusing it ReduceOnlyUnsupported. Its size is at most the position's size
+on the side it reduces less every other order of ours there at its OrderRecord::exposure, read as
+Exposure::admit_exit reads it; an emulated order that would pass the position's size with it is
+cancelled and the cross waits (AwaitsEmulatedCancel, judged on that measure). At most one live per
+attempt. A venue IOC is cancelled at every pass until terminal once a fill is reported on it or,
+on a two-phase venue, once the caps' risk-reject window has passed since its acknowledgement
+arrived (a time fbc-oms records), never before either; a synthetic IOC at once. Flagged venues
+keep 0110. Waits on FBC-224w's record and FBC-mfcm. Decisions: 0063, 0066, 0106, 0110, 0112, 0153.
+
+**Done when:** crates/fbc-oms/tests/crossing.rs on QFEX-shaped caps (reduce_only false, two-phase), in Exit and
+Quoting: the cross planned without the flag and reported NoReduceOnly; sized beside ordinary,
+PendingNew, Unknown and emulated orders and unaccounted fills so the side never passes the
+position; an emulated order cancelled and waited for; an ACK with no fill cancelled only once the
+window has passed since it; a fill's remainder cancelled; refused at submit after a fill moved
+the position, then planned again; at most one live; flagged venues unchanged; scripts/check.sh
+passes.
+
+#### FBC-xf9y fbc-venue-qfex: the no-probe codec encodes 0156's crossing IOC without reduce_only and cancels its remainder by venue id — 2026-12-09 · 02ff07f4
+
+The second build record 0156 (FBC-224w) names. The QFEX order-entry codec for a configuration with
+no probe mode (FBC-aecm) encodes the planner's crossing IOC of 0156 without reduce_only, and its
+remainder's cancel by venue id, against the conformance stub. It waits on the fbc-oms build, on
+FBC-aecm, and on FBC-jdj7 (an IOC_PARTIALLY_FILLED order ending, so a partial fill frees the next
+attempt instead of leaving the IOC on the Unknown ladder). Decisions: 0110, 0132, 0151.
+
+**Done when:** Tests in crates/venues/fbc-venue-qfex/tests/ against the conformance stub show the crossing IOC
+encoded without reduce_only as an IOC at its cap, its remainder cancelled by venue id after a
+reported partial fill, and a partial fill ending the IOC so the next attempt is planned;
+scripts/check.sh passes.
+
+#### FBC-tfxk QFEX probe codec: a fill whose order's final order_response arrives first is lost if the connection drops between them (0147 item 3's limit) — 2026-12-09 · 67eb8ee8
+
+Found fixing Codex's P1 on PR #258 (FBC-jxau, 2026-11-13). The QFEX probe codec forgets an order it placed once a live order_response shows it ended on an epoch whose resync had already ended (decision 0147 item 3 keeps it only while a resync has not yet ended). If QFEX sends an order's final order_response (FILLED with nothing remaining) before that order's fill_response, and the connection drops between the two, the fill is never decoded live, and the next resync neither bounds its trades read by that order's send time nor matches its trade row as ours: the fill is lost. QFEX does not document the order of fill_response and the final order_response.
+
+Once FBC-9sk2's place-stage captures show that order (FBC-jdj7 reads fill timing from them): if fill_response can follow the final order_response, keep an ended order until its fill quantity is accounted for (cum filled reached by fills decoded, or a resync bracket has read its trades), bounded so the set cannot grow during one long epoch; if captures show fill_response always comes first, record that and close this as covered.
+
+**Done when:** Either crates/venues/fbc-venue-qfex/tests/probe_resync.rs shows an order whose FILLED order_response arrived with nothing remaining, its connection then dropping before its fill_response, has that fill replayed by the next resync with our side, with the kept set bounded; or a fixture from FBC-9sk2's captures shows fill_response precedes the final order_response and the codec's doc cites it. scripts/check.sh passes.
+
+#### FBC-ydat QFEX model orders every timing-dependent probe test by the conformance stub's barrier or recorded close, never by a timer or a wider margin — 2026-12-09 · 2b96149a
+
+Split from FBC-4ptk on 2026-11-19. FBC-4ptk now builds the conformance stub's ordering tools: Pusher::barrier, a responder's first answer held until another connection's close is recorded, and TCP_NODELAY on accepted sockets. This ticket uses them in the QFEX model.
+
+Order every timing-dependent probe test by a barrier or a recorded close, never by a timer or a wider margin. The cases are the five kinds in FBC-4ptk's description, plus those its comments add:
+1. MDS pushes the session must read before it acts (crossed_on_place, touch_moves, touch_moves_at_arm, touch_on_place).
+2. The stub's record of a client's graceful close or drop (the after-close knobs, the reads after a drop, and the knobs keyed on dropped() or on a connection's end).
+3. A frame after the last one the session waits on.
+4. Timer windows while a close waits for room.
+5. maker_fill, and compare_reads's two 150 ms waits.
+
+Where a margin stands in for an ordering today, replace it: wait_past_a_drop (FBC-ou9g's 2500 ms for the reads after a drop) and the 1-or-2 count in a_position_frame_before_or_after_a_fill_leaves_the_flatten_to_the_registry. Do this only if the ordering makes the test exact.
+
+Build it after FBC-4plj, which edits the same files (tests/qfex_preprod_probe/model.rs and place_stages.rs), so neither has to be restacked onto the other twice.
+
+Where it lives: crates/fbc-examples/tests/qfex_preprod_probe/ (model.rs, place_stages.rs, crossing.rs, compare_reads.rs and their siblings). No agent runs anything against QFEX.
+
+**Done when:** The QFEX model orders every case of FBC-4ptk's five kinds, and those its comments add, by a barrier or a recorded close. Each such test fails when the model pushes its frames, or the stub records the close, 50 ms late with the ordering off, and passes with it on. A test that cannot be ordered is rewritten so its outcome does not depend on the order, or removed with its reason. With FBC-qtjn's lease fix in place, the qfex_preprod_probe binary passes 20 runs of 20 with two binaries at once. scripts/check.sh passes, and the binary passes on CI.
+
+#### FBC-dyo3 QFEX resync ends the orders the account-wide arm cancelled while the connection was down, through GET /user/historic-orders (a record amending 0132 item 5) — 2026-12-09 · ba00db9d
+
+Intent: QFEX's account-wide arm cancels every open order of the account when the trade
+connection drops. QFEX replays no update for those orders, and the resync ends no order (0132
+item 5, missed ends). So after each reconnect every order of ours that rested before the drop
+stays counted as resting, holding resting-cap headroom. 0132 item 5 names
+GET /user/historic-orders as a possible fourth read for a later record. FBC-be57 built that read
+for the probe's drop-test verdict only.
+
+This ticket (updated 2026-12-09 to the record the owner approved that day):
+
+1. A decision record, amending 0132 item 5 for QFEX's codec with no qfex.exec.mode when both of
+   the consumer's new keys, qfex.exec.history_reread and qfex.exec.history_wait, are set (every
+   mode refuses them). After its epoch's own ResyncEnd, on a timer of its own, the codec reads
+   GET /user/historic-orders for the orders of ours the resync did not list open. An order one
+   whole page lists CANCELLED, by its exact client id, has its trades read again by its order
+   id and ends as one Canceled(Venue) update, its filled part the larger of what was known and
+   what that read lists. The reads are Normal traffic, end nothing they cannot judge, count each
+   refusal, and stop at the history_wait bound.
+2. The code, in fbc-venue-qfex (src/probe.rs for the keys, src/exec/resync.rs and src/exec/mod.rs
+   for the watch and the reads, src/account_reads.rs for the shared request), its request signed
+   by the read headers src/auth already gives the other reads.
+
+Decisions: 0055, 0132, 0147, 0164.
+
+**Done when:** The record and its index line land, quoting the owner's acceptance. A test against the conformance stub drops a session with two orders of ours resting, reconnects, and the codec's history read, made on its own timer after the resync's ResyncEnd, ends both, with no cancel sent for either. With neither key set, and under every mode, the codec acts as before. The probe's drop-test verdict tests pass unchanged. scripts/check.sh passes.
+
+#### FBC-aaeu Exit: end the orders of ours the planner does not hold that Exit refuses as they rest (a resync's, the consumer's own) — 2026-12-10 · ba4df75b
+
+FBC-mfcm (its record, 0168, not yet landed) has the planner cancel, in Exit, each order it holds
+that Exit's admission refuses as it rests, and leaves the orders it does not hold to the
+consumer: an earlier run's orders a resync registered after a restart, and orders the consumer
+placed itself. While such an order holds its side past the position, or rests unmarked, the
+planner's orders on that side are cancelled and its places refused, so a Flatten or Wind-down
+stalls, and the order can fill past zero. Nothing in the library ends it today but the kill
+switch or a sweep the consumer starts. This ticket gives the consumer a library path to run at
+Flatten and Wind-down (an fbc-live sweep, say) that ends every order of ours Exit's admission
+refuses as it rests, or a decision record stating the consumer's duty instead.
+Decisions: 0012, 0063, 0155, 0157.
+
+**Done when:** Done when a test shows an order of ours the planner does not hold ended in Exit by the new path,
+both one a resync registered and one the consumer placed directly, while an order Exit admits as
+it rests is left; and the planner's level is placed again within the position once the order
+ends. If the owner chooses a record stating the consumer's duty instead, done when that record
+lands and AGENTS.md's Layout names the duty.
+
 ## v0.0.8 — 2026-12-04 (v0.0.7..58a91d9b)
 
 137 tickets, PRs #186 to #326, decision records 0114 to 0166. This release adds three crates.
