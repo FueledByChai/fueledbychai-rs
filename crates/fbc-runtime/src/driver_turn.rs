@@ -1,5 +1,6 @@
 //! Waiting until the runtime has polled its I/O and time drivers, wherever on a current-thread
-//! runtime the waiting task is polled (FBC-y0cj, decision 0100 items 2 and 4).
+//! runtime the waiting task is polled (FBC-y0cj, decision 0100 items 2 and 4): for the shard
+//! host's rounds and for an order-entry session's drain (FBC-0imh, decision 0169 item 3).
 //!
 //! A frame the kernel has delivered stays unseen until the runtime polls its I/O driver: tokio
 //! holds the socket not readable until then. `tokio::task::yield_now` hands the task's waker to
@@ -20,14 +21,21 @@
 //! are always awake still gets there. It does not block there while its list holds a waker, so
 //! the wait is never for an event. A `LocalSet` has no list of its own: its tasks' wakers reach
 //! the scheduler that polls the set. A `LocalRuntime` runs the same scheduler. The unit tests
-//! below and `tests/shard_host.rs` hold this, so a tokio that does otherwise fails there.
+//! below, `tests/shard_host.rs` and `tests/exec_endpoints.rs` hold this, so a tokio that does
+//! otherwise fails there.
+//!
+//! The same list holds the waker of an operation the task's spent coop budget cut short
+//! (`task::coop`), so after such a cut a set of futures that polls only those woken, as a
+//! session's HTTP requests are, polls that one again only once the turn is over.
 //!
 //! **Where it cannot be.** Where no scheduler polls the task, the waker is woken at once, no
-//! driver polled: `block_on` of a multi-thread runtime or of a runtime's `Handle`, and a poll
-//! outside tokio. [`driver_turn`] says so. On a multi-thread runtime's worker the list is woken
-//! after the worker tried for the one driver its workers share, which another worker may hold
-//! (`Parker::park_timeout`), so the wake proves no driver poll; [`can_turn`] refuses that
-//! runtime by its flavor.
+//! driver polled: `block_on` of a multi-thread runtime or of a runtime's `Handle`, a
+//! `Runtime::block_on` while another thread drives that runtime, and a poll outside tokio.
+//! [`driver_turn`] says so. On a multi-thread runtime's worker the list is woken after the worker
+//! tried for the one driver its workers share, which another worker may hold
+//! (`Parker::park_timeout`), so the wake proves no driver poll; [`can_turn`] refuses that runtime
+//! by its flavor. The shard host refuses to run where [`can_turn`] is false; a session run alone
+//! runs there, its drain falling back to one `yield_now` where [`driver_turn`] is false.
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;

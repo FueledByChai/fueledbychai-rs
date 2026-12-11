@@ -528,7 +528,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     and no codec timer fired, request deadline handed on, silence judged or rotation taken from
     then on, the commands waiting reported `NotSent(Disconnected)`, within the consumer's bound
     (zero refused, no default), counted (`ExecCounters::drained`, `drains_cut`; FBC-s3p2, 0169;
-    `tests/exec_endpoints.rs`, `tests/shard_host.rs`); the
+    `tests/exec_endpoints.rs`, `tests/shard_host.rs`), each yield of the drain waiting until the
+    runtime has polled its I/O driver (`src/driver_turn.rs`), so in any task a current-thread
+    runtime's scheduler polls it hands on what the kernel had delivered as it began; where no such
+    wait can be made, on a multi-thread runtime for one, each yield is one `yield_now`, which
+    promises no such poll; and beside a branch of the task that spends every poll's budget first
+    it reads nothing and its bound cuts it (FBC-0imh); the
     codec's HTTP requests and timers answered only to the epoch that asked, `on_timer` given
     exactly the nonces it asks for, and its keepalive its own timer (0056); its `ExecOrders`
     reads now on the session's shard clock as the session does (`ExecOrders::now`) and says
