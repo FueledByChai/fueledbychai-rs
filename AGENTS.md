@@ -2213,9 +2213,10 @@ holds two of them for one pull request. The rules after the three roles bind all
   README saying how it was run and which buffers Hibachi's docs print.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
-  balance and a stop order) and answers to `GET /user/subaccounts` and `GET /user/positions` in
-  its REST reference's shapes, every id, `user_id` and value made up, its `SYNTHETIC` file
-  citing each shape.
+  balance, a stop order and the `get_order_response` that answers an order query, which no
+  capture shows and the codec reads and pushes nothing from, FBC-1ef2) and answers to
+  `GET /user/subaccounts` and `GET /user/positions` in its REST reference's shapes, every id,
+  `user_id` and value made up, its `SYNTHETIC` file citing each shape.
   `fixtures/qfex/exec-recorded/arm-production/` holds the frames QFEX production sent on the
   trade sockets of stage one's two sessions (FBC-291a), as the probe captured them: identifiers
   blanked to `2`s, every number of a frame that echoes no request zeroed, and each `symbol`

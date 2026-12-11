@@ -18,6 +18,11 @@
 //! only a `fill_response` does. The resync (`resync.rs`) reads the rows of the pages it asked for
 //! here too: an open order's as an `order_response`'s ([`snapshot`]), and a trade's ([`trade`]).
 //!
+//! A `get_order_response` ([`ORDER_ANSWER`], FBC-1ef2), which QFEX's pages give as the answer to a
+//! `get_order` query and no capture shows, is held to an `order_response`'s shape and decodes to
+//! nothing ([`answer`], [`Decoded::Answer`]): the modes that decode count it. The recording-only
+//! codec does not recognise it.
+//!
 //! An order update's filled part is the frame's `quantity` less its `quantity_remaining`, a
 //! `CANCELLED`'s and an `IOC_CANCELLED`'s included, but under `production_supervised`, where
 //! decision 0166's fence (c) sets a cancel's to zero in `mod.rs` once decision 0162 item 2 has
@@ -40,14 +45,22 @@ use rust_decimal::prelude::ToPrimitive;
 use super::ids;
 use super::json::{self, Kind, Member, Node};
 
-/// The private-state envelopes the codec recognises, each the frame's only top-level member.
-pub(crate) const ENVELOPES: [&str; 6] = [
+/// The envelope of the answer to a `get_order` query, as QFEX's pages give it, read 2026-12-11:
+/// the [get_order page](https://docs.qfex.com/websocket/channels/trade/get_order)'s example, and
+/// the trade AsyncAPI's `GetOrderResponse`, whose one member holds an `order_response`'s schema.
+/// No capture shows one (FBC-1ef2).
+pub(crate) const ORDER_ANSWER: &str = "get_order_response";
+
+/// The private-state envelopes the codec recognises, each the frame's only top-level member:
+/// [`ORDER_ANSWER`] in the modes that decode alone.
+pub(crate) const ENVELOPES: [&str; 7] = [
     "order_response",
     "fill_response",
     "all_orders_response",
     "user_trades",
     "user_trades_response",
     "position_response",
+    ORDER_ANSWER,
 ];
 
 /// An order status the codec has seen QFEX send and reads; no other is read until private
@@ -88,16 +101,18 @@ pub enum PrivateState {
     Position { position: Decimal },
 }
 
-/// Inspects `top`, a frame's top-level members: `None` when it names none of [`ENVELOPES`], an
-/// error when it names more than one, or when the one it names is not as documented. The error
-/// names what was wrong, never a value.
+/// Inspects `top`, a frame's top-level members, for the recording-only codec, which does not
+/// recognise an [`ORDER_ANSWER`]: `None` when it names none of the other [`ENVELOPES`], an error
+/// when it names more than one, or when the one it names is not as documented. The error names
+/// what was wrong, never a value. That codec ends its epoch on every one of them (FBC-zeb0), so
+/// an answer it recognised would end it too.
 pub(crate) fn inspect(
     top: &[Member<'_>],
     scope: &DecodeScope<'_>,
 ) -> Option<Result<PrivateState, &'static str>> {
     let mut found = top
         .iter()
-        .filter(|(name, _)| ENVELOPES.contains(&name.as_ref()));
+        .filter(|(name, _)| name != ORDER_ANSWER && ENVELOPES.contains(&name.as_ref()));
     let (name, body) = found.next()?;
     if found.next().is_some() {
         return Some(Err("ambiguous private envelope"));
@@ -404,6 +419,13 @@ pub(crate) enum Decoded {
     /// An `all_orders_response` or a trade history page no read of the resync in flight asked
     /// for, inspected as the recording-only codec inspects it.
     Page,
+    /// A `get_order_response` ([`ORDER_ANSWER`]), read and carrying nothing, whatever order it
+    /// names and whether a query of it is in flight or not (decision 0156's Consequences: it
+    /// "pushes nothing"). It is never an order update. No record says which query it answers,
+    /// what its `status` and its `quantity_remaining` state of the order by the time it comes,
+    /// or how QFEX answers for an order that has ended, so nothing here may end, revive or
+    /// shrink an order on it (FBC-39up).
+    Answer,
     /// An order, fill or position frame on a symbol the spec table does not hold (decision
     /// 0147 item 2).
     Unheld,
@@ -442,6 +464,7 @@ pub(crate) fn decode(
         "order_response" => order(body, scope, specs),
         "fill_response" => fill(body, scope, specs).map_err(Misread::from),
         "position_response" => position(body, specs).map_err(Misread::from),
+        ORDER_ANSWER => answer(body, scope).map_err(Misread::from),
         _ => one(name, body, top, scope)
             .map(|_| Decoded::Page)
             .map_err(Misread::from),
@@ -495,12 +518,7 @@ fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<
         }
     };
     let read = read_row(row, scope)?;
-    // FILLED names its trade (the changelog of 12 Nov 2025); it is never read further.
-    if json::get(row, "trade_id").is_some_and(|id| {
-        !matches!(id.kind, Kind::Literal("null")) && !id.str().is_some_and(ids::uuid_form)
-    }) {
-        return Err(Misread::Shape);
-    }
+    trade_named(row)?;
     let Some(spec) = held(row, specs)? else {
         return Ok(Decoded::Unheld);
     };
@@ -531,6 +549,49 @@ fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<
         status,
         echo: echo(row),
     })
+}
+
+/// Reads a `get_order_response` ([`ORDER_ANSWER`]), held to the shape of an `order_response`: a
+/// symbol, what [`read_row`] reads and its `trade_id`. It is read more loosely in three ways,
+/// since nothing of it is pushed:
+///
+/// - its `status` need not be there, as the get_order page's example, an excerpt, names none,
+///   and no status is unmapped;
+/// - a status that says the order was not found, or that refuses the query, is not held to the
+///   order's members, since no page shows what such an answer carries: `NOT_FOUND` ("requested
+///   order was not found" on the enums page) and `NO_SUCH_ORDER` are read for the `order_id`
+///   alone, as [`Decoded::NoSuchOrder`] is, and one of [`REJECTS`] for nothing more, since an
+///   `order_response` with one is not held to them either;
+/// - its numbers are not read on the symbol's grid, and the symbol may be one the spec table does
+///   not hold, as in a page no read asked for.
+fn answer(body: &Node<'_>, scope: &DecodeScope<'_>) -> Result<Decoded, &'static str> {
+    let row = object(body)?;
+    let status = match json::get(row, "status") {
+        Some(status) => Some(status.str().ok_or("status")?),
+        None => None,
+    };
+    match status {
+        Some("NOT_FOUND" | "NO_SUCH_ORDER") => {
+            order_id(row, scope)?;
+        }
+        Some(refusal) if REJECTS.iter().any(|(code, _)| *code == refusal) => {}
+        _ => {
+            symbol(row)?;
+            read_row(row, scope)?;
+            trade_named(row)?;
+        }
+    }
+    Ok(Decoded::Answer)
+}
+
+/// `FILLED` names its trade (the changelog of 12 Nov 2025), so a row's `trade_id` is absent, null
+/// or a UUID; it is never read further.
+fn trade_named(row: &[Member<'_>]) -> Result<(), &'static str> {
+    let named = json::get(row, "trade_id").filter(|id| !matches!(id.kind, Kind::Literal("null")));
+    match named {
+        Some(id) if !id.str().is_some_and(ids::uuid_form) => Err("trade_id"),
+        _ => Ok(()),
+    }
 }
 
 /// What an `order_response` and a page's order row both name: the order, its side, its price

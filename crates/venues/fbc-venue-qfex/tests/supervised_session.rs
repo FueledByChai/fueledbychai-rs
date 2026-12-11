@@ -1,6 +1,7 @@
 //! FBC-cnyh: decision 0166's three fences on the codec `production_supervised` builds, and a
 //! rehearsal of the mode on QFEX's factory against the conformance stub; FBC-e0mj: a quote
-//! QFEX refuses; and FBC-valg: a refusal that answers no place, told to the consumer.
+//! QFEX refuses; FBC-valg: a refusal that answers no place, told to the consumer; and FBC-1ef2:
+//! the Unknown ladder's query, answered.
 //!
 //! - **Fence (a): one connection epoch per codec.** A second or later `on_open` asks for no
 //!   nonce, writes nothing, the authentication included, ends its epoch and is counted, so the
@@ -45,6 +46,13 @@
 //!   pushed right after the authentication. Against the stub, through fbc-live's link, each is
 //!   noted as a problem naming the status and never as a refused login, while the order it names
 //!   goes on counting as resting in fbc-oms until a cancel ends it.
+//! - **The Unknown ladder's query** (decision 0156's Consequences, FBC-1ef2). Under the mode, an
+//!   order whose cancel goes unanswered is queried through fbc-live's `Link::ladder`, and the stub
+//!   answers the `get_order` with a `get_order_response` as QFEX's pages give it, which no
+//!   capture shows. The epoch stays open, so another order of ours is cancelled on the same
+//!   connection; the answer moves neither order, the query ends `Unknown` at its deadline, and
+//!   the queried order counts as resting whole until a later cancel ends it. The codec's side, in
+//!   every mode that decodes, is `tests/order_answer.rs`.
 //!
 //! The rules the record leaves to the consumer and the owner (its items 9 and 10: one account,
 //! no reconnect, the empty start checked in QFEX's app, the proxy, the span, the two shapes) are
@@ -81,7 +89,9 @@ use fbc_core::{
     SubmitHandle, SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig, VenueFactory,
     VenueOrderState, WallNs,
 };
-use fbc_live::link::{Link, LinkHandler, Note, described};
+use fbc_live::link::{
+    LadderNote, LadderPass, Link, LinkHandler, Note, Queried, QueryRead, described,
+};
 use fbc_oms::{
     Admission, ArmRefusal, CancelChoice, EntryState, ExitKind, FillLedger, LeaseKeys, Leases,
     LedgerConfig, MarketCapsConfig, OrdState, OrderKey, PreTradeCaps, Registry, ResyncSnapshot,
@@ -1116,13 +1126,17 @@ fn a_refusal_before_the_stream_is_authenticated_is_told_right_after_it_is() {
 // ----- Against the conformance stub -----
 
 /// What the stub's venue remembers: each order it accepted, by its venue id, and how many
-/// places it heard; and the status it refuses its first place with, if any, or names that place
-/// with once it has acknowledged it and sent its position (`refuses_late`), or sends before the
-/// last private channel is confirmed, naming no order (`refuses_early`).
+/// places and cancels it heard; and the status it refuses its first place with, if any, or names
+/// that place with once it has acknowledged it and sent its position (`refuses_late`), or sends
+/// before the last private channel is confirmed, naming no order (`refuses_early`); and, for a
+/// venue that rests every place, leaves its first cancel unanswered and answers a `get_order`,
+/// what that answer says is left of the order (`queried`).
 #[derive(Default)]
 struct Book {
     orders: HashMap<String, Value>,
     adds: u64,
+    cancels: u64,
+    queried: Option<&'static str>,
     refuses: Option<&'static str>,
     refuses_late: Option<&'static str>,
     refuses_early: Option<&'static str>,
@@ -1216,7 +1230,9 @@ impl Book {
                 position_response(symbol, "0", 1),
                 order_response(params, &vid, status, &qty),
             ],
-            _ if self.refuses.is_some() => vec![ack, position_response(symbol, "0", 1)],
+            _ if self.refuses.is_some() || self.queried.is_some() => {
+                vec![ack, position_response(symbol, "0", 1)]
+            }
             (_, 1) => vec![
                 ack,
                 position_response(symbol, "0", 1),
@@ -1235,13 +1251,33 @@ impl Book {
         Ok(frames.into_iter().map(Frame::text).collect())
     }
 
-    /// A `cancel_order` by venue id: the order cancelled with all of it left, on a flat account
-    /// where no place filled.
-    fn cancel(&mut self, params: &Value) -> Responded {
+    /// A `get_order` by venue id: the order as QFEX's get_order page and trade AsyncAPI give the
+    /// answer, an `order_response`'s members in an envelope of its own. No capture shows one.
+    fn get(&self, params: &Value) -> Responded {
+        let left = self
+            .queried
+            .ok_or("a get_order this venue does not answer")?;
         let vid = params["order_id"].as_str().ok_or("no order_id")?;
         let order = self.orders.get(vid).ok_or(format!("no order {vid}"))?;
+        let answer = order_response(order, vid, "ACK", left);
+        Ok(vec![Frame::text(answer.replacen(
+            "order_response",
+            "get_order_response",
+            1,
+        ))])
+    }
+
+    /// A `cancel_order` by venue id: the order cancelled with all of it left, on a flat account
+    /// where no place filled; nothing for the first one a venue that is queried hears.
+    fn cancel(&mut self, params: &Value) -> Responded {
+        self.cancels += 1;
+        let vid = params["order_id"].as_str().ok_or("no order_id")?;
+        let order = self.orders.get(vid).ok_or(format!("no order {vid}"))?;
+        if self.queried.is_some() && self.cancels == 1 {
+            return Ok(Vec::new());
+        }
         let qty = order["quantity"].to_string();
-        let held = if self.refuses_late.is_some() {
+        let held = if self.refuses_late.is_some() || self.queried.is_some() {
             "0"
         } else {
             "0.02"
@@ -1281,6 +1317,7 @@ fn responder(page: String, book: Arc<Mutex<Book>>) -> Responder {
             "get_user_orders" => Ok(vec![Frame::text(page.clone())]),
             "add_order" => book.add(&req["params"]),
             "cancel_order" => book.cancel(&req["params"]),
+            "get_order" => book.get(&req["params"]),
             other => Err(format!("not a request the stub answers: {other}")),
         }
     })
@@ -2209,6 +2246,174 @@ async fn a_refusal_before_the_stream_is_authenticated_is_no_refused_login_to_the
     let (ran, ()) = tokio::join!(session.run(), script);
     ran.unwrap();
     assert_eq!(session.counters().decode_errors, 0);
+}
+
+/// Cancels our order `cid` by its venue id through `link`, as a consumer does.
+fn cancel_ours(
+    link: &Rc<RefCell<Link>>,
+    orders: &ExecOrders,
+    acct: AccountKey,
+    cid: ClientOrderId,
+) -> RpcId {
+    let mut link = link.borrow_mut();
+    let caps = link.caps().clone();
+    let choice = link.reg().cancellable(cid).unwrap().cancel(&caps);
+    let CancelChoice::Send(cmd) = choice else {
+        panic!("the cancel waits for an acknowledgement");
+    };
+    let auth = link.reg().authorize(acct, cmd).unwrap();
+    link.submit(orders, auth).unwrap()
+}
+
+/// FBC-1ef2 on the wire, through fbc-live's link: under the mode two quotes rest and the first's
+/// cancel goes unanswered, so it ends `Unknown` and puts its order on fbc-oms's Unknown ladder.
+/// `Link::ladder` queries the order, the stub answers in a `get_order_response` with `left` of its
+/// 0.02, and the cancel of the second quote, sent behind the query on the same connection, is
+/// answered behind that answer and ends its order: the epoch is open. The answer pushed nothing,
+/// so the first order stays open, resting whole, with no part filled, and its query ends `Unknown`
+/// at its deadline; the ladder then wants a resync and queries no more, and a later cancel of the
+/// first order ends it.
+async fn the_ladder_queries(what: &str, left: &'static str) {
+    let dir = dir(what);
+    let symbol = setup::spec().venue_symbol;
+    let xmpl = setup::XMPL;
+    let two = Lots::new(2).unwrap();
+    let book = Book {
+        queried: Some(left),
+        ..Book::default()
+    };
+    let (server, _pusher) = stub_of(EMPTY_PAGE, FLAT, book).await;
+    let cfg = session_cfg(&server, PRODUCTION_SUPERVISED);
+    let (mut session, control, orders, link, acct) = linked(&cfg);
+    let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
+    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let (first, second) = (mint.mint().unwrap(), mint.mint().unwrap());
+    let mut control = Some(control);
+    // Waits for `rpc`'s answers, `want`, with the first epoch still open.
+    let answered = async |rpc: RpcId, want: &[SubmitOutcome]| {
+        until("an answer", &link, |link| {
+            let ended = (link.notes().iter()).any(|n| matches!(n, Note::EpochEnd { .. }));
+            assert!(!ended, "{what}: the epoch ended\n{:#?}", link.notes());
+            outcomes(link, rpc).len() >= want.len()
+        })
+        .await;
+        assert_eq!(outcomes(&link.borrow(), rpc), want, "{what}");
+    };
+    let resting = || link.borrow().registry().resting_on(xmpl, Side::Buy);
+    let script = async {
+        until("the session may place", &link, |_| orders.may_place()).await;
+        let lease = MarketLease::acquire(&dir.0, Qfex.id(), LABEL, &symbol).unwrap();
+        let started = link.borrow_mut().reg().start(xmpl, Leases::market(lease));
+        started.unwrap();
+        for (cid, px) in [(first, 20_050), (second, 20_040)] {
+            let placed = {
+                let mut link = link.borrow_mut();
+                let quote = post_only(cid, Side::Buy, 2, px, false);
+                let cmd = link.reg().place(quote).unwrap();
+                let auth = link.reg().authorize(acct, cmd).unwrap();
+                link.submit(&orders, auth).unwrap()
+            };
+            let levels = [accepted(AckLevel::Provisional), accepted(AckLevel::Final)];
+            answered(placed, &levels).await;
+        }
+        let lost = cancel_ours(&link, &orders, acct, first);
+        answered(lost, &[SubmitOutcome::Unknown]).await;
+
+        // The ladder's pass queries the first order alone, then the second is cancelled.
+        let (now, _) = orders.now();
+        let pass = link.borrow_mut().ladder(&orders, now);
+        let [(cid, query)] = pass.queries[..] else {
+            panic!("{what}: one query: {pass:?}");
+        };
+        assert_eq!(cid, first, "{what}");
+        let gone = cancel_ours(&link, &orders, acct, second);
+        answered(gone, &[accepted(AckLevel::Final)]).await;
+        until("the second order's end", &link, |link| {
+            link.live_on(xmpl) == [first]
+        })
+        .await;
+
+        // The stub answered the query before that cancel, and the answer moved nothing.
+        {
+            let link = link.borrow();
+            let rec = link.registry().get(first).unwrap();
+            assert_eq!(rec.state(), OrdState::Open, "{what}");
+            assert!(rec.unknown_since().is_some(), "{what}: still on the ladder");
+            assert_eq!((rec.cum_venue(), rec.cum_fills()), (Lots::ZERO, Lots::ZERO));
+            assert!(orders.may_place(), "{what}: the epoch is open");
+        }
+        assert_eq!(resting(), Some(two), "{what}: the first order rests whole");
+
+        // The query ends Unknown at its deadline; the ladder turns to resyncs.
+        until("the query's end", &link, |link| {
+            link.ladder_notes().len() == 2
+        })
+        .await;
+        let notes = link.borrow_mut().take_ladder_notes();
+        assert!(
+            matches!(
+                notes[..],
+                [
+                    LadderNote::Query { cid: asked, rpc, of: Queried::Ladder },
+                    LadderNote::QueryAnswer {
+                        cid: told,
+                        rpc: answered,
+                        read: QueryRead::Outcome(SubmitOutcome::Unknown),
+                        ..
+                    },
+                ] if (asked, rpc) == (first, query) && (told, answered) == (first, query)
+            ),
+            "{what}: {notes:#?}"
+        );
+        let pass = link.borrow_mut().ladder(&orders, now);
+        let waits = LadderPass {
+            resync_wanted: true,
+            ..LadderPass::default()
+        };
+        assert_eq!(pass, waits, "{what}: queried once");
+        assert_eq!(resting(), Some(two), "{what}");
+
+        let gone = cancel_ours(&link, &orders, acct, first);
+        answered(gone, &[accepted(AckLevel::Final)]).await;
+        until("the first order's end", &link, |link| {
+            link.live_on(xmpl).is_empty()
+        })
+        .await;
+        assert_eq!(resting(), Some(Lots::ZERO), "{what}");
+        assert_eq!(problems(&link.borrow()), Vec::<String>::new(), "{what}");
+        drop(control.take());
+    };
+    let (ran, ()) = tokio::join!(session.run(), script);
+    ran.unwrap();
+    let counters = session.counters();
+    assert_eq!(
+        (counters.attempts, counters.decode_errors),
+        (1, 0),
+        "{what}"
+    );
+    drop(session);
+    assert_eq!(server.connections().len(), 1, "{what}");
+    assert!(server.failures().is_empty(), "{what}");
+    let sent = kinds(&server, 0);
+    let want = [
+        "add_order",
+        "add_order",
+        "cancel_order",
+        "get_order",
+        "cancel_order",
+        "cancel_order",
+    ];
+    assert_eq!(sent[6..], want, "{what}");
+}
+
+#[tokio::test]
+async fn the_ladders_query_is_answered_open_and_the_other_order_cancels_on_the_same_connection() {
+    the_ladder_queries("queried-open", "0.02").await;
+}
+
+#[tokio::test]
+async fn the_ladders_query_is_answered_part_filled_and_the_first_order_still_rests_whole() {
+    the_ladder_queries("queried-part-filled", "0.01").await;
 }
 
 /// The contrast the flip makes (0055, 0067): the very flat snapshot the session's start gives

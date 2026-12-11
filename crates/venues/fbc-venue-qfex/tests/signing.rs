@@ -609,6 +609,11 @@ fn fixtures() -> Vec<(&'static str, String, Vec<&'static str>)> {
             vec!["order_response.user_id"],
         ),
         (
+            "get_order_response",
+            read("get_order_response.json"),
+            vec!["get_order_response.user_id"],
+        ),
+        (
             "all_orders_response",
             read("all_orders_response.json"),
             vec![

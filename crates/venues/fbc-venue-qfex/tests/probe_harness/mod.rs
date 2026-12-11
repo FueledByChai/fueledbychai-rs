@@ -669,6 +669,13 @@ pub fn order_frame(changes: &[(&str, Option<&str>)]) -> String {
     format!(r#"{{"order_response":{}}}"#, row(ORDER_ROW, changes))
 }
 
+/// A `get_order_response`, what QFEX's pages give as the answer to a `get_order` query
+/// (FBC-1ef2): [`ORDER_ROW`] with `changes`, since the trade AsyncAPI gives it the members of an
+/// `order_response`. No capture shows one.
+pub fn answer_frame(changes: &[(&str, Option<&str>)]) -> String {
+    format!(r#"{{"get_order_response":{}}}"#, row(ORDER_ROW, changes))
+}
+
 /// A `fill_response`: [`FILL_ROW`] with `changes`.
 pub fn fill_frame(changes: &[(&str, Option<&str>)]) -> String {
     format!(r#"{{"fill_response":{}}}"#, row(FILL_ROW, changes))

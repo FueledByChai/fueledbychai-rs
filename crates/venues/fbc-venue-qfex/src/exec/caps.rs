@@ -119,7 +119,10 @@ pub fn probe_exec_caps() -> ExecCaps {
             // 0132 item 8). Stage three cancelled P1 to P3 this way, each answered by a
             // `CANCELLED` naming its order (`fixtures/qfex/exec-recorded/pages-production/`).
             cancel_refs: TagSet::of(&[RefKind::Venue]),
-            // The `get_order` page: it takes a `symbol` and an `order_id`, never a client id.
+            // The `get_order` page: it takes a `symbol` and an `order_id`, never a client id. The
+            // page and the trade AsyncAPI, read 2026-12-11, answer it in a `get_order_response`,
+            // which no capture shows: the codec reads one and pushes nothing, so a query ends
+            // `Unknown` at its deadline (decision 0156's Consequences, FBC-1ef2).
             query_refs: TagSet::of(&[RefKind::Venue]),
             // A cancel names the venue's order id (the `cancel_order` page), which only the
             // order's `ACK` carries (the `order` page).

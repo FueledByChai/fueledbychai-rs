@@ -89,8 +89,8 @@ use serde_json::Value;
 use glue::{Glue, GlueHandler};
 
 use probe_harness::{
-    AAPL, NS, Out, RESYNC_TIMEOUT, Step, accepted, ack, authenticate, caps, cids, ctx, epoch,
-    fill_frame, gtc, http_on, loopback, nested, order_frame, probe_on, quoted, resync,
+    AAPL, NS, Out, RESYNC_TIMEOUT, Step, accepted, ack, answer_frame, authenticate, caps, cids,
+    ctx, epoch, fill_frame, gtc, http_on, loopback, nested, order_frame, probe_on, quoted, resync,
     run_twice_on, secrets, spec_for, specs, text, timer, venue_id, wire_cid, with,
 };
 use unprobed_venue::{
@@ -2040,6 +2040,55 @@ fn a_trades_page_past_its_deadline_holds_every_read_of_its_opening_until_it_come
     assert_eq!(outs[end].effects, vec![at_once(3)]);
     assert_eq!(codec.watched(), 2);
     assert_eq!(codec.nonces_for(CtxCall::Timer(history_timer(3))), 2);
+}
+
+/// FBC-1ef2: a `get_order_response`, what QFEX's pages give as the answer to a query and no
+/// capture shows, is no page of the resync's trades read nor of the history's: one that comes
+/// while either page is asked pushes nothing, and each read goes on as it would have.
+#[test]
+fn an_answer_to_a_query_is_no_page_of_the_resyncs_or_the_historys_reads() {
+    let answer = || {
+        Step::Frame(answer_frame(&[
+            ("client_order_id", Some(&quoted(&wire_cid(0)))),
+            ("order_id", Some(&quoted(&a()))),
+            ("quantity_remaining", Some("0.6")),
+        ]))
+    };
+    let run = |answered: bool| {
+        let mut script = Script::default();
+        let mut at = Vec::new();
+        let mut hear = |script: &mut Script| {
+            if answered {
+                at.push(script.add([answer()]));
+            }
+        };
+        two_held(&mut script);
+        // A's trades page is asked, then, once the history's read lists A cancelled, again.
+        hear(&mut script);
+        script.add(paged(&[row(&a(), 1, "0.4")], 1000));
+        script.add(paged(&[], 1000));
+        script.add([Step::Timer {
+            nth: BASE_TIMER,
+            at: 1_000,
+        }]);
+        hear(&mut script);
+        script.add([history_answer(BASE_HTTP, &[cancelled(0)])]);
+        hear(&mut script);
+        script.add([page(&[row(&a(), 1, "0.4")])]);
+        let (codec, mut outs, _) =
+            run_twice_on(&specs(), || unprobed_codec(&keyed(1000)), &script.0);
+        for at in at.iter().rev() {
+            assert_eq!(outs.remove(*at), Out::quiet());
+        }
+        assert_eq!(codec.counts().order_answers, at.len() as u64);
+        assert_eq!(codec.counts().pages_unasked, 0);
+        assert_eq!(history_counts(&codec), [1, 0, 0, 0, 0, 0, 0, 1, 0]);
+        outs
+    };
+    let outs = run(true);
+    assert_eq!(outs, run(false));
+    let end = vec![(fbc_core::VenueMeta::NONE, canceled(0, &a(), 40, 100))];
+    assert_eq!(outs.last().unwrap().events, end);
 }
 
 /// Item 7, the record's first proof: the bound is checked at each firing, per order, against the

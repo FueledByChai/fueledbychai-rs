@@ -13,6 +13,14 @@ directory was received from QFEX or belongs to an account.
   checked against QFEX. They prove which bytes the redaction names, and, for
   all_orders_response.json, how the probe's page decoder reads the documented shape
   (crates/venues/fbc-venue-qfex/tests/account_reads.rs), not what QFEX sends.
+- get_order_response.json (FBC-1ef2) is one frame in the envelope the get_order page
+  (https://docs.qfex.com/websocket/channels/trade/get_order) and the trade AsyncAPI's
+  GetOrderResponse give the answer to a get_order query, both read 2026-12-11. No capture shows
+  this answer. It carries every member of the AsyncAPI's OrderResponse, which that answer
+  refers to; the page's own example is an excerpt that omits status and the ids of the user and
+  the client among others. Its values are order_response.json's, with a part of the order
+  filled; the members that file omits are invented, and order_origin is PORT, the one value
+  QFEX's captured order_response frames carry (fixtures/qfex/exec-recorded/).
 - subaccounts.json, positions.json and positions_flat.json (FBC-h3z1) are hand-built REST
   answers in the shapes QFEX's REST reference gives ListSubaccountsResponseBody
   (https://docs.qfex.com/api-reference/rest/user/list-subaccounts) and

@@ -23,7 +23,8 @@ use fbc_core::ClientIdFormat;
 ///   [get_user_orders](https://docs.qfex.com/websocket/channels/trade/get_user_orders) example
 ///   responses carry a lowercase, hyphenated, 36-character UUID as `client_order_id`: the shape
 ///   this format writes. It may be one QFEX generated, since the add_order, cancel_order and
-///   modify_order examples answer with `""`.
+///   modify_order examples answer with `""`. (Read 2026-12-11, neither of the first two pages
+///   shows a response with a `client_order_id` any more.)
 /// - The other examples are short hyphenated labels (the
 ///   [cancel_order](https://docs.qfex.com/websocket/channels/trade/cancel_order),
 ///   [errors](https://docs.qfex.com/websocket/errors) and
