@@ -7,8 +7,10 @@
 //! everything is explicit and no `order.cancel_all` is sent (decision 0165, which the stub holds
 //! by failing on one); a run without `--mainnet` or `--sole-trader`,
 //! with a URL or chain id that is not mainnet's, or whose `GET /system/config` names another
-//! chain is refused before any order; Start is refused unless the resync was trustworthy; and no
-//! credential appears in what it prints.
+//! chain is refused before any order; Start is refused unless the resync was trustworthy; a place
+//! never acknowledged is asked about before the session closes, its order cancelled when it rests
+//! and named possibly live when the query fails (FBC-gkdz); and no credential appears in what it
+//! prints.
 //!
 //! The full path runs on Paradex's own factory, whose caps declare the snapshot source
 //! trustworthy (decision 0094). The refusals of a venue declaring it otherwise run through
@@ -390,14 +392,25 @@ struct Placed {
 /// cancel queued and then the order event closing the order; any other method, an instrument
 /// cancel-all among them (decision 0165), fails the script.
 fn responder(placed: Arc<Mutex<Placed>>) -> Responder {
-    responder_with(placed, false)
+    responder_with(placed, Place::Acknowledged)
 }
 
-/// As [`responder`]; `cotenant`: another program on the account (FBC-aoh5) cancels the order
-/// as it rests, by a user cancel the run never sent (`user_cancel_ws`): its order event comes
-/// before the place's reply, so no cancel of the run's can be in flight (Paradex takes none
-/// before the acknowledgement).
-fn responder_with(placed: Arc<Mutex<Placed>>, cotenant: bool) -> Responder {
+/// How the stub answers the place.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// With its order under [`VID`].
+    Acknowledged,
+    /// Another program on the account (FBC-aoh5) cancels the order as it rests, by a user
+    /// cancel the run never sent (`user_cancel_ws`): its order event comes before the place's
+    /// reply, so no cancel of the run's can be in flight (Paradex takes none before the
+    /// acknowledgement).
+    EndedByAnother,
+    /// Not at all.
+    Unanswered,
+}
+
+/// As [`responder`], the place answered as `place` says.
+fn responder_with(placed: Arc<Mutex<Placed>>, place: Place) -> Responder {
     Responder::new(move |frame: &Frame| {
         let Frame::Text(text) = frame else {
             return Err("a binary frame from the client".to_owned());
@@ -422,7 +435,10 @@ fn responder_with(placed: Arc<Mutex<Placed>>, cotenant: bool) -> Responder {
                     "size": p.size, "remaining_size": p.size, "status": "NEW",
                 });
                 let mut frames = Vec::new();
-                if cotenant {
+                if place == Place::Unanswered {
+                    return Ok(frames);
+                }
+                if place == Place::EndedByAnother {
                     let closed =
                         order_closed_by(5_000, VID, &p.cid, &p.price, &p.size, "user_cancel_ws");
                     frames.push(Frame::Binary(closed));
@@ -1358,7 +1374,7 @@ async fn an_order_ended_by_a_cancel_the_smoke_did_not_send_prints_the_warn_line(
     let placed = Arc::new(Mutex::new(Placed::default()));
     // auth, four subscriptions, the arm and the place: no cancel of the order is built, it
     // already ended, and Stop sends no cancel-all (decision 0165).
-    let with = responder_with(Arc::clone(&placed), true);
+    let with = responder_with(Arc::clone(&placed), Place::EndedByAnother);
     let stub = StubServer::start(script_with(with, 7), routes())
         .await
         .unwrap();
@@ -1385,4 +1401,109 @@ async fn an_order_ended_by_a_cancel_the_smoke_did_not_send_prints_the_warn_line(
     );
     assert!(printed.contains("DONE failed"), "{printed}");
     no_credential_in(&printed);
+}
+
+/// Runs mainnet_smoke against a stub that never acknowledges the place and answers the order
+/// query about it (`GET /orders-history`) with `history` of the order it saw placed, with a
+/// step timeout of 2 s, `frames` frames coming in on the socket: the report, what it printed,
+/// the methods it sent and the order placed.
+async fn run_unacknowledged(
+    history: fn(&Placed) -> HttpReply,
+    frames: usize,
+) -> (trade::Report, String, Vec<(String, Value)>, Placed) {
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let with = responder_with(Arc::clone(&placed), Place::Unanswered);
+    let shown = Arc::clone(&placed);
+    let routes = routes().route_fn(
+        Method::GET,
+        PathPattern::exact("/v1/orders-history"),
+        move |_| history(&shown.lock().unwrap()),
+    );
+    let stub = StubServer::start(script_with(with, frames), routes)
+        .await
+        .unwrap();
+    let mut smoke = smoke_on(&stub);
+    smoke.trade.step_timeout_secs = 2;
+    let (ran, printed) = run_on(&smoke, None, &ParadexFactory).await;
+    stub.finished().await.unwrap();
+    let report = ran.unwrap_or_else(|e| panic!("refused: {e}; it printed:\n{printed}"));
+    no_credential_in(&printed);
+    assert!(!report.ok, "{printed}");
+    assert!(printed.contains("DONE failed"), "{printed}");
+    // One place, never sent again (decision 0005), and one query of it, by our client id.
+    let (sent, p) = (sent(&stub), std::mem::take(&mut *placed.lock().unwrap()));
+    let creates = sent.iter().filter(|(m, _)| m == "order.create").count();
+    assert_eq!((creates, report.places_sent), (1, 1), "{sent:?}");
+    let asked: Vec<String> = stub
+        .http_requests()
+        .into_iter()
+        .filter(|r| r.starts_with("GET /v1/orders-history?"))
+        .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains(&format!("client_id={}", p.cid)),
+        "{asked:?}"
+    );
+    (report, printed, sent, p)
+}
+
+#[test]
+fn the_ladder_sends_no_cancel_by_client_id_within_the_smokes_longest_step_timeout() {
+    // The smoke bounds the flag on its own (`testnet_trade`'s test says why the bound counts).
+    let Ok(Parsed::Smoke(smoke)) = parse_with(&["--step-timeout", "120"]) else {
+        panic!("120 s is taken");
+    };
+    assert!(parse_with(&["--step-timeout", "121"]).is_err());
+    let longest = smoke.trade.step_timeout_secs + 5;
+    assert!(trade::MAX_UNKNOWN > Duration::from_secs(longest));
+}
+
+#[tokio::test]
+async fn an_unacknowledged_mainnet_order_shown_resting_is_cancelled_before_the_session_closes() {
+    let resting = |p: &Placed| {
+        let row = json!({
+            "id": VID, "client_id": p.cid, "market": MARKET, "side": "BUY", "type": "LIMIT",
+            "instruction": "POST_ONLY", "price": p.price, "size": p.size,
+            "remaining_size": p.size, "status": "OPEN", "cancel_reason": "", "flags": [],
+        });
+        reply(200, json!({ "results": [row] }).to_string())
+    };
+    // auth, four subscriptions, the arm, the place and the cancel.
+    let (report, printed, sent, _) = run_unacknowledged(resting, 8).await;
+    let cancels: Vec<&Value> = sent
+        .iter()
+        .filter(|(m, _)| m == "order.cancel")
+        .map(|(_, params)| params)
+        .collect();
+    assert_eq!(cancels.len(), 1, "{sent:?}");
+    assert_eq!(cancels[0]["id"], VID, "{sent:?}");
+    assert_eq!(report.cancels_sent, 1, "{printed}");
+    for left in [
+        "orders still unacknowledged",
+        "possibly live",
+        "did not end cancelled",
+    ] {
+        assert!(!printed.contains(left), "{left}:\n{printed}");
+    }
+}
+
+#[tokio::test]
+async fn an_unacknowledged_mainnet_order_whose_query_fails_is_named_possibly_live() {
+    // auth, four subscriptions, the arm and the place: no cancel can name the order.
+    let (report, printed, sent, p) = run_unacknowledged(|_| reply(500, "{}"), 7).await;
+    assert_eq!(report.cancels_sent, 0, "{printed}");
+    assert!(!sent.iter().any(|(m, _)| m == "order.cancel"), "{sent:?}");
+    for said in [
+        "NOTE 1 orders still unacknowledged: each may rest on Paradex, since the session's stop \
+         closes its connection with a close frame, which a venue may read as a graceful close \
+         that cancels nothing (decisions 0160, 0169); check Paradex and cancel it by hand"
+            .to_owned(),
+        format!(
+            "possibly live on Paradex: BUY {} at {} on {MARKET}, client id {}; check Paradex and \
+             cancel it by hand",
+            p.size, p.price, p.cid
+        ),
+    ] {
+        assert!(printed.contains(&said), "{said:?}:\n{printed}");
+    }
 }

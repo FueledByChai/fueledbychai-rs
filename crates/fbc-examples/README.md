@@ -159,9 +159,10 @@ connects. Stop sends the kill switch and cancels each order of ours still open b
 id, in `order.cancel_batch`, never an instrument or account cancel-all: on Paradex's 6 s
 snapshot lag bound no resync the session asks views the account's open orders, so fbc-oms
 builds no `order.cancel_all` (decision 0165). An order the venue has not yet acknowledged has
-no venue id: its cancel waits for the acknowledgement, and one still unacknowledged at the end
-is left to the connection's cancel-on-disconnect. An order of an earlier run that the registry
-does not hold is not reached, so the owner checks the account by hand after a run.
+no venue id, so no cancel can name it: Stop asks Paradex about it first ("A place never
+acknowledged", below), and one still unacknowledged at the end may rest: check Paradex and
+cancel it by hand. An order of an earlier run that the registry does not hold is not reached, so
+the owner checks the account by hand after a run.
 
 **Positions follow fills** (the owner's condition in decision 0094, FBC-hpg6). `testnet_trade`
 (so `mainnet_smoke`) and `testnet_quote` read `GET /positions` over REST, through the rate
@@ -175,6 +176,28 @@ still disagrees Stops the run (kill switch + cancel all, nothing placed after) a
 "check the position by hand". The check logs in over REST on its own (`src/auth_rest.rs`, the
 acceptance program's reader), so the run makes one more `POST /auth` and reads its credentials
 from the environment twice.
+
+**A place never acknowledged** (FBC-gkdz, decisions 0005, 0081). When nothing answers the place,
+`testnet_trade` (so `mainnet_smoke`) goes to Stop, and Stop asks Paradex about the order once, by
+its client id (`GET /orders-history`), before the session closes, through fbc-oms's Unknown
+ladder. It waits for the answer, a late acknowledgement or an order event at most
+`--step-timeout`, and `NOTE` lines say what it asked and what came back:
+
+- shown resting: the order has a venue id, and Stop cancels it and waits for its end;
+- shown ended: the line says how, and nothing is sent;
+- not listed, or the query not sent, refused, failed or not answered in time: the order stays in
+  doubt. It may rest, since the session's stop closes its connection with a close frame, which a
+  venue may read as a graceful close that cancels nothing (decisions 0160, 0169). A `NOTE` names
+  it as possibly live, with its side, size, price and client id: check Paradex and cancel it by
+  hand.
+
+One that comes to be shown resting after that wait, while Stop compares the positions, is
+cancelled then, before the session closes.
+
+The run ends `DONE failed` whatever the answer, and never places the order again. An order of ours
+that had ended here and that a reconnect's resync shows resting (decision 0080) cannot be
+cancelled by the run either: it is asked about the same way, and named the same way unless the
+answer shows it ended.
 
 **The drain after Stop** (FBC-s3p2, decision 0169 item 9). Once Stop is done, `testnet_trade`
 (so `mainnet_smoke`) asks its session to drain then stop within a 1 s bound and waits at most
