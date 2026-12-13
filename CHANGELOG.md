@@ -3,7 +3,158 @@
 What shipped, by release: the commits that carry a ticket id between two tags, with the
 ticket text read from Beads (scripts/release-notes.sh --archive).
 
+## v0.0.11 — 2026-12-13 (0e723303..3ea8c8b8)
+
+2 tickets, PRs #349 and #350. No decision record is new or changed, and no crate is new. Both fix
+a supervised QFEX session (decision 0166). By QFEX's pages, `Link::ladder` no longer closes the
+session's one connection there. And a drain at Stop now hands on what had already arrived, in any
+task of a current-thread runtime, with the limits given below. No v0.0.10 tag was cut: this release
+carries everything v0.0.10's entry describes, and the range above starts at the commit that wrote
+that entry. The owner cuts the tag; agents never push a tag or create a GitHub release.
+
+### Pin bump from v0.0.10
+
+What a consumer meets beyond v0.0.10's entry, crate by crate. Nothing here can stop a build: nothing
+public is removed, no function's signature changed, no trait method is newly required, and no
+dependency version or Cargo feature moved. It is all behaviour. A consumer on v0.0.9 applies "Pin
+bump from v0.0.9" in v0.0.10's entry first, where two changes can stop a build, and then this
+section, which does not repeat it. A consumer on an earlier pin applies each earlier entry's pin
+bump before those.
+
+#### fbc-venue-qfex
+
+Everything here holds in every mode that decodes: `production_supervised`, both probe modes, and the
+codec with no mode.
+
+- **The answer to an order query no longer closes the connection** (FBC-1ef2, PR #350, decision
+  0156). QFEX's pages, read 2026-12-11, answer `get_order` in an envelope of its own,
+  `get_order_response`. Every earlier release would have taken that for a frame it does not know and
+  closed the connection. fbc-live's `Link::ladder` sends the query for an acknowledged order whose
+  cancel ended `Unknown`, or has gone unanswered for the Unknown ladder's intent timeout. So on QFEX
+  one such cancel could end a supervised session, which has one connection and never reconnects. The
+  answer is now read and the connection stays open. A place QFEX never acknowledged has no venue id,
+  so it gets no query.
+- **Whether to run `Link::ladder` on QFEX** (FBC-1ef2, PR #350, decisions 0132 items 5 and 8,
+  0156, 0166 item 10 and 0171). v0.0.9's entry says to keep running it on your timer. On QFEX that
+  was not safe before this release. If QFEX answers as its pages say, it now is. No rule of 0166
+  needs it, and it settles no order there:
+  - The answer pushes nothing, whatever it states, and the query ends `Unknown` at its deadline.
+    After that each pass only asks for a resync, which QFEX's codec does not serve on demand.
+    FBC-39up has the work of using the answer.
+  - So keep to 0166 item 10 (c): a request, place or cancel answered `Unknown` stops the session.
+    Take it from the outcome, not from the order's state, since an order whose cancel ended
+    `Unknown` still reads `Open`.
+  - Until its deadline the query counts as in flight, answered or not. A cancel of the same order
+    that is still unanswered when the query goes, or that is sent before that deadline, is settled
+    by no reply and ends `Unknown`, which is a stop too. A `CANCELLED` still ends the order.
+  - So a consumer that runs it sets the ladder's intent timeout (`LadderConfig::new`) above
+    `qfex.exec.rpc_timeout`. With a shorter one, a cancel that is only slow is queried, and so ends
+    `Unknown`.
+  - A query is still refused unsent, `NotSent(Backpressure)`, while a resync's order pages run.
+- **An answer the codec cannot use** (FBC-1ef2, PR #350, decision 0166 item 10 (c)). One that is
+  not as QFEX documents it is a decode error like any other: the connection stays open, and the
+  consumer stops the session on it. One whose status is `RATE_LIMITED` holds every frame budget,
+  cancels included, as an `order_response` with that status does, and is a stop too. A frame that is
+  no JSON object, or that repeats a member, still closes the connection, as any such frame does.
+- **New: `QfexExecCounts::order_answers`** (FBC-1ef2, PR #350) counts the answers read, but none
+  that says `RATE_LIMITED` or cannot be read. A session does not give its codec back, so only code
+  that drives `QfexExec` itself sees it. From a session, the answer is in the journal alone.
+- **What is not known.** No capture shows QFEX's answer to an order query: the probe sends none. The
+  shape is QFEX's documentation's alone. If the real answer lacks its side, price, quantity or
+  remaining quantity, each query is a decode error, and so a stop. If it comes in another envelope,
+  one the codec does not know, it still closes the connection.
+
+#### fbc-runtime
+
+- **What a drain reads** (FBC-0imh, PR #349, decision 0169 item 3). `ExecControl::drain_then_stop`
+  hands on, within its bound, every message and HTTP answer the kernel had delivered whole as the
+  drain began. That now holds in any task of a current-thread runtime: `Runtime::block_on`'s own
+  future, a spawned task, a `LocalSet`'s or a `LocalRuntime`'s. It holds for a session run alone and
+  for a member of the shard host.
+  - **Run the session on a current-thread runtime**: `#[tokio::main(flavor = "current_thread")]`, or
+    one you build. `#[tokio::main]` starts a multi-thread one unless told otherwise. There, in
+    `Handle::block_on`, and in a `Runtime::block_on` while another thread drives that runtime, a
+    session run alone is not refused, as the shard host is. But its drain may still leave the last
+    message unread, as before, and `ExecCounters::drains_cut` does not count it.
+  - In v0.0.10 a drain could end with such a message unread, and say nothing of it. A session with
+    nothing else in its task lost none. Beside a branch that kept its task awake, in a `select!`
+    say, it could lose one everywhere but on `block_on`. As a member of the shard host it could in a
+    spawned task, and on `block_on` too with commands left on the shard host's ladder.
+  - An HTTP answer could be left in any of these places, `block_on` included, when the task's coop
+    budget ran out while the answer was being read. The drain now tries it again.
+  - What was lost was the last thing the venue said before Stop: a fill, a cancel's answer or an
+    acknowledgement. Look at the accounts after every Stop all the same, since a message can arrive
+    after the drain began; in a supervised QFEX session, after the proxy's restart, as 0166 item 10
+    (f) and (k) say.
+  - Each wait for the runtime counts against the bound, so a bound of a few microseconds may pass
+    before anything is read.
+  - Two more limits stay, which the comment at the top of `crates/fbc-runtime/src/exec_session.rs`
+    gives. Under another runtime's `Handle::enter` guard nothing is promised. And beside a branch of
+    its own task that spends the whole coop budget before it at every poll, the drain reads nothing
+    until its bound passes, and is counted in `ExecCounters::drains_cut`.
+
+  Nothing else of a drain changed: what it reads and in which order, its bound, the stop, and what
+  the journal holds.
+
+#### The crates with no source change
+
+- **fbc-core, fbc-live, fbc-oms, fbc-journal, fbc-book, fbc-sim, fbc-conformance, fbc-examples,
+  fbc-venue-paradex, fbc-venue-hibachi and fbc-venue-binance-usdm: no source changed since
+  v0.0.10.** fbc-journal's format version stays 10, and its reader still reads 2 to 10. A Paradex
+  session's drain reads what fbc-runtime's entry says.
+
+### By crate
+
+Each ticket is listed under the crate it mainly changed. A decision in parentheses is one the ticket
+works under but did not add.
+
+| Crate | Ticket | PR | What | Decision |
+| --- | --- | --- | --- | --- |
+| fbc-venue-qfex | FBC-1ef2 | #350 | QFEX's answer to an order query is read and no longer closes the connection | (0156) |
+| fbc-runtime | FBC-0imh | #349 | A drain hands on what the kernel holds as it begins, in any task of a current-thread runtime | (0169) |
+
+### Every ticket, in landing order (scripts/release-notes.sh)
+
+The generated list: each ticket's first commit, date and title.
+
+- **FBC-0imh** fbc-runtime: a session's drain may end with a message the kernel has delivered unread when the session runs in a spawned task (0169 item 3) — 2026-12-11 · 18c46e81 (a drain hands on what the kernel holds as it begins, in any task (0169 item 3))
+- **FBC-1ef2** fbc-venue-qfex: the answer to our own order query (get_order_response) ends the connection as an unrecognised frame — 2026-12-11 · 3ea8c8b8 (QFEX's answer to an order query is read, and no longer ends the connection (0156))
+
+### Archived tickets: the text of each ticket, from Beads
+
+Each ticket's text as Beads holds it.
+
+#### FBC-0imh fbc-runtime: a session's drain may end with a message the kernel has delivered unread when the session runs in a spawned task (0169 item 3) — 2026-12-11 · 18c46e81
+
+Intent: decision 0169 item 3 has a session's drain hand on what the kernel has already delivered before the session stops. It begins with one tokio::task::yield_now, "so the I/O driver may report what the kernel has delivered". FBC-y0cj showed from the pinned tokio's source (0019) and by test that one yield is over at the task's next poll, whatever woke the task: in a spawned task that something has already woken, the task is polled again before the I/O driver, so the yield proves no driver poll. The drain then reads a socket tokio still holds not readable, sees that a read would wait, and ends with a delivered message unread. What can be lost to the consumer is the last fill, cancel or acknowledgement before Stop, which its audit after the drain is there to count. The venue's REST reads and the next start's resync still show it, and no order command is affected.
+
+Not shown for the drain itself yet: it was read in the source while FBC-y0cj was built, and a reviewer of that change noted that a sibling in the session's own task that spends the coop budget could cut it short on block_on too.
+
+Work: show first whether a drain in tokio::spawn, in a LocalSet's and a LocalRuntime's spawn_local, and under the shard host (whose own rounds now wait for a driver turn) leaves a delivered message unread; then have the drain's beginning, and its yields when the budget is spent, wait for a driver turn as FBC-y0cj's driver_turn module does, or say why one yield is enough there. 0169 item 3 names yield_now, so a change of what it promises or where the drain may run needs a record augmenting 0169, approved by the owner; a change that only makes the stated purpose hold does not, and the commit says which it is. Decisions: 0019, 0100, 0169.
+
+**Done when:** 1. A test in crates/fbc-runtime/tests/exec_endpoints.rs (or tests/shard_host.rs for the hosted case) puts a message in the kernel before the drain begins, on real loopback sockets with no timer, and drains on block_on, in tokio::spawn, in a LocalSet's and in a LocalRuntime's spawn_local, with the task already awake as the drain begins; the message is handed on before the session ends in each. The test names which cases failed before the change; if none did, the ticket closes with that test and why one yield is enough.
+2. The same holds with a sibling in the session's own task spending the coop budget, or the session's documentation says what it cannot guard against.
+3. No existing drain, exec_replay or md_replay test changes its expectation.
+4. scripts/check.sh passes.
+
+#### FBC-1ef2 fbc-venue-qfex: the answer to our own order query (get_order_response) ends the connection as an unrecognised frame — 2026-12-11 · 3ea8c8b8
+
+Intent: QFEX answers our own order query in a frame the codec does not recognise, and an unrecognised frame ends the connection. The codec encodes ControlCommand::Query as get_order (crates/venues/fbc-venue-qfex/src/exec/order.rs). QFEX's get_order page (https://docs.qfex.com/websocket/channels/trade/get_order) and its trade AsyncAPI (https://docs.qfex.com/websocket/trade.yaml), read 2026-12-11, name the answer's wrapper get_order_response and show one order in it. The codec's list of envelopes (ENVELOPES, src/exec/private.rs) does not hold it, so on_decoded ends the epoch with "an unrecognised QFEX trade frame". Decision 0132 item 5 took the answer to be an all_orders_response, as the page then read.
+
+Who meets it: fbc-live's Link::ladder queries an Unknown order, and an unprotected one, by its venue id, which QFEX's caps declare (query_refs). A supervised session (0166) has one connection and never reconnects, so the query of one Unknown order would end it, with Stop's cancels perhaps still to send. No capture shows the answer: the probe sends no get_order.
+
+Work: recognise the frame in every mode that decodes, keep the epoch open, and read it as documented. Decide and say what is done with what it states: at least what an unasked page of orders does today (counted, pushing nothing: decision 0156's Consequences), or the query's own answer if that needs no new decision (FBC-39up has that as its work). An order not ours, and a shape not as documented, must not end the connection either, beyond what a decode error does today. Check the resync: while its pages run the codec refuses a get_order, since both answers were thought to come in one kind of frame (0132 item 5); say whether that still holds. The recording-only codec stays as it is, or the change to it is argued. Until this lands a consumer does not run Link::ladder on QFEX.
+
+Related: FBC-39up. Decisions: 0132 (items 5 and 8), 0147, 0156, 0163, 0166.
+
+**Done when:** 1. A crate test in crates/venues/fbc-venue-qfex/tests shows, in each mode that decodes, a get_order_response in the documented shape read with the epoch kept open and no decode error, for an order of ours open, part filled and not held, and one for an order that is not ours pushing nothing; each ends the epoch before the change.
+2. A supervised session on the conformance stub, through fbc-live's link, leaves one order Unknown, runs Link::ladder, has its get_order answered in that shape, and can still cancel its other orders on the same connection; it loses the connection before the change.
+3. A malformed get_order_response is a decode error as any other, and the epoch stays open.
+4. The module documentation, caps.rs's citation and AGENTS.md's Layout where a sentence would otherwise be wrong say what the answer is and that no capture shows it; a fixture in the documented shape is marked SYNTHETIC; tests/exec_recorded.rs passes unedited; scripts/check.sh passes.
+
 ## v0.0.10 — 2026-12-11 (v0.0.9..735906ef)
+
+No v0.0.10 tag was cut: v0.0.11 is the first tag that holds what this entry describes.
 
 6 tickets, PRs #342 to #345, #346 and #347. No decision record is new or changed, and no crate
 is new. Most of this release is for a consumer running a supervised QFEX session (decision 0166):
