@@ -10,7 +10,10 @@ a supervised QFEX session (decision 0166). By QFEX's pages, `Link::ladder` no lo
 session's one connection there. And a drain at Stop now hands on what had already arrived, in any
 task of a current-thread runtime, with the limits given below. No v0.0.10 tag was cut: this release
 carries everything v0.0.10's entry describes, and the range above starts at the commit that wrote
-that entry. The owner cuts the tag; agents never push a tag or create a GitHub release.
+that entry. The owner cut the v0.0.11 tag on 3ea8c8b8, the last commit of that range, before this
+entry landed. So the tag holds all the code described here but not this entry: its own CHANGELOG.md
+ends at v0.0.10, and this one is read on the default branch. Agents never push a tag or create a
+GitHub release.
 
 ### Pin bump from v0.0.10
 
