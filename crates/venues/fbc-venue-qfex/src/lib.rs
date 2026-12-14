@@ -27,6 +27,10 @@
 //! exactly (FBC-jdj7), and resyncs over a signed `GET /user/positions` and the trade socket's own
 //! pages (decisions 0132, 0143 item 4 and 0147).
 //!
+//! Decision 0175's `production_reconnecting` is `production_supervised` but for the codec's first
+//! fence and the flatness of its second: every connection is served, each start with no order open
+//! and the position the account holds.
+//!
 //! Under `production_supervised` (decision 0166 items 2 to 5) the factory guards the origins as
 //! `production_probe` does (QFEX's three production origins exactly, or all three loopback for a
 //! test stub), requires the probe's settings with a request deadline of at least the 1.5 s risk

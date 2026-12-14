@@ -50,7 +50,8 @@ use fbc_venue_qfex::exec::{
 use fbc_venue_qfex::probe::{
     self, ExecMode, KEY_EXEC_MODE, KEY_PAGE_SIZE, KEY_PRODUCTION_PLACES, KEY_RESYNC_TIMEOUT,
     KEY_RPC_TIMEOUT, Origins, PREPROD_MDS, PREPROD_REST, PREPROD_TRADE, PROBE_PLACE_STAGES,
-    PRODUCTION_MDS, PRODUCTION_REST, PRODUCTION_SUPERVISED, PRODUCTION_TRADE,
+    PRODUCTION_MDS, PRODUCTION_RECONNECTING, PRODUCTION_REST, PRODUCTION_SUPERVISED,
+    PRODUCTION_TRADE,
 };
 use fbc_venue_qfex::{KEY_MDS_URL, KEY_REST_TIMEOUT, KEY_REST_URL, Qfex};
 use serde_json::Value;
@@ -118,9 +119,19 @@ fn market_data() -> VenueCaps {
     Qfex.caps(&cfg).unwrap()
 }
 
+/// `cfg` under `production_reconnecting`, which shares the mode's guard, settings, caps and plan
+/// (decision 0175 item 1), when it is under `production_supervised`.
+fn reconnecting(cfg: &VenueConfig) -> Option<VenueConfig> {
+    (cfg.get(KEY_EXEC_MODE) == Some(PRODUCTION_SUPERVISED))
+        .then(|| with(cfg.clone(), KEY_EXEC_MODE, PRODUCTION_RECONNECTING))
+}
+
 /// Every factory method that reads the mode, and the mode's own reading, refuse `cfg` with
 /// `want`, naming its key and never `value`: nothing is planned or built.
 fn refused_everywhere(cfg: &VenueConfig, want: ConfigError, value: &str, what: &str) {
+    if let Some(cfg) = reconnecting(cfg) {
+        refused_everywhere(&cfg, want, value, what);
+    }
     assert_eq!(probe::exec_mode(cfg).err(), Some(want), "{what}");
     assert_eq!(Qfex.caps(cfg).err(), Some(want), "{what}");
     assert_eq!(Qfex.exec_account_key(cfg), Err(want), "{what}");
@@ -159,6 +170,13 @@ fn admitted_everywhere(cfg: &VenueConfig, side: Origins, what: &str) {
         panic!("{what}: not production_supervised");
     };
     assert_eq!(read.origins, side, "{what}");
+    match reconnecting(cfg) {
+        Some(cfg) => {
+            assert!(!read.reconnects, "{what}");
+            admitted_everywhere(&cfg, side, what);
+        }
+        None => assert!(read.reconnects, "{what}"),
+    }
     let caps = Qfex.caps(cfg).unwrap();
     assert_eq!(caps.exec, Some(supervised_exec_caps()), "{what}");
     assert!(Qfex.exec_account_key(cfg).unwrap().is_some(), "{what}");
@@ -474,7 +492,7 @@ fn production_supervised_refuses_every_other_origin_and_the_place_stages_key_nam
 fn under_production_supervised_the_request_deadline_is_at_least_the_risk_window() {
     let floor = ConfigError::Invalid {
         key: KEY_RPC_TIMEOUT,
-        reason: "under production_supervised, at least the 1.5 s risk window",
+        reason: "under production_supervised or production_reconnecting, at least the 1.5 s risk window",
     };
     for value in ["1499ms", "1s", "1000ms", "501ms"] {
         for cfg in [supervised(SUB), supervised_loopback(SUB)] {
@@ -553,9 +571,10 @@ fn under_production_supervised_the_request_deadline_is_at_least_the_risk_window(
 fn the_mode_is_no_probe_mode_and_with_no_mode_the_factory_is_market_data_only() {
     let not_a_probe = ConfigError::Invalid {
         key: KEY_EXEC_MODE,
-        reason: "production_supervised is not a probe mode",
+        reason: "production_supervised and production_reconnecting are not probe modes",
     };
-    for cfg in [supervised(SUB), supervised_loopback(SUB)] {
+    let again = reconnecting(&supervised(SUB)).unwrap();
+    for cfg in [supervised(SUB), supervised_loopback(SUB), again] {
         assert_eq!(probe::mode(&cfg), Err(not_a_probe));
         assert_eq!(probe::connections(&cfg).err(), Some(not_a_probe));
         assert_eq!(
@@ -624,7 +643,8 @@ fn the_mode_is_no_probe_mode_and_with_no_mode_the_factory_is_market_data_only() 
     let bogus = with(supervised(SUB), KEY_EXEC_MODE, "production_supervised ");
     let want = ConfigError::Invalid {
         key: KEY_EXEC_MODE,
-        reason: "expected preprod_probe, production_probe, production_supervised, or no value",
+        reason: "expected preprod_probe, production_probe, production_supervised, \
+                 production_reconnecting, or no value",
     };
     refused_everywhere(&bogus, want, "", "an unknown mode");
 }

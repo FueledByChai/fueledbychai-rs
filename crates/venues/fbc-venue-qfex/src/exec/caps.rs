@@ -67,7 +67,8 @@ pub const RISK_REJECT_WINDOW: Duration = Duration::from_millis(1_500);
 /// longer (0109's Alternatives).
 pub const SUPERVISED_SNAPSHOT_LAG_BOUND: Duration = Duration::from_secs(6);
 
-/// What order entry offers under `production_supervised` (decision 0166 item 5): the probe's
+/// What order entry offers under `production_supervised` (decision 0166 item 5), and under
+/// `production_reconnecting` (decision 0175 item 1, its item 4 the resync's trust): the probe's
 /// caps ([`probe_exec_caps`]), every value with its citation, but for the resync's snapshot
 /// source and its lag bound. Its ceiling stays `Readiness::Record` (`src/caps.rs`).
 pub fn supervised_exec_caps() -> ExecCaps {

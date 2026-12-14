@@ -105,6 +105,13 @@
 //!   ends nothing and is counted, and the timer fires again `history_reread` after the reads
 //!   end. Nothing is cancelled or placed. A new opening clears the read in flight, its trades
 //!   reads and the pending timer, keeping the watch; with neither key, none of this runs.
+//! - **`production_reconnecting`** ([`QfexExec::supervised`], decision 0175): the codec under
+//!   `production_supervised` below, whatever is said of that mode holding for it, but that fence
+//!   (a) is lifted and fence (b) asks for no flatness. Every opening authenticates, arms and
+//!   resyncs, having forgotten every order an earlier one placed, so its resync sends no trades
+//!   read; a page listing a row, or a positions row counting an open order, still ends the epoch;
+//!   each non-zero position on a held symbol is a `ResyncPosition`. The consumer starts its
+//!   registry over with each epoch.
 //! - **`production_supervised`** ([`QfexExec::supervised`], decision 0166), which the factory
 //!   builds under that mode alone, its caps [`supervised_exec_caps`]: the probe's, with the
 //!   resync's snapshot trustworthy and a 6 s lag bound. It is the codec with no probe mode, every
@@ -601,6 +608,10 @@ enum Mode {
     /// `production_supervised` ([`QfexExec::supervised`], decision 0166): the codec with no
     /// probe mode under three fences, with its settings.
     Supervised(Settings),
+    /// `production_reconnecting` ([`QfexExec::supervised`], decision 0175): every epoch served,
+    /// each one the first of a codec that placed nothing, started with no order open and
+    /// whatever position the account holds.
+    Reconnecting(Settings),
 }
 
 impl Mode {
@@ -610,8 +621,17 @@ impl Mode {
         match self {
             Mode::Recording => None,
             Mode::Probe(probe) => Some(probe.settings()),
-            Mode::Unprobed(settings) | Mode::Supervised(settings) => Some(settings),
+            Mode::Unprobed(settings)
+            | Mode::Supervised(settings)
+            | Mode::Reconnecting(settings) => Some(settings),
         }
+    }
+
+    /// Whether it trades on production: `production_supervised` or `production_reconnecting`,
+    /// whose start lists no order and whose cancels state no filled part (decision 0166's
+    /// fences (b) and (c), decision 0175 items 3 and 5).
+    fn production(self) -> bool {
+        matches!(self, Mode::Supervised(_) | Mode::Reconnecting(_))
     }
 }
 
@@ -812,7 +832,11 @@ impl QfexExec {
         bound(&auth, crate::auth::account_key(cfg)?, cfg)?;
         let settings = supervised.settings;
         let rest = supervised.rest.to_owned();
-        let mode = Mode::Supervised(settings);
+        let mode = if supervised.reconnects {
+            Mode::Reconnecting(settings)
+        } else {
+            Mode::Supervised(settings)
+        };
         Ok(QfexExec::with(auth, settings.rpc_timeout(), mode, rest))
     }
 
@@ -858,7 +882,9 @@ impl QfexExec {
     pub fn probe_settings(&self) -> Option<Probe> {
         match self.mode {
             Mode::Probe(probe) => Some(probe),
-            Mode::Recording | Mode::Unprobed(_) | Mode::Supervised(_) => None,
+            Mode::Recording | Mode::Unprobed(_) | Mode::Supervised(_) | Mode::Reconnecting(_) => {
+                None
+            }
         }
     }
 
@@ -953,9 +979,11 @@ impl QfexExec {
                 Placing::Stages
             }
             Mode::Probe(p) if p.environment() == Environment::Production => Placing::Refused,
-            Mode::Recording | Mode::Probe(_) | Mode::Unprobed(_) | Mode::Supervised(_) => {
-                Placing::Sent
-            }
+            Mode::Recording
+            | Mode::Probe(_)
+            | Mode::Unprobed(_)
+            | Mode::Supervised(_)
+            | Mode::Reconnecting(_) => Placing::Sent,
         }
     }
 
@@ -1429,7 +1457,7 @@ impl QfexExec {
                 // above; fbc-oms keeps the larger part an earlier FILLED or IOC_PARTIALLY_FILLED
                 // stated, and fills settle by fill_response.
                 let cancelled = matches!(status, Status::Cancelled | Status::IocCancelled);
-                if cancelled && matches!(self.mode, Mode::Supervised(_)) {
+                if cancelled && self.mode.production() {
                     update.cum_filled = Lots::ZERO;
                 }
                 sink.push(VenueMeta::NONE, ExecEvent::Order(update));
@@ -1625,6 +1653,13 @@ impl ExecCodec for QfexExec {
         if again && matches!(self.mode, Mode::Supervised(_)) {
             self.counts.openings_refused += 1;
             return self.end(fx, "QFEX production_supervised serves one connection epoch");
+        }
+        // Decision 0175 item 2: each epoch is a fresh start, beside a registry that starts over
+        // with it, so nothing an earlier one placed is read or matched again.
+        if matches!(self.mode, Mode::Reconnecting(_)) {
+            self.placed.clear();
+            self.ended.clear();
+            self.latest_fill_secs = None;
         }
         let Ok(frame) = self.auth.frame(ctx) else {
             return self.end(fx, "QFEX authentication could not be signed");

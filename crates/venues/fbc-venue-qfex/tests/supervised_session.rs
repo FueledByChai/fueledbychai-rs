@@ -21,6 +21,11 @@
 //!   Final. A `FILLED` or `IOC_PARTIALLY_FILLED` stating a part still carries it. With no probe
 //!   mode the very same frames carry `quantity` less `quantity_remaining` on the cancels too, and
 //!   nothing else differs, the counts included.
+//! - **`production_reconnecting`** (decision 0175): fence (a) and fence (b)'s flatness lifted.
+//!   Every opening authenticates, arms and resyncs, a start holding a position, long or short,
+//!   pushes it, and a page listing a row or a positions row counting an open order still ends the
+//!   epoch; fence (c) stands. Against the stub, a session dropped with a quote resting places
+//!   again two connections later, on a registry started over and seeded with the position stated.
 //! - **The session's refusals** (0121, 0122): an `ExecSession` under the mode is refused without
 //!   the account-wide authority and for another account than the configuration binds.
 //! - **The rehearsal.** On a registry declared neither a testnet run nor a probe's (no hand
@@ -108,7 +113,8 @@ use fbc_venue_qfex::exec::{
     ARM, CHANNELS, QfexExec, REJECTS, TRADE, probe_exec_caps, supervised_exec_caps,
 };
 use fbc_venue_qfex::probe::{
-    KEY_EXEC_MODE, KEY_PRODUCTION_PLACES, PREPROD_PROBE, PROBE_PLACE_STAGES, PRODUCTION_SUPERVISED,
+    KEY_EXEC_MODE, KEY_PRODUCTION_PLACES, PREPROD_PROBE, PROBE_PLACE_STAGES,
+    PRODUCTION_RECONNECTING, PRODUCTION_SUPERVISED,
 };
 use serde_json::Value;
 
@@ -151,6 +157,12 @@ fn supervised_cfg() -> VenueConfig {
 /// The codec the mode builds, directly.
 fn supervised() -> QfexExec {
     let cfg = supervised_cfg();
+    QfexExec::supervised(TradeAuth::new(&cfg, secrets()).unwrap(), &cfg).unwrap()
+}
+
+/// The codec `production_reconnecting` builds on the same origins (decision 0175).
+fn reconnecting() -> QfexExec {
+    let cfg = with(supervised_cfg(), KEY_EXEC_MODE, PRODUCTION_RECONNECTING);
     QfexExec::supervised(TradeAuth::new(&cfg, secrets()).unwrap(), &cfg).unwrap()
 }
 
@@ -510,6 +522,80 @@ fn fence_b_a_resync_listing_any_row_or_counting_an_order_or_a_position_ends_befo
     }
 }
 
+/// Decision 0175 items 2 and 3: under `production_reconnecting` a drop with an order of ours
+/// resting is followed by a whole start: the second opening authenticates and arms, and its
+/// resync, an empty page beside a position, long or short, pushes that position and ends, reading
+/// no trades for the order the first epoch placed. A page still listing a row, or a positions
+/// answer counting an open order, ends that epoch before `ResyncBegin`, and the third opening
+/// starts. Each run is journaled and replayed.
+#[test]
+fn a_reconnecting_codec_starts_every_epoch_afresh_with_its_position_and_no_order_open() {
+    let http = |nth: usize, body: &str| Step::Http {
+        nth,
+        status: 200,
+        body: body.to_owned(),
+    };
+    let opening = |n: u64, rpc: u64, body: &str, page: &str| {
+        let mut steps = epoch(n);
+        steps.extend([
+            Step::Encode(ARM_ON, rpc),
+            Step::frame(&ack(ARM)),
+            Step::Resync(rpc + 1),
+            http(usize::try_from(n - 1).unwrap(), body),
+            Step::frame(page),
+        ]);
+        steps
+    };
+    let cid = quoted(&wire_cid(0));
+    let ours_open = page(&[order_row(&[("client_order_id", Some(&cid))])], &[]);
+    let counted = positions(&[r#"{"symbol":"XMPL-USD","position":0,"open_orders":1}"#]);
+    for (stated, lots) in [("0.02", 2), ("-0.02", -2)] {
+        let row = format!(r#"{{"symbol":"XMPL-USD","position":{stated},"open_orders":0}}"#);
+        let held = positions(&[&row]);
+        for (body, listing, listed) in [(&held, &ours_open, 1), (&counted, &EMPTY_PAGE.into(), 0)] {
+            let mut steps = started();
+            steps.extend([
+                Step::Encode(place(0, true, Tif::Gtc), 3),
+                ours(0, ORDERS[0], &[("type", Some(r#""ALO""#))]),
+            ]);
+            let second = steps.len();
+            steps.extend(opening(2, 4, body, listing));
+            let third = steps.len();
+            steps.extend(opening(3, 6, &held, EMPTY_PAGE));
+            let (codec, outs, _) = run_twice_on(&table(), reconnecting, &steps);
+            let say = format!("{stated}, listed {listed}");
+            let begin = |e: &ExecEvent| matches!(e, ExecEvent::ResyncBegin { .. });
+            assert!(!any(&outs[second..third], begin), "{say}");
+            assert!(
+                outs[second..third].iter().any(Out::asks_to_reconnect),
+                "{say}"
+            );
+
+            let last: Vec<&ExecEvent> = (outs.last().unwrap().events.iter())
+                .map(|(_, e)| e)
+                .collect();
+            assert!(
+                matches!(
+                    last.as_slice(),
+                    [
+                        ExecEvent::ResyncBegin { .. },
+                        ExecEvent::ResyncPosition { inst: setup::XMPL, qty, .. },
+                        ExecEvent::ResyncEnd,
+                    ] if *qty == SignedLots(lots)
+                ),
+                "{say}: {last:?}"
+            );
+            let counts = codec.counts();
+            assert_eq!(
+                (counts.start_listed, counts.start_not_flat),
+                (listed, 1 - listed)
+            );
+            assert_eq!(counts.openings_refused, 0, "{say}");
+            assert_eq!((counts.resyncs, counts.resyncs_unfinished), (2, 1), "{say}");
+        }
+    }
+}
+
 /// Fence (c): under the mode a `CANCELLED` no cancel of ours named, its place final, pushes
 /// `Canceled(Venue)` with `cum_filled` 0 and no outcome; a post-only's `CANCELLED` stating a part
 /// filled and a part left, before any `fill_response`, accepts the place at Final, as 0162 item 2
@@ -674,6 +760,9 @@ fn fence_c_a_cancels_update_carries_no_filled_part_and_0162_item_2_still_reads_i
 
     // With no probe mode the same frames state quantity less quantity_remaining: 1.00, 0.60,
     // 0.50, 0.70 and 0.60 in lots of 0.01; and nothing else differs, the counts included.
+    // `production_reconnecting` keeps the fence (decision 0175 item 5), and all else of it.
+    let (_, again, _) = run_twice_on(&table(), reconnecting, &steps);
+    assert_eq!(again, outs);
     let (plain_codec, plain, _) = run_twice_on(&table(), unprobed, &steps);
     for (step, filled) in [
         (at + 3, lots(100)),
@@ -1331,19 +1420,41 @@ async fn stub(page: &str, positions: &str) -> (StubServer, fbc_conformance::Push
 
 /// [`stub`] whose venue remembers `book`.
 async fn stub_of(page: &str, positions: &str, book: Book) -> (StubServer, fbc_conformance::Pusher) {
-    let (page, book) = (page.to_owned(), Arc::new(Mutex::new(book)));
-    let (script, pusher) =
-        WsScript::serving(move |_conn| responder(page.clone(), Arc::clone(&book)));
-    let body = positions.as_bytes().to_vec();
+    stub_by_connection(vec![page.to_owned()], vec![positions.to_owned()], book).await
+}
+
+/// [`stub_of`] whose `n`th connection answers with the `n`th of `pages`, and whose `n`th
+/// positions read answers with the `n`th of `positions`, the last of each repeated.
+async fn stub_by_connection(
+    pages: Vec<String>,
+    positions: Vec<String>,
+    book: Book,
+) -> (StubServer, fbc_conformance::Pusher) {
+    let book = Arc::new(Mutex::new(book));
+    let opened = Mutex::new(0);
+    let (script, pusher) = WsScript::serving(move |_conn| {
+        let nth = next(&opened).min(pages.len() - 1);
+        responder(pages[nth].clone(), Arc::clone(&book))
+    });
+    let read = Mutex::new(0);
     let router = HttpRouter::new().route_fn(
         Method::GET,
         PathPattern::exact("/user/positions"),
         move |_| HttpReply {
             status: 200,
-            body: body.clone(),
+            body: positions[next(&read).min(positions.len() - 1)]
+                .as_bytes()
+                .to_vec(),
         },
     );
     (StubServer::start(script, router).await.unwrap(), pusher)
+}
+
+/// Counts one more on `seen`: how many came before it.
+fn next(seen: &Mutex<usize>) -> usize {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    *seen += 1;
+    *seen - 1
 }
 
 /// The conformance setup's account under `mode`, every origin at the stub.
@@ -1610,6 +1721,99 @@ async fn fence_a_on_the_wire_the_second_connection_carries_no_frame() {
             .count();
         assert_eq!(outcomes, 1, "the arm's alone: {ends:#?}");
         assert!(run.glue.borrow().problems.is_empty());
+    }
+}
+
+/// Decision 0175 on the wire: under `production_reconnecting` a session whose connection drops
+/// with a quote resting opens a second, whose page still lists a row, so it may not place; then a
+/// third, which starts holding the position the venue states. A registry started over at each
+/// epoch's end is seeded with it, Starts with no hand seed, and places again, on one session.
+#[tokio::test]
+async fn a_reconnecting_session_places_again_after_a_drop_holding_the_position_stated() {
+    let dir = dir("reconnecting");
+    let symbol = setup::spec().venue_symbol;
+    let held = positions(&[r#"{"symbol":"XMPL-USD","position":0.02,"open_orders":0}"#]);
+    let (server, pusher) = stub_by_connection(
+        vec![
+            EMPTY_PAGE.into(),
+            page(&[order_row(&[])], &[]),
+            EMPTY_PAGE.into(),
+        ],
+        vec![FLAT.into(), held],
+        Book::default(),
+    )
+    .await;
+    let cfg = session_cfg(&server, PRODUCTION_RECONNECTING);
+    let wait = Duration::from_millis(200);
+    let day = Duration::from_secs(86_400);
+    let pacing = ReconnectPacing::new(wait, wait, 5, day, Duration::from_secs(10)).unwrap();
+    let (mut session, control, orders, run, acct) = open_session(&cfg, Some(pacing));
+    let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
+    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let order = Qfex.caps(&cfg).unwrap().exec.unwrap().order;
+    let glue = Rc::clone(&run.glue);
+    let quote = |cid: ClientOrderId| {
+        let lease = MarketLease::acquire(&dir.0, Qfex.id(), LABEL, &symbol).unwrap();
+        let started = glue
+            .borrow_mut()
+            .reg
+            .start(setup::XMPL, Leases::market(lease));
+        started.unwrap();
+        submit(
+            &glue,
+            &orders,
+            acct,
+            post_only(cid, Side::Buy, 2, 20_050, false),
+        )
+    };
+    let start_over =
+        || *glue.borrow_mut() = Glue::new(fresh_registry(&order, acct), order.clone(), ladder());
+    let placed = |rpc: RpcId| {
+        run.heard.any(|e| {
+            matches!(e, ExecEvent::Outcome { rpc: r, outcome, .. }
+            if *r == rpc && *outcome == accepted(AckLevel::Final))
+        })
+    };
+    let (first, second) = (mint.mint().unwrap(), mint.mint().unwrap());
+    let mut control = Some(control);
+    let script = async {
+        run.until("the first start", true, || orders.may_place())
+            .await;
+        let rpc = quote(first);
+        run.until("the first quote rests", false, || placed(rpc))
+            .await;
+        pusher.close(0).await.unwrap();
+        for ended in [1, 2] {
+            run.until("an epoch's end", false, || {
+                run.ended.borrow().len() == ended
+            })
+            .await;
+            assert!(!orders.may_place());
+            start_over();
+        }
+        run.until("the start after the drop", false, || orders.may_place())
+            .await;
+        assert_eq!(glue.borrow().resyncs, 1);
+        assert_eq!(glue.borrow().reg.position(setup::XMPL), Some(SignedLots(2)));
+        let rpc = quote(second);
+        run.until("the second quote rests", false, || placed(rpc))
+            .await;
+        drop(control.take());
+    };
+    let (ran, ()) = tokio::join!(session.run(), script);
+    ran.unwrap();
+    drop(session);
+    assert!(
+        glue.borrow().problems.is_empty(),
+        "{:?}",
+        glue.borrow().problems
+    );
+    assert_eq!(server.connections().len(), 3);
+    for (conn, places) in [(0, 1), (1, 0), (2, 1)] {
+        let mut sent = kinds(&server, conn);
+        assert_eq!(sent.split_off(6), vec!["add_order"; places], "{conn}");
+        sent.sort_unstable();
+        assert_eq!(sent, OPENING, "{conn}");
     }
 }
 

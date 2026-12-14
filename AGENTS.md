@@ -237,6 +237,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   (`src/factory.rs`, market data and order entry, 0072),
   `crates/venues/fbc-venue-binance-usdm` with its market-data-only factory and codec,
   `crates/venues/fbc-venue-qfex` with its read-only public MDS factory and codec (0117), under
+  `qfex.exec.mode` `production_reconnecting` (0175) what `production_supervised` gives but every
+  connection epoch served, each a fresh start with no order open and the position the account
+  holds, beside a consumer registry started over with it, and under
   `qfex.exec.mode` `production_supervised` (0166; no probe mode, read by `probe::exec_mode`)
   QFEX order entry on production for owner-supervised sessions on one account
   (`production_probe`'s guard; the probe's settings with `qfex.exec.rpc_timeout` at least the
