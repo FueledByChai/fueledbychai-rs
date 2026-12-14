@@ -776,7 +776,8 @@ fn the_guard_refuses_each_other_configuration_before_anything_is_planned() {
     ] {
         let want = invalid(
             KEY_EXEC_MODE,
-            "expected preprod_probe, production_probe, production_supervised, or no value",
+            "expected preprod_probe, production_probe, production_supervised, \
+             production_reconnecting, or no value",
         );
         case(with(preprod(SUB), KEY_EXEC_MODE, mode), want, mode);
     }
@@ -1225,7 +1226,8 @@ fn production_places_is_admitted_only_under_production_probe_and_names_the_key_o
     let cfg = with(staged(production(SUB)), KEY_EXEC_MODE, "bogus");
     let bad_mode = ConfigError::Invalid {
         key: KEY_EXEC_MODE,
-        reason: "expected preprod_probe, production_probe, production_supervised, or no value",
+        reason: "expected preprod_probe, production_probe, production_supervised, \
+             production_reconnecting, or no value",
     };
     refused_everywhere(&cfg, bad_mode, "unknown mode");
     let text = probe::mode(&cfg).unwrap_err().to_string();

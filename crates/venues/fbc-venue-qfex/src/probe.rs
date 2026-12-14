@@ -5,7 +5,7 @@
 //! the guard that keeps each on the environment it names.
 //!
 //! - **The modes.** [`KEY_EXEC_MODE`] is absent, [`PREPROD_PROBE`], [`PRODUCTION_PROBE`] or
-//!   [`PRODUCTION_SUPERVISED`]; any other value is a configuration error. Absent, the factory
+//!   [`PRODUCTION_SUPERVISED`] or [`PRODUCTION_RECONNECTING`]; any other value is a configuration error. Absent, the factory
 //!   declares `exec: None` and builds no order-entry codec, as before these modes existed.
 //!   Readiness stays `Record` in every mode. [`exec_mode`] is the factory's one reading of it.
 //!   Each probe mode names its [`Environment`]; neither is the admission of QFEX order entry on
@@ -17,6 +17,10 @@
 //!   probe's place stages (decision 0148 item 4). That key under [`PREPROD_PROBE`], under
 //!   [`PRODUCTION_SUPERVISED`] or with no mode is a configuration error naming the key, never its
 //!   value.
+//! - **`production_reconnecting`** (decision 0175). [`PRODUCTION_SUPERVISED`]'s guard, settings,
+//!   caps and refusals, whatever below names that mode holding for this one; its codec serves
+//!   every connection epoch and starts holding whatever position the account states
+//!   ([`Supervised::reconnects`]).
 //! - **`production_supervised`** (decision 0166 items 2 and 3). No probe mode: [`mode`] refuses
 //!   it, so the probe's own connections and reads ([`connections`]) and the probe's codec do too,
 //!   and so does [`unprobed`]. Its guard is [`PRODUCTION_PROBE`]'s, with its texts; its settings
@@ -95,6 +99,11 @@ pub const PRODUCTION_PROBE: &str = "production_probe";
 /// least the 1.5 s risk window, and the codec with no probe mode under three fences
 /// ([`exec_mode`]).
 pub const PRODUCTION_SUPERVISED: &str = "production_supervised";
+
+/// [`KEY_EXEC_MODE`]'s value under which [`PRODUCTION_SUPERVISED`]'s codec serves every
+/// connection epoch, each one a fresh start: no order open on the account, whatever position it
+/// holds (decision 0175). Its guard, settings and caps are [`PRODUCTION_SUPERVISED`]'s.
+pub const PRODUCTION_RECONNECTING: &str = "production_reconnecting";
 /// The page size of item 5's `get_user_orders` reads: 1 to 1000, QFEX's default and largest
 /// documented page being 1000 ([get_user_orders](https://docs.qfex.com/websocket/channels/trade/get_user_orders)).
 pub const KEY_PAGE_SIZE: &str = "qfex.exec.page_size";
@@ -151,7 +160,9 @@ pub const EXEC_MODE_FIELD: FieldSpec = FieldSpec {
           only, for the owner-assisted probe alone (decision 0143); or production_supervised: \
           no probe mode, order entry on QFEX's production origins or a loopback stub only, for \
           owner-supervised sessions on one account, its resync trusted only at an empty and \
-          flat start, under three codec fences (decision 0166)",
+          flat start, under three codec fences (decision 0166); or production_reconnecting: \
+          the same, but serving every connection, each start with no order open and whatever \
+          position the account holds (decision 0175)",
 };
 
 /// The page size's schema entry.
@@ -159,9 +170,9 @@ pub const PAGE_SIZE_FIELD: FieldSpec = FieldSpec {
     key: KEY_PAGE_SIZE,
     scope: ConfigScope::Account,
     unit: FieldUnit::Dimensionless,
-    doc: "required by either probe mode, by production_supervised and by QfexExec::unprobed, \
-          the codec with no mode, which the factory never builds; the factory reads it under a \
-          probe mode or production_supervised alone (decision 0166): the get_user_orders page \
+    doc: "required by either probe mode, by production_supervised, by \
+          production_reconnecting and by QfexExec::unprobed, the codec with no mode, which the \
+          factory never builds; the factory reads it under those four modes alone (decision 0166): the get_user_orders page \
           size, 1 to 1000",
 };
 
@@ -170,9 +181,9 @@ pub const RESYNC_TIMEOUT_FIELD: FieldSpec = FieldSpec {
     key: KEY_RESYNC_TIMEOUT,
     scope: ConfigScope::Account,
     unit: FieldUnit::Duration,
-    doc: "required by either probe mode, by production_supervised and by QfexExec::unprobed, \
-          the codec with no mode, which the factory never builds; the factory reads it under a \
-          probe mode or production_supervised alone (decision 0166): the resync's own deadline \
+    doc: "required by either probe mode, by production_supervised, by \
+          production_reconnecting and by QfexExec::unprobed, the codec with no mode, which the \
+          factory never builds; the factory reads it under those four modes alone (decision 0166): the resync's own deadline \
           as positive <n>ms or <n>s",
 };
 
@@ -181,11 +192,11 @@ pub const RPC_TIMEOUT_FIELD: FieldSpec = FieldSpec {
     key: KEY_RPC_TIMEOUT,
     scope: ConfigScope::Account,
     unit: FieldUnit::Duration,
-    doc: "required by either probe mode, by production_supervised and by QfexExec::unprobed, \
-          the codec with no mode, which the factory never builds; the factory reads it under a \
-          probe mode or production_supervised alone: each request's deadline as <n>ms or <n>s, \
-          longer than the 500 ms speed bump, and under production_supervised at least the 1.5 s \
-          risk window (decision 0166)",
+    doc: "required by either probe mode, by production_supervised, by \
+          production_reconnecting and by QfexExec::unprobed, the codec with no mode, which the \
+          factory never builds; the factory reads it under those four modes alone: each request's deadline as <n>ms or <n>s, \
+          longer than the 500 ms speed bump, and under production_supervised or \
+          production_reconnecting at least the 1.5 s risk window (decisions 0166 and 0175)",
 };
 
 /// The production place stages' schema entry: per account, since the probe sets it on each
@@ -197,7 +208,8 @@ pub const PRODUCTION_PLACES_FIELD: FieldSpec = FieldSpec {
     doc: "production_probe only, optional: probe_place_stages, under which the codec encodes \
           a single place only as a post-only GTC or a limit IOC at exactly the instrument's \
           min_size (decision 0148); absent, every place is refused unsent (decision 0145); \
-          refused under production_supervised (decision 0166)",
+          refused under production_supervised (decision 0166) and production_reconnecting \
+          (decision 0175)",
 };
 
 /// The time between history reads' schema entry (decision 0174 item 2).
@@ -400,7 +412,8 @@ pub enum ExecMode<'a> {
     MarketData,
     /// [`PREPROD_PROBE`] or [`PRODUCTION_PROBE`], for the owner-assisted probe alone.
     Probe(Probe),
-    /// [`PRODUCTION_SUPERVISED`] (decision 0166): no probe mode.
+    /// [`PRODUCTION_SUPERVISED`] (decision 0166) or [`PRODUCTION_RECONNECTING`] (decision 0175,
+    /// [`Supervised::reconnects`]): no probe mode.
     Supervised(Supervised<'a>),
 }
 
@@ -417,13 +430,16 @@ pub struct Supervised<'a> {
     pub origins: Origins,
     /// The REST origin, without a trailing `/`.
     pub rest: &'a str,
+    /// Under [`PRODUCTION_RECONNECTING`] (decision 0175): every epoch is served, and a start may
+    /// hold a position.
+    pub reconnects: bool,
 }
 
 /// [`mode`]'s refusal of a configuration under [`PRODUCTION_SUPERVISED`]: the probe's own
 /// connections, reads and codec are the probe's alone (decision 0132 item 7, decision 0166).
 const NOT_A_PROBE_MODE: ConfigError = ConfigError::Invalid {
     key: KEY_EXEC_MODE,
-    reason: "production_supervised is not a probe mode",
+    reason: "production_supervised and production_reconnecting are not probe modes",
 };
 
 /// The order-entry side `cfg` sets, the factory's one reading of it (decisions 0132 item 6,
@@ -446,13 +462,16 @@ pub fn exec_mode(cfg: &VenueConfig) -> Result<ExecMode<'_>, ConfigError> {
         Some(PREPROD_PROBE) => Environment::PreProduction,
         Some(PRODUCTION_PROBE) => Environment::Production,
         Some(PRODUCTION_SUPERVISED) => {
-            return no_history(cfg).and_then(|()| supervised(cfg, places));
+            return no_history(cfg).and_then(|()| supervised(cfg, places, false));
+        }
+        Some(PRODUCTION_RECONNECTING) => {
+            return no_history(cfg).and_then(|()| supervised(cfg, places, true));
         }
         Some(_) => {
             return Err(ConfigError::Invalid {
                 key: KEY_EXEC_MODE,
-                reason: "expected preprod_probe, production_probe, production_supervised, or no \
-                         value",
+                reason: "expected preprod_probe, production_probe, production_supervised, \
+                         production_reconnecting, or no value",
             });
         }
     };
@@ -499,7 +518,11 @@ fn no_history(cfg: &VenueConfig) -> Result<(), ConfigError> {
 /// item 4), then for everything [`PRODUCTION_PROBE`]'s guard refuses, then for a setting missing
 /// or out of range by the probe's rules, and for a request deadline under the 1.5 s risk window
 /// (item 3), which both probe modes admit.
-fn supervised<'a>(cfg: &'a VenueConfig, places: Option<&str>) -> Result<ExecMode<'a>, ConfigError> {
+fn supervised<'a>(
+    cfg: &'a VenueConfig,
+    places: Option<&str>,
+    reconnects: bool,
+) -> Result<ExecMode<'a>, ConfigError> {
     if places.is_some() {
         return Err(PLACES_OUTSIDE_PRODUCTION);
     }
@@ -508,13 +531,14 @@ fn supervised<'a>(cfg: &'a VenueConfig, places: Option<&str>) -> Result<ExecMode
     if settings.rpc_timeout < crate::exec::RISK_REJECT_WINDOW {
         return Err(ConfigError::Invalid {
             key: KEY_RPC_TIMEOUT,
-            reason: "under production_supervised, at least the 1.5 s risk window",
+            reason: "under production_supervised or production_reconnecting, at least the 1.5 s risk window",
         });
     }
     Ok(ExecMode::Supervised(Supervised {
         settings,
         origins,
         rest: origin(cfg, KEY_REST_URL)?,
+        reconnects,
     }))
 }
 
@@ -637,7 +661,7 @@ pub fn unprobed(cfg: &VenueConfig) -> Result<Unprobed<'_>, ConfigError> {
     let reason = match exec_mode(cfg)? {
         ExecMode::MarketData => None,
         ExecMode::Probe(_) => Some("a probe mode's codec is the probe's"),
-        ExecMode::Supervised(_) => Some("production_supervised's codec is QfexExec::supervised"),
+        ExecMode::Supervised(_) => Some("a production mode's codec is QfexExec::supervised"),
     };
     if let Some(reason) = reason {
         return Err(ConfigError::Invalid {

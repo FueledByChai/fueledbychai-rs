@@ -86,7 +86,7 @@ use fbc_venue_qfex::probe::{
     self, ExecMode, KEY_EXEC_MODE, KEY_HISTORY_REREAD, KEY_HISTORY_WAIT, KEY_PAGE_SIZE,
     KEY_PRODUCTION_PLACES, KEY_RESYNC_TIMEOUT, KEY_RPC_TIMEOUT, PREPROD_MDS, PREPROD_PROBE,
     PREPROD_REST, PREPROD_TRADE, PROBE_PLACE_STAGES, PRODUCTION_MDS, PRODUCTION_PROBE,
-    PRODUCTION_REST, PRODUCTION_SUPERVISED, PRODUCTION_TRADE,
+    PRODUCTION_RECONNECTING, PRODUCTION_REST, PRODUCTION_SUPERVISED, PRODUCTION_TRADE,
 };
 use fbc_venue_qfex::{KEY_MDS_URL, KEY_REST_URL, Qfex};
 use serde_json::Value;
@@ -1275,6 +1275,7 @@ fn the_history_keys_are_optional_with_no_mode_and_refused_under_every_mode() {
     // Under every mode, on either environment's origins or on loopback, either key alone or both
     // is refused naming the first set, never its value, before anything else is read.
     let supervised = |cfg: VenueConfig| with(cfg, KEY_EXEC_MODE, PRODUCTION_SUPERVISED);
+    let reconnecting = |cfg: VenueConfig| with(cfg, KEY_EXEC_MODE, PRODUCTION_RECONNECTING);
     let modes = [
         loopback("primary"),
         probe_harness::preprod("primary"),
@@ -1282,6 +1283,8 @@ fn the_history_keys_are_optional_with_no_mode_and_refused_under_every_mode() {
         probe_harness::production("primary"),
         supervised(loopback("primary")),
         supervised(probe_harness::production("primary")),
+        reconnecting(loopback("primary")),
+        reconnecting(probe_harness::production("primary")),
     ];
     for base in modes {
         assert!(probe::exec_mode(&base).is_ok());

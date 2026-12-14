@@ -1,13 +1,15 @@
 //! QFEX's order and fill capabilities under decision 0132 item 6's pre-production probe mode
 //! and decision 0143 item 2's production one, and, with two values changed, under decision
-//! 0166's `production_supervised` ([`supervised_exec_caps`]), and only there on the factory
+//! 0166's `production_supervised` and decision 0175's `production_reconnecting`
+//! ([`supervised_exec_caps`]), and only there on the factory
 //! (decisions 0003, 0015, 0054): each value cites the page it is read from, and where the pages
 //! are silent the value is the one under which the OMS and the planner do less. Every other
 //! configuration declares `exec: None` (decisions 0117, 0122). The codec with no probe mode
 //! (FBC-aecm) is held to these caps by a factory of its tests' own (`tests/unprobed.rs`), which
 //! declares them for it; there no departure below applies, and `caps_truthful` breaches nothing.
 //! Decision 0166 declares them for that codec under `production_supervised` with the resync's
-//! snapshot trustworthy and a 6 s lag bound (its items 5 to 7), every other value as below.
+//! snapshot trustworthy and a 6 s lag bound (its items 5 to 7), every other value as below, and
+//! decision 0175 declares the same under `production_reconnecting` (its items 1 and 4).
 //!
 //! Every value matches what this crate's encoder does (`order.rs` and [`super::QfexExec`]), so
 //! a command these caps leave out is refused unsent for the reason they give, and one they
@@ -67,7 +69,8 @@ pub const RISK_REJECT_WINDOW: Duration = Duration::from_millis(1_500);
 /// longer (0109's Alternatives).
 pub const SUPERVISED_SNAPSHOT_LAG_BOUND: Duration = Duration::from_secs(6);
 
-/// What order entry offers under `production_supervised` (decision 0166 item 5): the probe's
+/// What order entry offers under `production_supervised` (decision 0166 item 5), and under
+/// `production_reconnecting` (decision 0175 item 1, its item 4 the resync's trust): the probe's
 /// caps ([`probe_exec_caps`]), every value with its citation, but for the resync's snapshot
 /// source and its lag bound. Its ceiling stays `Readiness::Record` (`src/caps.rs`).
 pub fn supervised_exec_caps() -> ExecCaps {
@@ -75,8 +78,12 @@ pub fn supervised_exec_caps() -> ExecCaps {
     ExecCaps {
         order: OrderCaps {
             // Decision 0166 item 6, amending decision 0132 item 5's declaration as 0094 did: one
-            // snapshot a process, read after the arm before any place (fence (a)), its page
-            // empty and its REST positions counting no open order and no position (fence (b)),
+            // snapshot an epoch, read after the arm before any place, its page empty and its REST
+            // positions counting no open order (fence (b)). Under production_supervised that is
+            // one snapshot a process (fence (a)), of an account holding no position; under
+            // production_reconnecting every epoch has its own, seeding the positions it states
+            // (decision 0175 items 2 to 4), and the trust rests on the consumer's floor and
+            // position check too (its item 6). An empty page is what is measured,
             // as 10 of 10 resyncs of the place-stage run showed (`fixtures/qfex/exec-recorded/
             // drop-production/report.md`).
             snapshot_source: SnapshotSource::Trustworthy,
@@ -183,20 +190,22 @@ pub fn probe_exec_caps() -> ExecCaps {
             // zero `update_time`, so they cannot say either: not measured (FBC-jdj7).
             ordering_key: OrderingKey::None,
             // Decision 0132 item 5: offset pages with no as-of time, count or has-more field.
-            // Decision 0166 item 6 declares it trustworthy under `production_supervised` alone,
-            // on an empty and flat start (`supervised_exec_caps`).
+            // Decision 0166 item 6 declares it trustworthy under `production_supervised`, on an
+            // empty and flat start, and decision 0175 item 4 under `production_reconnecting`, on
+            // a start with no order open (`supervised_exec_caps`), and no other mode.
             snapshot_source: SnapshotSource::Untrustworthy,
             // Decision 0132 item 5's three reads: `get_user_orders` pages, REST positions and
             // trade pages.
             snapshot_reads: SnapshotReads::Separate,
             // The Unknown ladder reads it only from a trustworthy source (decision 0109), and
             // zero leaves 0157's retention floor at the consumer's resync bound. Decision 0166
-            // item 7 sets 6 s under `production_supervised` alone, from the place stages'
-            // comparisons (`supervised_exec_caps`); under either probe mode it stays zero.
+            // item 7 sets 6 s under `production_supervised`, from the place stages' comparisons,
+            // and `production_reconnecting` takes it (`supervised_exec_caps`); under either probe mode it stays zero.
             snapshot_lag_bound: Duration::ZERO,
             // Decision 0171 item 2, the owner's choice (a): no resync mid-epoch in any mode
             // (`supervised_exec_caps` takes this). Under `production_supervised` decision 0166
-            // item 4's fence (b) ends the epoch on any row or a position not flat, and with no
+            // item 4's fence (b) ends the epoch on any row or a position not flat, under
+            // `production_reconnecting` decision 0175 item 3 on any row, and with no
             // mode decision 0164 item 8 forgets at `ResyncEnd` every order its pages do not list
             // open, a resting order of ours a lagging page leaves out included.
             resync_on_demand: Support::Unsupported,
