@@ -67,56 +67,54 @@ Everything here is FBC-qbrz, PR #353, decision 0175.
 
 ##### Before you set the mode
 
-Decision 0175 items 6 and 7, with the run rules of 0166 item 10 that they keep, are what the
-consumer and the owner must do. Work through them in full, in `docs/decisions/` at this tag: they
-are not repeated here, because a shorter copy would leave out a step that matters. Some of them are
-no code of the consumer's: the proxy must close its side to QFEX within a bounded time, which the
-owner tests by cutting the path before the first run without the owner present; something outside
-the process must alert when the process is gone; after a process start or a stop the owner compares
-QFEX's app with the position stated before pressing; and the owner ends the process and restarts the
-proxy before any action by hand in QFEX's app. Do not change the value alone. A consumer written for
-`production_supervised` keeps one registry and one link and never reconnects, and the new mode's
-resync can be trusted only while the consumer does what item 6 says. What follows is how this
-library behaves where item 6 relies on it.
+Decision 0175 items 6 and 7, with the items of 0159 and 0166 that they keep, are what the consumer
+and the owner must do. Work through them in full, in `docs/decisions/` at this tag, before setting
+the value: they are not repeated here, because a shorter copy would leave out a step that matters.
+Not all of them are code: some are steps for the owner, the proxy's host and something outside the
+process. Do not change the value alone. A consumer written for `production_supervised` keeps one
+registry and one link and never reconnects, and the resync can be trusted only while the consumer
+keeps item 6 (0175 item 4). What follows is how this library behaves where item 6 relies on it.
 
-- **The floor does not cover a new session.** `ReconnectPacing`'s floor, at least 6 s here, spaces
-  the attempts of one `ExecSession`. A new session's first attempt goes at once, whatever its
-  pacing. So where item 6 ends the session and opens a new one in the same process, the consumer
-  itself waits at least the 6 s, from the end of the last connection. 0166's pacing, a day's floor
-  and window and a budget of 1, would wait a day.
+- **The floor does not cover a new session.** `ReconnectPacing`'s floor spaces the attempts of one
+  `ExecSession`. A new session's first attempt goes at once, whatever its pacing, so the wait item 6
+  asks before a new session in the same process is the consumer's own to make. The pacing of 0166
+  item 10 (a) would wait a day.
 - **Nothing starts over by itself.** A session that reconnects goes on calling the same handler, so
   the consumer puts the new registry, fill ledger and link behind it at each connection's end,
   before the next resync, and attaches the new link to the session (`Link::attach`). Read the old
   link's notes and take its fill refusals first (`Link::notes`, `Link::take_fill_refusals`): a
   decode error, a refused fill or a cancel nobody asked for may have come just before the end. The
   library places nothing again and arms no market: a new registry starts disarmed and Cancel-only.
-- **A registry's position counts only for a market that passed item 6's check.** After a refused
-  start it knows none, since no resync reached its end. After a start whose connection ended before
-  the check it knows only what REST stated, flat for a market REST left out. In both cases keep the
-  position and quantities kept from before, and do not overwrite them with what that registry holds.
+- **What a new registry knows before item 6's check.** After a refused start it knows no position,
+  since no resync reached its end. After a start whose connection ended before the check it knows
+  only what REST stated, flat for a market REST left out. Neither is the position held that item 6
+  has the consumer keep.
 - **The two positions to compare.** The position stated is the start's `ExecEvent::ResyncPosition`,
   or flat for a market QFEX's REST leaves out, which the registry seeds flat. The stream's is the
   latest `ExecEvent::Position` of this connection, which fbc-live's link notes as `Note::Position`.
+- **Count what is unfilled against the fills read.** `OrderRecord::filled` follows the part QFEX
+  states too, so after a `FILLED` whose `fill_response` the drop cut off it says that nothing is
+  left, while the registry's position lacks that fill. For the quantities item 6 keeps, take the
+  order's quantity less `OrderRecord::cum_fills`.
 - **An `Unknown` can come late.** The session reports a request whose connection has ended at that
   request's deadline all the same, while it waits to reconnect or on the next connection. Both times
   the event carries the next connection's number, not that of the connection the request was sent
-  on. By 0175 item 6 that one changes nothing, so judge an `Unknown` by the connection its request
-  was sent on. A link built since then notes it as `Note::Outcome` with `ours` false.
+  on. Item 6 treats the two cases apart, so keep which connection each request was sent on. A link
+  built since then notes such a one as `Note::Outcome` with `ours` false.
 - **A post-only quote refused for crossing comes as two events**: an `ExecEvent::AsyncReject` of
   kind `PostOnlyWouldCross`, then an order update `Canceled(CancelReason::Venue)` for the same
-  order. By item 6 that pair is not a cancel nobody asked for. A `Canceled(CancelReason::Venue)`
-  with no such `AsyncReject` before it, on an order no cancel of yours named, is one and counts.
-  Your own cancels end as `Canceled(CancelReason::Venue)` too, so match them yourself: fbc-live's
-  `Note::CancelNotOurs` never comes on QFEX.
-- **A decode error can end the connection too.** The connection's end is never a stop by itself, but
-  the decode error, reported by `ExecHandler::on_decode_error`, still is one (0166 item 10 (c)).
-- **The journal's soft limit is told of each registry.** Give every new registry's
-  `cancel_only_trip()` to `Journal::cancel_only_at_soft_limit` before arming a market. One given
-  while the journal is at its limit is tripped at once, but that does not hold back a Start made
-  afterwards: the journal moves nothing again until it has been back under its limit (decision 0139
-  item 6). Only 0175 item 6's rule, not to repeat a Start after such a move, does. No call tells the
-  consumer of a move: read `CancelOnlyTrip::trips()`, the old registry's before it is dropped and
-  the new one's before a Start is repeated.
+  order. Item 6 excepts that pair, not an update `Canceled(CancelReason::Venue)` with no such
+  `AsyncReject` before it. The consumer's own cancels end as `Canceled(CancelReason::Venue)` too, so
+  match them to the cancels sent: fbc-live's `Note::CancelNotOurs` never comes on QFEX.
+- **A decode error can end the connection too.** `ExecHandler::on_decode_error` is then called
+  before `ExecHandler::on_epoch_end`, and 0166 item 10 (c) still applies to it.
+- **The journal's soft limit is told of each registry** by giving its `cancel_only_trip()` to
+  `Journal::cancel_only_at_soft_limit`. One given while the journal is at its limit is tripped at
+  once, but that does not hold back a Start made afterwards, since the journal moves nothing again
+  until it has been back under its limit (decision 0139 item 6). So item 6's rule on a Start after
+  such a move is the consumer's to keep, and no call tells it of a move: read
+  `CancelOnlyTrip::trips()`, the old registry's before it is dropped and the new one's before a
+  Start is repeated.
 - **`Link::ladder`** still settles nothing on QFEX, and v0.0.11's advice on its intent timeout
   holds. Where that entry says that a place or cancel answered `Unknown` stops the session, here
   item 6 starts the session over first.
@@ -127,10 +125,10 @@ library behaves where item 6 relies on it.
   session that places again after a drop, on a registry the test itself starts over.
 - Not measured on QFEX, among others that decision 0175's Context lists: whether a drop reaches an
   order sent just before it, whether the next start's arm cancels one left open, how a short
-  position is signed, and a connection past an hour. The record meets an order left behind by
-  starting over and then by stopping. A short is worse: if neither QFEX's REST nor its stream shows
-  the sign, a first short filled while the line is down is taken for a long, and no check catches
-  it.
+  position is signed, and a connection past an hour. Its Consequences say how it meets the cases not
+  measured. The short matters most: if neither QFEX's REST nor its stream shows the sign, a first
+  short filled while the line is down is taken for a long, and no check catches it when a buy at
+  least as large was resting too.
 - A post-only quote that QFEX refuses for crossing can also come as that order update alone, with no
   `AsyncReject`, when any position update of its market comes between its acknowledgement and its
   cancel (FBC-zvaz, not in this release). That errs on the safe side: the session starts over, or
