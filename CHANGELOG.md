@@ -3,6 +3,167 @@
 What shipped, by release: the commits that carry a ticket id between two tags, with the
 ticket text read from Beads (scripts/release-notes.sh --archive).
 
+## v0.0.12 — 2026-12-13 (e805f8cc..873dac85)
+
+1 ticket, PR #353, decision record 0175. No crate is new. QFEX order entry gains a second production
+mode, `production_reconnecting`, which a consumer opts into by name. After a disconnect it
+reconnects, starts again with the position the account holds, and has no time limit. The mode
+`production_supervised` (decision 0166) trades as it did in v0.0.11. Most of what the new mode needs
+is the consumer's to do (decision 0175 item 6), and nothing in this library does it or checks it, so
+read "Before you set the mode" below first. The range above starts at the last commit of v0.0.11's
+notes, which landed after that tag was cut: v0.0.12 is the first tag that holds v0.0.11's entry as
+well, once the owner cuts it on a commit that has this one. Agents never push a tag or create a
+GitHub release.
+
+### Pin bump from v0.0.11
+
+What a consumer meets when it moves its pin from v0.0.11 to v0.0.12. One change can stop a build,
+and only in code that writes out `probe::Supervised` (below). Nothing public is removed, no
+function's signature changed, no trait method is newly required, and no dependency version or Cargo
+feature moved. Otherwise a consumer that stays on `production_supervised`, or that trades no QFEX,
+has nothing to do. A consumer on an earlier pin applies each earlier entry's pin bump first; this
+section does not repeat them.
+
+#### fbc-venue-qfex
+
+Everything here is FBC-qbrz, PR #353, decision 0175.
+
+- **New value of `qfex.exec.mode`: `production_reconnecting`** (`probe::PRODUCTION_RECONNECTING`).
+  Its guard on the origins, its required keys, its refusals, its capabilities and its one
+  order-entry connection are `production_supervised`'s, the request deadline of at least 1.5 s and
+  the 6 s snapshot lag bound included. It differs in what its codec does on each connection:
+  - Every connection is served. Under `production_supervised` the codec writes nothing on a second
+    one and ends it.
+  - Each is a fresh start. The codec forgets every order an earlier connection placed, then
+    authenticates, arms cancel-on-disconnect and resyncs. It reads no missed fills: a fill that came
+    while the line was down reaches the consumer only inside the position stated, with no price and
+    no fee.
+  - A start is refused while any order is open on the account, one placed by hand or by another
+    client included: the codec ends the connection before `ResyncEnd` when QFEX lists any order,
+    TWAP or stop order, or counts an open order on any symbol.
+  - A start may hold a position. Each one on a symbol in the spec table is an
+    `ExecEvent::ResyncPosition`, its sign as QFEX writes it. One on any other symbol ends the
+    connection.
+  - A cancel's update still states no filled part.
+- **A refused start looks like any other lost connection.** The session goes on trying as its pacing
+  allows and places nothing meanwhile, for as long as the order rests or the position on a symbol
+  missing from the spec table stays. The consumer is not told that a start was refused, nor why: the
+  runtime does not pass on the codec's reason for ending a connection (FBC-dmlw, not in this
+  release). QFEX's answers are in the session's journal.
+- **Required: `probe::Supervised::reconnects: bool`**, false under `production_supervised` and true
+  under the new mode. A literal of the struct, or a pattern without `..`, needs it.
+  `probe::exec_mode` now answers `ExecMode::Supervised` for both modes, so code that takes that for
+  `production_supervised` must now read the field. A consumer that only hands the factory to a
+  session meets neither.
+- **What the counts mean.** `QfexExecCounts::openings_refused` stays 0 under the new mode.
+  `start_listed` counts each start refused for a listed row, as before. `start_not_flat` there
+  counts each refused for an open order QFEX counted, or for a position on a symbol missing from the
+  spec table, and not a position on any other symbol. Only code that drives `QfexExec` itself sees
+  them.
+- **Changed texts, under both modes.** The configuration errors about `qfex.exec.mode`, and the one
+  for a `qfex.exec.rpc_timeout` under 1.5 s, now cover both modes, and so do the `doc` texts in
+  `Qfex::config_schema()`. The reasons the codec gives for a refused start changed too. The keys are
+  the same.
+
+##### Before you set the mode
+
+Decision 0175 items 6 and 7, with the run rules of 0166 item 10 that they keep, are what the
+consumer and the owner must do. Work through them in full, in `docs/decisions/` at this tag: they
+are not repeated here, because a shorter copy would leave out a step that matters. Some of them are
+no code of the consumer's: the proxy must close its side to QFEX within a bounded time, which the
+owner tests by cutting the path before the first run without the owner present; something outside
+the process must alert when the process is gone; after a process start or a stop the owner compares
+QFEX's app with the position stated before pressing; and the owner ends the process and restarts the
+proxy before any action by hand in QFEX's app. Do not change the value alone. A consumer written for
+`production_supervised` keeps one registry and one link and never reconnects, and the new mode's
+resync can be trusted only while the consumer does what item 6 says. What follows is how this
+library behaves where item 6 relies on it.
+
+- **The floor does not cover a new session.** `ReconnectPacing`'s floor, at least 6 s here, spaces
+  the attempts of one `ExecSession`. A new session's first attempt goes at once, whatever its
+  pacing. So where item 6 ends the session and opens a new one in the same process, the consumer
+  itself waits at least the 6 s, from the end of the last connection. 0166's pacing, a day's floor
+  and window and a budget of 1, would wait a day.
+- **Nothing starts over by itself.** A session that reconnects goes on calling the same handler, so
+  the consumer puts the new registry, fill ledger and link behind it at each connection's end,
+  before the next resync, and attaches the new link to the session (`Link::attach`). Read the old
+  link's notes and take its fill refusals first (`Link::notes`, `Link::take_fill_refusals`): a
+  decode error, a refused fill or a cancel nobody asked for may have come just before the end. The
+  library places nothing again and arms no market: a new registry starts disarmed and Cancel-only.
+- **A registry's position counts only for a market that passed item 6's check.** After a refused
+  start it knows none, since no resync reached its end. After a start whose connection ended before
+  the check it knows only what REST stated, flat for a market REST left out. In both cases keep the
+  position and quantities kept from before, and do not overwrite them with what that registry holds.
+- **The two positions to compare.** The position stated is the start's `ExecEvent::ResyncPosition`,
+  or flat for a market QFEX's REST leaves out, which the registry seeds flat. The stream's is the
+  latest `ExecEvent::Position` of this connection, which fbc-live's link notes as `Note::Position`.
+- **An `Unknown` can come late.** The session reports a request whose connection has ended at that
+  request's deadline all the same, while it waits to reconnect or on the next connection. Both times
+  the event carries the next connection's number, not that of the connection the request was sent
+  on. By 0175 item 6 that one changes nothing, so judge an `Unknown` by the connection its request
+  was sent on. A link built since then notes it as `Note::Outcome` with `ours` false.
+- **A post-only quote refused for crossing comes as two events**: an `ExecEvent::AsyncReject` of
+  kind `PostOnlyWouldCross`, then an order update `Canceled(CancelReason::Venue)` for the same
+  order. By item 6 that pair is not a cancel nobody asked for. A `Canceled(CancelReason::Venue)`
+  with no such `AsyncReject` before it, on an order no cancel of yours named, is one and counts.
+  Your own cancels end as `Canceled(CancelReason::Venue)` too, so match them yourself: fbc-live's
+  `Note::CancelNotOurs` never comes on QFEX.
+- **A decode error can end the connection too.** The connection's end is never a stop by itself, but
+  the decode error, reported by `ExecHandler::on_decode_error`, still is one (0166 item 10 (c)).
+- **The journal's soft limit is told of each registry.** Give every new registry's
+  `cancel_only_trip()` to `Journal::cancel_only_at_soft_limit` before arming a market. One given
+  while the journal is at its limit is tripped at once, but that does not hold back a Start made
+  afterwards: the journal moves nothing again until it has been back under its limit (decision 0139
+  item 6). Only 0175 item 6's rule, not to repeat a Start after such a move, does. No call tells the
+  consumer of a move: read `CancelOnlyTrip::trips()`, the old registry's before it is dropped and
+  the new one's before a Start is repeated.
+- **`Link::ladder`** still settles nothing on QFEX, and v0.0.11's advice on its intent timeout
+  holds. Where that entry says that a place or cancel answered `Unknown` stops the session, here
+  item 6 starts the session over first.
+
+##### What is not known
+
+- Nothing in this repository tests item 6. The tests drive the codec over three connections, and one
+  session that places again after a drop, on a registry the test itself starts over.
+- Not measured on QFEX, among others that decision 0175's Context lists: whether a drop reaches an
+  order sent just before it, whether the next start's arm cancels one left open, how a short
+  position is signed, and a connection past an hour. The record meets an order left behind by
+  starting over and then by stopping. A short is worse: if neither QFEX's REST nor its stream shows
+  the sign, a first short filled while the line is down is taken for a long, and no check catches
+  it.
+- A post-only quote that QFEX refuses for crossing can also come as that order update alone, with no
+  `AsyncReject`, when any position update of its market comes between its acknowledgement and its
+  cancel (FBC-zvaz, not in this release). That errs on the safe side: the session starts over, or
+  stops if it comes again.
+
+#### The crates with no source change
+
+- **fbc-core, fbc-runtime, fbc-live, fbc-oms, fbc-journal, fbc-book, fbc-sim, fbc-conformance,
+  fbc-examples, fbc-venue-paradex, fbc-venue-hibachi and fbc-venue-binance-usdm: no source changed
+  since v0.0.11.** fbc-journal's format version stays 10, and its reader still reads 2 to 10.
+
+### By crate
+
+| Crate | Ticket | PR | What | Decision |
+| --- | --- | --- | --- | --- |
+| fbc-venue-qfex | FBC-qbrz | #353 | `production_reconnecting`: QFEX order entry that reconnects and starts again holding its position | 0175 |
+
+### Every ticket, in landing order (scripts/release-notes.sh)
+
+The generated list: each ticket's first commit, date and title.
+
+- **FBC-qbrz** QFEX order entry that reconnects: qfex.exec.mode production_reconnecting (decision 0175) — 2026-12-13 · 873dac85 (production_reconnecting, QFEX order entry that reconnects (0175))
+
+### Archived tickets: the text of each ticket, from Beads
+
+The ticket's text as Beads holds it, the owner named by role.
+
+#### FBC-qbrz QFEX order entry that reconnects: qfex.exec.mode production_reconnecting (decision 0175) — 2026-12-13 · 873dac85
+
+The owner asked on 2026-12-13 for live trading with no time limit that reconnects on a disconnect and resumes. Decision 0166's production_supervised serves one connection epoch and starts flat. Add a mode with its guard, settings and caps whose codec serves every epoch, each a fresh start with no order open and the position the account states, and the record that replaces 0166's run rules (a), (a2)'s flat start, (k), (l) and Presence for it. production_supervised is unchanged. FBC-i6v1 stays open for the measurements.
+
+**Done when:** tests/supervised_session.rs shows the codec starting again after a drop with an order resting, refusing a start whose page lists a row or whose positions count an open order, stating a long and a short position, and a session against the stub placing again after a drop on a registry seeded with the position; tests/supervised.rs shows the guard, settings and caps are production_supervised's; scripts/check.sh passes.
+
 ## v0.0.11 — 2026-12-13 (0e723303..3ea8c8b8)
 
 2 tickets, PRs #349 and #350. No decision record is new or changed, and no crate is new. Both fix
