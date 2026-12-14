@@ -8,12 +8,15 @@
 //! credential appears in what it prints or in what the stack logs.
 //!
 //! **The reconnect's cancel.** The ticket asks for an instrument cancel-all there. fbc-oms
-//! builds one only under 0005's I7 guard, which needs a trustworthy resync to have shown the
-//! account's open orders; Paradex's snapshot source is Trustworthy (decision 0094), so the
-//! loop's sweeps (at the start and after each reconnect) and Stop send the instrument
-//! cancel-all (`order.cancel_all` for the market), the orders the resync shows still
-//! Safety-cancelled by the session as the connection opens (decision 0080). The stub answers it
-//! `{"status":"ok"}` and closes every order of ours still open on the market.
+//! builds one only under 0005's I7 guard, which needs the account's open orders viewed: a
+//! trustworthy resync requested at least the venue's snapshot lag bound after the account's
+//! private stream was reported live (decision 0165). The link reports it live at each
+//! authentication and takes the epoch's resync as requested then, so on Paradex's 6 s bound no
+//! resync the session asks views them: the loop's sweeps (at the start and after each
+//! reconnect) and Stop cancel each order of ours by venue id in `order.cancel_batch`, and send
+//! nothing when none is live, the orders the resync shows still Safety-cancelled by the session
+//! as the connection opens (decision 0080). The stub has no answer for `order.cancel_all`, so
+//! one would fail its script.
 //!
 //! The stub is a small stateful venue ([`Venue`]): it answers the login, the order book the
 //! test scripts cycle by cycle, the resync's open orders (from what it holds) and positions over
@@ -373,13 +376,14 @@ struct Venue {
     /// on PR #159).
     cotenant_before_refused_cancel: bool,
     cancels: usize,
-    /// When each place, each single cancel and each instrument cancel-all came.
+    /// When each place and each single cancel came.
     create_times: Vec<std::time::Instant>,
     cancel_times: Vec<std::time::Instant>,
-    cancel_all_times: Vec<std::time::Instant>,
-    /// Answer the `n`th instrument cancel-all (from 1) with this JSON-RPC error code, closing
-    /// nothing.
-    reject_cancel_all: Option<(usize, i64)>,
+    /// When each batch cancel came, and the `n`th (from 1) answered with this JSON-RPC error
+    /// code, closing nothing: the sweeps' and Stop's cancels by name, since no resync the session
+    /// asks views the account's open orders on Paradex's 6 s lag bound (decision 0165).
+    cancel_batch_times: Vec<std::time::Instant>,
+    reject_cancel_batch: Option<(usize, i64)>,
     /// Answer the next single cancel with the order's CLOSED event only, never the reply: the
     /// venue's order stream ahead of the cancel's reply, which then never comes.
     closed_without_reply_once: bool,
@@ -412,9 +416,9 @@ struct Venue {
     /// Answer the next single cancel of a buy queued, then fill the buy whole (its fill event
     /// sent twice, the second a duplicate) and close it filled: a fill racing the cancel.
     fill_next_buy_cancel: bool,
-    /// Answer every instrument cancel-all with Paradex's internal error
+    /// Answer every batch cancel with Paradex's internal error
     /// (`fixtures/paradex/exec/error-internal.json`), closing nothing.
-    refuse_cancel_all: bool,
+    refuse_cancel_batch: bool,
     /// Send a frame no codec decodes after the reply to this place (from 1).
     garbage_after_create: Option<usize>,
     /// Notified at this `GET /orderbook` read (from 1): the loop's cycle before it settled.
@@ -440,9 +444,9 @@ struct Venue {
     /// the cancel-not-ours window (Codex r4309154208 on PR #159). The stub's handler blocks for
     /// it, so the whole test runtime waits, as a slow venue would make the loop.
     book_delay: Option<Duration>,
-    /// Answer every instrument cancel-all with the order events closing the orders first, and
-    /// its `{"status":"ok"}` after them: the order stream ahead of the cancel-all's reply.
-    cancel_all_closes_first: bool,
+    /// Answer every batch cancel with the order events closing the orders first, and its reply
+    /// after them: the order stream ahead of the batch's reply.
+    cancel_batch_closes_first: bool,
     /// Every frame the stub sent, with the connection's number, for the wire-order checks.
     log: Vec<(usize, String)>,
 }
@@ -828,6 +832,19 @@ fn respond(venue: &Shared, conn: usize, frame: &Frame) -> Responded {
             }
         }
         "order.cancel_batch" => {
+            v.cancel_batch_times.push(std::time::Instant::now());
+            if let Some((n, code)) = v.reject_cancel_batch
+                && n == v.cancel_batch_times.len()
+            {
+                let error = json!({"code": code, "message": "order.cancel_batch refused"});
+                let reply = json!({"jsonrpc": "2.0", "error": error, "id": id});
+                return Ok(vec![Frame::text(reply.to_string())]);
+            }
+            if v.refuse_cancel_batch {
+                let error = json!({"code": -32603, "message": "Internal error"});
+                let reply = json!({"jsonrpc": "2.0", "error": error, "id": id});
+                return Ok(vec![Frame::text(reply.to_string())]);
+            }
             let ids = params["order_ids"].as_array().cloned().unwrap_or_default();
             let mut results = Vec::new();
             let mut events = Vec::new();
@@ -844,39 +861,13 @@ fn respond(venue: &Shared, conn: usize, frame: &Frame) -> Responded {
             }
             let mut frames = vec![ok(json!({ "results": results }))];
             frames.extend(events);
-            frames
-        }
-        "order.cancel_all" => {
-            // An instrument cancel-all, which fbc-oms builds under 0005's I7 guard now that
-            // Paradex's resync is trustworthy (decision 0094): `{"status":"ok"}`, then every
-            // order still open on the market CLOSED, each by its order event.
-            if params["market"] != MARKET {
-                return Err(format!("a cancel-all not of the market: {params}"));
-            }
-            v.cancel_all_times.push(std::time::Instant::now());
-            if let Some((n, code)) = v.reject_cancel_all
-                && n == v.cancel_all_times.len()
-            {
-                let error = json!({"code": code, "message": "order.cancel_all refused"});
-                let reply = json!({"jsonrpc": "2.0", "error": error, "id": id});
-                return Ok(vec![Frame::text(reply.to_string())]);
-            }
-            if v.refuse_cancel_all {
-                let error = json!({"code": -32603, "message": "Internal error"});
-                let reply = json!({"jsonrpc": "2.0", "error": error, "id": id});
-                return Ok(vec![Frame::text(reply.to_string())]);
-            }
-            let mut frames = vec![ok(json!({"status": "ok"}))];
-            for at in 0..v.orders.len() {
-                if v.orders[at].open {
-                    frames.push(closed(&mut v, at));
-                }
-            }
-            if v.cancel_all_closes_first {
+            if v.cancel_batch_closes_first {
                 frames.rotate_left(1);
             }
             frames
         }
+        // An instrument cancel-all among them: no resync the session asks views the account's
+        // open orders on Paradex's 6 s lag bound, so fbc-oms builds none (decision 0165).
         other => return Err(format!("an unexpected method {other}")),
     };
     Ok(frames)
@@ -1075,11 +1066,13 @@ async fn testnet_quote_requotes_by_cancel_and_replace_within_the_caps_against_th
         book(3, Some("61900.0"), Some("61900.4")),
     ];
     let venue = venue(books);
-    // The opening six (auth, four subscriptions, the arm), the start's sweep (an instrument
-    // cancel-all: Paradex's resync is trustworthy, decision 0094), two places, two replaces of
-    // two cancels and two places each, and Stop's instrument cancel-all.
+    // The opening six (auth, four subscriptions, the arm), two places, two replaces of two
+    // cancels and two places each, and Stop's batch cancel of the two orders left. The start's
+    // sweep finds nothing of ours and sends nothing, and no sweep builds an instrument
+    // cancel-all: no resync the session asks views the account's open orders on Paradex's 6 s
+    // lag bound (decision 0165).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 4 + 4 + 1),
+        one_connection(&venue, 6 + 2 + 4 + 4 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -1092,7 +1085,7 @@ async fn testnet_quote_requotes_by_cancel_and_replace_within_the_caps_against_th
     assert_eq!(report.ended, "--cycles 4 reached", "{printed}");
     assert_eq!(
         (report.cycles, report.places_sent, report.cancels_sent),
-        (4, 6, 6),
+        (4, 6, 5),
         "{printed}"
     );
     assert_eq!(
@@ -1102,9 +1095,9 @@ async fn testnet_quote_requotes_by_cancel_and_replace_within_the_caps_against_th
     );
     // Nothing of the answered requests is kept, in the loop or the link.
     assert_eq!(report.requests_held, 0, "{printed}");
-    // Every order ended by a cancel of ours (the replaces' and Stop's instrument cancel-all,
-    // whose order events say USER_CANCELED as another program's would): none is counted as a
-    // cancel not ours (FBC-aoh5).
+    // Every order ended by a cancel of ours (the replaces' and Stop's batch cancel, whose order
+    // events say USER_CANCELED as another program's would): none is counted as a cancel not
+    // ours (FBC-aoh5).
     assert_eq!(report.cancels_not_ours, 0, "{printed}");
     assert!(!printed.contains("\nWARN"), "{printed}");
 
@@ -1114,11 +1107,12 @@ async fn testnet_quote_requotes_by_cancel_and_replace_within_the_caps_against_th
     assert_eq!(count("order.modify"), 0, "{sent:?}");
     assert_eq!(count("order.create"), 6, "{sent:?}");
     assert_eq!(count("order.cancel"), 4, "{sent:?}");
-    assert_eq!(count("order.cancel_batch"), 0, "{sent:?}");
-    // The start's sweep and Stop: the instrument cancel-all, first and last.
-    assert_eq!(count("order.cancel_all"), 2, "{sent:?}");
-    assert_eq!(sent[6], "order.cancel_all", "{sent:?}");
-    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_all"));
+    // The start's sweep sends nothing, so the first place follows the opening; Stop's cancel is
+    // one batch by venue id, last; no instrument cancel-all (decision 0165).
+    assert_eq!(count("order.cancel_batch"), 1, "{sent:?}");
+    assert_eq!(count("order.cancel_all"), 0, "{sent:?}");
+    assert_eq!(sent[6], "order.create", "{sent:?}");
+    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_batch"));
 
     // Per side, on the wire: a place, then the cancel of that very order before the next place.
     let reqs = requests(&venue, 0);
@@ -1145,8 +1139,6 @@ async fn testnet_quote_requotes_by_cancel_and_replace_within_the_caps_against_th
                         }
                     }
                 }
-                // Every order of ours on the market (Stop's).
-                "order.cancel_all" => resting = None,
                 _ => {}
             }
         }
@@ -1220,13 +1212,31 @@ async fn testnet_quote_requotes_by_cancel_and_replace_within_the_caps_against_th
     assert_eq!(tagged(&printed, "CYCLE").len(), 3, "{printed}");
     assert!(
         printed.contains(
-            "SUMMARY cycles 4 orders placed 6 cancels sent 6 orders cancelled 6 fills 0 \
+            "SUMMARY cycles 4 orders placed 6 cancels sent 5 orders cancelled 6 fills 0 \
              inventory 0 lots cancels not ours 0"
         ),
         "{printed}"
     );
     assert!(
         printed.contains("DONE ok (--cycles 4 reached)"),
+        "{printed}"
+    );
+    // The start's sweep and Stop each say why no instrument cancel-all was built (decision
+    // 0165).
+    let explicit = "(explicit cancels of our orders with none in flight or gone Unknown, no \
+                    instrument cancel-all: no trustworthy resync requested at least the venue's \
+                    snapshot lag bound after the account's private stream was last reported live";
+    assert!(
+        printed.contains(&format!(
+            "START every order of ours still open on the market is cancelled before any place: \
+             0 cancels sent {explicit}"
+        )),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(&format!(
+            "kill switch on; cancel all: 1 cancels sent {explicit}"
+        )),
         "{printed}"
     );
     assert!(printed.contains("STEP stop"), "{printed}");
@@ -1252,12 +1262,13 @@ async fn after_a_reconnect_every_order_of_ours_is_cancelled_before_any_place() {
     // The resync after the reconnect shows the bid resting but not the ask (a lagging
     // snapshot): the session tells the bid unprotected and the link Safety-cancels it (decision
     // 0080), and the loop's own sweep cancels the ask, which the registry still holds open, by
-    // an instrument cancel-all (Paradex's resync is trustworthy, decision 0094).
+    // name: no resync the session asks views the account's open orders on Paradex's 6 s lag
+    // bound, so fbc-oms builds no instrument cancel-all (decision 0165).
     lock(&venue).hide_sells_after_first = true;
-    // First connection: the opening six, the start's sweep (a cancel-all) and two places, then
-    // the stub closes it. Second: the opening six, the bid's Safety cancel, the sweep's
-    // cancel-all, two places, Stop's cancel-all.
-    let script = reconnecting(&venue, 6 + 1 + 2, 6 + 1 + 1 + 2 + 1);
+    // First connection: the opening six and two places (the start's sweep finds nothing of ours
+    // and sends nothing), then the stub closes it. Second: the opening six, the bid's Safety
+    // cancel, the sweep's batch cancel of the ask, two places, Stop's batch cancel.
+    let script = reconnecting(&venue, 6 + 2, 6 + 1 + 1 + 2 + 1);
     let stub = StubServer::start(script, routes(&venue, login_ok()))
         .await
         .unwrap();
@@ -1272,7 +1283,7 @@ async fn after_a_reconnect_every_order_of_ours_is_cancelled_before_any_place() {
         .position(|m| m == "order.create")
         .unwrap_or_else(|| panic!("nothing placed after the reconnect: {conn1:?}\n{printed}"));
     // Before any place on the new connection, a cancel of each order of ours conn 0 left: the
-    // bid's Safety cancel names it, and the sweep's instrument cancel-all takes the ask.
+    // bid's Safety cancel names it, and the sweep's batch cancel names the ask.
     let before = &requests(&venue, 1)[..first_place];
     let cancelled: Vec<String> = before.iter().flat_map(cancelled_ids).collect();
     let (bid, ask) = {
@@ -1292,15 +1303,19 @@ async fn after_a_reconnect_every_order_of_ours_is_cancelled_before_any_place() {
         "the bid not cancelled first: {conn1:?}\n{printed}"
     );
     assert!(
-        !cancelled.contains(&ask),
-        "the ask is the sweep's: {conn1:?}\n{printed}"
+        cancelled.contains(&ask),
+        "the ask not cancelled by the sweep: {conn1:?}\n{printed}"
     );
     assert_eq!(
         before
             .iter()
-            .filter(|r| r["method"] == "order.cancel_all")
+            .filter(|r| r["method"] == "order.cancel_batch")
             .count(),
-        1,
+        2,
+        "{conn1:?}\n{printed}"
+    );
+    assert!(
+        !conn1.iter().any(|m| m == "order.cancel_all"),
         "{conn1:?}\n{printed}"
     );
     assert_eq!(
@@ -1318,12 +1333,14 @@ async fn after_a_reconnect_every_order_of_ours_is_cancelled_before_any_place() {
         0,
         "{conn1:?}"
     );
-    // The reconnect says how: the instrument cancel-all fbc-oms builds once a trustworthy
-    // resync has shown the account's open orders (0005's I7; decision 0094).
+    // The reconnect says how: explicit cancels, since the resync was requested at the
+    // authentication, not 6 s after it (decision 0165).
     assert!(
         printed.contains(
             "RECONNECT every order of ours still open on the market is cancelled before any \
-             place: 1 cancels sent (an instrument cancel-all)"
+             place: 1 cancels sent (explicit cancels of our orders with none in flight or gone \
+             Unknown, no instrument cancel-all: no trustworthy resync requested at least the \
+             venue's snapshot lag bound"
         ),
         "{printed}"
     );
@@ -1347,10 +1364,10 @@ async fn after_a_cancel_not_ours_a_reconnects_sweep_cancels_ours_explicitly_neve
         v.cotenant_after_create = vec![(2, Some("BUY"))];
         v.hide_sells_after_first = true;
     }
-    // First connection: the opening six, the start's sweep (a cancel-all), two places, then the
-    // stub closes it. Second: the opening six, the sweep's cancel of the ask, two places,
-    // Stop's batch cancel.
-    let script = reconnecting(&venue, 6 + 1 + 2, 6 + 1 + 2 + 1);
+    // First connection: the opening six and two places (the start's sweep finds nothing of ours
+    // and sends nothing), then the stub closes it. Second: the opening six, the sweep's cancel
+    // of the ask, two places, Stop's batch cancel.
+    let script = reconnecting(&venue, 6 + 2, 6 + 1 + 2 + 1);
     let stub = StubServer::start(script, routes(&venue, login_ok()))
         .await
         .unwrap();
@@ -1392,10 +1409,12 @@ async fn a_resync_position_mismatch_stops_it_with_no_place_after() {
     let venue = venue(vec![b0()]);
     // After the reconnect the venue reports a long position the inventory (flat) does not hold.
     lock(&venue).position_after_first = Some("0.001");
-    // First connection: the opening six, the start's sweep (an instrument cancel-all, decision
-    // 0094) and two places. Second: the opening six and the Safety cancel of both resting
-    // orders; then Stop's instrument cancel-all, and nothing more.
-    let script = reconnecting(&venue, 6 + 1 + 2, 6 + 1 + 1);
+    // First connection: the opening six and two places (the start's sweep finds nothing of ours
+    // and sends nothing). Second: the opening six and the Safety cancel of both resting orders,
+    // and nothing more: Stop finds nothing of ours left, and builds no instrument cancel-all,
+    // since no resync the session asks views the account's open orders on Paradex's 6 s lag
+    // bound (decision 0165).
+    let script = reconnecting(&venue, 6 + 2, 6 + 1);
     let stub = StubServer::start(script, routes(&venue, login_ok()))
         .await
         .unwrap();
@@ -1427,9 +1446,10 @@ async fn the_interrupt_stops_it_cancelling_every_order() {
     let signal = Arc::new(Notify::new());
     // The interrupt comes as cycle 2 reads the touch: cycle 1's two orders rest, acknowledged.
     lock(&venue).signal = Some((3, Arc::clone(&signal)));
-    // The opening six, the start's sweep, two places, Stop's: the instrument cancel-alls.
+    // The opening six, two places, Stop's batch cancel of both (the start's sweep finds nothing
+    // of ours and sends nothing; no instrument cancel-all, decision 0165).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -1443,7 +1463,7 @@ async fn the_interrupt_stops_it_cancelling_every_order() {
     assert_eq!(report.ended, "interrupted (Ctrl-C)", "{printed}");
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (2, 2),
+        (2, 1),
         "{printed}"
     );
     assert_eq!(report.cancelled, 2, "{printed}");
@@ -1456,10 +1476,11 @@ async fn a_cancel_that_comes_back_unknown_stops_it() {
     // Stops, places nothing more, and Stop cancels the bid again.
     let venue = venue(vec![b0(), b0(), book(2, Some("62100.0"), Some("62100.3"))]);
     lock(&venue).already_closed_once = true;
-    // The opening six, the start's sweep (an instrument cancel-all, decision 0094), two places,
-    // the two replace cancels, and Stop's instrument cancel-all, which ends the bid.
+    // The opening six, two places, the two replace cancels, and Stop's batch cancel of the bid
+    // gone Unknown, which ends it (the start's sweep finds nothing of ours and sends nothing;
+    // no instrument cancel-all, decision 0165).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -1478,9 +1499,14 @@ async fn a_cancel_that_comes_back_unknown_stops_it() {
         "{sent:?}"
     );
     let bid = lock(&venue).orders[0].vid.clone();
-    assert_eq!(cancelled_ids(&reqs[9]), [bid], "{sent:?}");
-    assert_eq!(reqs[11]["method"], "order.cancel_all", "{sent:?}");
-    assert_eq!(reqs.len(), 12, "{sent:?}");
+    assert_eq!(
+        cancelled_ids(&reqs[8]),
+        std::slice::from_ref(&bid),
+        "{sent:?}"
+    );
+    assert_eq!(reqs[10]["method"], "order.cancel_batch", "{sent:?}");
+    assert_eq!(cancelled_ids(&reqs[10]), [bid], "{sent:?}");
+    assert_eq!(reqs.len(), 11, "{sent:?}");
     assert!(printed.contains("came back Unknown"), "{printed}");
     assert!(printed.contains("went Unknown"), "{printed}");
     assert!(printed.contains("STEP stop"), "{printed}");
@@ -1590,16 +1616,14 @@ async fn the_duration_ends_the_loop() {
     // Cycle 1's touch (GET /orderbook read 2) is never answered, so the frames sent do not
     // depend on how much of the second the start took: whenever --duration passes, during the
     // start or the touch, nothing was placed (RB-elg7-4 on PR #149). The start's sweep and Stop
-    // each send the instrument cancel-all (decision 0094): the start runs whatever the
-    // duration, which only the cycles watch. The run ends at --duration, not at
-    // --step-timeout's 10 s.
+    // each find nothing of ours and send nothing, and build no instrument cancel-all, since no
+    // resync the session asks views the account's open orders on Paradex's 6 s lag bound
+    // (decision 0165): the start runs whatever the duration, which only the cycles watch. The
+    // run ends at --duration, not at --step-timeout's 10 s.
     let venue = venue(vec![b0()]);
-    let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 1),
-        routes(&venue, login_ok()),
-    )
-    .await
-    .unwrap();
+    let stub = StubServer::start(one_connection(&venue, 6), routes(&venue, login_ok()))
+        .await
+        .unwrap();
     let mut opts = options(&stub, 1_000_000);
     opts.duration_secs = 1;
     opts.rest_url = holding_relay(&opts.rest_url, 2, Arc::new(Notify::new()), None).await;
@@ -1610,7 +1634,7 @@ async fn the_duration_ends_the_loop() {
     assert!(!printed.contains("TIMEOUT"), "{printed}");
     assert_eq!(
         (report.places_sent, report.cancels_sent),
-        (0, 2),
+        (0, 0),
         "{printed}"
     );
 }
@@ -1633,10 +1657,11 @@ async fn an_earlier_runs_order_is_cancelled_before_the_first_place() {
         size: "0.00001".to_owned(),
         open: true,
     });
-    // The opening six, the Safety cancel, the start's sweep and Stop's instrument cancel-alls
-    // (decision 0094), and two places.
+    // The opening six, the Safety cancel, two places and Stop's batch cancel of them. The
+    // start's sweep finds the earlier run's order's cancel in flight and sends nothing, and no
+    // sweep builds an instrument cancel-all (decision 0165).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 1 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -1651,7 +1676,9 @@ async fn an_earlier_runs_order_is_cancelled_before_the_first_place() {
         cancelled_ids(&requests(&venue, 0)[6]),
         ["1759500000000088888"]
     );
-    assert_eq!(sent[7], "order.cancel_all", "{sent:?}");
+    assert_eq!(sent[7], "order.create", "{sent:?}");
+    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_batch"));
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
     assert_eq!(report.cancelled, 3, "{printed}");
     // The earlier run's order ended by our Safety cancel at the start, before the start's
     // sweep: ours, never a cancel not ours (FBC-aoh5).
@@ -1668,9 +1695,9 @@ async fn a_fill_during_a_replace_requotes_from_the_position_it_left_never_past_t
     // 80000, past the $16 inventory cap; the loop requotes from the position the fill left.
     let venue = venue(vec![b0(), b0(), book(2, Some("80000.0"), Some("80000.2"))]);
     lock(&venue).fill_next_buy_cancel = true;
-    // The opening six, the start's sweep (an instrument cancel-all, decision 0094), two places,
-    // two replace cancels, the ask's new place, Stop's cancel-all.
-    let script = one_connection(&venue, 6 + 1 + 2 + 2 + 1 + 1);
+    // The opening six, two places, two replace cancels, the ask's new place, Stop's batch
+    // cancel of it (the start's sweep finds nothing and sends nothing; decision 0165).
+    let script = one_connection(&venue, 6 + 2 + 2 + 1 + 1);
     let stub = StubServer::start(script, routes(&venue, login_ok()))
         .await
         .unwrap();
@@ -1758,9 +1785,12 @@ async fn fill_run_until(
     (report, printed, venue)
 }
 
-/// The opening six, the start's sweep, two places, the two replace cancels (the bid's raced by
-/// its fill), the ask's new place and Stop's cancel-all: the loop that goes on after the fill.
-const GOES_ON: usize = 6 + 1 + 2 + 2 + 1 + 1;
+/// The opening six, two places, the two replace cancels (the bid's raced by its fill), the ask's
+/// new place and Stop's batch cancel of it: the loop that goes on after the fill. The start's
+/// sweep finds nothing of ours and sends nothing, and no sweep builds an instrument cancel-all,
+/// since no resync the session asks views the account's open orders on Paradex's 6 s lag bound
+/// (decision 0165).
+const GOES_ON: usize = 6 + 2 + 2 + 1 + 1;
 
 #[tokio::test]
 async fn after_the_first_fill_get_positions_is_compared_with_the_registry_and_agreeing_goes_on() {
@@ -1847,13 +1877,13 @@ async fn a_mismatch_after_the_first_fill_that_clears_on_the_re_read_is_printed_a
 #[tokio::test]
 async fn a_mismatch_after_the_first_fill_that_persists_stops_it_with_no_place_after() {
     // GET /positions keeps showing the account flat after the 12-lot fill: the re-read still
-    // disagrees, so the loop Stops (kill switch on, every order of ours cancelled by the
-    // instrument cancel-all) and places nothing after the fill; the run fails, saying to check
-    // the position by hand. The Stop comparison disagrees as well.
+    // disagrees, so the loop Stops (kill switch on, nothing of ours left to cancel) and places
+    // nothing after the fill; the run fails, saying to check the position by hand. The Stop
+    // comparison disagrees as well.
     let script = vec![None, None, None, None];
-    // The opening six, the start's sweep, two places, the two replace cancels and Stop's
-    // cancel-all: the ask is not placed again.
-    let (report, printed, sent) = fill_run(script, 2, 6 + 1 + 2 + 2 + 1).await;
+    // The opening six, two places and the two replace cancels: the ask is not placed again,
+    // and Stop has nothing to cancel.
+    let (report, printed, sent) = fill_run(script, 2, 6 + 2 + 2).await;
     assert!(!report.ok, "{printed}");
     assert!(report.ended.contains(positions::HAND_CHECK), "{printed}");
     assert!(
@@ -1884,8 +1914,10 @@ async fn a_mismatch_after_the_first_fill_that_persists_stops_it_with_no_place_af
     );
     let fill = printed.find("\nFILL ").unwrap();
     assert!(!printed[fill..].contains("\nPLACE "), "{printed}");
-    // Stop: the kill switch and the instrument cancel-all, last on the wire.
-    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_all"));
+    // Stop: the kill switch, and nothing of ours left to cancel; no instrument cancel-all
+    // (decision 0165). The replaces' cancels are last on the wire.
+    assert_eq!(sent.last().map(String::as_str), Some("order.cancel"));
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
     assert!(printed.contains("kill switch on"), "{printed}");
     assert!(printed.contains("POSITION re-read at Stop: +"), "{printed}");
     assert!(printed.contains("DONE failed"), "{printed}");
@@ -1940,12 +1972,12 @@ async fn the_interrupt_during_the_position_check_stops_it_at_once() {
             came.set(Some(std::time::Instant::now()));
         }
     };
-    // The opening six, the start's sweep, two places, the two replace cancels and Stop's
-    // cancel-all: the ask is not placed again.
+    // The opening six, two places and the two replace cancels: the ask is not placed again,
+    // and Stop has nothing to cancel.
     let (report, printed, venue) = fill_run_until(
         vec![None],
         10,
-        6 + 1 + 2 + 2 + 1,
+        6 + 2 + 2,
         Some((2, signal)),
         |_| {},
         interrupt,
@@ -1972,7 +2004,10 @@ async fn the_interrupt_during_the_position_check_stops_it_at_once() {
         2,
         "placed after the interrupt: {sent:?}\n{printed}"
     );
-    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_all"));
+    // Stop finds nothing of ours left: no frame of its own, no instrument cancel-all (decision
+    // 0165).
+    assert_eq!(sent.last().map(String::as_str), Some("order.cancel"));
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
     let at_stop = printed
         .find("POSITION at Stop: +")
         .unwrap_or_else(|| panic!("no Stop comparison:\n{printed}"));
@@ -1996,7 +2031,7 @@ async fn the_duration_passing_during_the_position_check_ends_the_loop_at_once() 
     let (report, printed, venue) = fill_run_until(
         vec![None],
         10,
-        6 + 1 + 2 + 2 + 1,
+        6 + 2 + 2,
         None,
         |opts| opts.duration_secs = 1,
         std::future::pending(),
@@ -2035,7 +2070,7 @@ async fn the_stop_comparison_runs_before_the_market_lease_is_released() {
     let venue = venue(vec![b0()]);
     lock(&venue).positions_script = vec![Some("0.00012"), None].into();
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -2073,9 +2108,10 @@ async fn the_stop_comparison_fails_a_run_whose_mismatch_persists_and_passes_one_
     ] {
         let venue = venue(vec![b0()]);
         lock(&venue).positions_script = script.into();
-        // The opening six, the start's sweep, two places, Stop's cancel-all.
+        // The opening six, two places, Stop's batch cancel (the start's sweep finds nothing and
+        // sends nothing; decision 0165).
         let stub = StubServer::start(
-            one_connection(&venue, 6 + 1 + 2 + 1),
+            one_connection(&venue, 6 + 2 + 1),
             routes(&venue, login_ok()),
         )
         .await
@@ -2113,33 +2149,35 @@ async fn the_stop_comparison_fails_a_run_whose_mismatch_persists_and_passes_one_
 }
 
 #[tokio::test]
-async fn a_cancel_all_whose_fate_is_unknown_stops_it_and_fails_the_run() {
-    // Every instrument cancel-all is answered with an internal error (its fate unknown): the
-    // start's sweep (decision 0094) comes back Unknown, so the loop Stops before any place, and
-    // Stop's cancel-all comes back Unknown too: not every Stop cancel was accepted, and the run
-    // fails.
+async fn a_stop_cancel_whose_fate_is_unknown_fails_the_run() {
+    // Every batch cancel is answered with an internal error (its fate unknown). Cycle 1 places
+    // both quotes; Stop's cancel of them, a batch by venue id since no resync the session asks
+    // views the account's open orders on Paradex's 6 s lag bound (decision 0165; it took the
+    // place of the instrument cancel-all this test once sent), comes back Unknown and leaves
+    // them open: not every Stop cancel was accepted, and the run fails.
     let venue = venue(vec![b0()]);
-    lock(&venue).refuse_cancel_all = true;
+    lock(&venue).refuse_cancel_batch = true;
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
     .unwrap();
-    let opts = options(&stub, 1);
+    let mut opts = options(&stub, 1);
+    opts.step_timeout_secs = 1;
     let (report, printed) = run_against(&opts).await;
     stub.finished().await.unwrap();
 
     assert!(!report.ok, "{printed}");
-    assert_eq!(report.places_sent, 0, "{printed}");
+    assert_eq!(report.places_sent, 2, "{printed}");
     // Paradex's internal error leaves a request's fate unknown.
-    assert!(report.ended.contains("came back Unknown"), "{printed}");
     assert!(printed.contains("Stop's cancel"), "{printed}");
+    assert!(printed.contains("came back Unknown"), "{printed}");
     assert!(printed.contains("DONE failed"), "{printed}");
     let sent = methods(&venue, 0);
     assert_eq!(
         &sent[6..],
-        ["order.cancel_all", "order.cancel_all"],
+        ["order.create", "order.create", "order.cancel_batch"],
         "{sent:?}"
     );
 }
@@ -2152,7 +2190,7 @@ async fn a_frame_the_codec_cannot_decode_stops_it_at_once() {
     let venue = venue(vec![b0(), b0(), book(2, Some("62100.0"), Some("62100.3"))]);
     lock(&venue).garbage_after_create = Some(2);
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -2184,7 +2222,7 @@ async fn a_quote_the_venue_closes_post_only_would_cross_is_placed_again_next_cyc
     lock(&venue).close_create = Some((1, "POST_ONLY_WOULD_CROSS"));
     // The opening six, two places, cycle 2's place again, Stop's cancel.
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1 + 1),
+        one_connection(&venue, 6 + 2 + 1 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -2214,7 +2252,7 @@ async fn an_asynchronous_reject_other_than_post_only_would_cross_stops_it() {
     lock(&venue).close_create = Some((1, "NOT_ENOUGH_MARGIN"));
     // The opening six, two places, Stop's cancel of the other quote.
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -2241,7 +2279,7 @@ async fn an_order_book_older_than_one_already_read_stops_it_with_no_place_after(
     ]);
     // The opening six, two places, Stop's cancel of both.
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -2274,7 +2312,7 @@ async fn a_venue_position_the_inventory_does_not_hold_plans_nothing() {
     lock(&venue).position_after_create = Some((2, "0.00012"));
     // The opening six, two places, Stop's cancel of both.
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -2315,7 +2353,7 @@ async fn an_order_filled_on_its_update_before_its_fill_is_read_plans_nothing() {
     lock(&venue).filled_unsent_next_buy_cancel = true;
     // The opening six, two places, two replace cancels; nothing rests for Stop to cancel.
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2),
+        one_connection(&venue, 6 + 2 + 2),
         routes(&venue, login_ok()),
     )
     .await
@@ -2489,11 +2527,11 @@ async fn a_connection_end_during_the_high_water_write_keeps_the_client_id_mint()
     // r4244206466, RB-elg7-6 on PR #149).
     let venue = venue(vec![b0()]);
     // First connection: the opening six, then the cut. Second: the opening six, two places,
-    // Stop's cancel.
+    // Stop's batch cancel (the sweeps' cancels are by name, decision 0165).
     let mut steps = vec![Step::Accept];
     steps.extend(answered(&venue, 0, 6));
     steps.push(Step::Accept);
-    steps.extend(answered(&venue, 1, 6 + 1 + 2 + 1));
+    steps.extend(answered(&venue, 1, 6 + 2 + 1));
     let stub = StubServer::start(WsScript::new(steps), routes(&venue, login_ok()))
         .await
         .unwrap();
@@ -2539,9 +2577,10 @@ async fn the_interrupt_while_a_pass_reads_a_fresh_touch_places_nothing_after() {
     // plans: nothing is placed after it (Codex r4243989985).
     let venue = venue(vec![b0(), b0(), book(2, Some("80000.0"), Some("80000.2"))]);
     lock(&venue).fill_next_buy_cancel = true;
-    // The opening six, the start's sweep, two places, two replace cancels, and Stop's
-    // instrument cancel-all (decision 0094), though nothing rests for it to cancel.
-    let script = one_connection(&venue, 6 + 1 + 2 + 2 + 1);
+    // The opening six, two places and two replace cancels; nothing rests at Stop, which sends
+    // nothing (the start's sweep finds nothing either, and no sweep builds an instrument
+    // cancel-all: decision 0165).
+    let script = one_connection(&venue, 6 + 2 + 2);
     let stub = StubServer::start(script, routes(&venue, login_ok()))
         .await
         .unwrap();
@@ -2582,7 +2621,7 @@ async fn the_interrupt_while_the_touch_is_unanswered_stops_it_at_once() {
     // for the answer (Codex r4243989987).
     let venue = venue(vec![b0()]);
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -2598,9 +2637,10 @@ async fn the_interrupt_while_the_touch_is_unanswered_stops_it_at_once() {
     assert!(report.ok, "{printed}");
     assert_eq!(report.ended, "interrupted (Ctrl-C)", "{printed}");
     assert!(!printed.contains("TIMEOUT"), "{printed}");
+    // Stop's cancel of both quotes, one batch by venue id (decision 0165).
     assert_eq!(
         (report.places_sent, report.cancels_sent, report.cancelled),
-        (2, 2, 2),
+        (2, 1, 2),
         "{printed}"
     );
 }
@@ -3155,7 +3195,7 @@ async fn mainnet_mode_requotes_by_cancel_and_replace_within_the_caps_for_several
     ];
     let venue = mainnet_venue(books);
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 4 + 4 + 1),
+        one_connection(&venue, 6 + 2 + 4 + 4 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -3168,12 +3208,13 @@ async fn mainnet_mode_requotes_by_cancel_and_replace_within_the_caps_for_several
     assert_eq!(report.ended, "--cycles 4 reached", "{printed}");
     assert_eq!(
         (report.cycles, report.places_sent, report.cancels_sent),
-        (4, 6, 6),
+        (4, 6, 5),
         "{printed}"
     );
     assert_eq!(report.cancelled, 6, "{printed}");
-    // No amend frame, ever: every change a cancel and then a place; the start's sweep and Stop
-    // the instrument cancel-all, first and last.
+    // No amend frame, ever: every change a cancel and then a place; the start's sweep sends
+    // nothing and Stop one batch cancel by venue id, last: no instrument cancel-all (decision
+    // 0165).
     let sent = methods(&venue, 0);
     let count = |m: &str| sent.iter().filter(|s| s.as_str() == m).count();
     assert_eq!(count("order.modify"), 0, "{sent:?}");
@@ -3182,9 +3223,9 @@ async fn mainnet_mode_requotes_by_cancel_and_replace_within_the_caps_for_several
         (6, 4),
         "{sent:?}"
     );
-    assert_eq!(count("order.cancel_all"), 2, "{sent:?}");
-    assert_eq!(sent[6], "order.cancel_all", "{sent:?}");
-    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_all"));
+    assert_eq!(count("order.cancel_all"), 0, "{sent:?}");
+    assert_eq!(sent[6], "order.create", "{sent:?}");
+    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_batch"));
     // Per side on the wire: a place, then the cancel of that very order before the next place.
     let reqs = requests(&venue, 0);
     for side in ["BUY", "SELL"] {
@@ -3197,7 +3238,7 @@ async fn mainnet_mode_requotes_by_cancel_and_replace_within_the_caps_for_several
                     let v = lock(&venue);
                     resting = Some(v.orders.iter().find(|o| o.cid == cid).unwrap().vid.clone());
                 }
-                "order.cancel" => {
+                "order.cancel" | "order.cancel_batch" => {
                     for id in cancelled_ids(req) {
                         if side_of(&venue, &id) == side {
                             assert_eq!(resting.as_deref(), Some(id.as_str()), "{reqs:#?}");
@@ -3205,7 +3246,6 @@ async fn mainnet_mode_requotes_by_cancel_and_replace_within_the_caps_for_several
                         }
                     }
                 }
-                "order.cancel_all" => resting = None,
                 _ => {}
             }
         }
@@ -3479,7 +3519,7 @@ async fn mainnet_mode_takes_large_caps_and_prints_them_before_anything_connects(
     // run one requote cycle, and the SUPERVISED line names them before the first request.
     let venue = mainnet_venue(vec![b0()]);
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -3513,7 +3553,7 @@ async fn a_cap_too_large_for_a_lot_count_is_taken_as_the_largest_lot_count_not_z
     // taken as i64::MAX lots, never as a zero cap that would leave every quote out.
     let venue = mainnet_venue(vec![b0()]);
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -3736,7 +3776,7 @@ async fn mainnet_mode_stops_on_the_interrupt() {
     // The interrupt comes as cycle 2 reads the touch: cycle 1's two orders rest.
     lock(&venue).signal = Some((3, Arc::clone(&signal)));
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -3747,9 +3787,10 @@ async fn mainnet_mode_stops_on_the_interrupt() {
     assert!(report.ok, "{printed}");
     assert_eq!(report.ended, "interrupted (Ctrl-C)", "{printed}");
     assert_eq!((report.places_sent, report.cancelled), (2, 2), "{printed}");
+    // Stop's cancel of both, a batch by venue id (decision 0165).
     assert_eq!(
         methods(&venue, 0).last().map(String::as_str),
-        Some("order.cancel_all")
+        Some("order.cancel_batch")
     );
     stopped(&printed);
 }
@@ -3758,12 +3799,9 @@ async fn mainnet_mode_stops_on_the_interrupt() {
 async fn mainnet_mode_stops_at_the_duration() {
     // Cycle 1's touch is never answered: --duration (1 s) passes with nothing placed.
     let venue = mainnet_venue(vec![b0()]);
-    let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 1),
-        routes(&venue, login_ok()),
-    )
-    .await
-    .unwrap();
+    let stub = StubServer::start(one_connection(&venue, 6), routes(&venue, login_ok()))
+        .await
+        .unwrap();
     let mut opts = mainnet_options(&stub, 1_000_000);
     opts.duration_secs = 1;
     opts.rest_url = holding_relay(&opts.rest_url, 2, Arc::new(Notify::new()), None).await;
@@ -3772,10 +3810,9 @@ async fn mainnet_mode_stops_at_the_duration() {
     assert!(report.ok, "{printed}");
     assert_eq!(report.ended, "--duration 1 s reached", "{printed}");
     assert_eq!(report.places_sent, 0, "{printed}");
-    assert_eq!(
-        methods(&venue, 0).last().map(String::as_str),
-        Some("order.cancel_all")
-    );
+    // Nothing of ours rests, and no instrument cancel-all is built (decision 0165): nothing is
+    // sent past the opening.
+    assert_eq!(methods(&venue, 0).len(), 6);
     stopped(&printed);
 }
 
@@ -3784,7 +3821,9 @@ async fn mainnet_mode_stops_on_a_resync_mismatch_with_no_place_after() {
     // After the reconnect the venue reports a long the inventory (flat) does not hold.
     let venue = mainnet_venue(vec![b0()]);
     lock(&venue).position_after_first = Some("0.001");
-    let script = reconnecting(&venue, 6 + 1 + 2, 6 + 1 + 1);
+    // As on the testnet: the opening six and two places, then the opening six and the Safety
+    // cancel of both, Stop finding nothing left (decision 0165).
+    let script = reconnecting(&venue, 6 + 2, 6 + 1);
     let stub = StubServer::start(script, routes(&venue, login_ok()))
         .await
         .unwrap();
@@ -3809,7 +3848,7 @@ async fn mainnet_mode_stops_on_an_order_of_ours_gone_unknown() {
     let venue = mainnet_venue(vec![b0(), b0(), book(2, Some("62100.0"), Some("62100.3"))]);
     lock(&venue).already_closed_once = true;
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -3820,9 +3859,10 @@ async fn mainnet_mode_stops_on_an_order_of_ours_gone_unknown() {
     assert!(!report.ok, "{printed}");
     assert!(report.ended.contains("came back Unknown"), "{printed}");
     assert_eq!(creates(&venue, 0), 2, "{printed}");
+    // Stop's cancel of the bid gone Unknown, a batch by venue id (decision 0165).
     assert_eq!(
         methods(&venue, 0).last().map(String::as_str),
-        Some("order.cancel_all")
+        Some("order.cancel_batch")
     );
     stopped(&printed);
 }
@@ -3856,7 +3896,7 @@ async fn mainnet_mode_stops_on_a_permanent_refusal() {
     let venue = mainnet_venue(vec![b0()]);
     lock(&venue).reject_create = Some((1, 100));
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -3882,7 +3922,7 @@ async fn mainnet_mode_stops_on_a_position_mismatch_that_persists() {
         v.positions_script = vec![None, None, None, None].into();
     }
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2),
         routes(&venue, login_ok()),
     )
     .await
@@ -3911,7 +3951,7 @@ async fn every_place_reaches_the_minimum_at_the_mark_and_a_side_below_it_is_left
     let venue = mainnet_venue(vec![b0(), b0(), book(2, Some("62100.0"), Some("62100.3"))]);
     lock(&venue).marks = vec![MARK, MARK, "58000"];
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2),
         routes(&venue, login_ok()),
     )
     .await
@@ -3975,7 +4015,7 @@ async fn an_asynchronous_order_size_below_min_stops_it_as_a_sizing_error() {
     let venue = mainnet_venue(vec![b0()]);
     lock(&venue).close_create = Some((1, "ORDER_SIZE_BELOW_MIN"));
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4035,8 +4075,9 @@ async fn a_position_event_on_another_market_stops_the_loop() {
     // adapter, knowing only the run's market, refuses the frame: a decode error), and the loop
     // Stops with nothing placed after.
     let venue = venue(vec![b0()]);
+    // The opening six and two places, then the frame; Stop's batch cancel of both orders.
     let mut steps = vec![Step::Accept];
-    steps.extend(answered(&venue, 0, 6 + 1 + 2));
+    steps.extend(answered(&venue, 0, 6 + 2));
     steps.push(Step::Push {
         conn: 0,
         frame: Frame::Binary(position_event_on("ETH-USD-PERP", "0.5")),
@@ -4062,7 +4103,7 @@ async fn a_permanent_place_refusal_stops_it_and_fails_the_run() {
     let venue = venue(vec![b0()]);
     lock(&venue).reject_create = Some((1, 100));
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4086,10 +4127,10 @@ async fn a_place_refused_for_its_rate_waits_its_retry_time_before_it_is_placed_a
     // retried only after RATE_LIMITED_WAIT, never on the ordinary cycle interval.
     let venue = venue(vec![b0()]);
     lock(&venue).reject_create = Some((1, 42_901));
-    // The opening six, the start's sweep, the first pass's two places (one refused), the
-    // refused side's place after the wait, Stop's.
+    // The opening six, the first pass's two places (one refused), the refused side's place
+    // after the wait, Stop's batch cancel (the start's sweep finds nothing and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1 + 1),
+        one_connection(&venue, 6 + 2 + 1 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4124,8 +4165,9 @@ async fn a_position_reported_during_a_reconnects_resync_is_kept_until_the_invent
     // does not settle: Stop, with nothing placed on the second connection.
     let venue = venue(vec![b0()]);
     let release = Arc::new(Notify::new());
+    // The opening six and two places (the start's sweep finds nothing and sends nothing).
     let mut steps = vec![Step::Accept];
-    steps.extend(answered(&venue, 0, 6 + 1 + 2));
+    steps.extend(answered(&venue, 0, 6 + 2));
     steps.push(Step::Close { conn: 0 });
     steps.push(Step::Accept);
     steps.extend(answered(&venue, 1, 5));
@@ -4145,8 +4187,9 @@ async fn a_position_reported_during_a_reconnects_resync_is_kept_until_the_invent
         conn: 1,
         with: releasing,
     });
-    // The Safety cancel of conn 0's two orders, the sweep's cancel-all, Stop's.
-    steps.extend(answered(&venue, 1, 1 + 1 + 1));
+    // The Safety cancel of conn 0's two orders. The reconnect's sweep and Stop find nothing of
+    // ours to cancel by name and build no instrument cancel-all (decision 0165).
+    steps.extend(answered(&venue, 1, 1));
     let stub = StubServer::start(WsScript::new(steps), routes(&venue, login_ok()))
         .await
         .unwrap();
@@ -4189,7 +4232,7 @@ async fn a_replace_is_placed_only_after_its_cancel_is_answered_even_once_its_ord
     let venue = venue(vec![b0(), b0(), book(2, Some("62100.0"), Some("62100.3"))]);
     lock(&venue).closed_without_reply_once = true;
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2),
         routes(&venue, login_ok()),
     )
     .await
@@ -4204,11 +4247,10 @@ async fn a_replace_is_placed_only_after_its_cancel_is_answered_even_once_its_ord
     );
     assert!(!report.ok, "{printed}");
     assert!(report.ended.contains("came back Unknown"), "{printed}");
+    // The two replace cancels, and nothing from Stop: both orders ended, and no instrument
+    // cancel-all is built (decision 0165).
     let sent = methods(&venue, 0);
-    assert_eq!(
-        &sent[9..],
-        ["order.cancel", "order.cancel", "order.cancel_all"]
-    );
+    assert_eq!(&sent[8..], ["order.cancel", "order.cancel"]);
     // The bid ended (USER_CANCELED) while its cancel's reply was still in flight: ours, never
     // a cancel not ours (FBC-aoh5).
     assert_eq!(report.cancels_not_ours, 0, "{printed}");
@@ -4264,11 +4306,12 @@ async fn after_a_fill_a_pass_requotes_only_from_an_order_book_newer_than_the_one
 async fn a_permanent_cancel_refusal_stops_it_never_sending_that_cancel_again() {
     // Codex r4289363361 on PR #149: cycle 2's bid cancel is refused for good (code 100). The OMS
     // clears the cancel's intent, and the next pass used to send it again and again; it Stops
-    // the loop now, the bid cancelled by Stop's instrument cancel-all.
+    // the loop now, the bid cancelled by Stop's batch cancel (no instrument cancel-all is built,
+    // decision 0165).
     let venue = venue(vec![b0(), b0(), book(2, Some("62100.0"), Some("62100.3"))]);
     lock(&venue).reject_cancel = Some((1, 100));
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4287,7 +4330,7 @@ async fn a_permanent_cancel_refusal_stops_it_never_sending_that_cancel_again() {
         2,
         "{sent:?}"
     );
-    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_all"));
+    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_batch"));
     assert_eq!(creates(&venue, 0), 2, "{printed}");
     stopped(&printed);
 }
@@ -4298,10 +4341,11 @@ async fn a_cancel_refused_for_its_rate_is_sent_again_only_after_its_retry_time()
     // only after RATE_LIMITED_WAIT, never at the next pass.
     let venue = venue(vec![b0(), b0(), book(2, Some("62100.0"), Some("62100.3"))]);
     lock(&venue).reject_cancel = Some((1, 42_901));
-    // The opening six, the start's sweep, two places, cycle 2's two cancels (the first refused),
-    // after the wait the refused one again and the two places, Stop's.
+    // The opening six, two places, cycle 2's two cancels (the first refused), after the wait the
+    // refused one again and the two places, Stop's batch cancel (the start's sweep finds nothing
+    // and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 3 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 3 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4323,12 +4367,9 @@ async fn a_stalled_high_water_write_stops_it_at_the_settle_deadline() {
     // book's settling time, as every other wait of a pass is, not by a fresh step timeout of
     // its own: the stalled write Stops the loop at the settle deadline, nothing placed.
     let venue = venue(vec![b0()]);
-    let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 1),
-        routes(&venue, login_ok()),
-    )
-    .await
-    .unwrap();
+    let stub = StubServer::start(one_connection(&venue, 6), routes(&venue, login_ok()))
+        .await
+        .unwrap();
     let mut opts = options(&stub, 1);
     opts.step_timeout_secs = 2;
     let hold = testnet::held_writes::hold(&opts.lease_dir);
@@ -4354,7 +4395,7 @@ async fn a_mark_write_slower_than_the_settling_time_fails_no_test() {
     // cycle ends as at full speed.
     let venue = venue(vec![b0()]);
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4388,7 +4429,7 @@ async fn every_rest_read_of_the_loop_is_charged_to_the_venues_rate_limit() {
     // Stops, rather than read past it.
     let venue = venue(vec![b0()]);
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4427,7 +4468,7 @@ async fn the_last_cycle_stops_the_loop_without_waiting_the_interval() {
     // as the cycle ends, its quotes never resting for the pause.
     let venue = venue(vec![b0()]);
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4453,15 +4494,18 @@ async fn the_last_cycle_stops_the_loop_without_waiting_the_interval() {
 
 #[tokio::test]
 async fn a_stop_cancel_refused_for_its_rate_is_sent_again_after_its_retry_time() {
-    // Codex r4306449947 on PR #158: Stop's instrument cancel-all is refused RateLimited. Stop
-    // used to wait out its timeout for the refused request, leaving the quotes resting until the
-    // session's teardown; it sends the cancel again once the retry time passed, and the run ends
-    // ok with every order of ours cancelled.
+    // Codex r4306449947 on PR #158: Stop's cancel is refused RateLimited. Stop used to wait out
+    // its timeout for the refused request, leaving the quotes resting until the session's
+    // teardown; it sends the cancel again once the retry time passed, and the run ends ok with
+    // every order of ours cancelled. Stop's cancel is a batch by name: no resync the session asks
+    // views the account's open orders on Paradex's 6 s lag bound, so no instrument cancel-all is
+    // built (decision 0165).
     let venue = venue(vec![b0()]);
-    lock(&venue).reject_cancel_all = Some((2, 42_901));
-    // The opening six, the start's sweep, two places, Stop's refused cancel-all and its retry.
+    lock(&venue).reject_cancel_batch = Some((1, 42_901));
+    // The opening six, two places, Stop's refused batch cancel and its retry (the start's sweep
+    // finds nothing of ours and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1 + 1),
+        one_connection(&venue, 6 + 2 + 1 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4471,9 +4515,9 @@ async fn a_stop_cancel_refused_for_its_rate_is_sent_again_after_its_retry_time()
     stub.finished().await.unwrap();
     assert!(report.ok, "{printed}");
     assert_eq!(report.cancelled, 2, "{printed}");
-    let times = lock(&venue).cancel_all_times.clone();
-    assert_eq!(times.len(), 3, "{printed}");
-    let waited = times[2].duration_since(times[1]);
+    let times = lock(&venue).cancel_batch_times.clone();
+    assert_eq!(times.len(), 2, "{printed}");
+    let waited = times[1].duration_since(times[0]);
     assert!(waited >= quote::RATE_LIMITED_WAIT, "{waited:?}\n{printed}");
     assert!(printed.contains("PACE "), "{printed}");
     stopped(&printed);
@@ -4481,20 +4525,23 @@ async fn a_stop_cancel_refused_for_its_rate_is_sent_again_after_its_retry_time()
 
 #[tokio::test]
 async fn a_sweep_cancel_refused_for_its_rate_is_sent_again_after_its_retry_time() {
-    // Codex r4306449947 on PR #158: after a reconnect the sweep's instrument cancel-all is
-    // refused RateLimited while the ask (which the lagging resync did not show) still rests. The
-    // sweep used to wait out its timeout and Stop; it sends the cancel again once the retry time
-    // passed, the ask ends, and the loop quotes on the new connection.
+    // Codex r4306449947 on PR #158: after a reconnect the sweep's cancel of the ask (which the
+    // lagging resync did not show) is refused RateLimited while the ask still rests. The sweep
+    // used to wait out its timeout and Stop; it sends the cancel again once the retry time
+    // passed, the ask ends, and the loop quotes on the new connection. The sweep's cancel is a
+    // batch by name: no resync the session asks views the account's open orders on Paradex's
+    // 6 s lag bound, so no instrument cancel-all is built (decision 0165).
     let venue = venue(vec![b0()]);
     {
         let mut v = lock(&venue);
         v.hide_sells_after_first = true;
-        v.reject_cancel_all = Some((2, 42_901));
+        // The first batch is the bid's Safety cancel; the second, the sweep's of the ask.
+        v.reject_cancel_batch = Some((2, 42_901));
     }
-    // First connection: the opening six, the start's sweep and two places. Second: the opening
-    // six, the bid's Safety cancel, the sweep's refused cancel-all and its retry, two places,
-    // Stop's cancel-all.
-    let script = reconnecting(&venue, 6 + 1 + 2, 6 + 1 + 1 + 1 + 2 + 1);
+    // First connection: the opening six and two places (the start's sweep finds nothing of ours
+    // and sends nothing). Second: the opening six, the bid's Safety cancel, the sweep's refused
+    // cancel of the ask and its retry, two places, Stop's batch cancel.
+    let script = reconnecting(&venue, 6 + 2, 6 + 1 + 1 + 1 + 2 + 1);
     let stub = StubServer::start(script, routes(&venue, login_ok()))
         .await
         .unwrap();
@@ -4503,7 +4550,7 @@ async fn a_sweep_cancel_refused_for_its_rate_is_sent_again_after_its_retry_time(
     stub.finished().await.unwrap();
     assert!(report.ok, "{printed}");
     assert_eq!(creates(&venue, 1), 2, "{printed}");
-    let times = lock(&venue).cancel_all_times.clone();
+    let times = lock(&venue).cancel_batch_times.clone();
     assert!(times.len() >= 3, "{printed}");
     let waited = times[2].duration_since(times[1]);
     assert!(waited >= quote::RATE_LIMITED_WAIT, "{waited:?}\n{printed}");
@@ -4620,9 +4667,10 @@ async fn a_one_off_cancel_not_ours_warns_once_and_the_mainnet_loop_requotes_and_
     // them: another program is on the account, so never the instrument cancel-all.
     let venue = mainnet_venue(vec![b0()]);
     lock(&venue).cotenant_after_create = vec![(2, None)];
-    // The opening six, the start's sweep, two places, two places again, Stop's batch cancel.
+    // The opening six, two places, two places again, Stop's batch cancel (the start's sweep
+    // finds nothing of ours and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4640,12 +4688,11 @@ async fn a_one_off_cancel_not_ours_warns_once_and_the_mainnet_loop_requotes_and_
     assert_eq!(creates(&venue, 0), 4, "{printed}");
     let sent = methods(&venue, 0);
     let after = after_create(&venue, 2);
-    // The start's sweep is the only instrument cancel-all, before the co-tenant's cancel.
-    assert_eq!(sent[6], "order.cancel_all", "{sent:?}");
-    assert!(
-        !sent[after..].iter().any(|m| m == "order.cancel_all"),
-        "an instrument cancel-all after the cancel not ours: {sent:?}"
-    );
+    // No instrument cancel-all at all, the start's sweep's included, which finds nothing of
+    // ours and sends nothing (decision 0165); none after the cancel not ours either.
+    assert_eq!(sent[6], "order.create", "{sent:?}");
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
+    assert!(sent.len() > after, "{sent:?}");
     // Stop's cancel names both resting quotes, explicitly.
     let last = requests(&venue, 0).last().cloned().unwrap();
     assert_eq!(last["method"], "order.cancel_batch", "{sent:?}");
@@ -4677,10 +4724,10 @@ async fn a_second_cancel_not_ours_on_a_later_cycle_within_30_s_stops_a_mainnet_r
     // 30 s): Stop, the ask cancelled explicitly, nothing placed after, the run failed.
     let venue = mainnet_venue(vec![b0()]);
     lock(&venue).cotenant_after_create = vec![(2, None), (4, Some("BUY"))];
-    // The opening six, the start's sweep, two places, two places again, Stop's batch cancel of
-    // the ask.
+    // The opening six, two places, two places again, Stop's batch cancel of the ask (the
+    // start's sweep finds nothing and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4704,11 +4751,10 @@ async fn a_second_cancel_not_ours_on_a_later_cycle_within_30_s_stops_a_mainnet_r
     assert_eq!(creates(&venue, 0), 4, "nothing placed after:\n{printed}");
     let sent = methods(&venue, 0);
     let after = after_create(&venue, 2);
-    assert_eq!(sent[6], "order.cancel_all", "{sent:?}");
-    assert!(
-        !sent[after..].iter().any(|m| m == "order.cancel_all"),
-        "an instrument cancel-all after the cancel not ours: {sent:?}"
-    );
+    // No instrument cancel-all at all, the start's sweep's included (decision 0165).
+    assert_eq!(sent[6], "order.create", "{sent:?}");
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
+    assert!(sent.len() > after, "{sent:?}");
     // Stop's one cancel names the ask still resting, explicitly.
     let last = requests(&venue, 0).last().cloned().unwrap();
     assert_eq!(last["method"], "order.cancel_batch", "{sent:?}");
@@ -4732,10 +4778,10 @@ async fn a_later_cancel_not_ours_of_an_order_older_than_the_first_still_stops_a_
     // after, the run failed.
     let venue = mainnet_venue(vec![b0()]);
     lock(&venue).cotenant_after_create = vec![(2, Some("BUY")), (3, Some("SELL"))];
-    // The opening six, the start's sweep, two places, the bid's place again, Stop's batch
-    // cancel of it.
+    // The opening six, two places, the bid's place again, Stop's batch cancel of it (the
+    // start's sweep finds nothing and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1 + 1),
+        one_connection(&venue, 6 + 2 + 1 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4773,10 +4819,11 @@ async fn a_co_tenant_cancelling_our_orders_every_three_cycles_is_stopped_within_
     // cancel and no instrument cancel-all.
     let venue = mainnet_venue(alternating(10));
     lock(&venue).cotenant_after_create = vec![(2, None), (8, None), (14, None)];
-    // The opening six, the start's sweep; cycle 1 two places, cycle 2 two places (both ended),
-    // cycles 3 and 4 two cancels and two places each; Stop has nothing open to cancel.
+    // The opening six; cycle 1 two places, cycle 2 two places (both ended), cycles 3 and 4 two
+    // cancels and two places each; Stop has nothing open to cancel (the start's sweep finds
+    // nothing and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 4 + 4),
+        one_connection(&venue, 6 + 2 + 2 + 4 + 4),
         routes(&venue, login_ok()),
     )
     .await
@@ -4802,11 +4849,9 @@ async fn a_co_tenant_cancelling_our_orders_every_three_cycles_is_stopped_within_
     stopped(&printed);
     assert_eq!(creates(&venue, 0), 8, "{printed}");
     let sent = methods(&venue, 0);
-    assert_eq!(
-        sent.iter().filter(|m| *m == "order.cancel_all").count(),
-        1,
-        "only the start's sweep: {sent:?}"
-    );
+    // No instrument cancel-all, not even the start's sweep's: no resync the session asks views
+    // the account's open orders on Paradex's 6 s lag bound (decision 0165).
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
     no_credential_in(&printed);
 }
 
@@ -4818,10 +4863,11 @@ async fn a_cancel_not_ours_after_the_window_only_warns_again() {
     // second starts a new window: a WARN, never a Stop. Cycle 8 places both again.
     let venue = mainnet_venue(alternating(8));
     lock(&venue).cotenant_after_create = vec![(2, None), (14, None)];
-    // The opening six, the start's sweep; cycle 1 two places, cycle 2 two places, cycles 3 to 7
-    // two cancels and two places each, cycle 8 two places; Stop's batch cancel.
+    // The opening six; cycle 1 two places, cycle 2 two places, cycles 3 to 7 two cancels and
+    // two places each, cycle 8 two places; Stop's batch cancel (the start's sweep finds nothing
+    // and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 4 * 5 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 4 * 5 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4842,11 +4888,9 @@ async fn a_cancel_not_ours_after_the_window_only_warns_again() {
         "{printed}"
     );
     let sent = methods(&venue, 0);
-    assert_eq!(
-        sent.iter().filter(|m| *m == "order.cancel_all").count(),
-        1,
-        "only the start's sweep: {sent:?}"
-    );
+    // No instrument cancel-all, not even the start's sweep's: no resync the session asks views
+    // the account's open orders on Paradex's 6 s lag bound (decision 0165).
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
     assert_eq!(sent.last().map(String::as_str), Some("order.cancel_batch"));
     assert!(
         printed.contains("DONE ok (--cycles 8 reached)"),
@@ -4865,10 +4909,10 @@ async fn a_mainnet_interval_at_which_a_co_tenants_cancels_fall_outside_the_windo
     // reads and a 3 s reconcile.
     let venue = mainnet_venue(vec![b0()]);
     lock(&venue).cotenant_after_create = vec![(2, None), (4, None), (6, None)];
-    // Were it run: the opening six, the start's sweep, cycles 1 to 4 two places each, Stop's
-    // batch cancel.
+    // Were it run: the opening six, cycles 1 to 4 two places each, Stop's batch cancel (the
+    // start's sweep finding nothing and sending nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 * 4 + 1),
+        one_connection(&venue, 6 + 2 * 4 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -4923,10 +4967,10 @@ async fn at_the_largest_mainnet_interval_a_co_tenant_cancelling_every_requote_is
         v.cotenant_after_create = vec![(2, None), (4, None), (6, None)];
         v.book_delay = Some(Duration::from_millis(1_100));
     }
-    // The opening six, the start's sweep, cycle 1 two places, cycle 2 two places; Stop has
-    // nothing open to cancel.
+    // The opening six, cycle 1 two places, cycle 2 two places; Stop has nothing open to cancel
+    // (the start's sweep finds nothing and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2),
+        one_connection(&venue, 6 + 2 + 2),
         routes(&venue, login_ok()),
     )
     .await
@@ -4957,11 +5001,9 @@ async fn at_the_largest_mainnet_interval_a_co_tenant_cancelling_every_requote_is
     stopped(&printed);
     assert_eq!(creates(&venue, 0), 4, "nothing placed after:\n{printed}");
     let sent = methods(&venue, 0);
-    assert_eq!(
-        sent.iter().filter(|m| *m == "order.cancel_all").count(),
-        1,
-        "only the start's sweep: {sent:?}"
-    );
+    // No instrument cancel-all, not even the start's sweep's: no resync the session asks views
+    // the account's open orders on Paradex's 6 s lag bound (decision 0165).
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
     no_credential_in(&printed);
 }
 
@@ -5011,10 +5053,11 @@ async fn an_unrested_requote_place(script: impl FnOnce(&mut Venue)) -> String {
         script(&mut v);
         v.book_delay = Some(Duration::from_millis(1_100));
     }
-    // The opening six, the start's sweep, cycle 1 two places, cycle 2 two places (the bid
-    // never rested), the bid placed again; Stop's cancel of the ask.
+    // The opening six, cycle 1 two places, cycle 2 two places (the bid never rested), the bid
+    // placed again; Stop's cancel of the ask (the start's sweep finds nothing and sends
+    // nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 1 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -5073,10 +5116,10 @@ async fn a_cancel_of_ours_refused_for_its_rate_stops_covering_its_order_so_anoth
         v.reject_cancel = Some((1, 42_901));
         v.cotenant_after_refused_cancel = true;
     }
-    // The opening six, the start's sweep, two places, cycle 2's two cancels (the first refused),
-    // the two places, Stop's batch cancel.
+    // The opening six, two places, cycle 2's two cancels (the first refused), the two places,
+    // Stop's batch cancel (the start's sweep finds nothing and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -5110,7 +5153,7 @@ async fn anothers_cancel_read_before_the_refusal_of_ours_is_counted_at_the_refus
         v.cotenant_before_refused_cancel = true;
     }
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -5146,10 +5189,11 @@ async fn a_co_tenant_cancelling_the_loops_replace_of_its_requote_is_stopped() {
     let moved = book(2, Some("62100.0"), Some("62100.3"));
     let venue = mainnet_venue(vec![b0(), b0(), b0(), moved]);
     lock(&venue).cotenant_after_create = vec![(2, None), (6, None)];
-    // The opening six, the start's sweep, cycle 1 two places, cycle 2 two places, cycle 3 two
-    // cancels and two places; Stop has nothing open to cancel.
+    // The opening six, cycle 1 two places, cycle 2 two places, cycle 3 two cancels and two
+    // places; Stop has nothing open to cancel (the start's sweep finds nothing and sends
+    // nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 4),
+        one_connection(&venue, 6 + 2 + 2 + 4),
         routes(&venue, login_ok()),
     )
     .await
@@ -5195,10 +5239,10 @@ async fn in_testnet_mode_a_repeated_cancel_not_ours_only_warns() {
     // --cycles, Stop's cancels explicit all the same.
     let venue = venue(vec![b0()]);
     lock(&venue).cotenant_after_create = vec![(2, None), (4, Some("BUY"))];
-    // The opening six, the start's sweep, two places, two places again, the bid's place, Stop's
-    // batch cancel.
+    // The opening six, two places, two places again, the bid's place, Stop's batch cancel (the
+    // start's sweep finds nothing and sends nothing).
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 2 + 1 + 1),
+        one_connection(&venue, 6 + 2 + 2 + 1 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -5215,24 +5259,24 @@ async fn in_testnet_mode_a_repeated_cancel_not_ours_only_warns() {
     assert_eq!(warned(&printed, false), 2, "{printed}");
     assert_eq!(creates(&venue, 0), 5, "{printed}");
     let sent = methods(&venue, 0);
-    assert_eq!(
-        sent.iter().filter(|m| *m == "order.cancel_all").count(),
-        1,
-        "only the start's sweep: {sent:?}"
-    );
+    // No instrument cancel-all, not even the start's sweep's: no resync the session asks views
+    // the account's open orders on Paradex's 6 s lag bound (decision 0165).
+    assert!(!sent.iter().any(|m| m == "order.cancel_all"), "{sent:?}");
     assert_eq!(sent.last().map(String::as_str), Some("order.cancel_batch"));
     assert!(printed.contains(" cancels not ours 3\n"), "{printed}");
 }
 
 #[tokio::test]
-async fn our_own_cancel_all_whose_order_events_come_before_its_reply_is_never_counted() {
-    // Stop's instrument cancel-all is answered with the order events closing both quotes first
-    // (USER_CANCELED, as another program's cancel would read) and its reply after: ours, in
-    // flight, never a cancel not ours.
+async fn our_own_batch_cancel_whose_order_events_come_before_its_reply_is_never_counted() {
+    // Stop's batch cancel (by venue id: no resync the session asks views the account's open
+    // orders on Paradex's 6 s lag bound, decision 0165; it took the place of the instrument
+    // cancel-all this test once sent) is answered with the order events closing both quotes
+    // first (USER_CANCELED, as another program's cancel would read) and its reply after: ours,
+    // in flight, never a cancel not ours.
     let venue = mainnet_venue(vec![b0()]);
-    lock(&venue).cancel_all_closes_first = true;
+    lock(&venue).cancel_batch_closes_first = true;
     let stub = StubServer::start(
-        one_connection(&venue, 6 + 1 + 2 + 1),
+        one_connection(&venue, 6 + 2 + 1),
         routes(&venue, login_ok()),
     )
     .await
@@ -5248,7 +5292,7 @@ async fn our_own_cancel_all_whose_order_events_come_before_its_reply_is_never_co
     assert!(!printed.contains("\nWARN"), "{printed}");
     assert!(printed.contains(" cancels not ours 0\n"), "{printed}");
     let sent = methods(&venue, 0);
-    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_all"));
+    assert_eq!(sent.last().map(String::as_str), Some("order.cancel_batch"));
 }
 
 #[test]

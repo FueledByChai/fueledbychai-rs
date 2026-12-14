@@ -14,7 +14,9 @@
 //!   `rsend`: a resync answered in frames, `wm` echoing the instant it was asked for, which is
 //!   its watermark (0014's alternatives). Its events are held until `rsend` and then pushed in
 //!   one call, so nothing is pushed from a resync cut short (0014 item 2): a reconnect, a new
-//!   resync, or any frame of it refused drops it whole.
+//!   resync, or any frame of it refused drops it whole. A resync the session asks mid-epoch
+//!   replaces one still unanswered, whose answer, whole or the rest of it once begun, is then
+//!   skipped, the later one still waiting (decision 0171 item 2 (a)).
 //! - A resync over REST (FBC-ja3, Codex r4172917335), for a codec built with
 //!   [`ToyExec::rest_resync`](super::ToyExec::rest_resync): `GET <base>/resync?ts=<wall>`, its
 //!   response body those same records one per line, `rsbegin` first and `rsend` last. The whole
@@ -23,7 +25,10 @@
 //!   and asks again after [`RESYNC_RETRY`], on a timer carrying the failed request's tag (Codex
 //!   r4219602910: a superseded resync's timer retries nothing), at the instant of the retry,
 //!   which is the new resync's watermark. A response to a request superseded (a new resync, a reconnect) or
-//!   already answered is ignored.
+//!   already answered is ignored. A resync asked once a resync was pushed on the connection, one
+//!   the session asks mid-epoch, is asked once (decision 0171 item 2): an [`HttpFailure`] or
+//!   another status pushes [`ExecEvent::ResyncFailed`] under its watermark and asks no retry, and
+//!   a body it cannot decode whole is a decode error with nothing pushed and no retry.
 //! - `auth|ok|token?|code?|msg?`: the answer to the authentication `on_open` sends, `ok` `1`
 //!   echoing the toy's token (whose span [`token_spans`] names, 0028) or `0` with the
 //!   venue's code. Only an acknowledgement of an authentication asked for on its stream reports
@@ -73,11 +78,13 @@ struct Resync {
 }
 
 /// A resync asked for over REST at `watermark` under `tag`; `retrying` once its request failed
-/// or came back unreadable, until its retry timer fires.
+/// or came back unreadable, until its retry timer fires. `on_demand` when asked once a resync
+/// was pushed on the connection (decision 0171 item 2): never retried.
 struct RestResync {
     tag: HttpTag,
     watermark: WallNs,
     retrying: bool,
+    on_demand: bool,
 }
 
 /// The session state the toy's codec answers requests from.
@@ -90,6 +97,15 @@ pub(super) struct Answers {
     last_tag: u64,
     /// The streams an authentication was asked on and not yet answered.
     auth_asked: Vec<StreamId>,
+    /// A resync was pushed since the order stream last authenticated: the next one asked is
+    /// one the session asks mid-epoch (decision 0171 item 2).
+    resynced: bool,
+    /// The watermarks of the resyncs a later on-demand one replaced before any frame of their
+    /// answers came, on the open connection (decision 0171 item 2 (a)).
+    replaced: Vec<WallNs>,
+    /// Whether the frames being read are the rest of a replaced resync's answer, skipped until
+    /// its `rsend`.
+    skipping: bool,
 }
 
 impl Answers {
@@ -207,9 +223,16 @@ impl Answers {
     }
 
     /// Asks for the venue's open orders and positions as of `ctx.wall`, dropping any resync
-    /// still being read.
+    /// still being read. One the session asks mid-epoch replaces a resync still unanswered,
+    /// whose answer is then skipped, whole or the rest of it (decision 0171 item 2 (a)).
     pub(super) fn ask_resync(&mut self, stream: StreamId, ctx: &EncodeCtx, fx: &mut Effects) {
         let watermark = ctx.wall;
+        if let Some(old) = self.resync.take().filter(|_| self.resynced) {
+            match old.held {
+                Some(_) => self.skipping = true,
+                None => self.replaced.push(old.watermark),
+            }
+        }
         self.resync = Some(Resync {
             watermark,
             held: None,
@@ -232,14 +255,40 @@ impl Answers {
         specs: &SpecTable,
         sink: &mut dyn ExecSink,
     ) -> Result<(), DecodeError> {
+        if self.skips(r) {
+            return Ok(());
+        }
         let read = self.read_resync(r, scope, specs);
         if !matches!(read, Ok(None)) {
             self.resync = None;
+        }
+        if let Ok(Some(_)) = read {
+            self.resynced = true;
         }
         for (meta, ev) in read?.unwrap_or_default() {
             sink.push(meta, ev);
         }
         Ok(())
+    }
+
+    /// Whether `r` is a frame of the answer to a resync a later on-demand one replaced: its
+    /// `rsbegin` naming a replaced watermark, or what follows one until its `rsend`. Taken for
+    /// nothing, it leaves the resync asked for waiting (decision 0171 item 2 (a)).
+    fn skips(&mut self, r: &Record<'_>) -> bool {
+        if r.kind == "rsbegin" {
+            let wm = r.num("wm").ok().map(WallNs);
+            let at = wm.and_then(|wm| self.replaced.iter().position(|w| *w == wm));
+            self.skipping = at.is_some();
+            if let Some(at) = at {
+                self.replaced.remove(at);
+            }
+            return self.skipping;
+        }
+        if self.skipping && r.kind == "rsend" {
+            self.skipping = false;
+            return true;
+        }
+        self.skipping
     }
 
     /// Reads one resync frame into the resync asked for: the whole resync once it ends.
@@ -280,6 +329,7 @@ impl Answers {
             tag,
             watermark,
             retrying: false,
+            on_demand: self.resynced,
         });
         fx.push(Effect::Http {
             tag,
@@ -298,7 +348,9 @@ impl Answers {
 
     /// The response to the HTTP request tagged `tag`: a resync over REST decoded whole and
     /// pushed in one call, or, failed or unreadable, nothing pushed and asked again after
-    /// [`RESYNC_RETRY`]. One to a request no longer waited for is ignored.
+    /// [`RESYNC_RETRY`]. One to a request no longer waited for is ignored. A resync the session
+    /// asked mid-epoch is never asked again: failed or another status, it pushes
+    /// [`ExecEvent::ResyncFailed`], and unreadable it is a decode error (decision 0171 item 2).
     pub(super) fn rest_answer(
         &mut self,
         tag: HttpTag,
@@ -321,10 +373,22 @@ impl Answers {
         match read {
             Some(Ok(events)) => {
                 self.rest = None;
+                self.resynced = true;
                 for (meta, ev) in events {
                     sink.push(meta, ev);
                 }
                 Ok(())
+            }
+            unread if asked.on_demand => {
+                let watermark = asked.watermark;
+                self.rest = None;
+                match unread {
+                    Some(refused) => refused.map(drop),
+                    None => {
+                        sink.push(VenueMeta::NONE, ExecEvent::ResyncFailed { watermark });
+                        Ok(())
+                    }
+                }
             }
             unread => {
                 asked.retrying = true;
@@ -361,6 +425,9 @@ impl Answers {
         if stream == EXEC_STREAM {
             self.resync = None;
             self.rest = None;
+            self.resynced = false;
+            self.replaced.clear();
+            self.skipping = false;
         }
         let head = format!("auth|ts={}|{TOKEN_FIELD}", ctx.wall.0);
         let text = format!("{head}{TOY_TOKEN}");

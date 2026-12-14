@@ -60,8 +60,9 @@ const ACCEPTED: [(&str, &str); 8] = [
         "5b309929-206f-40ec-804d-cbe46e81afc1",
         "add_order, cancel_order and order responses",
     ),
-    // The `all_orders_response` example on the get_order page
-    // (https://docs.qfex.com/websocket/channels/trade/get_order).
+    // The `all_orders_response` example the get_order page gave when this list was written
+    // (https://docs.qfex.com/websocket/channels/trade/get_order). Read 2026-12-11, the page gives
+    // a `get_order_response` naming its request example's id, the next one here.
     ("2f05173c-992a-426b-bcaf-6b341644bb62", "get_order response"),
     // The order ids the get_order, cancel_order and modify_order pages' request examples name.
     ("57cc1941-8ad1-4df3-b34c-bb556518befc", "get_order request"),

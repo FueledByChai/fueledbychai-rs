@@ -12,7 +12,9 @@
 //!   ([`touch`], `GET /orderbook`).
 //! - **The session** ([`config`], [`session_config`]): order entry on the WebSocket, the REST
 //!   base for the login and the resync, the testnet chain id, reconnects paced, and the account's
-//!   one nonce source.
+//!   one nonce source; run beside the driver until it is done, then stopped by the control's
+//!   drop ([`drive_with`]) or drained then stopped (testnet_trade, [`drive_then_drain`], decision
+//!   0169).
 //! - **What both keep**: the client-id high-water mark in the lease directory ([`HighWater`]),
 //!   blocking work off the runtime's thread ([`off_thread`]), and the output on a thread of its
 //!   own ([`detached`]).
@@ -36,11 +38,11 @@ use fbc_core::{
     UnderlyingId, VenueConfig, VenueFactory, VenueId, WallNs, dispatch_market_data,
 };
 use fbc_journal::NonceSourceId;
-use fbc_oms::{PositionCheck, ResyncReport, ResyncSnapshot};
+use fbc_oms::{ResyncReport, ResyncSnapshot};
 use fbc_runtime::http::{Bytes, Method, Request};
 use fbc_runtime::{
-    Connector, ExecSession, ExecSessionConfig, IngestClock, ProxyConfig, RateLimiter,
-    ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
+    Connector, DrainBound, ExecControl, ExecSession, ExecSessionConfig, IngestClock, ProxyConfig,
+    RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
 };
 use fbc_venue_paradex::auth::{CHAIN_ID, REFRESH, REST_URL, SIGNATURE_LIFETIME, TIMEOUT};
 use fbc_venue_paradex::factory::{EXEC_MODE, EXEC_URL, RPC_TIMEOUT};
@@ -534,6 +536,43 @@ pub async fn drive_with<H: fbc_runtime::ExecHandler, T>(
     }
 }
 
+/// Runs the session's `running` beside `driver` until the driver is done and hands back the
+/// session's control, then asks the session to drain then stop within `bound` (decision 0169)
+/// and waits at most `wait` for the run to end: the driver's output, and `Ok(())` when the run
+/// ended within the wait as a drain ends, otherwise why not (it was still running, or it ended
+/// in an error). The control is dropped then, which stops a run still going at once (0169 item
+/// 7). The session's end before the driver's is an error. The driver is polled first, so the
+/// two are polled in a fixed order.
+pub async fn drive_then_drain<T, E: std::fmt::Display>(
+    running: impl Future<Output = Result<(), E>>,
+    driver: impl Future<Output = (T, ExecControl)>,
+    bound: DrainBound,
+    wait: Duration,
+) -> Result<(T, Result<(), String>), String> {
+    tokio::pin!(running);
+    tokio::pin!(driver);
+    tokio::select! {
+        biased;
+        (out, control) = &mut driver => {
+            control.drain_then_stop(bound);
+            let ended = match tokio::time::timeout(wait, &mut running).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("it ended in an error after its drain: {e}")),
+                Err(_) => Err(format!(
+                    "it did not end within {} s of its drain",
+                    wait.as_secs()
+                )),
+            };
+            drop(control);
+            Ok((out, ended))
+        }
+        ended = &mut running => Err(match ended {
+            Ok(()) => "stopped".to_owned(),
+            Err(e) => e.to_string(),
+        }),
+    }
+}
+
 /// The wall clock now.
 pub fn wall_now() -> WallNs {
     let ns = std::time::SystemTime::now()
@@ -802,7 +841,9 @@ impl NonceSource for Counting {
 /// write a peer stopped reading ends its connection after 10 s; a resync not ended a minute
 /// after it was asked ends its connection too (FBC-nwpr); 16 commands waiting for the
 /// connection and 16 requests in flight for places, amends and queries, each with 16 more for
-/// cancels and reducing orders (decision 0105).
+/// cancels and reducing orders (decision 0105); a connection that hears nothing, Paradex's pings
+/// included, for 90 s ends as a drop and reconnects as paced, its margin 1 s (decision 0160):
+/// above the 55 s between Paradex's pings and the 60 s a pong renews it for.
 pub fn session_config(
     venue: &'static dyn VenueFactory,
     cfg: VenueConfig,
@@ -845,6 +886,8 @@ pub fn session_config(
         write_stall: WriteStall::new(Duration::from_secs(10)).expect("a non-zero window"),
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(60))
             .expect("a minute"),
+        liveness: fbc_runtime::Liveness::new(Duration::from_secs(90), Duration::from_secs(1))
+            .expect("a window and a margin"),
         http_max_body: 1 << 20,
         outbound: fbc_runtime::ReservedBound::new(16, 16).expect("a valid bound"),
         in_flight: fbc_runtime::InFlight::new(
@@ -909,31 +952,11 @@ pub fn snapshot_max(snapshot: &ResyncSnapshot) -> u64 {
         .unwrap_or(0)
 }
 
-/// What the resyncs after the first (a reconnect's) found wrong with the positions the
-/// registry holds: a market whose venue position differs from its inventory (`Desync`), or
-/// could not be compared (`Stale`, `Unsettled`), or a fill the resync could not place. A later
-/// resync never overwrites the inventory, so the run cannot go on from it.
-pub fn resync_disagreements(notes: &[Note]) -> Vec<String> {
-    notes
-        .iter()
-        .filter_map(|n| match n {
-            Note::Resynced { report, .. } => Some(report),
-            _ => None,
-        })
-        .flat_map(|report| {
-            let checks = report
-                .checks
-                .iter()
-                .filter(|c| !matches!(c, PositionCheck::Agrees { .. }))
-                .map(|c| format!("{c:?}"));
-            let unsettled = report
-                .unsettled
-                .iter()
-                .map(|(inst, _)| format!("Unsettled fill on instrument {}", inst.get()));
-            checks.chain(unsettled).collect::<Vec<_>>()
-        })
-        .collect()
-}
+// What the resyncs after the first (a reconnect's) found wrong with the registry's positions
+// moved into fbc-live's positions (FBC-rujq, decision 0155 item 2), its results unchanged; named
+// here as the samples have always named it; each includer uses a part of it.
+#[allow(unused_imports)]
+pub use fbc_live::positions::resync_disagreements;
 
 /// The client-id mint's high-water mark, kept in a file of the lease directory across runs, so
 /// a run whose wall clock stepped back never mints an id an earlier run used (the namespace

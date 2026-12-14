@@ -645,6 +645,7 @@ fn resting_order(cid: &str) -> String {
 
 #[test]
 fn the_models_maker_fill_the_reads_lag_holds_the_read_pages_until_its_connection_writes() {
+    // The frames are counted: no position after an ACK (`QfexModel::position_after_ack`).
     // FBC-23ch's third review fix carried to the flatten: X's maker fill pushed after its ACK in
     // the same answer, while REST lags it (rest_lag), leaves a comparison free to agree before the
     // session read the fill, so a read socket's page waits from that fill until the placing
@@ -655,6 +656,7 @@ fn the_models_maker_fill_the_reads_lag_holds_the_read_pages_until_its_connection
     let mut model = QfexModel {
         maker_fill: true,
         rest_lag: 3,
+        position_after_ack: false,
         ..QfexModel::default()
     };
     crossing::session(&mut model, 0);
@@ -672,6 +674,7 @@ fn the_models_maker_fill_the_reads_lag_holds_the_read_pages_until_its_connection
     assert_eq!(model.trade(1, &Frame::text(page)).unwrap().len(), 1);
     let mut model = QfexModel {
         maker_fill: true,
+        position_after_ack: false,
         ..QfexModel::default()
     };
     crossing::session(&mut model, 0);

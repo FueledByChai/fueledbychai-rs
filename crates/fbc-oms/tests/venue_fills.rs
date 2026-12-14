@@ -140,6 +140,9 @@ fn resync_at(reg: &mut Registry, reads: SnapshotReads, at: (i64, u64), pos: i64)
 /// `pos` and `OTHER` flat.
 fn seeded(reads: SnapshotReads, pos: i64) -> Registry {
     let mut reg = registry();
+    // Requested at the stream's live report: the account's open orders viewed (the lag bound
+    // is zero; decision 0165).
+    arm::stream_live(&mut reg, MonoNs(REQ));
     let report = resync_at(&mut reg, reads, (W, REQ), pos);
     assert_eq!(
         report.seeded,

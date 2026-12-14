@@ -22,6 +22,10 @@
 //!   subaccount `QFEX_SUBACCOUNT_ID` names, and its report, evidence and output say the accounts
 //!   came from the configuration and not from QFEX; a configured subaccount it cannot read stops
 //!   it before anything arms;
+//! - states in every run's report and evidence decision 0159's conditions on every account of
+//!   the user and on a subaccount the configuration does not name, and no text of the probe, its
+//!   crate doc, its README or `AGENTS.md` says that none exists (FBC-yepi, in
+//!   [`unnamed_subaccount`]);
 //! - with `--hold-secs` (FBC-39ks, decision 0146), holds one trade connection that never arms,
 //!   on production too: refused as any run is before anything connects, it reads the named
 //!   accounts first, opens while no other connection of the probe is open, before the sessions,
@@ -88,6 +92,12 @@
 //!   every origin the probe guard refuses still refused before anything connects, decision
 //!   0132's list answered for each named account, the taker IOC's trades read after its session,
 //!   every session and read socket reported, and the whole evidence passing the privacy check.
+//! - with `--production --trades-by-order` (FBC-cz6w, decision 0164 item 11, in
+//!   [`by_order_run`], against the QFEX model's history answered by `order_id` and offset as QFEX
+//!   documents them): a run of its own that arms and places nothing, its frames asked by order id
+//!   byte-equal to the adapter's `user_trades_by_order_body`, each count of 0164 item 11 reported
+//!   with the model honouring `order_id` and with each knob, a provider rate refusal or Ctrl-C
+//!   stopping it, and no id, price or size in its report or evidence.
 //!
 //! The stub answers as QFEX's pages show (each frame below names its page): each account's
 //! positions selected by `x-qfex-requested-account-id`, the authentication reply, the
@@ -107,6 +117,12 @@ mod answers;
 mod answers_run;
 #[path = "../src/auth_qfex.rs"]
 mod auth_qfex;
+// The trades-by-order step (FBC-cz6w; decision 0164 item 11), run against the QFEX model in
+// [`by_order_run`].
+#[path = "../examples/qfex_preprod_probe/by_order.rs"]
+mod by_order;
+#[path = "qfex_preprod_probe/by_order_run.rs"]
+mod by_order_run;
 #[path = "../examples/qfex_preprod_probe/capture.rs"]
 mod capture;
 // The place stages' comparisons of the streams with the reads (FBC-23ch), tested in its own unit
@@ -135,9 +151,8 @@ mod hold;
 mod interrupt;
 #[path = "../examples/qfex_preprod_probe/ledger.rs"]
 mod ledger;
-#[allow(dead_code)]
-#[path = "../src/link.rs"]
-mod link;
+// The ExecHandler-to-Registry glue, in fbc-live (decision 0155).
+use fbc_live::link;
 #[path = "../examples/qfex_preprod_probe/market.rs"]
 mod market;
 // The QFEX model's pinging MDS relay (FBC-kllr), declared by path as `model` is.
@@ -200,6 +215,10 @@ mod tee;
 #[allow(dead_code)]
 #[path = "../src/testnet.rs"]
 mod testnet;
+// Decision 0159's conditions on every account of the user and on a subaccount the configuration
+// does not name (FBC-yepi): the texts that state them, and no text left saying none exists.
+#[path = "qfex_preprod_probe/unnamed_subaccount.rs"]
+mod unnamed_subaccount;
 // The drop test's verdict (FBC-77r8), tested in its own unit tests.
 #[path = "../examples/qfex_preprod_probe/verdict.rs"]
 mod verdict;
@@ -430,6 +449,74 @@ fn session_socket(conn: usize, after_arm: &[&str]) -> Vec<Step> {
     steps
 }
 
+/// The trade origin the probe reaches `server` at, its market data's too: the relay in front of
+/// it when a hold's stub started one ([`HoldStub`]), else its own.
+fn trade_origin(server: &StubServer) -> String {
+    let own = server.ws_url("");
+    let relays = RELAYS.lock().unwrap();
+    let relay = relays.iter().find(|(stub, _)| *stub == own);
+    relay.map_or(own.clone(), |(_, relay)| relay.clone())
+}
+
+/// Each hold stub's trade origin and the origin of the relay in front of it ([`HoldStub`]).
+static RELAYS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The stub of a liveness hold's test (FBC-ydat), reached through a relay of the test's own
+/// ([`trade_origin`]): where the model orders ([`model::Ordering::ordered`]), one that hands
+/// each frame of a judged connection on only once the stub's record shows every close the
+/// client sent before it ([`model::TransitRelay::ordered`]), so [`opened_alone`] and
+/// [`read_after_hold`] judge the record as the probe wrote it, though the stub reads its
+/// connections in no order of their own; with a lateness ([`model::Ordering::late`]), each
+/// close of the client's held that long, so a check the relay does not order meets it late.
+struct HoldStub {
+    server: StubServer,
+    _relay: Option<model::TransitRelay>,
+}
+
+impl HoldStub {
+    /// The stub playing `steps`, its record set in `view`, whose judged connections its relay
+    /// orders.
+    async fn start(view: &View, steps: Vec<Step>, router: impl Into<HttpRouter>) -> HoldStub {
+        let server = StubServer::start(WsScript::new(steps), router)
+            .await
+            .unwrap();
+        view.set(server.connections_view());
+        let ordering = model::Ordering::from_env();
+        let late = ordering.late.unwrap_or(Duration::ZERO);
+        let judged = view.judged.lock().unwrap().clone();
+        let relay = match (ordering.ordered, ordering.late) {
+            (true, _) => Some(model::TransitRelay::ordered(&server, late, judged).await),
+            (false, Some(late)) => Some(model::TransitRelay::start(&server, late, ordering).await),
+            (false, None) => None,
+        };
+        if let Some(relay) = &relay {
+            RELAYS
+                .lock()
+                .unwrap()
+                .push((server.ws_url(""), relay.url()));
+        }
+        HoldStub {
+            server,
+            _relay: relay,
+        }
+    }
+}
+
+impl std::ops::Deref for HoldStub {
+    type Target = StubServer;
+
+    fn deref(&self) -> &StubServer {
+        &self.server
+    }
+}
+
+impl Drop for HoldStub {
+    fn drop(&mut self) {
+        let own = self.server.ws_url("");
+        RELAYS.lock().unwrap().retain(|(stub, _)| *stub != own);
+    }
+}
+
 /// The options of a run against `server`, writing into `dir/evidence`.
 fn options(dir: &Path, server: &StubServer, arms: &[Armed]) -> Options {
     Options {
@@ -437,9 +524,9 @@ fn options(dir: &Path, server: &StubServer, arms: &[Armed]) -> Options {
         arms: arms.to_vec(),
         hold: None,
         production: false,
-        trade_url: server.ws_url(""),
+        trade_url: trade_origin(server),
         rest_url: server.http_url(""),
-        mds_url: server.ws_url(""),
+        mds_url: trade_origin(server),
         proxy: ProxyConfig::Direct,
         rpc_timeout_ms: 600,
         page_size: 1000,
@@ -505,6 +592,97 @@ fn received(server: &StubServer, conn: usize) -> Vec<String> {
 
 fn json(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
+}
+
+/// 0144 item 2's condition, the reads of every account, `--sole-trader`'s old reading and the
+/// old one-arm-across-the-user claim, as the probe and its docs said them before decision 0159
+/// (FBC-yepi). Each is found today only where this ticket changes it.
+const OLD: [&str; 14] = [
+    "has no subaccount the configuration does not name",
+    "has no other subaccount",
+    "no subaccount the configuration leaves out",
+    "whether the user has a subaccount the configuration does not name",
+    "trades any named account",
+    "nothing else trades on the named accounts",
+    "no other subaccount exists",
+    "no subaccount left out",
+    "every account of the provider user",
+    "no other process, Java or Rust, trades any account of the user",
+    "may trade any account of the user while the place stages run",
+    "trades or connects on any account of the user",
+    "no two arms are ever in flight across the user",
+    "no two arms are in flight across the user",
+];
+
+/// Decision 0159 items 2 to 5 as every run's report and evidence state them: the conditions of
+/// every run, which the probe cannot check (FBC-yepi).
+const CONDITION: &str = "that before the run the owner stops every client of every account of the \
+     user, clears every account of the user and checks in QFEX's app that none holds a position or \
+     an open order, TWAP or stop order on any market and that nothing is pending into or out of a \
+     subaccount the configuration does not name, then closes the app session of that check and \
+     starts the run at least one declared rate window after it closed (the check's time); that \
+     from that stopping until the owner's look after the run, each such subaccount holds no \
+     position and no open order, TWAP or stop order from the check on, no program or API client \
+     connects to it, a read-only one included, no transfer, deposit or withdrawal moves funds into \
+     or out of it, and no app session acts on it but that clearing, while no client but the probe \
+     connects to any account of the user and the owner opens app sessions only for these steps; \
+     that a run that arms goes through a SOCKS5 proxy whose connections to QFEX leave from a host \
+     the owner controls, other than the probe's, and which the owner restarts there after the run, \
+     before the hand actions, no hand action following a run that armed with no such proxy, after \
+     which each such subaccount stays empty and idle until a decision record decides; and that \
+     after any other run the owner makes the hand actions, the probe's read where decision 0159 \
+     item 5 asks for one, and that look at each such subaccount's history since the check's time \
+     (decision 0159 items 2 to 5)";
+
+/// What `--sole-trader` declares in a place-stage run: decision 0159 items 2 to 4, as its item 6
+/// reads the flag (FBC-yepi).
+const DECLARED: &str = "any deposit, withdrawal or transfer pending into or out of a subaccount \
+     the configuration does not name let settle, then every client of every account of the user \
+     stopped, every account of the user cleared and checked in QFEX's app to hold no position and \
+     no open order, TWAP or stop order, with nothing pending into or out of such a subaccount at \
+     that check, the app session of that check closed, and the run started at least one declared \
+     rate window after it closed; and, from that stopping until the owner's look after the run, \
+     each such subaccount idle and, from that check on, empty, no client but the probe connected \
+     to any account of the user, named or not, and app sessions opened only for the owner's steps \
+     before and after the run";
+
+/// `text` with every run of whitespace as one space.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A Rust source as its strings and comments read: each line's leading whitespace and leading
+/// `//!`, `///` or `//` dropped, a line ending in `\` joined to the next with no separator, as a
+/// string literal's line continuation joins it, and every other line followed by a space; then
+/// [`one_line`].
+fn one_line_source(text: &str) -> String {
+    let mut joined = String::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let line = ["//!", "///", "//"]
+            .iter()
+            .find_map(|lead| line.strip_prefix(*lead))
+            .unwrap_or(line);
+        match line.strip_suffix('\\') {
+            Some(continued) => joined.push_str(continued),
+            None => {
+                joined.push_str(line);
+                joined.push(' ');
+            }
+        }
+    }
+    one_line(&joined)
+}
+
+/// Neither `report` nor `evidence`, each as one line, holds any of [`OLD`] (decision 0159,
+/// FBC-yepi).
+fn assert_old_text_gone(report: &str, evidence: &Value) {
+    let report = one_line(report);
+    let evidence = one_line(&evidence.to_string());
+    for old in OLD {
+        assert!(!report.contains(old), "{old}: {report}");
+        assert!(!evidence.contains(old), "{old}: {evidence}");
+    }
 }
 
 /// Asserts `frames` are a read socket's: the authentication of `account` (its `account_id` only
@@ -612,9 +790,15 @@ async fn each_named_account_arms_once_in_turn_with_no_subaccount_listing_and_its
     server.finished().await.unwrap();
 
     // No command but the arm: each read socket sent its authentication and one page, each
-    // session its authentication, its subscriptions, one arm and its resync's one page. Six
-    // connections, so no session attempted a second.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // session its authentication, its subscriptions, one arm and its resync's one page. Each
+    // session counts one attempt, so no session attempted a second, and the stub saw six
+    // connections, every one of them used before the run ended (FBC-ydat: the probe's own count,
+    // not a wait for the stub's).
+    let sessions = &outcome.evidence.sessions;
+    assert_eq!(sessions.len(), 2);
+    for session in sessions {
+        assert_eq!((session.attempts, session.failed_attempts), (1, 0));
+    }
     assert_eq!(server.connections().len(), 6);
     for (conn, account, public) in [
         (0, None, PUBLIC),
@@ -764,31 +948,38 @@ async fn each_named_account_arms_once_in_turn_with_no_subaccount_listing_and_its
         "Records the journal's sink dropped: 0 Normal, 0 Safety. Sessions whose capture is \
          partial: none."
     ));
-    // They say the accounts came from the configuration, not from QFEX, and that the owner, not
-    // the probe, must confirm there is no other subaccount, which the probe does not record
-    // (decision 0144).
+    // They say the accounts came from the configuration, not from QFEX, that the probe never
+    // reads a subaccount the configuration does not name, and that every run rests on the
+    // owner's steps and conditions, which the probe cannot check (decisions 0144 and 0159).
     assert!(
-        report.contains(
+        report.contains(&format!(
             "Accounts named by the run's configuration, to be read before every session: 2 \
              (primary, subaccount; ids not shown), not a list QFEX gave: the probe sends no \
-             `GET /user/subaccounts` (decision 0144). The table below lists the reads made. \
-             Before the run the owner must confirm in QFEX's app that the user has no \
-             subaccount the configuration does not name; the probe records no such \
-             confirmation and cannot check it, so the checks below, and what they show of the \
-             user's other accounts, cover the named accounts only."
-        ),
+             `GET /user/subaccounts` (decision 0144). The table below lists the reads made. The \
+             probe never reads, arms or places on a subaccount the configuration does not name. \
+             Every run rests on conditions the probe cannot check, whether or not such a \
+             subaccount exists: {CONDITION}. So what the checks below show covers the named \
+             accounts alone; of a subaccount the configuration does not name the probe shows \
+             nothing. A session starts only when"
+        )),
         "{report}"
     );
-    assert!(report.contains("whether the user has a subaccount the configuration does not name"));
+    assert!(report.contains(report::STAGE_ONE_NOT_MEASURED));
     assert!(!report.contains("listed:"), "{report}");
     let evidence = json(&fs::read_to_string(opts.evidence_dir.join("evidence.json")).unwrap());
     assert_eq!(evidence["ok"], true);
     assert_eq!(
         evidence["accounts"],
-        json(
-            r#"{"source":"configuration","named":["primary","subaccount"],"count":2,"others_checked":false,"note":"named by the run's configuration, not listed by QFEX: the probe sends no GET /user/subaccounts. The owner must confirm in QFEX's app before the run that the user has no other subaccount; the probe records no such confirmation and cannot check it (decision 0144)"}"#
-        )
+        serde_json::json!({"source": "configuration", "named": ["primary", "subaccount"],
+        "count": 2, "others_checked": false, "note": format!(
+            "named by the run's configuration, not listed by QFEX: the probe sends no GET \
+             /user/subaccounts (decision 0144 item 3), and never reads, arms or places on a \
+             subaccount the configuration does not name. Every run rests on conditions the \
+             probe cannot check, whether or not such a subaccount exists: {CONDITION}. What \
+             the reads show covers the named accounts alone"
+        )})
     );
+    assert_old_text_gone(&report, &evidence);
     assert_eq!(evidence.get("subaccounts_listed"), None);
     assert_eq!(evidence["kept_string_members"][0], "error_code");
     assert_eq!(
@@ -1012,7 +1203,11 @@ async fn with_production_stage_one_completes_with_no_subaccount_listing_names_pr
     // names read before the session, flat with no open order, and one session that sent its
     // authentication, its subscriptions and its arm on one connection attempt, and nothing
     // else. No GET /user/subaccounts (decision 0144), though the stub would have refused it.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The session counts one attempt (FBC-ydat: the probe's own count, not a wait for the
+    // stub's), and the stub saw three connections, every one of them used before the run ended.
+    let sessions = &outcome.evidence.sessions;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!((sessions[0].attempts, sessions[0].failed_attempts), (1, 0));
     assert_eq!(server.connections().len(), 3);
     for (conn, account, public) in [(0, None, PUBLIC), (1, Some(SUB), SUB_PUBLIC)] {
         assert_read_socket(&received(&server, conn), account, public);
@@ -1706,8 +1901,8 @@ async fn a_session_that_never_arms_is_stopped_with_no_second_attempt() {
             let (ran, printed) = probe(&opts, &environment()).await;
             let outcome = ran.unwrap();
             assert!(!outcome.ok, "{printed}");
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            // Two read sockets and the one session: no second attempt.
+            // Two read sockets and the one session, which counts one attempt below: no second
+            // (FBC-ydat: the probe's own count, not a wait for the stub's).
             assert_eq!(server.connections().len(), 3, "{what}");
             let report = fs::read_to_string(opts.evidence_dir.join("report.md")).unwrap();
             assert!(report.contains("Result: INCOMPLETE") && report.contains("No arm was sent"));
@@ -3582,7 +3777,7 @@ async fn a_stage_one_session_at_its_span_bound_is_stopped_through_its_stop_contr
     assert!(!session.authenticated && !session.arm_sent);
     assert_eq!((session.attempts, session.failed_attempts), (1, 0));
     assert!(session.error.is_none(), "{session:?}");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The probe's own count of attempts above, not a wait for the stub's (FBC-ydat).
     assert_eq!(server.connections().len(), 3);
     assert!(
         !outcome.ok && printed.contains("ended by --registry-span"),
@@ -3974,6 +4169,19 @@ async fn a_read_answered_rate_limited_reports_one_provider_rate_refusal_for_its_
         ),
         "{report}"
     );
+    assert!(
+        report.contains(
+            "The run's session journals are every journal of the user's sessions only by \
+             decision 0159 item 2, under which no client but the probe connects to any account \
+             of the user, which the probe cannot check; and the probe's read sockets and its \
+             hold are journaled nowhere, so where either charged traffic in that window the \
+             verdict decision 0135 item 2 asks for is \"not determinable\" (decision 0159 item \
+             8)."
+        ),
+        "{report}"
+    );
+    let evidence = json(&fs::read_to_string(opts.evidence_dir.join("evidence.json")).unwrap());
+    assert_old_text_gone(&report, &evidence);
     assert!(
         report.contains(
             "| subaccount | read socket: primary | 1 | 1 | 0 | 0 | 0 | 1 | not journaled |"
@@ -4463,8 +4671,10 @@ fn holding(
 /// The hold's authentication on connection `conn` answered with success only once the stub has
 /// read the close of every connection before it, each a read socket; otherwise it fails the
 /// script, as a hold opened while another connection of the probe was open (decision 0146 item
-/// 3).
+/// 3). On a [`HoldStub`], whose relay orders the authentication behind the closes the probe
+/// sent before it (FBC-ydat).
 fn opened_alone(view: &View, conn: usize) -> Responder {
+    view.judge(conn);
     let view = Arc::clone(view);
     Responder::new(move |_| {
         let conns = view.get().ok_or("no view")?.connections();
@@ -4502,12 +4712,38 @@ fn pings(conn: usize, n: usize) -> Vec<Step> {
 
 /// The stub's view of its connections, set once the stub has started, for responders that look
 /// at another connection.
-type View = Arc<std::sync::OnceLock<fbc_conformance::ConnectionsView>>;
+type View = Arc<Viewed>;
+
+/// The stub's record as a hold test's responders read it, set once the stub starts, and the
+/// connections whose authentication they judge by it ([`opened_alone`], [`read_after_hold`]),
+/// which a [`HoldStub`]'s relay orders behind the closes the probe sent before them (FBC-ydat).
+#[derive(Default)]
+struct Viewed {
+    view: std::sync::OnceLock<fbc_conformance::ConnectionsView>,
+    judged: std::sync::Mutex<Vec<usize>>,
+}
+
+impl Viewed {
+    fn set(&self, view: fbc_conformance::ConnectionsView) {
+        let _ = self.view.set(view);
+    }
+
+    fn get(&self) -> Option<&fbc_conformance::ConnectionsView> {
+        self.view.get()
+    }
+
+    /// Connection `conn`'s authentication is judged by the record.
+    fn judge(&self, conn: usize) {
+        self.judged.lock().unwrap().push(conn);
+    }
+}
 
 /// Connection `conn`, a read socket after the hold, reading `page`: its authentication answered
 /// only once the stub has read the close of the hold's connection, `hold`; otherwise it fails
 /// the script, as a read made while the hold's connection was open (decision 0146 item 3).
+/// On a [`HoldStub`], as [`opened_alone`].
 fn read_after_hold(view: &View, hold: usize, conn: usize, page: &'static str) -> Vec<Step> {
+    view.judge(conn);
     let view = Arc::clone(view);
     let closed = Responder::new(move |_| {
         let conns = view.get().ok_or("no view")?.connections();
@@ -4577,17 +4813,14 @@ async fn hold_only(
     hold: impl FnOnce(&View) -> Vec<Step>,
     duration: Duration,
     how: HoldOnly,
-) -> (Removed, Options, stage::Outcome, String, StubServer) {
+) -> (Removed, Options, stage::Outcome, String, HoldStub) {
     let (dir, removed) = temp_dir(what);
     let view: View = Arc::default();
     let mut steps = read_socket(0, EMPTY_PAGE);
     steps.extend(hold(&view));
     let all = steps.len();
     steps.extend(read_after_hold(&view, 1, 2, how.after_page));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let mut opts = holding(&dir, &server, &[], Armed::Primary, duration);
     opts.production = how.production;
     let env = primary_only();
@@ -4682,14 +4915,11 @@ async fn with_production_a_run_that_only_holds_reads_the_named_accounts_then_hol
     let all = steps.len();
     steps.extend(read_after_hold(&view, 2, 3, EMPTY_PAGE));
     steps.extend(read_after_hold(&view, 2, 4, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     // The options the command line gives with --production, --hold-secs and no --arm, the
-    // stub's origins named in place of production's defaults.
+    // stub's origins named in place of production's defaults, its trade origin the relay's.
     let evidence_dir = dir.join("evidence");
-    let (ws, http) = (server.ws_url(""), server.http_url(""));
+    let (ws, http) = (trade_origin(&server), server.http_url(""));
     let argv = [
         "--production",
         "--evidence-dir",
@@ -4831,10 +5061,19 @@ async fn with_production_a_run_that_only_holds_reads_the_named_accounts_then_hol
         "| after the hold | primary (held) |",
         "| after the hold | subaccount |",
         "read before the hold opened and again after it ended, whatever ended it",
-        "**Conditions of the run, which the probe cannot check** (decision 0146 item 3): the \
-         owner confirmed before the run that the user has no subaccount the configuration \
-         leaves out (decision 0144 item 2); and the owner asserts that nothing traded on any \
-         account of the user from the first read before the hold to the last read after it.",
+        &format!(
+            "**Conditions of the run, which the probe cannot check** (decision 0146 item 3, as \
+             decision 0159 item 8 reads it): {CONDITION}; and that from the first read before the \
+             hold to the last read after it nothing but the probe connects to or trades on any \
+             account of the user (decision 0159 item 8, in place of decision 0146 item 3's \
+             assertion)."
+        ),
+        &format!(
+            "The probe never reads, arms or places on a subaccount the configuration does not \
+             name. Every run rests on conditions the probe cannot check, whether or not such a \
+             subaccount exists: {CONDITION}."
+        ),
+        report::STAGE_ONE_NOT_MEASURED,
         "- Replies the WebSocket layer wrote for it, each recorded on the shared limiter: 3",
         "- Data frames received, counted and never kept: 4; by kind, read from what a journal \
          would keep of each: auth 1; subscribed 3",
@@ -4887,6 +5126,13 @@ async fn with_production_a_run_that_only_holds_reads_the_named_accounts_then_hol
     assert_eq!(h["replies_recorded_on_limiter"], 3);
     assert_eq!(h["accounts_read_after"], "clean");
     assert_eq!(h["conditions_not_checked"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        h["conditions_not_checked"],
+        serde_json::to_value(hold::CONDITIONS).unwrap()
+    );
+    assert_eq!(hold::CONDITIONS[0], CONDITION);
+    assert_eq!(evidence["accounts"]["note"], report::ACCOUNTS_NOTE);
+    assert_old_text_gone(&report, &evidence);
     let reads: Vec<&str> = (evidence["reads"].as_array().unwrap().iter())
         .map(|r| r["read"].as_str().unwrap())
         .collect();
@@ -4971,10 +5217,7 @@ async fn a_hold_runs_before_the_sessions_and_the_session_opens_only_once_its_con
         with: after_hold(&[AUTH_OK]),
     };
     steps.extend(session);
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let opts = holding(
         &dir,
         &server,
@@ -5174,7 +5417,7 @@ async fn front(
     cut: usize,
     cut_now: tokio::sync::oneshot::Receiver<()>,
 ) -> String {
-    let stub = server.ws_url("").trim_start_matches("ws://").to_owned();
+    let stub = trade_origin(server).trim_start_matches("ws://").to_owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -5216,10 +5459,7 @@ async fn a_hold_whose_connection_ends_with_no_close_frame_records_that_end() {
     // The stub never sees a close on the dropped connection: the reads after it wait for none.
     steps.extend(read_socket(3, EMPTY_PAGE));
     steps.extend(read_socket(4, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let (cut, cut_now) = tokio::sync::oneshot::channel();
     let origin = front(&server, 2, cut_now).await;
     let mut opts = holding(
@@ -5502,10 +5742,7 @@ async fn the_owners_interrupt_ends_the_hold_as_its_duration_does_then_the_reads_
     steps.extend(hold_socket(&view, 1, pings(1, 1)));
     let all = steps.len();
     steps.extend(read_after_hold(&view, 1, 2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let opts = holding(
         &dir,
         &server,
@@ -5616,10 +5853,7 @@ async fn the_owners_interrupt_while_the_hold_closes_stops_a_run_that_also_arms()
     steps.extend(hold_socket(&view, 1, then));
     let all = steps.len();
     steps.extend(read_socket(2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let rate_user = user();
     let limiter = shared_limiter(rate_user);
     let mut opts = holding(
@@ -5709,10 +5943,7 @@ async fn the_owners_interrupt_is_polled_as_the_holds_connection_opens_before_it_
     let mut steps = read_socket(0, EMPTY_PAGE);
     steps.push(Step::Accept);
     steps.extend(read_after_hold(&view, 1, 2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let opts = holding(
         &dir,
         &server,
@@ -5984,7 +6215,7 @@ async fn read_after_the_hold_on_both(
     what: &str,
     primary_after: impl FnOnce(&View) -> Vec<Step>,
     positions: HashMap<Option<&'static str>, Vec<HttpReply>>,
-) -> (Removed, Options, stage::Outcome, String, StubServer) {
+) -> (Removed, Options, stage::Outcome, String, HoldStub) {
     let (dir, removed) = temp_dir(what);
     let view: View = Arc::default();
     let mut steps = read_socket(0, EMPTY_PAGE);
@@ -5994,10 +6225,7 @@ async fn read_after_the_hold_on_both(
     steps.extend(hold_socket(&view, 2, then));
     steps.extend(primary_after(&view));
     steps.extend(read_after_hold(&view, 2, 4, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest_in_turn(positions))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest_in_turn(positions)).await;
     let opts = holding(
         &dir,
         &server,
@@ -6202,7 +6430,7 @@ impl Withholding {
 /// to it, the `held`th (from 0) in the stub's direction only as [`Withholding`] says. Its origin.
 async fn withholding_front(server: &StubServer, held: usize) -> (String, Withholding) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let stub = server.ws_url("").trim_start_matches("ws://").to_owned();
+    let stub = trade_origin(server).trim_start_matches("ws://").to_owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("ws://{}", listener.local_addr().unwrap());
     let hand = Withholding {
@@ -6278,7 +6506,7 @@ async fn withholding_front(server: &StubServer, held: usize) -> (String, Withhol
 /// hold's connection.
 struct Fronted {
     _removed: Removed,
-    server: StubServer,
+    server: HoldStub,
     all: usize,
     opts: Options,
     hand: Withholding,
@@ -6296,10 +6524,7 @@ async fn hold_behind_a_front(what: &str, arms: &[Armed], duration: Duration) -> 
     steps.extend(hold_socket(&view, 1, pings(1, 1)));
     let all = steps.len();
     steps.extend(read_after_hold(&view, 1, 2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let (origin, hand) = withholding_front(&server, 1).await;
     let mut opts = holding(&dir, &server, arms, Armed::Primary, duration);
     opts.trade_url = origin.clone();
@@ -6579,10 +6804,7 @@ async fn a_confirmation_missing_at_qfexs_authentication_deadline_ends_the_hold_r
     // Then the read after the hold, once its connection closed.
     let view: View = Arc::default();
     steps.extend(read_after_hold(&view, 1, 2, EMPTY_PAGE));
-    let server = StubServer::start(WsScript::new(steps), rest(flat()))
-        .await
-        .unwrap();
-    let _ = view.set(server.connections_view());
+    let server = HoldStub::start(&view, steps, rest(flat())).await;
     let opts = holding(
         &dir,
         &server,
@@ -6710,8 +6932,10 @@ async fn the_holds_data_frames_after_its_subscriptions_are_counted_never_kept_an
     );
     // Nothing of what they held but their kinds' names is in the report, the evidence, a
     // fixture or the lines printed (`hold_only` ran the privacy check and the credential check
-    // over the outputs).
+    // over the outputs). The conditions of the run (decision 0159 items 2 to 5) name a deposit
+    // as no frame does, so the balance frame's member is looked for outside them.
     for text in [&report, &evidence, &printed] {
+        let text = text.replace(CONDITION, "");
         for held in AMOUNTS
             .iter()
             .copied()

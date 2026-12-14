@@ -1464,8 +1464,11 @@ fn every_recognised_private_state_frame_ends_the_epoch_with_no_order_fill_positi
         assert!(out.reconnects(), "{frame}");
         assert_eq!(codec.last_private(), None);
     }
-    // A frame the codec does not recognise ends the epoch too: channels it never subscribes to.
+    // A frame the codec does not recognise ends the epoch too: channels it never subscribes to,
+    // and the answer to a query, which only the modes that decode read (FBC-1ef2).
     for frame in [
+        fixture("get_order_response.json"),
+        r#"{"get_order_response":{"status":"RATE_LIMITED"}}"#.to_owned(),
         fixture("balance_response.json"),
         fixture("stop_order_response.json"),
         r#"{"subscribed":"balances"}"#.to_owned(),

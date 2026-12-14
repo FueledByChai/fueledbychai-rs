@@ -266,9 +266,43 @@ fn fire(codec: &mut ParadexExec, tag: TimerTag) -> Vec<Effect> {
 }
 
 fn resync(codec: &mut ParadexExec) -> Vec<Effect> {
+    resync_at(codec, 1_780_000_000)
+}
+
+/// What `codec` asks for to resync as of `secs`, its watermark.
+fn resync_at(codec: &mut ParadexExec, secs: i64) -> Vec<Effect> {
     let mut fx = Effects::new();
-    codec.resync(&ctx(), &mut fx);
+    codec.resync(&ctx_at(secs), &mut fx);
     fx.take()
+}
+
+/// An authenticated codec whose epoch's own resync was answered and pushed, so the next resync
+/// asked is an on-demand one (decision 0171 item 2).
+fn resynced() -> ParadexExec {
+    let mut codec = authenticated();
+    let read = reads(&resync(&mut codec), TOKEN);
+    let orders = answer(&mut codec, read[0].0, ok(&fixture("rest-orders-open.json")));
+    orders.result.unwrap();
+    let positions = answer(&mut codec, read[1].0, ok(&fixture("rest-positions.json")));
+    positions.result.unwrap();
+    assert_eq!(positions.events.last(), Some(&ExecEvent::ResyncEnd));
+    codec
+}
+
+/// Answers both reads of `read` successfully, asserting the resync is pushed whole at the
+/// watermark `secs`.
+fn answered_at(codec: &mut ParadexExec, read: &[(HttpTag, String, Option<RpcId>)], secs: i64) {
+    let orders = answer(codec, read[0].0, ok(&fixture("rest-orders-open.json")));
+    assert!(orders.result.is_ok() && orders.events.is_empty() && orders.fx.is_empty());
+    let positions = answer(codec, read[1].0, ok(&fixture("rest-positions.json")));
+    positions.result.unwrap();
+    assert!(positions.fx.is_empty());
+    let watermark = ctx_at(secs).wall;
+    assert_eq!(
+        positions.events.first(),
+        Some(&ExecEvent::ResyncBegin { watermark })
+    );
+    assert_eq!(positions.events.last(), Some(&ExecEvent::ResyncEnd));
 }
 
 /// `codec` encoding `cmd` as request `rpc` against the test specs: what it returned and asked
@@ -817,6 +851,117 @@ fn a_resync_read_that_fails_is_refused_or_does_not_decode_pushes_nothing_and_ask
         ok(&fixture("rest-orders-open.json")),
     )
     .refused();
+}
+
+#[test]
+fn an_on_demand_resync_read_that_fails_or_is_refused_pushes_resync_failed_once_and_keeps_the_connection()
+ {
+    // Decision 0171 item 2 (d): a resync asked once one was pushed on the connection is one the
+    // session asks mid-epoch; a read of it that fails or is refused pushes `ResyncFailed` with
+    // its own watermark, asks no reconnect, leaves the token and the connection as they are,
+    // and has the answer to its other read ignored, once.
+    let failures = || -> [Result<HttpResponse<'static>, HttpFailure>; 5] {
+        [
+            Err(HttpFailure::NotSent),
+            Err(HttpFailure::TimedOut),
+            Err(HttpFailure::Lost),
+            status(401, br#"{"error":"NOT_AUTHENTICATED"}"#),
+            status(429, br#"{"error":"RATE_LIMITED"}"#),
+        ]
+    };
+    let answers = [
+        fixture("rest-orders-open.json"),
+        fixture("rest-positions.json"),
+    ];
+    for failing in [0, 1] {
+        for failure in failures() {
+            let mut codec = resynced();
+            let read = reads(&resync_at(&mut codec, 1_780_000_100), TOKEN);
+            let call = answer(&mut codec, read[failing].0, failure);
+            call.result.unwrap();
+            let watermark = ctx_at(1_780_000_100).wall;
+            assert_eq!(call.events, [ExecEvent::ResyncFailed { watermark }]);
+            assert!(call.fx.is_empty(), "no reconnect: {:?}", call.fx);
+            // The other read's answer is ignored, once: no decode error, nothing pushed.
+            let other = 1 - failing;
+            let ignored = answer(&mut codec, read[other].0, ok(&answers[other]));
+            assert!(ignored.result.is_ok() && ignored.events.is_empty() && ignored.fx.is_empty());
+            answer(&mut codec, read[other].0, ok(&answers[other])).refused();
+            // The connection still places, and the next resync reads with the same token.
+            encode(&mut codec, &place(), RpcId(11)).0.unwrap();
+            let next = reads(&resync_at(&mut codec, 1_780_000_200), TOKEN);
+            answered_at(&mut codec, &next, 1_780_000_200);
+        }
+    }
+    // A read failing once the other is in has nothing left to ignore.
+    let mut codec = resynced();
+    let read = reads(&resync_at(&mut codec, 1_780_000_100), TOKEN);
+    let held = answer(&mut codec, read[0].0, ok(&answers[0]));
+    assert!(held.result.is_ok() && held.events.is_empty() && held.fx.is_empty());
+    let call = answer(&mut codec, read[1].0, status(500, b"{}"));
+    let watermark = ctx_at(1_780_000_100).wall;
+    assert_eq!(call.events, [ExecEvent::ResyncFailed { watermark }]);
+    assert!(call.fx.is_empty());
+    answer(&mut codec, read[0].0, ok(&answers[0])).refused();
+    answer(&mut codec, read[1].0, ok(&answers[1])).refused();
+}
+
+#[test]
+fn an_on_demand_resync_answer_that_does_not_decode_still_drops_it_and_asks_for_the_connection_again()
+ {
+    // Decision 0171 item 2 (d): an answer that does not decode is a decode error with nothing
+    // pushed, and Paradex's codec still asks for the connection again, as for the epoch's own.
+    let mut codec = resynced();
+    let read = reads(&resync_at(&mut codec, 1_780_000_100), TOKEN);
+    answer(&mut codec, read[0].0, ok(&fixture("rest-orders-open.json")))
+        .result
+        .unwrap();
+    let call = answer(&mut codec, read[1].0, ok(b"{}"));
+    assert_eq!(
+        call.result,
+        Err(DecodeError::Malformed("positions: results"))
+    );
+    assert!(call.events.is_empty());
+    assert_eq!((reconnects(&call.fx), call.fx.len()), (1, 1));
+    // The next connection logs in afresh.
+    assert_eq!(logins(&open(&mut codec)), 1);
+}
+
+#[test]
+fn an_on_demand_resync_replaced_unanswered_has_its_answers_ignored_until_the_connection_ends() {
+    // Decision 0171 item 2 (a): a later call replaces an on-demand resync still unanswered, and
+    // an answer to the replaced one's reads is no answer of the later one's, nor a decode error.
+    let mut codec = resynced();
+    let first = reads(&resync_at(&mut codec, 1_780_000_100), TOKEN);
+    let second = reads(&resync_at(&mut codec, 1_780_000_200), TOKEN);
+    let orders = fixture("rest-orders-open.json");
+    let ignored = answer(&mut codec, first[0].0, ok(&orders));
+    assert!(ignored.result.is_ok() && ignored.events.is_empty() && ignored.fx.is_empty());
+    // A failure of the replaced one's other read is ignored too: no ResyncFailed.
+    let ignored = answer(&mut codec, first[1].0, status(500, b"{}"));
+    assert!(ignored.result.is_ok() && ignored.events.is_empty() && ignored.fx.is_empty());
+    answered_at(&mut codec, &second, 1_780_000_200);
+    // Replaced with one read answered: only the unanswered one is ignored.
+    let third = reads(&resync_at(&mut codec, 1_780_000_300), TOKEN);
+    answer(&mut codec, third[0].0, ok(&orders)).result.unwrap();
+    let fourth = reads(&resync_at(&mut codec, 1_780_000_400), TOKEN);
+    let ignored = answer(&mut codec, third[1].0, ok(&fixture("rest-positions.json")));
+    assert!(ignored.result.is_ok() && ignored.events.is_empty() && ignored.fx.is_empty());
+    answer(&mut codec, third[0].0, ok(&orders)).refused();
+    answered_at(&mut codec, &fourth, 1_780_000_400);
+    // A new connection forgets the reads it ignored, and its first resync is its own again: a
+    // failed read of it asks for the connection again, with no ResyncFailed.
+    let mut codec = resynced();
+    let first = reads(&resync_at(&mut codec, 1_780_000_100), TOKEN);
+    let second = reads(&resync_at(&mut codec, 1_780_000_200), TOKEN);
+    open(&mut codec);
+    answer(&mut codec, first[0].0, ok(&orders)).refused();
+    answer(&mut codec, second[0].0, ok(&orders)).refused();
+    let own = reads(&resync_at(&mut codec, 1_780_000_300), TOKEN);
+    let call = answer(&mut codec, own[0].0, Err(HttpFailure::TimedOut));
+    call.result.unwrap();
+    assert!(call.events.is_empty(), "{:?}", call.events);
+    assert_eq!((reconnects(&call.fx), call.fx.len()), (1, 1));
 }
 
 #[test]

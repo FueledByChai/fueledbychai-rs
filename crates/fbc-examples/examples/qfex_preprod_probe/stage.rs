@@ -19,9 +19,11 @@
 //!   origins with a SOCKS5 proxy are refused too: the proxy would reach its own host's loopback.
 //! - **The accounts** ([`named`], [`Run::check_accounts`]): the ones the run's configuration
 //!   names, the primary account and the subaccount `QFEX_SUBACCOUNT_ID` names when it is set
-//!   (decision 0144). The probe sends no `GET /user/subaccounts`: the owner must confirm in
-//!   QFEX's app before the run that the user has no other subaccount, which the probe neither
-//!   checks nor records, and the report says so. Before each session, for each of them,
+//!   (decision 0144). The probe sends no `GET /user/subaccounts`, and never reads, arms or places
+//!   on a subaccount the configuration does not name, which a run admits only while that subaccount
+//!   is empty and idle from before the run until the owner's look after it (decision 0159 items 2
+//!   to 5). The probe can check none of this, and the report states it as conditions of the run.
+//!   Before each session, for each of them,
 //!   `GET /user/positions` and one `get_user_orders` page on a trade socket of its own that
 //!   sends only its authentication and that read, and never arms. Every request takes its
 //!   origin from the guarded configuration, through the adapter's `account_reads`, and is
@@ -66,6 +68,31 @@
 //!   is not the hold's: the program (`main.rs`, [`crate::interrupt`]) then ends at once,
 //!   writing no report, as the probe always has, but in a place-stage run, whose press from the
 //!   hold's first read to its last is the hold's too ([`Run::hold`]).
+//! - **The trades-by-order step** ([`Run::by_order`], FBC-cz6w; decision 0164 item 11;
+//!   [`crate::by_order`]): a run of its own, on production alone, that arms and places nothing.
+//!   Every named account is read as before a session; then, on each in turn, one trade socket of
+//!   its own on the guarded trade origin ([`Run::by_order_account`]) sends its authentication and
+//!   then `get_user_trades` pages alone, one in flight at a time, each frame charged to the shared
+//!   limiter first ([`Run::step_page`]): the account's whole trade history from `start_ts` 0 at
+//!   the configured page size, cut as [`Run::listed_trades`] cuts it, each order it names kept in
+//!   memory up to `--trades-by-order`; each kept order's trades asked by its venue id in decision
+//!   0164 item 5's request, its body the adapter's `user_trades_by_order_body`, at the configured
+//!   page size and at 1 ([`Run::step_paging`]), each bounded by the order's rows and one page more
+//!   and by [`AFTER_PATIENCE`]; then one page asked for an id made from the run's nonce source
+//!   that no row of the whole read named. A provider rate refusal on the socket
+//!   ([`Run::step_refused`]: a `RateLimited` err, which holds the shared budget, a refusal in a
+//!   frame kept whole read in memory, or a rise in the limiter's rejected count) and the owner's
+//!   interrupt, which listens from the first socket's opening until the last one has closed (a
+//!   press while a socket closes taken once its close is over, unless the step had already
+//!   halted, when it is dropped unrecorded), each stop the step and the run; a page the shared
+//!   limiter has no room for, not sent, and any other answer that is no page each end that read
+//!   alone; a page whose write did not finish (the socket refused its frame, or took it not
+//!   within `--read-wait-ms`, after it may have been queued) or not answered within
+//!   `--read-wait-ms` ends the account's reads, no further request written on its socket, only
+//!   its close, which may carry the queued frame out, since a late answer could no longer be
+//!   paired. Then every named account is read again, each whatever another showed, as after the
+//!   hold. Ids are kept in memory alone; the report and the evidence give counts, and no frame
+//!   slice or fixture is written.
 //! - **The session** ([`Run::session`]): fbc-runtime's `ExecSession`, unchanged, with the
 //!   consumer's `AccountWideCodAuthority` for the account it arms on. The program submits
 //!   nothing: the session sends its own arm once the codec reports the stream authenticated
@@ -81,7 +108,8 @@
 //!   its registry's span bound (`--registry-span`), through the same control; the reconnect pacing
 //!   allows one attempt a day, so no second attempt starts meanwhile. The journal keeps every frame
 //!   as the codec names its spans, so the arm's window is kept as decision 0132 item 3 says. The
-//!   sessions run one after the other: no two arms are in flight across the user.
+//!   sessions run one after the other, so no two of the probe's arms are in flight at once, and no
+//!   other connection of the user arms meanwhile, since none connects (decision 0159 item 2).
 //! - **The registries** ([`crate::ledger`]): each session's own, since each arms its own account
 //!   (decision 0082), built as the session starts: as decision 0132 item 7 says on
 //!   pre-production, and with no testnet declaration on production (decisions 0067 and 0143
@@ -158,10 +186,16 @@
 //!   nothing cancels X or Y but Ctrl-C or a fill of ours, nothing reconnects, and no later arm is
 //!   sent (decision 0132 item 4). **After the drop** ([`Run::judge_drop`]): reads of the account at
 //!   the comparisons' cadence until X and Y are absent or `--agree-wait-ms` ends, then the trades
-//!   since X's send and `GET /user/historic-orders`, and the verdict ([`crate::verdict`]), judged
-//!   per account in memory and never carried to another account or run (decision 0148 item 2); then
-//!   the read of every named account. A stop in drop session two ends it as one in drop session one
-//!   does, before any drop, and a failure there that is no stop gains the stop the reads after it
+//!   since X's send (the rows the read of the account's trades before drop session one did not
+//!   list, [`Run::listed_trades`], FBC-qc6y) and `GET /user/historic-orders` from X's send less
+//!   [`CLOCK_SKEW`], never past the latest 1000 orders QFEX keeps, read again, once those reads
+//!   showed X and Y absent, the account flat and no other order, every [`HISTORY_REREAD`] until
+//!   it lists X and Y or `--history-wait-ms` from its start runs out, since QFEX's history lags
+//!   its cancels ([`Run::wait_listed`], FBC-wwoo), and the verdict
+//!   ([`crate::verdict`]), judged per account in memory and never carried to another account or
+//!   run (decision 0148 item 2); then the read of every named account. A stop in drop session two
+//!   ends it as one in drop session one does, before any drop, and a failure there that is no stop
+//!   gains the stop the reads after it
 //!   show ([`after_stop`]), or a stop for an order that may rest when X's account was not read; a
 //!   read before the drop that was not made, or that showed what the streams did not, is a stop
 //!   before the drop; a failed verdict, an arm-time cancel QFEX did not report, a fill of X or
@@ -179,8 +213,9 @@
 //!   the market lease; no other order of ours ([`crate::stage_two::no_other_order`]: every registry
 //!   of the run, X and Y counted ended only on 0151 item 5's three reads, and every named account's
 //!   read before the session), else no crossing order and a stop; the crossing post-only, a
-//!   post-only GTC at the minimum size at the far touch, as an fbc-oms authorization spent from the
-//!   cross registry's list; its first answer (its ACK timed), then its end or its deadline,
+//!   post-only GTC at the minimum size `--cross-through-bps` through the far touch
+//!   ([`market::cross_price`], FBC-erp4), as an fbc-oms authorization spent from the cross
+//!   registry's list; its first answer (its ACK timed), then its end or its deadline,
 //!   `--rpc-timeout-ms` from its send, a place never answered ending `Unknown`, never resent; how
 //!   it came back ([`crate::stage_two::Crossed`]), read before any cancel of ours; the streams
 //!   compared with the reads; then the session machinery's Stop: every order of ours cancelled by
@@ -294,6 +329,7 @@
 //!   session that could have lost a record partial (decision 0006).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::future::Future;
@@ -307,7 +343,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fbc_core::{
     AccountKey, ConnKey, ConnState, EncodeCtx, Envelope, ExecEvent, HttpResponse, Inbound, Lots,
     MonoNs, Namespace, NonceBlock, NonceSource, OpKind, RateCharge, RawFrame, SpecTable,
-    SubmitOutcome, TrafficClass, VenueCaps, VenueConfig, VenueFactory, Via, WallNs, dispatch,
+    SubmitOutcome, TrafficClass, VenueCaps, VenueConfig, VenueFactory, VenueOrderId, Via, WallNs,
+    WireSlice, dispatch,
 };
 use fbc_journal::{
     JournalError, JournalWriter, NonceSourceId, QueueSink, RedactionKey, SinkConfig, journal_queue,
@@ -324,7 +361,7 @@ use fbc_venue_qfex::account_reads::{
     self, NotAPage, OrdersPage, PageAsk, RestRead, SocketErr, SocketWrite,
 };
 use fbc_venue_qfex::auth::{ACCOUNT_KEY, AccountSelection, ReadAuth, TRADE_URL, account_selection};
-use fbc_venue_qfex::exec::{AUTH_DEADLINE, CHANNELS};
+use fbc_venue_qfex::exec::{AUTH_DEADLINE, CHANNELS, TRADES_WEIGHT, is_venue_order_id};
 use fbc_venue_qfex::probe::{
     self, Environment, KEY_EXEC_MODE, KEY_PAGE_SIZE, KEY_PRODUCTION_PLACES, KEY_RESYNC_TIMEOUT,
     KEY_RPC_TIMEOUT, Origins, PROBE_PLACE_STAGES,
@@ -334,6 +371,10 @@ use fbc_venue_qfex::{KEY_MDS_URL, KEY_REST_URL};
 use futures_util::{FutureExt, StreamExt};
 
 use crate::auth_qfex::{self, Armed, Lookup, SUB_ID_VAR};
+use crate::by_order::{
+    self, AFTER_BY_ORDER, AT_AUTH, AT_BY_ORDER, AT_NEVER, AT_WHOLE, AccountRun, BY_ORDER, ByOrder,
+    ByOrderRun, End as PageEnd, Halt as StepHalt, Listing, Never, OrderRun, Paged,
+};
 use crate::capture::{self, AccountRead, AllowedOrder, Evidence, SessionRun};
 use crate::compare::Reader as _;
 use crate::evidence;
@@ -345,8 +386,8 @@ use crate::link::{Link, LinkHandler};
 use crate::market::{self, Discovered, PlaceCaps, Preflight};
 use crate::pager::PagesRun;
 use crate::places::{
-    self, Allowance, Cancels, DropRun, Flattening, PlaceHandler, RunLeases, Stop, Traded, TwoRun,
-    Watched,
+    self, Allowance, Cancels, DropRun, Flattening, HistoryWait, PlaceHandler, RunLeases, Stop,
+    Traded, TwoRun, Watched,
 };
 use crate::probe_args::{self as args, Hold, Options, Places, RESYNC_TIMEOUT};
 use crate::refusals::{
@@ -359,11 +400,16 @@ use crate::tee::{Tap, Tee};
 /// Where the lines go: standard output when run, a buffer under test.
 pub type Out = Rc<RefCell<dyn Write>>;
 
-/// The owner's interrupt, as the liveness hold waits on it: it resolves when the owner presses
-/// Ctrl-C (`main.rs` wires tokio's `ctrl_c` through [`crate::interrupt`]; a test resolves its
-/// own). Only the hold's connection polls it: once as the connection opens, before anything is
-/// written, then while it holds, and once more when its close is over, before it drops it
-/// (decision 0146 item 4).
+/// The owner's interrupt, as the liveness hold and the trades-by-order step wait on it: it
+/// resolves when the owner presses Ctrl-C (`main.rs` wires tokio's `ctrl_c` through
+/// [`crate::interrupt`]; a test resolves its own). Only the hold's connection and, in a
+/// trades-by-order run, the step's sockets poll it. The hold's connection polls it once as the
+/// connection opens, before anything is written, then while it holds, and once more when its
+/// close is over, before it drops it (decision 0146 item 4). The step's sockets
+/// ([`Run::by_order`], FBC-cz6w) poll it from the first one's opening and while each one's reads
+/// run, and once more when each one's close is over, the last one's before the step drops it,
+/// unless the step had already halted: then a press made as the socket closes is dropped
+/// unrecorded, and the halt stands.
 pub type Interrupt = Pin<Box<dyn Future<Output = ()>>>;
 
 /// What a pong, a close reply, the hold's own close or a read socket's close is charged: a
@@ -475,7 +521,7 @@ pub async fn run_until(
     out: Out,
     interrupt: Interrupt,
 ) -> Result<Outcome, String> {
-    run_with(opts, None, lookup, out, interrupt).await
+    run_with(opts, None, None, lookup, out, interrupt).await
 }
 
 /// Runs a place-stage run as [`run_places_until`] does, with no interrupt: the integration
@@ -509,7 +555,21 @@ pub async fn run_places_until(
     interrupt: Interrupt,
     presses: Presses,
 ) -> Result<Outcome, String> {
-    run_with(opts, Some((places, presses)), lookup, out, interrupt).await
+    run_with(opts, Some((places, presses)), None, lookup, out, interrupt).await
+}
+
+/// Runs the trades-by-order step (`--trades-by-order`, FBC-cz6w; decision 0164 item 11): the
+/// guard, as every run's, the reads of every named account, the step on each in turn
+/// ([`Run::by_order`]), ended early by `interrupt`, the reads after it, then the report and the
+/// evidence, with no frame slice and no fixture.
+pub async fn run_by_order_until(
+    opts: &Options,
+    by: ByOrder,
+    lookup: Lookup<'_>,
+    out: Out,
+    interrupt: Interrupt,
+) -> Result<Outcome, String> {
+    run_with(opts, None, Some(by), lookup, out, interrupt).await
 }
 
 /// What a place-stage run says when it ends with no stop (FBC-4plj): every place stage ran on
@@ -530,10 +590,12 @@ pub const INTERRUPTED_BEFORE_HOLD: &str = "the owner's interrupt (Ctrl-C) came b
 pub const INTERRUPTED_AFTER_HOLD: &str = "the owner's interrupt (Ctrl-C) came during the reads \
      after the hold: no preflight starts";
 
-/// [`run_until`] or, with `places` and the presses it takes, [`run_places_until`].
+/// [`run_until`]; with `places` and the presses it takes, [`run_places_until`]; or, with `by`,
+/// [`run_by_order_until`].
 async fn run_with(
     opts: &Options,
     places: Option<(&Places, Presses)>,
+    by: Option<ByOrder>,
     lookup: Lookup<'_>,
     out: Out,
     interrupt: Interrupt,
@@ -562,6 +624,7 @@ async fn run_with(
     let mut used = opts.arms.clone();
     used.extend(opts.hold.map(|hold| hold.account));
     used.extend(places.iter().flat_map(|_| named.iter().copied()));
+    used.extend(by.iter().flat_map(|_| named.iter().copied()));
     let first = *(used.first()).ok_or("--arm or --hold-secs is required: nothing to run")?;
     auth_qfex::check(lookup, &used)?;
     // Every account a session arms on or the hold authenticates as is among them: `check`
@@ -606,7 +669,14 @@ async fn run_with(
     // the stop markers and --reconciled, then the namespace lease for the run (0151 items 1 and
     // 6).
     let leases = match places {
-        Some(places) => Some(RunLeases::open(places, wall_ns(), opts.read_wait)?),
+        Some(places) => {
+            // The mint's floor: now, or in a test the start its hook fixes (FBC-uply).
+            #[cfg(test)]
+            let start = places.test.mint_start.unwrap_or_else(wall_ns);
+            #[cfg(not(test))]
+            let start = wall_ns();
+            Some(RunLeases::open(places, start, opts.read_wait)?)
+        }
         None => None,
     };
     let dir = &opts.evidence_dir;
@@ -679,11 +749,13 @@ async fn run_with(
             arms: opts.arms.iter().map(|a| name(*a)).collect(),
             hold_asked: opts.hold.is_some(),
             places_asked: places.is_some(),
+            by_order_asked: by.map(|by| by.max_orders),
             marker: leases.as_ref().map(|l| l.marker.clone()),
             ..Evidence::default()
         },
         named,
         places,
+        by_order: by,
         presses,
         leases,
         stop: None,
@@ -696,6 +768,9 @@ async fn run_with(
         built: Vec::new(),
         allowances: Vec::new(),
         taker_secs: None,
+        trades_before: None,
+        #[cfg(test)]
+        step_counts: std::cell::Cell::default(),
     };
     let held = opts.hold.map_or(String::new(), |hold| {
         format!(
@@ -704,33 +779,42 @@ async fn run_with(
             hold.duration.as_secs()
         )
     });
-    match places {
-        None => run.line(format_args!(
+    match (places, by) {
+        (None, Some(by)) => run.line(format_args!(
+            "PROBE trades by order on QFEX {} ({}), against {target} (FBC-cz6w, decision 0164 item \
+             11): on each named account in turn one trade socket that never arms or places reads \
+             its whole trade history, then each of up to {} orders it names by order_id, at the \
+             configured page size and at 1, then an id never placed",
+            environment(env),
+            env.mode(),
+            by.max_orders
+        )),
+        (None, None) => run.line(format_args!(
             "PROBE stage one on QFEX {} ({}), against {target}: arms on {:?}{held}",
             environment(env),
             env.mode(),
             opts.arms
         )),
-        Some(_) => run.line(format_args!(
+        (Some(_), _) => run.line(format_args!(
             "PROBE place stages on QFEX {} ({}), against {target}: the preflight, then each named \
              account's drop test in turn (FBC-23ch and FBC-77r8): drop session one places X, one \
              post-only GTC at the minimum size behind the touch, and closes gracefully; drop \
              session two places Y and drops abruptly; the reads after the drop judge the account's \
              verdict; then stage two (FBC-su9i): with the run's exact-echo gate open, each named \
              account in turn places its crossing post-only, one post-only GTC at the minimum size \
-             at the far touch, and cancels every order of ours by venue id before its session \
-             stops, then, in a session of its own (FBC-ou9g), one limit IOC at the minimum size at \
-             the far touch, whose fill is flattened through Exit before that session stops; with \
-             the exact-echo gate shut the run ends NoEcho; then stage three (FBC-4plj), in a \
-             session of its own on each account after its taker IOC: P1 and P2, each one post-only \
-             GTC at the minimum size behind the touch, P3, then their cancels by venue id, while a \
-             pager that never arms asks for get_user_orders at a page size of 1 between them; the \
-             run ends after the last account's stage three, its report answering decision 0132's \
-             list for each named account; a fill of ours other than the taker IOC's and a flatten \
-             IOC's is flattened while its session is open: every other order of ours cancelled by \
-             venue id, the owner's Flatten into Exit, then reducing limit IOCs at the minimum size \
-             within --flatten-cap-bps under the account's one budget of --flatten-attempts, then \
-             the run stops{held}",
+             --cross-through-bps through the far touch, and cancels every order of ours by venue \
+             id before its session stops, then, in a session of its own (FBC-ou9g), one limit IOC \
+             at the minimum size at the far touch, whose fill is flattened through Exit before \
+             that session stops; with the exact-echo gate shut the run ends NoEcho; then stage \
+             three (FBC-4plj), in a session of its own on each account after its taker IOC: P1 and \
+             P2, each one post-only GTC at the minimum size behind the touch, P3, then their \
+             cancels by venue id, while a pager that never arms asks for get_user_orders at a page \
+             size of 1 between them; the run ends after the last account's stage three, its report \
+             answering decision 0132's list for each named account; a fill of ours other than the \
+             taker IOC's and a flatten IOC's is flattened while its session is open: every other \
+             order of ours cancelled by venue id, the owner's Flatten into Exit, then reducing \
+             limit IOCs at the minimum size within --flatten-cap-bps under the account's one \
+             budget of --flatten-attempts, then the run stops{held}",
             environment(env),
             env.mode(),
         )),
@@ -780,6 +864,9 @@ async fn run_with(
             let specs = specs.clone().unwrap_or_else(SpecTable::new);
             write_place_slice(dir, &mut ev, &specs, &script).err()
         }
+        // The trades-by-order step writes no frame slice and no fixture (FBC-cz6w): its frames
+        // are journaled nowhere, and its report and evidence hold counts alone.
+        (None, _) if by.is_some() => None,
         (None, _) => write_slice(dir, &mut ev, &script).err(),
     };
     ev.errors.extend(failed);
@@ -947,6 +1034,24 @@ fn checked_fixtures(
     checked.map_err(|e| format!("{e}; the fixtures directory was removed"))
 }
 
+/// What [`Run::read_orders`] reads its orders with ([`Run::history`]): the account, the `start`
+/// of its `GET /user/historic-orders` reads in Unix seconds, the account's configuration and
+/// reader, the orders as the reads judge them, and when the read began, which each order's lag
+/// on historic orders is counted from (FBC-wwoo).
+struct History {
+    on: Armed,
+    start: u64,
+    cfg: VenueConfig,
+    reader: ReadAuth,
+    orders: Vec<crate::verdict::DropOrder>,
+    began: tokio::time::Instant,
+}
+
+/// `d` in whole seconds, rounded up: a lag said as a fence met, "within" so many seconds.
+fn whole_secs_up(d: Duration) -> u64 {
+    d.as_secs() + u64::from(d.subsec_nanos() > 0)
+}
+
 /// What a never-arming read socket of an account is made of ([`Run::socket_parts`]): its
 /// configuration, which the guard admitted, its reader, and the context of each signed frame or
 /// request.
@@ -980,6 +1085,8 @@ struct Run<'a> {
     named: Vec<Armed>,
     /// What a place-stage run asks for (`--place-stages`): `None` for stage one.
     places: Option<&'a Places>,
+    /// What a trades-by-order run asks for (`--trades-by-order`, FBC-cz6w): `None` otherwise.
+    by_order: Option<ByOrder>,
     /// The owner's presses a place-stage run takes outside the hold ([`Presses`]): none for
     /// stage one.
     presses: Presses,
@@ -1014,6 +1121,16 @@ struct Run<'a> {
     /// When the current taker IOC session's taker IOC was handed to the session, in whole Unix
     /// seconds: where its trades are read from after the session ([`Run::take_trades`]).
     taker_secs: Option<u64>,
+    /// The trade ids the latest read of an account's trades before a session listed
+    /// ([`Run::listed_trades`]), and the account: before drop session one and before the taker
+    /// IOC session (FBC-qc6y). The reads after them judge only a row whose trade id it did not
+    /// list, or that names one of their orders ([`judged_rows`]).
+    trades_before: Option<(Armed, HashSet<String>)>,
+    /// The frames written on the trades-by-order step's sockets, and the sockets closed, so far,
+    /// for the test hooks that count them ([`args::StepHooks::uncertain_step_write`] and
+    /// [`args::StepHooks::step_close_wait`]): never in the program.
+    #[cfg(test)]
+    step_counts: std::cell::Cell<(usize, usize)>,
 }
 
 /// A place-stage registry the run built ([`Run::built`]): its account, its step, its `Link`, and,
@@ -1091,6 +1208,9 @@ impl Run<'_> {
         ));
         if let Some(hold) = self.opts.hold {
             self.hold(hold).await?;
+        }
+        if let Some(by) = self.by_order {
+            return self.by_order(by).await;
         }
         if let Some(places) = self.places {
             // After the hold, so the MDS touch is not open while it holds (decision 0146). A
@@ -1357,9 +1477,20 @@ impl Run<'_> {
     /// every account's read after the hold (decision 0146 item 3); stops the probe once all were
     /// read when any could not be read or is not clean, naming each.
     async fn check_accounts_after_hold(&mut self, on: Armed) -> Result<(), String> {
+        self.check_accounts_after(AFTER_HOLD, on, " (held)").await
+    }
+
+    /// Reads every account the configuration names `after` the hold or the trades-by-order step
+    /// on `on`, `on`'s label marked `mark`, as [`Run::check_accounts_after_hold`] says.
+    async fn check_accounts_after(
+        &mut self,
+        after: &'static str,
+        on: Armed,
+        mark: &'static str,
+    ) -> Result<(), String> {
         let mut failed = Vec::new();
         for account in self.named.clone() {
-            let checked = (self.check_account(AFTER_HOLD, on, " (held)", account, None)).await;
+            let checked = (self.check_account(after, on, mark, account, None)).await;
             failed.extend(checked.err());
         }
         match failed.is_empty() {
@@ -1386,6 +1517,11 @@ impl Run<'_> {
         if let Some(why) = read.refusal() {
             let starts = match before {
                 HOLD => "no hold starts (decision 0146 item 3)",
+                BY_ORDER => "the trades-by-order step does not start (decision 0164 item 11)",
+                AFTER_BY_ORDER => {
+                    "read after the trades-by-order step, though every account showed none before \
+                     it: something but the probe acted on the account (decision 0159 item 8)"
+                }
                 AFTER_HOLD => {
                     "read after the hold, though every account showed none before it: what \
                      decision 0146 says would show it wrong; no session starts"
@@ -1438,7 +1574,10 @@ impl Run<'_> {
         let selection = account_selection(&cfg).map_err(|e| e.to_string())?;
         let mut met = None;
         let admits = (allowed, account);
-        let read = self.read_account(&cfg, selection, admits, known, (&mut met, failed));
+        // The account's trades before drop session one and before the taker IOC session, read on
+        // the same socket, whose orders the reads after them judge (FBC-qc6y).
+        let trades = account == on && (before == places::DROP_ONE || before == places::TAKE);
+        let read = self.read_account(&cfg, selection, (admits, trades), known, (&mut met, failed));
         let read = read.await;
         // A read socket's refusals are reported whether or not its read succeeded.
         if let Some(refusals) = met {
@@ -1469,12 +1608,14 @@ impl Run<'_> {
     /// ([`AccountRead::of`]), and those that are none of `known` on it
     /// ([`AccountRead::page_unknown`]); `met` is the provider rate refusals that socket met, once
     /// it opened, and `failed` the step it reached past `GET /user/positions`, which names the
-    /// one that failed when it fails.
+    /// one that failed when it fails. With `trades`, once the page was read, the account's trades
+    /// are read whole on the same socket ([`Run::listed_trades`]) and their trade ids kept
+    /// ([`Run::trades_before`]); a read of them that fails, or is cut, fails the account's read.
     async fn read_account(
         &mut self,
         cfg: &VenueConfig,
         account: AccountSelection<'_>,
-        admits: (Option<&AllowedOrder>, Armed),
+        (admits, trades): ((Option<&AllowedOrder>, Armed), bool),
         known: &[&AllowedOrder],
         (met, failed): (&mut Option<Refusals>, &mut places::AccountUnread),
     ) -> Result<AccountRead, String> {
@@ -1503,11 +1644,19 @@ impl Run<'_> {
         let before = self.rejected();
         let mut heard = Refusals::default();
         let page = self.page(cfg, &reader, &mut ws, &mut heard, failed).await;
+        let listed = match (&page, trades) {
+            (Ok(_), true) => Some(self.listed_trades(cfg, &reader, &mut ws, &mut heard).await),
+            _ => None,
+        };
         heard.limiter = self.rejected().saturating_sub(before);
         *met = Some(heard);
         let closed = self.close_read(ws).await;
         let page = page?;
+        let listed = listed.transpose()?;
         closed?;
+        if let Some(listed) = listed {
+            self.trades_before = Some((admits.1, listed));
+        }
         let mut read = AccountRead::of(&positions, &page, admits.0, admits.1);
         read.page_unknown = AllowedOrder::unknown(known, admits.1, page.orders());
         Ok(read)
@@ -1542,6 +1691,86 @@ impl Run<'_> {
             *failed = places::AccountUnread::Page;
             format!("get_user_orders: {e}")
         })
+    }
+
+    /// The account's trades before a session (FBC-qc6y), on `ws`, a read socket of `reader`'s
+    /// that never arms, once its page was read: every `get_user_trades` page from `start_ts` 0,
+    /// to a short page ([`Run::trades_pages`]), each frame charged to the shared limiter first
+    /// and counted in `heard` as the page's are ([`Run::heard`], which holds the shared budget
+    /// for a `RateLimited` err), and the trade ids the pages listed, a row with none adding none.
+    /// QFEX production answers an account's earlier trades whatever `start_ts` says, with no
+    /// time on a row (FBC-9sk2's first place-stage run), so the reads after the session judge
+    /// only a row whose trade id this did not list ([`judged_rows`]). It fails, so the read before
+    /// the session cannot be made and no session starts, on a frame that is no page, a full page
+    /// repeating the page before it, or [`AFTER_PATIENCE`] passing with its pages not all read
+    /// ([`TRADES_BEFORE_CUT`]); a provider rate refusal it met is then the run's stop, as any the
+    /// reads before a session meet ([`Run::unless_refused`]).
+    async fn listed_trades(
+        &self,
+        cfg: &VenueConfig,
+        reader: &ReadAuth,
+        ws: &mut WebSocket,
+        heard: &mut Refusals,
+    ) -> Result<HashSet<String>, String> {
+        let ask = PageAsk::new(self.opts.page_size, 0).map_err(|e| e.to_string())?;
+        let mut listed = HashSet::new();
+        let hear = |reply: &Data| -> Result<(), String> {
+            let _ = self.heard(heard, reader, reply, ask);
+            Ok(())
+        };
+        let rows = |rows: &[account_reads::TradeRow]| {
+            listed.extend(rows.iter().filter_map(|row| row.trade_id.clone()));
+        };
+        let read = self.trades_pages(ws, (cfg, reader, 0), (hear, |e| e), rows);
+        match tokio::time::timeout(AFTER_PATIENCE, read).await {
+            Ok(read) => read.map(|()| listed),
+            Err(_) => Err(TRADES_BEFORE_CUT.to_owned()),
+        }
+    }
+
+    /// Every `get_user_trades` page from `start_ts` on `ws`, `reader`'s read socket, once its
+    /// authentication succeeded, until a short page: each page's frame charged to the shared
+    /// limiter first ([`Run::write`]), each answer handed to `hear` and then read as a trades page,
+    /// and each page's rows handed to `rows` as it is read, so what a page showed survives a later
+    /// page that failed. A frame that is no page fails it, and so does a full page the same as the
+    /// one before it, row for row, as a venue ignoring the offset answers. `plain` makes an error
+    /// of a failure `hear` did not give.
+    async fn trades_pages<E>(
+        &self,
+        ws: &mut WebSocket,
+        (cfg, reader, start_ts): (&VenueConfig, &ReadAuth, u64),
+        (mut hear, plain): (impl FnMut(&Data) -> Result<(), E>, impl Fn(String) -> E),
+        mut rows: impl FnMut(&[account_reads::TradeRow]),
+    ) -> Result<(), E> {
+        let mut offset = 0;
+        let mut before: Option<Vec<account_reads::TradeRow>> = None;
+        loop {
+            let ask = account_reads::TradesAsk::new(start_ts, self.opts.page_size, offset);
+            let ask = ask.map_err(|e| plain(e.to_string()))?;
+            let write = account_reads::user_trades(cfg, ask).map_err(|e| plain(e.to_string()))?;
+            self.write(ws, &write).await.map_err(&plain)?;
+            let reply = next(ws, self.opts.read_wait, &self.limiter)
+                .await
+                .map_err(&plain)?;
+            hear(&reply)?;
+            let page = account_reads::decode_trades_page(reader, reply.raw());
+            let page =
+                page.map_err(|e| plain(format!("get_user_trades: {}", places::variant_name(&e))))?;
+            rows(page.rows());
+            if page.rows().len() < usize::from(ask.limit()) {
+                return Ok(());
+            }
+            // A full page the same as the one before it, row for row: a venue ignoring the
+            // offset, which would otherwise be paged for as long as the limiter had room. Rows
+            // are compared whole, since a row may carry no trade id.
+            if before.as_deref() == Some(page.rows()) {
+                return Err(plain(
+                    "a full get_user_trades page repeated the page before it".to_owned(),
+                ));
+            }
+            before = Some(page.rows().to_vec());
+            offset += u32::from(ask.limit());
+        }
     }
 
     /// Counts `frame`, off `reader`'s read socket, in `heard` ([`Refusals::hear`]): as a journal
@@ -1968,6 +2197,9 @@ impl Run<'_> {
             // Longer than any run, so a session ends as before: the codec's resync bounds its
             // own pages (FBC-nwpr, decision 0132 item 5).
             resync_deadline: fbc_runtime::ResyncDeadline::new(DAY).expect("a day"),
+            // Longer than any run, so a session ends as before: its own records decide what ends
+            // it (decisions 0148 item 7 and 0160, as the resync deadline).
+            liveness: fbc_runtime::Liveness::new(DAY, Duration::from_secs(1)).expect("a day"),
             http_max_body: 1 << 20,
             outbound: bound,
             in_flight: InFlight::new(bound),
@@ -2026,6 +2258,527 @@ impl Run<'_> {
     }
 }
 
+/// What marks the label of the account the trades-by-order step reads first, in its reads.
+const BY_ORDER_MARK: &str = " (by order)";
+
+/// What a step socket's authentication that QFEX did not answer with success ends as.
+const NOT_AUTHENTICATED: &str = "QFEX did not authenticate the socket";
+
+/// Why a page on a step socket was no page ([`Run::step_page`]): a provider rate refusal, which
+/// halts the step, or what ended its read.
+enum Fault {
+    Refused,
+    Ended(PageEnd),
+}
+
+impl Fault {
+    /// The end of the read this ends, or, for a provider rate refusal met `at`, the halt.
+    fn end(self, at: &'static str) -> Result<PageEnd, StepHalt> {
+        match self {
+            Fault::Refused => Err(StepHalt::Refused(at)),
+            Fault::Ended(end) => Ok(end),
+        }
+    }
+
+    /// Whether it is a write that did not finish ([`PageEnd::Unwritten`]), whose frame
+    /// [`AccountRun::sent_unfinished`] counts.
+    fn unwritten(&self) -> bool {
+        matches!(self, Fault::Ended(PageEnd::Unwritten(_)))
+    }
+}
+
+/// What ends a step socket's reads short of their course ([`Run::by_order_reads`]).
+enum StepStop {
+    /// A halt of the step and the run.
+    Halt(StepHalt),
+    /// The account's reads alone: why, for its error.
+    Account(String),
+}
+
+impl From<StepHalt> for StepStop {
+    fn from(halt: StepHalt) -> StepStop {
+        StepStop::Halt(halt)
+    }
+}
+
+/// How one read on a step socket asks its pages ([`Run::step_paging`]).
+struct Asking<'a> {
+    /// The order asked by its venue id (decision 0164 item 5), or `None` for the whole read.
+    id: Option<&'a VenueOrderId>,
+    limit: u16,
+    /// The most pages it asks ([`by_order::bound`]); the whole read has none but the patience.
+    bound: Option<u64>,
+    /// Where a provider rate refusal on it is met, as the report names it.
+    at: &'static str,
+}
+
+impl Run<'_> {
+    /// The trades-by-order step (FBC-cz6w; decision 0164 item 11): every named account read as
+    /// before a session, then, on each in turn, its one step socket ([`Run::by_order_account`]),
+    /// the owner's interrupt listening from the first one's opening until the last one closed,
+    /// a press while one closes taken once its close is over unless the step had already halted
+    /// (then dropped unrecorded, the halt standing); then every named account read again, each
+    /// whatever another showed, as after the hold. A provider rate refusal on a step socket, the
+    /// owner's interrupt, and an account read after it that is not clean each stop the run.
+    async fn by_order(&mut self, by: ByOrder) -> Result<(), String> {
+        let on = self.named[0];
+        self.check_accounts(BY_ORDER, on, BY_ORDER_MARK).await?;
+        let mut run = ByOrderRun {
+            max_orders: by.max_orders,
+            page_size: self.opts.page_size,
+            named: self.named.len(),
+            ..ByOrderRun::default()
+        };
+        // The owner's interrupt, which only the step's sockets wait on, and which goes with them.
+        let mut interrupt =
+            (self.interrupt.take()).unwrap_or_else(|| Box::pin(std::future::pending()));
+        for account in self.named.clone() {
+            let mut acct = AccountRun {
+                account: name(account),
+                ..AccountRun::default()
+            };
+            self.line(format_args!(
+                "BY-ORDER {}: one trade socket that never arms or places",
+                acct.account
+            ));
+            let halted = (self.by_order_account(account, by, &mut acct, &mut interrupt)).await;
+            run.accounts.push(acct);
+            if let Err(halt) = halted {
+                run.ended = halt.into();
+                break;
+            }
+        }
+        drop(interrupt);
+        let after = self
+            .check_accounts_after(AFTER_BY_ORDER, on, BY_ORDER_MARK)
+            .await;
+        run.read_after = after.err();
+        let why = run.stops();
+        self.line(format_args!(
+            "BY-ORDER ended: {}",
+            why.as_deref().unwrap_or("every named account's reads ran")
+        ));
+        self.ev.by_order = Some(run);
+        why.map_or(Ok(()), Err)
+    }
+
+    /// The step on `account`: its socket, opened on the guarded trade origin, and its reads
+    /// ([`Run::by_order_reads`]) until they end or `interrupt` comes, which drops them; then the
+    /// socket's close, as a read socket's, and its provider rate refusals recorded as a read
+    /// socket's, under [`BY_ORDER`]; then `interrupt` polled once more, so a press made while the
+    /// socket closed halts the step too, unless it had halted already, when the press is dropped
+    /// unrecorded. What kept the account's reads from running their course, short of a halt of
+    /// the step, is in `acct`.
+    async fn by_order_account(
+        &mut self,
+        account: Armed,
+        by: ByOrder,
+        acct: &mut AccountRun,
+        interrupt: &mut Interrupt,
+    ) -> Result<(), StepHalt> {
+        let before = self.rejected();
+        let mut heard = Refusals::default();
+        let mut socket = None;
+        let read = {
+            let reads = self.by_order_reads(account, &mut socket, by.max_orders, acct, &mut heard);
+            tokio::select! {
+                biased;
+                () = &mut *interrupt => Err(StepStop::Halt(StepHalt::Interrupted)),
+                read = reads => read,
+            }
+        };
+        let halted = match read {
+            Err(StepStop::Halt(halt)) => Some(halt),
+            Err(StepStop::Account(why)) => acct.error.replace(why).and(None),
+            Ok(()) => None,
+        };
+        heard.limiter = self.rejected().saturating_sub(before);
+        let label = format!("{} (the step's socket)", name(account));
+        let refusals = ReadSocket {
+            before: BY_ORDER,
+            label,
+            refusals: heard,
+        };
+        self.ev.read_sockets.extend(acct.opened.then_some(refusals));
+        let closing = socket.take().map(|ws| self.close_read(ws));
+        let closed = futures_util::future::OptionFuture::from(closing).await;
+        // A test's close still under way ([`args::StepHooks::step_close_wait`]).
+        #[cfg(test)]
+        if closed.is_some() {
+            self.step_close_waits().await;
+        }
+        acct.error = acct.error.take().or(closed.and_then(Result::err));
+        // A press while the socket closed (Codex's review of PR #319): the interrupt listens
+        // until `Run::by_order` drops it, so `main.rs` queues such a press for the step, but the
+        // close is outside the race above, and after the last socket nothing polls it again. It
+        // is taken here, as `Run::held` takes one made as the hold closes, unless the step had
+        // already halted: an interrupt that halted it is not polled again.
+        let pressed = halted.is_none() && interrupt.as_mut().now_or_never().is_some();
+        let halted = halted.or(pressed.then_some(StepHalt::Interrupted));
+        halted.map_or(Ok(()), Err)
+    }
+
+    /// `account`'s step socket, opened on its guarded trade origin, with what it is made of and
+    /// its authentication.
+    async fn open_step(
+        &self,
+        account: Armed,
+    ) -> Result<(SocketParts, SocketWrite, WebSocket), String> {
+        let mut parts = self.socket_parts(account)?;
+        let (cfg, reader) = (&parts.cfg, &parts.reader);
+        let auth = account_reads::authentication(cfg, reader, &(parts.ctx)());
+        let auth = auth.map_err(|e| e.to_string())?;
+        let url = account_reads::trade_url(cfg, reader).map_err(|e| e.to_string())?;
+        let ws = auth_qfex::open(&self.connector, &url, self.opts.connect_wait).await?;
+        Ok((parts, auth, ws))
+    }
+
+    /// A step socket's reads on `account`, its socket kept in `socket` once opened, so it is
+    /// closed whatever ends them: its authentication; the whole read ([`Run::step_paging`], from
+    /// `start_ts` 0), each order it names kept in memory up to `max`; each kept order's reads by
+    /// its venue id at the configured page size and at 1 (decision 0164 item 5); then one page
+    /// asked for an id made from the run's nonce source, made again until no row of the whole
+    /// read names it. A provider rate refusal halts the step; a page whose write did not finish,
+    /// or one not answered, ends the account's reads ([`AccountRun::unpaired`]), no further
+    /// request written on its socket, as a socket that could not open or authenticate does; its
+    /// caller's close, which may carry such a page's frame out, follows.
+    async fn by_order_reads(
+        &self,
+        account: Armed,
+        socket: &mut Option<WebSocket>,
+        max: u16,
+        acct: &mut AccountRun,
+        heard: &mut Refusals,
+    ) -> Result<(), StepStop> {
+        let (parts, auth, ws) = self.open_step(account).await.map_err(StepStop::Account)?;
+        let parts = &parts;
+        acct.opened = true;
+        let ws = socket.insert(ws);
+        let authed = self.step_auth(ws, &parts.reader, &auth, heard, acct).await;
+        acct.sent_unfinished += u64::from(authed.as_ref().err().is_some_and(Fault::unwritten));
+        let ended = |end: PageEnd| format!("its authentication ended at {}", end.says());
+        let stop = |fault: Fault| fault.end(AT_AUTH).map(ended);
+        authed.map_err(|fault| stop(fault).map_or_else(StepStop::Halt, StepStop::Account))?;
+        acct.authenticated = true;
+        let size = self.opts.page_size;
+        let whole = Asking {
+            id: None,
+            limit: size,
+            bound: None,
+            at: AT_WHOLE,
+        };
+        let paged = self.step_paging(ws, parts, heard, acct, whole).await?;
+        let form = |order: &str| is_venue_order_id(order);
+        let (whole, listed, named) = by_order::listing(&paged, max, form);
+        acct.whole = whole;
+        acct.unpaired(&paged.ended(), listed.len())
+            .map_err(StepStop::Account)?;
+        for (n, kept) in listed.iter().enumerate() {
+            let id = self.venue_id(&kept.order);
+            let sized = self
+                .by_order_read(ws, parts, heard, acct, (kept, &id), size)
+                .await?;
+            // With its read at the configured size unanswered, or ended at a page whose write
+            // did not finish, its read at 1 is not asked, and ends there too, with no row.
+            let one = match sized.ended() {
+                end if end.unpairs() => Paged {
+                    end: Some(end),
+                    ..Paged::default()
+                },
+                _ => {
+                    self.by_order_read(ws, parts, heard, acct, (kept, &id), 1)
+                        .await?
+                }
+            };
+            // The order was asked, whatever came of it, so it is counted before a page whose
+            // write did not finish, or an unanswered one, ends the account's reads, with the
+            // orders after it not asked.
+            acct.orders.push(OrderRun {
+                whole_rows: kept.rows,
+                sized: by_order::judge_sized(&kept.trades, &kept.order, &sized),
+                one_end: one.ended(),
+                one: by_order::judge_one(&kept.trades, kept.rows, &kept.order, &one),
+            });
+            let left = listed.len() - n - 1;
+            acct.unpaired(&one.ended(), left)
+                .map_err(StepStop::Account)?;
+        }
+        let named = |id: &String| named.iter().any(|order| order.eq_ignore_ascii_case(id));
+        let fresh = || by_order::uuid(self.nonces.clone().reserve(2).as_slice());
+        // A test's first draw the first order the whole read kept, which the redraw must pass
+        // over ([`args::StepHooks::never_listed`]).
+        #[cfg(test)]
+        let mut first = (self.by_order.is_some_and(|by| by.test.never_listed))
+            .then(|| listed.first().map(|kept| kept.order.clone()))
+            .flatten();
+        #[cfg(test)]
+        let fresh = || first.take().unwrap_or_else(fresh);
+        let never = std::iter::repeat_with(fresh).find(|id| !named(id));
+        let id = self.venue_id(&never.expect("an endless source of ids"));
+        let asking = Asking {
+            id: Some(&id),
+            limit: size,
+            bound: Some(1),
+            at: AT_NEVER,
+        };
+        let paged = self.step_paging(ws, parts, heard, acct, asking).await?;
+        let (end, rows) = (paged.ended(), paged.rows.len());
+        acct.never = Never::Read {
+            end: end.clone(),
+            rows,
+        };
+        acct.unpaired(&end, 0).map_err(StepStop::Account)
+    }
+
+    /// `text`, a venue order id's in a UUID's form, as the adapter's decoders make one.
+    fn venue_id(&self, text: &str) -> VenueOrderId {
+        let id = dispatch(&self.caps, self.ns(), |scope| scope.venue_order_id(text));
+        id.expect("a UUID's text is a venue order id")
+    }
+
+    /// One kept order's read by its venue id at a page size of `limit`, bounded by its rows in
+    /// the whole read ([`by_order::bound`]), its rows naming another order or none counted.
+    async fn by_order_read(
+        &self,
+        ws: &mut WebSocket,
+        parts: &SocketParts,
+        heard: &mut Refusals,
+        acct: &mut AccountRun,
+        (kept, id): (&Listing, &VenueOrderId),
+        limit: u16,
+    ) -> Result<Paged, StepHalt> {
+        let asking = Asking {
+            id: Some(id),
+            limit,
+            bound: Some(by_order::bound(kept.rows, limit)),
+            at: AT_BY_ORDER,
+        };
+        let paged = self.step_paging(ws, parts, heard, acct, asking).await?;
+        acct.others(&kept.order, &paged);
+        Ok(paged)
+    }
+
+    /// The step socket's authentication, `auth`, and QFEX's answer, read for a provider rate
+    /// refusal ([`Run::step_refused`]) and then for its success.
+    async fn step_auth(
+        &self,
+        ws: &mut WebSocket,
+        reader: &ReadAuth,
+        auth: &SocketWrite,
+        heard: &mut Refusals,
+        acct: &mut AccountRun,
+    ) -> Result<(), Fault> {
+        self.step_write(ws, auth).await.map_err(Fault::Ended)?;
+        acct.sent_auth += 1;
+        let reply = next(ws, self.opts.read_wait, &self.limiter).await;
+        let reply = reply.map_err(|why| Fault::Ended(PageEnd::Unanswered(why)))?;
+        self.step_refused(heard, reader, &reply)?;
+        let authenticated = account_reads::authenticated(reader, reply.raw()).then_some(());
+        authenticated.ok_or(Fault::Ended(PageEnd::NotAPage(
+            NOT_AUTHENTICATED.to_owned(),
+        )))
+    }
+
+    /// Writes `write` on a step socket as [`Run::write`] does, telling apart how it can fail
+    /// (Codex's review of PR #319): a frame the shared limiter has no room for is not sent,
+    /// nothing written ([`PageEnd::Failed`]), which ends its read alone; one the socket refused
+    /// or took not within `--read-wait-ms` ([`PageEnd::Unwritten`]) may already be queued or
+    /// partly written, and go out with the socket's next write, its answer then read as a later
+    /// request's, so it ends the account's reads ([`AccountRun::unpaired`]).
+    async fn step_write(&self, ws: &mut WebSocket, write: &SocketWrite) -> Result<(), PageEnd> {
+        let admitted = self.admitted(write.charge, Via::Frame, write.class).await;
+        admitted.map_err(PageEnd::Failed)?;
+        let wait = self.opts.read_wait;
+        let written = tokio::time::timeout(wait, self.step_send(ws, &write.frame)).await;
+        let written =
+            written.map_err(|_| format!("the socket took no frame within {} ms", wait.as_millis()));
+        written.and_then(|sent| sent).map_err(PageEnd::Unwritten)
+    }
+
+    /// `frame` written on a step socket by `auth_qfex::write`; under a test's
+    /// [`args::StepHooks::uncertain_step_write`], queued on the socket and not flushed, then
+    /// never finishing or failing as the socket's refusal does (`auth_qfex::write`'s words).
+    async fn step_send(&self, ws: &mut WebSocket, frame: &WireSlice) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(how) = self.uncertain_now() {
+            let text = String::from_utf8_lossy(frame.bytes()).into_owned();
+            let _ = futures_util::SinkExt::feed(ws, Message::text(text)).await;
+            match how {
+                args::Uncertain::Hangs => std::future::pending::<()>().await,
+                args::Uncertain::Fails => return Err("the read socket refused a frame".to_owned()),
+            }
+        }
+        auth_qfex::write(ws, frame).await
+    }
+
+    /// Counts a frame written on a step socket, and whether
+    /// [`args::StepHooks::uncertain_step_write`] names it, with how it ends.
+    #[cfg(test)]
+    fn uncertain_now(&self) -> Option<args::Uncertain> {
+        let (writes, closes) = self.step_counts.get();
+        self.step_counts.set((writes + 1, closes));
+        let (at, how) = self.by_order?.test.uncertain_step_write?;
+        (at == writes).then_some(how)
+    }
+
+    /// Counts a step socket closed, and holds its close as
+    /// [`args::StepHooks::step_close_wait`] says when it names it.
+    #[cfg(test)]
+    async fn step_close_waits(&self) {
+        let (writes, closes) = self.step_counts.get();
+        self.step_counts.set((writes, closes + 1));
+        let hook = self.by_order.and_then(|by| by.test.step_close_wait);
+        if let Some((_, wait)) = hook.filter(|(at, _)| *at == closes) {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// One read on a step socket as `asking` says: pages from offset 0, one in flight at a time,
+    /// until a short page, a full page that gave no new row (for a read by order, one adding no
+    /// trade id an earlier page of it gave, decision 0164 item 7; for the whole read, one
+    /// repeating the page before it row for row, as [`Run::trades_pages`] ends one), its bound,
+    /// [`AFTER_PATIENCE`] from its start, checked before each page is sent so no answer is ever
+    /// left unread, or a page that could not be read. Each page asked by order id is recorded
+    /// in `acct` ([`AccountRun::page`]).
+    async fn step_paging(
+        &self,
+        ws: &mut WebSocket,
+        parts: &SocketParts,
+        heard: &mut Refusals,
+        acct: &mut AccountRun,
+        asking: Asking<'_>,
+    ) -> Result<Paged, StepHalt> {
+        let began = tokio::time::Instant::now();
+        let (mut paged, mut offset) = (Paged::default(), 0u32);
+        let mut seen = HashSet::new();
+        let mut before: Option<Vec<account_reads::TradeRow>> = None;
+        let end = loop {
+            let full = asking.bound.is_some_and(|bound| paged.pages >= bound);
+            if full || began.elapsed() >= AFTER_PATIENCE {
+                break if full {
+                    PageEnd::Bound
+                } else {
+                    PageEnd::Patience
+                };
+            }
+            let write = self.step_frame(&parts.cfg, &asking, offset);
+            let sent = match asking.id {
+                Some(_) => &mut acct.sent_by_order,
+                None => &mut acct.sent_whole,
+            };
+            let page = self.step_page(ws, &parts.reader, heard, write, sent).await;
+            let page = match page {
+                Ok(page) => page,
+                Err(fault) => {
+                    acct.sent_unfinished += u64::from(fault.unwritten());
+                    break fault.end(asking.at)?;
+                }
+            };
+            paged.pages += 1;
+            let rows = page.rows();
+            let (envelope, counted) = (page.envelope().name(), page.count().is_some());
+            match asking.id {
+                Some(_) => acct.page(envelope, counted, asking.limit, rows.len()),
+                None => acct.whole_page(envelope, counted, rows.len()),
+            }
+            let ids = rows.iter().filter_map(|row| row.trade_id.clone());
+            let fresh = ids.fold(false, |fresh, id| seen.insert(id) | fresh);
+            let named = rows
+                .iter()
+                .map(|r| (r.order_id.clone(), r.trade_id.clone()));
+            paged.rows.extend(named);
+            if rows.len() < usize::from(asking.limit) {
+                break PageEnd::Short;
+            }
+            let repeated = match asking.id {
+                Some(_) => !fresh,
+                None => before.as_deref() == Some(rows),
+            };
+            if repeated {
+                break PageEnd::Repeated;
+            }
+            before = Some(rows.to_vec());
+            offset = offset.saturating_add(u32::from(asking.limit));
+        };
+        paged.end = Some(end);
+        Ok(paged)
+    }
+
+    /// The frame `asking` asks its page at `offset` with: the whole read's, as the adapter's
+    /// `user_trades` writes it from `start_ts` 0; or decision 0164 item 5's request, its body
+    /// the adapter's `user_trades_by_order_body` for the order's venue id, byte for byte, built
+    /// only on a configuration the probe mode's guard admits, as every read's is, and charged as
+    /// the adapter charges its `get_user_trades` frame on a socket that never arms (the rate
+    /// page's 0.5 under `Query`, Normal traffic).
+    fn step_frame(
+        &self,
+        cfg: &VenueConfig,
+        asking: &Asking<'_>,
+        offset: u32,
+    ) -> Result<SocketWrite, String> {
+        let Some(id) = asking.id else {
+            let ask = account_reads::TradesAsk::new(0, asking.limit, offset);
+            let ask = ask.map_err(|e| e.to_string())?;
+            return account_reads::user_trades(cfg, ask).map_err(|e| e.to_string());
+        };
+        probe::connections(cfg).map_err(|e| e.to_string())?;
+        let ask = PageAsk::new(asking.limit, offset).map_err(|e| e.to_string())?;
+        let body = account_reads::user_trades_by_order_body(id, ask);
+        Ok(SocketWrite {
+            frame: WireSlice::plain(body.into_bytes()),
+            charge: RateCharge {
+                op: OpKind::Query,
+                inst: None,
+                weight: TRADES_WEIGHT,
+            },
+            class: TrafficClass::Normal,
+        })
+    }
+
+    /// One page on a step socket: `write` charged to the shared limiter first
+    /// ([`Run::step_write`]), none sent without room, counted in `sent` once written, a write
+    /// that did not finish ending as [`PageEnd::Unwritten`], which its caller counts apart
+    /// ([`AccountRun::sent_unfinished`]); its answer within
+    /// `--read-wait-ms`, read for a provider rate refusal ([`Run::step_refused`]) and then as a
+    /// trades page, in either envelope.
+    async fn step_page(
+        &self,
+        ws: &mut WebSocket,
+        reader: &ReadAuth,
+        heard: &mut Refusals,
+        write: Result<SocketWrite, String>,
+        sent: &mut u64,
+    ) -> Result<account_reads::TradesPage, Fault> {
+        let write = write.map_err(|why| Fault::Ended(PageEnd::Failed(why)))?;
+        self.step_write(ws, &write).await.map_err(Fault::Ended)?;
+        *sent += 1;
+        let reply = next(ws, self.opts.read_wait, &self.limiter).await;
+        let reply = reply.map_err(|why| Fault::Ended(PageEnd::Unanswered(why)))?;
+        self.step_refused(heard, reader, &reply)?;
+        let page = account_reads::decode_trades_page(reader, reply.raw());
+        page.map_err(|e| Fault::Ended(PageEnd::NotAPage(e.to_string())))
+    }
+
+    /// Counts `reply`, off a step socket, in `heard` as [`Run::heard`] counts a read socket's
+    /// frame, holding the shared budget for a `RateLimited` err (decision 0126): a provider rate
+    /// refusal when its frames showed one, one kept whole read in memory included, or the
+    /// limiter's rejected count rose (decision 0135 item 2).
+    fn step_refused(
+        &self,
+        heard: &mut Refusals,
+        reader: &ReadAuth,
+        reply: &Data,
+    ) -> Result<(), Fault> {
+        let (shown, rejected) = (heard.shown(), self.rejected());
+        let ask = PageAsk::new(1, 0).expect("a page of one");
+        let _ = self.heard(heard, reader, reply, ask);
+        match heard.shown() > shown || self.rejected() > rejected {
+            true => Err(Fault::Refused),
+            false => Ok(()),
+        }
+    }
+}
+
 /// The hold's connection, opened, and what it writes on it ([`Run::connect_hold`]).
 struct Connected {
     cfg: VenueConfig,
@@ -2058,6 +2811,27 @@ async fn unless_pressed<T>(presses: &mut Presses, work: impl Future<Output = T>)
         () = presses.pressed() => None,
         done = work => Some(done),
     }
+}
+
+/// The rows of `rows`, one `get_user_trades` page's, that the reads after a session judge
+/// (FBC-qc6y): each naming one of `orders`, and each other whose trade id `listed`, the ids the
+/// read of the account's trades before the session listed ([`Run::listed_trades`]), does not
+/// hold, a row with no trade id among them (fail closed), and every row when there is no such
+/// read. QFEX production lists an account's earlier trades whatever `start_ts` says, so only a
+/// row new since that read is a trade since the order's send.
+fn judged_rows(
+    rows: &[account_reads::TradeRow],
+    orders: &[crate::verdict::DropOrder],
+    listed: Option<&HashSet<String>>,
+) -> Vec<account_reads::TradeRow> {
+    let earlier = |row: &account_reads::TradeRow| match (&row.trade_id, listed) {
+        (Some(id), Some(listed)) => listed.contains(id),
+        _ => false,
+    };
+    let judged = |row: &&account_reads::TradeRow| {
+        orders.iter().any(|order| order.named_by(row)) || !earlier(row)
+    };
+    rows.iter().filter(judged).cloned().collect()
 }
 
 /// `error`, from `auth_qfex`'s socket helpers, which the read sockets share and which name the
@@ -2341,7 +3115,9 @@ struct Placed {
     cid: fbc_core::ClientOrderId,
     rpc: fbc_core::RpcId,
     at: tokio::time::Instant,
-    /// Its send on the wall clock, in whole seconds: the trades read after X start there.
+    /// Its send on the wall clock, in whole seconds: the `start_ts` the trades read after it asks
+    /// from, which QFEX production leaves unread (FBC-qc6y), and, less [`CLOCK_SKEW`], the `start`
+    /// of the `GET /user/historic-orders` read after it.
     wall_secs: u64,
 }
 
@@ -2355,6 +3131,33 @@ pub const AFTER_PATIENCE: Duration = Duration::from_secs(60);
 /// such read whole, so a venue answering new full pages for ever cannot hold the run open.
 pub const HISTORY_CUT: &str = "the get_user_trades and GET /user/historic-orders pages not all \
                                read within 60 s of the read's start (AFTER_PATIENCE)";
+
+/// Why the read of an account's trades before a session ([`Run::listed_trades`]) failed once
+/// [`AFTER_PATIENCE`] from its start passed with its pages not all read (FBC-qc6y): the account
+/// read before the session then could not be made, so the session does not start.
+pub const TRADES_BEFORE_CUT: &str = "the get_user_trades pages before the session not all read \
+                                     within 60 s of the read's start (AFTER_PATIENCE)";
+
+/// Why a read of `GET /user/historic-orders` after a session is not whole once its pages reached
+/// the latest 1000 orders QFEX keeps with the last page full (FBC-qc6y): a page at offset 1000
+/// or beyond is refused, so the read cannot show whether more orders since its start exist.
+pub const HISTORIC_PAST_LATEST: &str = "GET /user/historic-orders: a full page reached the \
+                                        latest 1000 orders QFEX keeps, and no page past them may \
+                                        be asked for";
+
+/// How far before the earliest send among the orders a `GET /user/historic-orders` read judges
+/// its `start` lies (FBC-qc6y): room for this machine's clock and QFEX's to disagree, wide since
+/// an order the start leaves out is left unjudged, while one it lets in costs a row of a page.
+pub const CLOCK_SKEW: Duration = Duration::from_secs(600);
+
+/// How long a `GET /user/historic-orders` read that judges or reports orders of ours waits
+/// between two reads while one of them is not listed (FBC-wwoo): QFEX's history lags its cancels
+/// (FBC-9sk2's third place-stage run, 2026-11-30: X, cancelled by drop session one's graceful
+/// close, was still not listed by the read after the drop at least 13 s later, and both X and Y
+/// were listed within about 160 s of that read's start, the true lag not known), so the read
+/// after the drop and the taker IOC's are made again at this cadence, within the bound the owner
+/// sets with `--history-wait-ms`.
+pub const HISTORY_REREAD: Duration = Duration::from_secs(5);
 
 /// How long a graceful close may take before the session's socket is dropped, as
 /// `paradex_testnet_acceptance` waits for one.
@@ -2715,7 +3518,7 @@ impl Run<'_> {
         let mut x_shown_ended = false;
         if let (Some(x), Some(allowed)) = (x, &x_allowed) {
             let read = self
-                .read_orders(Which::One, on, x.wall_secs, &[allowed])
+                .read_orders(Which::One, on, x.wall_secs, &[allowed], false)
                 .await;
             self.drop_run().after = Some(read.0.x_after());
             // A historic-orders row naming X shows X ended, whether or not a later page could be
@@ -2968,8 +3771,9 @@ impl Run<'_> {
         // A provider rate refusal or a press of Ctrl-C meanwhile is the reads' too. A read not
         // whole adds no stop: the failure is still the run's end, with the reads' stop after it.
         if said.is_none() && self.two_run().error.is_some() {
-            let (traded, refused, held) =
-                self.read_orders(Which::Two, on, x.wall_secs, &ours).await;
+            let (traded, refused, held) = self
+                .read_orders(Which::Two, on, x.wall_secs, &ours, false)
+                .await;
             after.not_flat |= traded.naming.iter().any(|&n| n > 0);
             after.refused = after.refused.or(refused);
             pressed |= held;
@@ -3134,7 +3938,14 @@ impl Run<'_> {
             Err(_) => (crate::verdict::AfterDrop::default(), false),
         };
         let both = [x_allowed, y_allowed];
-        let read = self.read_orders(Which::Two, on, x.wall_secs, &both);
+        // QFEX's history lags its cancels: the read waits for X and Y to be listed (FBC-wwoo),
+        // but only where the wait can change the verdict: once the reads after the drop showed X
+        // and Y absent, the account flat and no other order. An order still listed open, a
+        // position or another order fails the verdict whatever the history shows, and a wait
+        // would hold the owner's hand cancel or close back meanwhile. A provider rate refusal
+        // ends those reads before any shows X and Y absent ([`crate::verdict::until_absent`]).
+        let wait = !after_drop.others && (after_drop.last).is_some_and(|l| l.absent() && l.flat);
+        let read = self.read_orders(Which::Two, on, x.wall_secs, &both, wait);
         let (traded, refused, read_pressed) = read.await;
         let refused = after_drop
             .refused
@@ -3308,6 +4119,9 @@ impl Run<'_> {
             // Longer than any run, so a session ends as before: the codec's resync bounds its
             // own pages (FBC-nwpr, decision 0132 item 5).
             resync_deadline: fbc_runtime::ResyncDeadline::new(DAY).expect("a day"),
+            // Longer than any run, so a session ends as before: its own records decide what ends
+            // it (decisions 0148 item 7 and 0160, as the resync deadline).
+            liveness: fbc_runtime::Liveness::new(DAY, Duration::from_secs(1)).expect("a day"),
             http_max_body: 1 << 20,
             outbound: bound,
             in_flight: InFlight::new(bound),
@@ -3361,7 +4175,10 @@ impl Run<'_> {
         let handler = PlaceHandler {
             inner: LinkHandler {
                 link: Rc::clone(&link),
-                wake: Rc::clone(&wake),
+                wake: Box::new({
+                    let wake = Rc::clone(&wake);
+                    move || wake.notify_waiters()
+                }),
             },
             watched: Rc::clone(&watched),
             control: Rc::clone(&control),
@@ -4708,12 +5525,18 @@ impl Run<'_> {
         reads: &[Option<AccountRead>],
     ) -> Option<Stop> {
         let which = d.which;
-        self.flatten_run(which);
+        // Why it runs (FBC-zqae): after the taker IOC, its own fill, which is expected; otherwise
+        // a fill of ours other than an expected one.
+        let after = self.flatten_run(which).after;
+        let taker = [crate::taker::AFTER_TAKER, crate::taker::AFTER_LATE_TAKER].contains(&after);
         self.line(format_args!(
-            "FLATTEN on {} ({}): a fill of ours other than an expected one, while the session is \
-             open (0151 item 9)",
+            "FLATTEN on {} ({}): {}, while the session is open (0151 item 9)",
             name(d.on),
-            which.name()
+            which.name(),
+            match taker {
+                true => crate::taker::FLATTEN_TAKER,
+                false => "a fill of ours other than an expected one",
+            }
         ));
         let mut ours = ours.to_vec();
         // Every other order of ours on the market, each seen to end (decision 0148 item 6).
@@ -5332,38 +6155,59 @@ impl Run<'_> {
         Err(format!("{why}{said}"))
     }
 
-    /// The drop test's orders and their trades read after drop session `which` (FBC-be57,
-    /// FBC-77r8) on a socket of `on`'s that never arms: every `get_user_trades` page from X's
-    /// send, `since` in whole seconds, and every `GET /user/historic-orders` page, each charged to
-    /// the shared limiter first; the trades naming each of `orders` (X, then Y after the drop)
-    /// counted, each one's `terminal_status` kept as a status name, and the member names the
-    /// rows carry. A full page the same as the one before it, row for row, as a venue ignoring
-    /// the offset answers, fails the read rather than paging on, and the whole read ends within
-    /// [`AFTER_PATIENCE`] of its start ([`HISTORY_CUT`], FBC-8o7a), so a venue answering new
-    /// full pages for ever, on historic orders, which QFEX declares no REST bucket for, too,
-    /// leaves X's history not read whole rather than holding the run open. A provider rate
-    /// refusal is a stop. The owner's presses meanwhile, and one made before they end, are taken,
-    /// none ending them: whether one was is the last given.
+    /// The drop test's orders and their trades read after drop session `which` (FBC-be57, FBC-77r8)
+    /// on a socket of `on`'s that never arms: every `get_user_trades` page from X's send, `since`
+    /// in whole seconds, and every `GET /user/historic-orders` page from `since` less
+    /// [`CLOCK_SKEW`], each charged to the shared limiter first; the trades naming each of `orders`
+    /// (X, then Y after the drop) counted, each one's `terminal_status` kept as a status name, and
+    /// the member names the rows carry. QFEX production answers `get_user_trades` with the
+    /// account's earlier trades whatever `start_ts` says, so a row is judged only when it names one
+    /// of `orders` or the read of the account's trades before the session did not list its trade
+    /// id, a row with none included ([`judged_rows`], FBC-qc6y). QFEX keeps an account's latest
+    /// 1000 ended orders and refuses a page past them, so no page reaches past them, and a full
+    /// page ending there leaves historic orders not read whole ([`HISTORIC_PAST_LATEST`]); a
+    /// refused page's problem title and detail are printed, ids blanked, to standard output alone
+    /// ([`places::problem`]). A full page the same as the one before it, row for row, as a venue
+    /// ignoring the offset answers, fails the read rather than paging on, and the whole read ends
+    /// within [`AFTER_PATIENCE`] of its start ([`HISTORY_CUT`], FBC-8o7a), so a venue answering new
+    /// full pages for ever, on historic orders, which QFEX declares no REST bucket for, too, leaves
+    /// X's history not read whole rather than holding the run open. A provider rate refusal is a
+    /// stop. The owner's presses meanwhile, and one made before they end, are taken, none ending
+    /// them: whether one was is the last given.
+    ///
+    /// With `wait` (the read after the drop, where the wait can change the verdict, and the taker
+    /// IOC's, FBC-wwoo), QFEX's history lagging its cancels, `GET /user/historic-orders` is read
+    /// again, whole, every [`HISTORY_REREAD`] while an order of `orders` is not listed, until a
+    /// read lists every one or the bound the owner set (`--history-wait-ms`) from the read's start
+    /// runs out, no read beginning at or past it, or a read not whole ends it, the owner's presses
+    /// taken and none ending it ([`Run::wait_listed`]); each order's lag is kept in
+    /// [`Traded::listed`].
     async fn read_orders(
         &mut self,
         which: Which,
         on: Armed,
         since: u64,
         orders: &[&AllowedOrder],
+        wait: bool,
     ) -> (Traded, Option<Stop>, bool) {
         let mut after = Traded {
             naming: vec![0; orders.len()],
             terminal: vec![None; orders.len()],
+            listed: vec![None; orders.len()],
             ..Traded::default()
         };
         let before = self.rejected();
         let mut heard = Refusals::default();
         let mut presses = std::mem::take(&mut self.presses);
         let mut pressed = false;
-        let cut = tokio::time::Instant::now() + AFTER_PATIENCE;
+        let began = tokio::time::Instant::now();
+        let history = self.history(on, since, orders, began);
         let read = {
-            let read = self.reading_orders(on, since, orders, &mut after, &mut heard);
-            let read = tokio::time::timeout_at(cut, read);
+            let read = async {
+                let h = history.as_ref().map_err(|e| (e.clone(), None))?;
+                self.reading_orders(h, since, &mut after, &mut heard).await
+            };
+            let read = tokio::time::timeout_at(began + AFTER_PATIENCE, read);
             tokio::pin!(read);
             loop {
                 tokio::select! {
@@ -5375,6 +6219,16 @@ impl Run<'_> {
         };
         let read = read.unwrap_or_else(|_| Err((HISTORY_CUT.to_owned(), None)));
         pressed |= presses.try_pressed();
+        // QFEX's history lags its cancels: the reads that judge or report the orders' ends wait
+        // for them to be listed, within the bound the owner set (FBC-wwoo).
+        let bound = self.places.map(|p| p.history_wait).filter(|_| wait);
+        let read = match bound.zip(history.as_ref().ok()) {
+            Some((bound, h)) => {
+                let waiting = (&mut after, &mut presses, &mut pressed);
+                self.wait_listed(read, h, began + bound, waiting).await
+            }
+            None => read,
+        };
         self.presses = presses;
         heard.limiter = self.rejected().saturating_sub(before);
         let what = match which {
@@ -5401,63 +6255,80 @@ impl Run<'_> {
         (after, refused, pressed)
     }
 
-    /// [`Run::read_orders`]'s reads, into `after`, each frame counted in `heard`.
-    async fn reading_orders(
-        &mut self,
+    /// What [`Run::read_orders`] reads `orders` on `on` with, its read begun at `began`: `on`'s
+    /// configuration, which the guard admitted, and reader, each order as the reads judge it,
+    /// and the `start` of its `GET /user/historic-orders` reads, `since` less [`CLOCK_SKEW`], so
+    /// the pages hold the run's orders, within the latest 1000 QFEX keeps (FBC-qc6y).
+    fn history(
+        &self,
         on: Armed,
         since: u64,
         orders: &[&AllowedOrder],
+        began: tokio::time::Instant,
+    ) -> Result<History, String> {
+        let (cfg, _) = configured(&self.base, self.lookup, on)?;
+        let selection = account_selection(&cfg).map_err(|e| e.to_string())?;
+        let reader = auth_qfex::reader(self.lookup, selection)?;
+        let mut drop_orders = Vec::new();
+        for order in orders {
+            let made = crate::verdict::DropOrder::new(order.cid, order.venue.clone());
+            drop_orders.push(made.map_err(|e| format!("a client id: {e}"))?);
+        }
+        Ok(History {
+            on,
+            start: since.saturating_sub(CLOCK_SKEW.as_secs()),
+            cfg,
+            reader,
+            orders: drop_orders,
+            began,
+        })
+    }
+
+    /// [`Run::read_orders`]'s first reads with `h`, into `after`, each frame counted in `heard`:
+    /// the trades from `since`, then [`Run::historic_pass`].
+    async fn reading_orders(
+        &mut self,
+        h: &History,
+        since: u64,
         after: &mut Traded,
         heard: &mut Refusals,
     ) -> Result<(), (String, Option<Stop>)> {
         let plain = |e: String| (e, None);
-        let (cfg, _) = configured(&self.base, self.lookup, on).map_err(plain)?;
-        let selection = account_selection(&cfg).map_err(|e| plain(e.to_string()))?;
-        let reader = auth_qfex::reader(self.lookup, selection).map_err(plain)?;
-        let mut drop_orders = Vec::new();
-        for order in orders {
-            let made = crate::verdict::DropOrder::new(order.cid, order.venue.clone());
-            drop_orders.push(made.map_err(|e| plain(format!("a client id: {e}")))?);
-        }
-        let url = account_reads::trade_url(&cfg, &reader).map_err(|e| plain(e.to_string()))?;
+        let url = account_reads::trade_url(&h.cfg, &h.reader).map_err(|e| plain(e.to_string()))?;
         let opened = auth_qfex::open(&self.connector, &url, self.opts.connect_wait).await;
         let mut opened = opened.map_err(plain)?;
         let ws = &mut opened;
         let ctx = self.ctx();
-        let auth = account_reads::authentication(&cfg, &reader, &ctx);
+        let auth = account_reads::authentication(&h.cfg, &h.reader, &ctx);
         self.write(ws, &auth.map_err(|e| plain(e.to_string()))?)
             .await
             .map_err(plain)?;
         let reply = next(ws, self.opts.read_wait, &self.limiter)
             .await
             .map_err(plain)?;
-        self.heard_x(heard, &reader, &reply)?;
-        if !account_reads::authenticated(&reader, reply.raw()) {
+        self.heard_x(heard, &h.reader, &reply)?;
+        if !account_reads::authenticated(&h.reader, reply.raw()) {
             return Err(plain(
                 "QFEX did not authenticate the read socket".to_owned(),
             ));
         }
-        let mut offset = 0;
-        let mut before: Option<Vec<account_reads::TradeRow>> = None;
-        loop {
-            let ask = account_reads::TradesAsk::new(since, self.opts.page_size, offset);
-            let ask = ask.map_err(|e| plain(e.to_string()))?;
-            let write = account_reads::user_trades(&cfg, ask).map_err(|e| plain(e.to_string()))?;
-            self.write(ws, &write).await.map_err(plain)?;
-            let reply = next(ws, self.opts.read_wait, &self.limiter)
-                .await
-                .map_err(plain)?;
-            self.heard_x(heard, &reader, &reply)?;
-            let page = account_reads::decode_trades_page(&reader, reply.raw());
-            let page =
-                page.map_err(|e| plain(format!("get_user_trades: {}", places::variant_name(&e))))?;
-            after.trades += page.rows().len();
-            for (n, order) in drop_orders.iter().enumerate() {
-                after.naming[n] += page.rows().iter().filter(|r| order.named_by(r)).count();
+        // The trade ids the read before the session listed, for this account alone: a row they
+        // listed is an earlier trade, which QFEX lists whatever start_ts says (FBC-qc6y).
+        let listed = (self.trades_before.as_ref())
+            .filter(|(account, _)| *account == h.on)
+            .map(|(_, ids)| ids.clone());
+        let side = self.places.map(|p| p.side);
+        let hear = |reply: &Data| self.heard_x(heard, &h.reader, reply);
+        let rows = |rows: &[account_reads::TradeRow]| {
+            let judged = judged_rows(rows, &h.orders, listed.as_ref());
+            after.trades += judged.len();
+            // A row left out is one the read before the session listed: said, never counted.
+            after.earlier |= judged.len() < rows.len();
+            for (n, order) in h.orders.iter().enumerate() {
+                after.naming[n] += judged.iter().filter(|r| order.named_by(r)).count();
             }
-            let side = self.places.map(|p| p.side);
-            self.rows_read(page.rows(), &drop_orders, side, after);
-            for row in page.rows() {
+            self.rows_read(&judged, &h.orders, side, after);
+            for row in rows {
                 for member in &row.members {
                     let member = places::member_name(member);
                     if !after.fields.contains(&member) {
@@ -5465,33 +6336,65 @@ impl Run<'_> {
                     }
                 }
             }
-            if page.rows().len() < usize::from(ask.limit()) {
-                break;
-            }
-            // A full page the same as the one before it, row for row: a venue ignoring the
-            // offset, which would otherwise be paged for as long as the limiter had room. Rows
-            // are compared whole, since a row may carry no trade id.
-            if before.as_deref() == Some(page.rows()) {
-                return Err(plain(
-                    "a full get_user_trades page repeated the page before it".to_owned(),
-                ));
-            }
-            before = Some(page.rows().to_vec());
-            offset += u32::from(ask.limit());
-        }
+        };
+        let read = self.trades_pages(ws, (&h.cfg, &h.reader, since), (hear, plain), rows);
+        read.await?;
         after.trades_whole = true;
         let _ = self.close_read(opened).await;
+        self.historic_pass(h, after).await
+    }
+
+    /// One whole read of `GET /user/historic-orders` for `h`'s orders from its `start`, into
+    /// `after`, as [`Run::read_orders`] reads it: every page within the latest 1000 orders QFEX
+    /// keeps, each charged to the shared limiter first, a refused page's problem printed to
+    /// standard output alone; each order's `terminal_status` kept once a row names it, and, the
+    /// first time, its lag from `h`'s start ([`Traded::listed`]). It marks historic orders read
+    /// whole or not by itself alone, whatever an earlier read was.
+    async fn historic_pass(
+        &mut self,
+        h: &History,
+        after: &mut Traded,
+    ) -> Result<(), (String, Option<Stop>)> {
+        let read = self.historic_pages(h, after).await;
+        after.historic_whole = read.is_ok();
+        read
+    }
+
+    /// [`Run::historic_pass`]'s pages.
+    async fn historic_pages(
+        &mut self,
+        h: &History,
+        after: &mut Traded,
+    ) -> Result<(), (String, Option<Stop>)> {
+        let plain = |e: String| (e, None);
         let mut offset = 0;
         let mut before: Option<Vec<account_reads::HistoricOrder>> = None;
         loop {
-            let ask = account_reads::HistoricAsk::new(self.opts.page_size, offset);
+            // No page past the latest 1000 orders, which QFEX refuses: a full page ending there
+            // leaves the read not whole.
+            let left = account_reads::HISTORIC_LATEST - offset;
+            if left == 0 {
+                return Err(plain(HISTORIC_PAST_LATEST.to_owned()));
+            }
+            let limit = u32::from(self.opts.page_size).min(left);
+            let limit = u16::try_from(limit).expect("a page of at most 1000");
+            let ask = account_reads::HistoricAsk::new(limit, offset).and_then(|a| a.since(h.start));
             let ask = ask.map_err(|e| plain(e.to_string()))?;
             let ctx = self.ctx();
-            let read = account_reads::historic_orders(&cfg, &reader, &ctx, ask);
+            let read = account_reads::historic_orders(&h.cfg, &h.reader, &ctx, ask);
             let (status, body) = self
                 .rest(&read.map_err(|e| plain(e.to_string()))?)
                 .await
                 .map_err(plain)?;
+            // A refusal's problem title and detail, ids blanked, to standard output alone: the
+            // error kept in the evidence names its status only (FBC-qc6y).
+            if status != 200 {
+                self.line(format_args!(
+                    "HISTORIC {}: GET /user/historic-orders answered HTTP {status}: {}",
+                    name(h.on),
+                    places::problem(&body)
+                ));
+            }
             if matches!(status, 429 | 418) {
                 let rest = places::RefusedOn::Rest;
                 return Err((
@@ -5506,13 +6409,15 @@ impl Run<'_> {
             };
             let page = account_reads::decode_historic(&resp);
             let page = page.map_err(|e| plain(format!("GET /user/historic-orders: {e}")))?;
-            for (n, order) in drop_orders.iter().enumerate() {
+            let lag = whole_secs_up(h.began.elapsed());
+            for (n, order) in h.orders.iter().enumerate() {
                 if let Some(status) = order.terminal_in(page.rows()) {
                     after.terminal[n] = Some(status);
+                    after.listed[n] = after.listed[n].or(Some(lag));
                 }
             }
             if page.rows().len() < usize::from(ask.limit()) {
-                break;
+                return Ok(());
             }
             // As for the trades, a full page the same as the one before it, which QFEX, declaring
             // no REST bucket, would otherwise let the read page without end. A row carries no
@@ -5525,8 +6430,73 @@ impl Run<'_> {
             before = Some(page.rows().to_vec());
             offset += u32::from(ask.limit());
         }
-        after.historic_whole = true;
-        Ok(())
+    }
+
+    /// [`Run::read_orders`]'s wait (FBC-wwoo), after its first `read` with `h`: while an order
+    /// of `h`'s is not listed, `GET /user/historic-orders` read again, whole
+    /// ([`Run::historic_pass`]), the first [`HISTORY_REREAD`] after the first read ended and each
+    /// later one [`HISTORY_REREAD`] after the one before began, or at once when a read ended past
+    /// that, so a slow read brings no catch-up read, none beginning at or past `until`, the
+    /// bound the owner set from the read's start; each charged to the shared limiter
+    /// first, waiting out a hold for at most [`AFTER_PATIENCE`] from its start and cut there
+    /// ([`HISTORY_CUT`]). It ends at the first read listing every order, at the bound, or
+    /// at a read not whole (a provider rate refusal among them, the stop it raises kept); the
+    /// orders are then judged on what the reads showed, an order not listed failing the verdict
+    /// as before. The owner's presses meanwhile are taken into `pressed`, none ending it, as none
+    /// ends the reads after a session. Gives the first read's result, or the failed read's; how
+    /// the wait ended is in [`Traded::wait`].
+    async fn wait_listed(
+        &mut self,
+        read: Result<(), (String, Option<Stop>)>,
+        h: &History,
+        until: tokio::time::Instant,
+        (after, presses, pressed): (&mut Traded, &mut Presses, &mut bool),
+    ) -> Result<(), (String, Option<Stop>)> {
+        let mut last = tokio::time::Instant::now();
+        let ended = loop {
+            if after.terminal.iter().all(Option::is_some) {
+                break HistoryWait::AllListed;
+            }
+            if read.is_err() {
+                break HistoryWait::Ended;
+            }
+            // Due HISTORY_REREAD after the last read began, or at once when a slow read ended
+            // past that: no catch-up read, and none begins at or past the bound.
+            let at = (last + HISTORY_REREAD).max(tokio::time::Instant::now());
+            if at >= until {
+                break HistoryWait::Bound;
+            }
+            let again = {
+                let again = async {
+                    tokio::time::sleep_until(at).await;
+                    // Each read waits out a hold for at most AFTER_PATIENCE from its own start.
+                    self.patient = self.patient.map(|_| at + AFTER_PATIENCE);
+                    after.rereads += 1;
+                    let again = self.historic_pass(h, after);
+                    tokio::time::timeout_at(at + AFTER_PATIENCE, again).await
+                };
+                tokio::pin!(again);
+                loop {
+                    tokio::select! {
+                        biased;
+                        again = &mut again => break again,
+                        () = presses.pressed() => *pressed = true,
+                    }
+                }
+            };
+            if let Err(failed) = again.unwrap_or_else(|_| Err((HISTORY_CUT.to_owned(), None))) {
+                after.historic_whole = false;
+                after.wait = Some(HistoryWait::Ended);
+                return Err(failed);
+            }
+            last = at;
+        };
+        after.wait = Some(ended);
+        // The reads after this one wait out a hold for at most AFTER_PATIENCE from its end.
+        self.patient = self
+            .patient
+            .map(|_| tokio::time::Instant::now() + AFTER_PATIENCE);
+        read
     }
 
     /// What `rows`, one `get_user_trades` page's, show beyond the counts naming each of `orders`
@@ -5849,8 +6819,9 @@ impl Run<'_> {
     /// After a taker IOC session on `on` that ended with no stop, its orders `ours` (the taker
     /// IOC, then each flatten IOC) read as the drop test's are after a session
     /// ([`Run::read_orders`], on a socket that never arms): every `get_user_trades` page since
-    /// the taker IOC's send and every `GET /user/historic-orders` page, each charged to the
-    /// shared limiter first, waiting out a hold for at most [`AFTER_PATIENCE`]. Its rows give
+    /// the taker IOC's send, a row judged only when new since the read of the account's trades
+    /// before the session (FBC-qc6y), and every `GET /user/historic-orders` page, each charged to
+    /// the shared limiter first, waiting out a hold for at most [`AFTER_PATIENCE`]. Its rows give
     /// decision 0132's Consequences what kind of time a trade's `timestamp` is, whether its
     /// `trade_id` is the fills channel's, which side field it carries, and any row naming an
     /// order the codec did not place; the historic orders give each order's `terminal_status`.
@@ -5865,10 +6836,13 @@ impl Run<'_> {
             return Ok(());
         };
         self.patient = Some(tokio::time::Instant::now() + AFTER_PATIENCE);
-        let (traded, refused, pressed) = self.read_orders(Which::Take, on, since, ours).await;
+        // As after the drop, the read waits for the taker IOC and its flatten IOCs to be listed
+        // (FBC-wwoo).
+        let read = self.read_orders(Which::Take, on, since, ours, true);
+        let (traded, refused, pressed) = read.await;
         self.patient = None;
         self.line(format_args!(
-            "TRADES after {} on {}: {} row{} read since the taker IOC's send, {} naming it; \
+            "TRADES after {} on {}: {} row{} since the taker IOC's send, {} naming it; \
              read whole: trades {}, historic orders {}",
             places::TAKE,
             name(on),
@@ -5928,7 +6902,10 @@ impl Run<'_> {
         let handler = PlaceHandler {
             inner: LinkHandler {
                 link: Rc::clone(&link),
-                wake: Rc::clone(&wake),
+                wake: Box::new({
+                    let wake = Rc::clone(&wake);
+                    move || wake.notify_waiters()
+                }),
             },
             watched: Rc::clone(&watched),
             control: Rc::clone(&control),
@@ -6433,10 +7410,14 @@ impl Run<'_> {
         let exact = self.tee.kept().exact_ack_of(d.heard_from, &text);
         let acked_ours = self.tee.kept().acked_of(d.heard_from, &text);
         let outcome = d.link.borrow().outcome_of(rpc);
+        // Its time to its ACK, from the tee's frames as decision 0132's answer reads every place's
+        // (FBC-zqae): the wait above is for its end, so it does not time the ACK itself.
+        let ack_after = self.tee.kept().ack_after_of(&text);
         let run = &mut self.stage_run(Which::Take).placed;
         run.acked = acked_ours;
         run.outcome = outcome.as_ref().map(places::outcome_name);
         run.exact_echo = exact;
+        run.ack_after = ack_after;
         Ok(now)
     }
 
@@ -6959,17 +7940,19 @@ impl Run<'_> {
     }
 
     /// Places the crossing post-only on `d`'s session: a post-only GTC at the instrument's
-    /// minimum size at the far touch (the ask for a buy, the bid for a sell), through it, spent
-    /// from the cross registry's list first ([`Allowance`]), its client id minted under the
+    /// minimum size `--cross-through-bps` through the far touch (above the ask for a buy, below
+    /// the bid for a sell; [`market::cross_price`], FBC-erp4; a margin that moves it no whole
+    /// tick through is the session's error, [`market::NOT_THROUGH`], nothing placed), spent from
+    /// the cross registry's list first ([`Allowance`]), its client id minted under the
     /// run's namespace lease, as an fbc-oms authorization (decision 0132 item 7). Then its first
     /// answer, its time to an `ACK` timed, and then its end or its deadline (`--rpc-timeout-ms`
     /// from its send): an order that rests is waited on to its deadline, and one never answered
     /// ends `Unknown` there unless an echoed `ACK` already routed it, never resent (decision
     /// 0005). Before it is built into a command, both USD caps are asked again at the touch it
-    /// is priced at ([`market::caps_admit`]); an order either would not admit is not sent, and
-    /// never resized, the run's stop [`Stop::BeyondCaps`] (decision 0113). Gives it, as placed,
-    /// once handed to the session (`placed` holds it from then); a stop or a press first places
-    /// nothing.
+    /// is priced from, at its own price ([`market::caps_admit`]); an order either would not admit
+    /// is not sent, and never resized, the run's stop [`Stop::BeyondCaps`] (decision 0113). Gives
+    /// it, as placed, once handed to the session (`placed` holds it from then); a stop or a press
+    /// first places nothing.
     async fn place_crossing(
         &mut self,
         places: &Places,
@@ -6983,7 +7966,9 @@ impl Run<'_> {
         let leases = self.leases.as_mut().expect("a place-stage run's leases");
         let cid = leases.mint.mint(1).await.map_err(Halt::Error)?[0];
         let quote = touch.now(places.touch_max_age).map_err(Halt::Error)?;
-        let px = market::far_touch(&found.spec, places.side, quote).map_err(Halt::Error)?;
+        let through = places.cross_through_bps;
+        let px = market::cross_price(&found.spec, places.side, quote, through);
+        let px = px.map_err(Halt::Error)?;
         let new = fbc_core::NewOrder {
             cid,
             inst: d.inst,
@@ -6997,8 +7982,9 @@ impl Run<'_> {
             reducing: false,
         };
         self.not_stopped(d, presses)?;
-        // The caps asked again at the touch the crossing post-only is priced at, as for X and Y:
-        // fbc-oms holds them in lots fixed at the preflight's touch (decision 0113).
+        // The caps asked again at the touch the crossing post-only is priced from, at its own
+        // price, as for X and Y: fbc-oms holds them in lots fixed at the preflight's touch
+        // (decision 0113).
         if !market::caps_admit(places, found, quote, d.caps, found.min_size) {
             return Err(Halt::Stop(Stop::BeyondCaps));
         }
@@ -7032,7 +8018,8 @@ impl Run<'_> {
         self.cross_run().placed.submitted = true;
         self.line(format_args!(
             "PLACE the crossing post-only on {}: one post-only GTC at the instrument's minimum \
-             size at the far touch, through it (no price, size or id is shown)",
+             size --cross-through-bps through the far touch (no price, size, distance or id is \
+             shown)",
             name(d.on)
         ));
         // Its first answer: no longer in flight.

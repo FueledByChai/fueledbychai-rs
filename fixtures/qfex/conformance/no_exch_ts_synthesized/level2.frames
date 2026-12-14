@@ -1,0 +1,7 @@
+# Every level2 frame QFEX sends carries its time (fixtures/qfex/md/level2.json, QFEX's orderbook
+# page), so the case's event with no venue timestamp comes from its one unmarked line: an err
+# refusing the level2 subscription, echoing it as the codec wrote it, whose Health Refused
+# carries no time. Every value is made up.
+ts text {"type":"level2","symbol":"XMPL-USD","bid":[["200.10","1.00"],["200.00","2.00"]],"ask":[["200.20","1.50"],["200.30","0.50"]],"sequence":101,"time":"2026-11-04T09:26:39.545268322Z"}
+ts text {"type":"level2","symbol":"XMPL-USD","bid":[["200.15","0.75"],["200.10","1.00"]],"ask":[["200.25","1.25"],["200.35","0.25"]],"sequence":102,"time":"2026-11-04T09:26:40.045268322Z"}
+text {"err":{"error_code":"InvalidParameter","message":"subscription refused","incoming_message":{"type":"subscribe","channels":["level2"],"symbols":["XMPL-USD"]}}}

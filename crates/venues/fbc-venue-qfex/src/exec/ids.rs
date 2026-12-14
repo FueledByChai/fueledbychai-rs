@@ -23,7 +23,8 @@ use fbc_core::ClientIdFormat;
 ///   [get_user_orders](https://docs.qfex.com/websocket/channels/trade/get_user_orders) example
 ///   responses carry a lowercase, hyphenated, 36-character UUID as `client_order_id`: the shape
 ///   this format writes. It may be one QFEX generated, since the add_order, cancel_order and
-///   modify_order examples answer with `""`.
+///   modify_order examples answer with `""`. (Read 2026-12-11, neither of the first two pages
+///   shows a response with a `client_order_id` any more.)
 /// - The other examples are short hyphenated labels (the
 ///   [cancel_order](https://docs.qfex.com/websocket/channels/trade/cancel_order),
 ///   [errors](https://docs.qfex.com/websocket/errors) and
@@ -32,17 +33,19 @@ use fbc_core::ClientIdFormat;
 ///   broker writes all decode as not ours
 ///   (`fixtures/qfex/conformance/ids_roundtrip/java_era.txt`).
 ///
-/// Whether QFEX accepts these ids at their full length, and echoes them unaltered, is what
-/// decision 0132's report asks FBC-9sk2's run; a refusal or an altered echo is a follow-up ticket
-/// citing the capture.
+/// FBC-9sk2's run on QFEX production answered decision 0132's question: QFEX accepted all 16 of
+/// its client ids at this format's full length, 36 characters, and every `ACK`, end and fill
+/// echoed its client id byte for byte (`fixtures/qfex/exec-recorded/places-production/README.md`,
+/// FBC-jdj7), which the codec now settles places on.
 pub const CLIENT_ID_FORMAT: ClientIdFormat = ClientIdFormat::Uuid;
 
 /// Whether `id` is a venue order id as QFEX writes one: 36 characters in a UUID's 8-4-4-4-12
 /// hex form, of any version or variant, in either case. It is the one rule: the private
 /// decoder reads `order_id` by it and the encoder sends `cancel_order` and `get_order` only for
 /// an id it accepts, so an order the codec decodes is an order it can cancel. FBC-h3z1 reads
-/// get_user_orders rows by it too, and FBC-jdj7 may narrow it, on every side at once, once
-/// captures show which ids QFEX issues.
+/// get_user_orders rows by it too. FBC-jdj7 leaves it as it is: the place stages' captures
+/// blank every id to `2`s at its length, so they show only that QFEX's order and trade ids are
+/// 36 characters long, which the rule already holds.
 ///
 /// What QFEX documents, read 2026-11-04: the
 /// [cancel_order](https://docs.qfex.com/websocket/channels/trade/cancel_order) and

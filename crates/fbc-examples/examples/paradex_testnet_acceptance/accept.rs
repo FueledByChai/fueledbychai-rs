@@ -1296,6 +1296,10 @@ impl Run {
             write_stall: WriteStall::new(Duration::from_secs(10)).expect("a non-zero window"),
             resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(60))
                 .expect("a minute"),
+            // As testnet_trade's: 90 s of silence, Paradex's pings included, ends the connection
+            // as a drop (decision 0160).
+            liveness: fbc_runtime::Liveness::new(Duration::from_secs(90), Duration::from_secs(1))
+                .expect("a window and a margin"),
             http_max_body: 1 << 20,
             outbound: fbc_runtime::ReservedBound::new(16, 16).expect("a valid bound"),
             in_flight: fbc_runtime::InFlight::new(

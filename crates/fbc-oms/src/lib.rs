@@ -105,8 +105,9 @@
 //! source seeds each market's position, once per process; every one registers our open orders
 //! it shows on a market not yet seeded that the registry does not hold (an earlier run's, never
 //! amended), so a cancel reaches them. None seeds a market on which its snapshot shows an open
-//! order with no client id under a venue id no order of ours had, which nothing counts on the
-//! caps; each such order is reported ([`ResyncReport::without_cid`], decision 0154). Until its
+//! order with no client id under a venue id no order the registry holds had (one of ours a
+//! retention pass forgot included, decision 0157 item 9), which nothing counts on the caps;
+//! each such order is reported ([`ResyncReport::without_cid`], decision 0154). Until its
 //! seed a market's position is unknown ([`Registry::position`]) and nothing is built on it. A
 //! fill executed between the request and the answer counts exactly once, wherever it arrives:
 //! the snapshot holds it when it arrived
@@ -123,11 +124,17 @@
 //! Cancel-only. A place, amend, replace or batch item is built only on an armed market in
 //! Quoting or Exit, the market's state checked before either cap ([`StateRefusal`]): Killed
 //! and Cancel-only build none, reduce-only and reducing ones included, and Exit only exit
-//! orders (decision 0063, `tests/exit.rs`): reduce-only or classified reducing, on the side that reduces
-//! the position, sized so that the position plus every order on that side that may still
-//! move it, the new one included, never crosses zero, then judged by both caps; none once the
-//! position is flat or while it is unknown, and no ordinary order ([`ExitRefusal`]). Cancels
-//! are built in every state. The consumer's calls on the
+//! orders (decisions 0063 and 0170, `tests/exit.rs`): reduce-only or classified reducing (on a
+//! market armed under lease names declaring the venue's reduce-only flag,
+//! [`LeaseKeys::venue_reduce_only`], only those carrying it, [`ExitRefusal::Unflagged`]), on
+//! the side that reduces the position, sized so that the position plus every order on that
+//! side that may still move it, the new one included, never crosses zero, then judged by both
+//! caps; none once the position is flat or while it is unknown, and no ordinary order
+//! ([`ExitRefusal`]). Each armed market keeps the reduce-only fact its names stated when it was
+//! armed until it is disarmed: names given again with another fact leave it unleased, and
+//! refuse Start, Flatten and Wind-down on it ([`ArmRefusal::ReduceOnlyChanged`]), until it is
+//! disarmed and armed again (decision 0170 item 3). Cancels are built in every state. The
+//! consumer's calls on the
 //! owner's action move it: [`Registry::start`] (the only way to Quoting),
 //! [`Registry::flatten`] and [`Registry::wind_down`] (straight into Exit), each arming a
 //! disarmed market with its market lease, and the account lease where the venue's nonces are
@@ -146,19 +153,24 @@
 //!
 //! Cancels and fills in every state (decision 0012; 0005's I4 and I7; `tests/sweep.rs`): the
 //! kill switch's cancel everything for a market ([`Registry::cancel_everything`]) is an
-//! instrument cancel-all only while the registry holds the market's exclusive lease, a
-//! trustworthy resync has shown the account's open orders, requested after the latest
-//! order-entry epoch end the consumer reported ([`Registry::order_entry_epoch_ended`], called
-//! from each `ExecHandler::on_epoch_end` with the ended epoch's last envelope's `recv_mono`;
-//! FBC-9svb), and no order not ours is in view on the market ([`Registry::foreign_in_view`]);
-//! otherwise our orders on it are cancelled by explicit reference in a cancel-many
-//! ([`CancelEverything`], [`CancelAllRefusal`]), and no foreign-namespace order is ever
-//! cancelled. Each resync names the Killed markets, whose
-//! cancel everything goes out again ([`ResyncReport::cancel_everything`]). No account cancel-all
-//! is ever built, and an instrument one is authorized only as built here. An own-namespace
-//! fill moves the inventory once in every state, Killed included, as does a change the venue
-//! made itself (decision 0120, `tests/venue_fills.rs`); a foreign one is flagged and moves
-//! nothing.
+//! instrument cancel-all only while the registry holds the market's exclusive lease, the
+//! account's open orders are viewed, and no order not ours is in view on the market
+//! ([`Registry::foreign_in_view`]); otherwise our orders on it are cancelled by explicit
+//! reference in a cancel-many ([`CancelEverything`], [`CancelAllRefusal`]), and no
+//! foreign-namespace order is ever cancelled. The account's open orders are viewed only from a
+//! trustworthy resync requested at least the venue's snapshot lag bound after the consumer last
+//! reported the account's private stream live ([`Registry::order_entry_stream_live`]), since the
+//! latest order-entry epoch end it reported ([`Registry::order_entry_epoch_ended`], called from
+//! each `ExecHandler::on_epoch_end` with the ended epoch's last envelope's `recv_mono`; FBC-9svb),
+//! which clears the view and the report; [`Registry::account_view`] says which
+//! ([`AccountView`], decision 0165, `tests/view_restore.rs`). An instrument cancel-all built
+//! before an order-entry epoch end the consumer reports, or before a later live report that
+//! cleared the view, is refused at submit after it ([`StaleAuthorization::EpochEnded`],
+//! decisions 0161 and 0165 item 3). Each resync names the Killed markets, whose cancel
+//! everything goes out again ([`ResyncReport::cancel_everything`]). No account cancel-all is ever
+//! built, and an instrument one is authorized only as built here. An own-namespace fill moves the
+//! inventory once in every state, Killed included, as does a change the venue made itself
+//! (decision 0120, `tests/venue_fills.rs`); a foreign one is flagged and moves nothing.
 //!
 //! Orphans (0005's I7, decision 0108; `tests/orphans.rs`): open orders under our namespace that
 //! the registry does not hold, which a resync finds on a market seeded before it, are
@@ -173,6 +185,24 @@
 //! reference in a cancel-many, repeated on each resync, and above the consumer's level limit as
 //! an instrument cancel-all only under the kill switch's guard ([`OrphanCancels`]); no order
 //! not ours is ever one, and no account cancel-all is built.
+//!
+//! Orders not ours shown resting (decision 0158; `tests/not_ours_resting.rs`): while an order
+//! under another namespace's, a non-canonical or no client id, under a venue id no order the
+//! registry holds had or one of an order it holds as ended Lost or never sent, that an order
+//! event or a snapshot row showed open rests on a market ([`Registry::not_ours_resting`], named
+//! by [`Registry::not_ours_shown`] as a [`NotOursShown`]), the one pre-trade path refuses there
+//! every place, batch item and amend that does not reduce the known, non-zero position within
+//! its size or carry the venue's reduce-only flag on the reducing side
+//! ([`OmsError::NotOursResting`], [`AmendRefusal::NotOursResting`]; judged again at
+//! authorization, [`IssueRefusal::NotOursResting`]), after the market's state and an orphan
+//! cooldown, and one authorized before such an order came to be shown resting that the refusal
+//! would have refused is refused at submit ([`StaleAuthorization::NotOursResting`]). No cancel
+//! reads it, every order Exit admits passes it, and it moves no market state. It lifts by the
+//! order's end under its venue id, by a trustworthy resync requested at least the venue's lag
+//! bound after its stamp (the next order-entry epoch end or retention pass reported after it was
+//! last shown, never earlier than the latest end already reported) that does not list it open
+//! ([`ResyncReport::not_ours_lifted`]), or by its venue id coming to be held as an order of ours
+//! not ended Lost or never sent. A fill shows nothing resting.
 //!
 //! Authorizations and their check at submit (decisions 0045, 0060, 0066 and 0153;
 //! `tests/authorization.rs`, `tests/exit_submit.rs`, `tests/quoting_submit.rs`):
@@ -209,6 +239,21 @@
 //! `tests/held.rs`). An amend's build token names its registry, so another registry's command
 //! releases nothing ([`Registry::amend_not_submitted`]).
 //!
+//! Retention (decision 0157; `tests/retention.rs`): a registry forgets a terminal order only at
+//! the consumer's pass, [`Registry::retain_ended`], under its [`RetentionConfig`] (a count, an
+//! age and a resync bound, none zero, no default), at the consumer's time on the shard's
+//! monotonic clock. It keeps every order that is not terminal, every terminal one a pin holds
+//! (ended Lost or by an accepted tombstone, owing a fill or an answer, named by a command, an
+//! authorization, a handed authorization or a planner slot, on a market not seeded, inserted
+//! after a resync's seed, or sharing a venue id with another order held), and every one whose
+//! stamp is younger than the venue's snapshot lag bound plus the resync bound; of the others it
+//! keeps at most the count, none past the age, and reports each kind ([`Retained`],
+//! [`Pinned`]). A forgotten order leaves two spans per namespace behind: a place or an insert
+//! under a client id the built span covers is refused ([`OmsError::DuplicateCid`]), a late fill
+//! under one is placed as its held record's fill would be, and an outcome or a sent report under
+//! a client id the answer span covers gets a terminal record's answer. A registry whose consumer
+//! never runs the pass keeps every order.
+//!
 //! The audit sink (decision 0005's I8, library form; `tests/audit.rs`): every raw order event
 //! [`Registry::apply_update`] receives is handed to the consumer's [`AuditSink`]
 //! ([`Registry::set_audit_sink`]) in receive order, numbered, before any of it is applied, the
@@ -229,20 +274,36 @@
 //! age, no default), and builds what closes the difference, each command through the one pre-trade
 //! path and the permits above and leaving as an [`Authorization`]: cancels, then reducing
 //! orders, then amends, then adds ([`Stage`]). A change is an amend where the venue's
-//! [`OrderCaps`](fbc_core::OrderCaps) admit it, otherwise a cancel, the level then waiting
-//! for the order's terminal state before the new one is placed; a level whose order is
+//! [`OrderCaps`](fbc_core::OrderCaps) admit it, otherwise, or where an order not ours is shown
+//! resting on the market and 0158's refusal would refuse the order as it rests, a cancel, the
+//! level then waiting for the order's terminal state before the new one is placed (an amend
+//! refused at its build is reported, never followed by a cancel); a level whose order is
 //! PendingNew or Unknown, or has a command in flight, is occupied until it settles
 //! ([`HeldReason`]); a place or amend the market's state or a cap refuses is never built
-//! ([`PlanRefusal`]). Each level carries the consumer's opaque tag ([`DesiredQuote::tag`])
-//! and each side an optional removal reason ([`DesiredBook::removal`]): every place and amend
-//! built for a level carries its tag, every cancel of a level the book no longer wants its
-//! side's reason ([`Planned`]), and the order keeps both for the audit sink's verdicts;
-//! fbc-oms gives them no meaning (decisions 0001, 0098; `tests/tags.rs`). Each pass takes the
+//! ([`PlanRefusal`]). In Exit it cancels each order it holds that Exit's admission would refuse
+//! as it rests, at each pass and in [`ExecutionPlanner::on_fill`] (decision 0168; on a market
+//! armed under names declaring the venue's flag, every one placed without it, decision 0170).
+//! The orders it does not hold are the consumer's, whose Exit path (fbc-live's, decision 0172)
+//! reads [`Registry::exit_refused_on`] (the orders of ours on a market Exit's admission would
+//! refuse as they rest), [`Registry::cancel_can_name`] (whether a cancel could name one now) and
+//! [`ExecutionPlanner::holds`] (whether the planner holds one).
+//! Each side's [`CrossingIntent`] is one order at its cap, reduce-only where the venue has the
+//! flag (decision 0110) and otherwise unflagged, classified reducing and sized against every
+//! other order of ours on its side, its venue IOC's remainder cancelled once a fill is reported
+//! on it or the risk-reject window has passed since its acknowledgement
+//! ([`OrderRecord::acked_at`]; decision 0156; `tests/crossing.rs`).
+//! Each level carries the consumer's opaque tag ([`DesiredQuote::tag`]) and each side an
+//! optional removal reason ([`DesiredBook::removal`]): every place and amend built for a level
+//! carries its tag, every cancel of a level the book no longer wants its side's reason
+//! ([`Planned`]), and the order keeps both for the audit sink's verdicts; fbc-oms gives them no
+//! meaning (decisions 0001, 0098; `tests/tags.rs`). Each pass takes the
 //! venue's facts as the consumer states them, with no default ([`PlanVenue`]; decision 0111;
 //! `tests/gates.rs`): nothing the market's trading status or a venue mode refuses is built,
 //! cancels excepted; normal commands stop at each rate scope's safety floor ([`RateView`]),
 //! cancels and reducing orders never; and under [`Batching::Declared`] places and cancels go
-//! in batches within the venue's declared sizes and references.
+//! in batches within the venue's declared sizes and references, a crossing intent and, while
+//! an order not ours is shown resting on the market, a place carrying the venue's reduce-only
+//! flag always alone (decision 0158 item 3).
 
 mod audit;
 mod caps;
@@ -258,6 +319,7 @@ mod planner;
 mod record;
 mod registry;
 mod resync;
+mod retain;
 mod sweep;
 
 /// The helpers the integration tests share, once for the unit tests too: one namespace lease
@@ -296,4 +358,5 @@ pub use record::{
 };
 pub use registry::{FillRouted, OmsError, Registry, Routed};
 pub use resync::{PositionCheck, ResyncError, ResyncReport, ResyncSnapshot};
-pub use sweep::{CancelAllRefusal, CancelEverything};
+pub use retain::{Pinned, Retained, RetentionConfig, RetentionConfigError};
+pub use sweep::{AccountView, CancelAllRefusal, CancelEverything, NotOursShown};

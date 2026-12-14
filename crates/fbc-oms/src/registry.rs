@@ -11,23 +11,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fbc_core::{
     AccountKey, CidMatch, ClientOrderId, FillOrigin, InstrumentId, ItemRef, Lots, MonoNs,
     Namespace, NewOrder, NotSentReason, OrderCaps, OrderUpdate, RpcId, Side, SignedLots,
-    SubmitOutcome, Ticks, VenueCommand, VenueFillKind, VenueOrderId,
+    SubmitOutcome, Ticks, VenueCommand, VenueFillKind, VenueOrderId, VenueOrderState,
 };
 
 use crate::audit::{Audit, AuditSink};
-use crate::caps::{Adds, CapRefusal, Exposure, PreTradeCaps};
-use crate::entry::{Admits, CodProbeRun, Entries, StateRefusal, TestnetRun};
+use crate::caps::{Adds, CapRefusal, ExitMark, Exposure, PreTradeCaps};
+use crate::entry::{
+    Admits, CodProbeRun, Entries, EntryState, ExitRefusal, StateRefusal, TestnetRun,
+};
 use crate::grant::{Counters, Guard, IssueRefusal, Watch};
 use crate::ladder;
 use crate::ledger::AcceptedFill;
 use crate::orphans::Orphans;
 use crate::permit::{
-    self, CancelChoice, CancelPlan, Cancellable, Dropped, Live, PermitRefusal, PermittedCommand,
+    self, CancelForm, CancelPlan, Cancellable, Dropped, Live, PermitRefusal, PermittedCommand,
     PlacePlan, Release, places_of,
 };
 use crate::planner::PlanRefusal;
-use crate::record::{Applied, FillApplied, OrderKey, OrderOp, OrderRecord, OutcomeApplied};
+use crate::record::{
+    Applied, FillApplied, OrdState, OrderKey, OrderOp, OrderRecord, OutcomeApplied, TerminalKind,
+};
 use crate::resync::{MarketState, Placed, Placement, Placing, Seed, VenuePlaced};
+use crate::retain::Spans;
 use crate::sweep::ForeignView;
 
 /// Our orders, by client id, with an index of every venue id they were known by, the
@@ -53,7 +58,9 @@ pub struct Registry {
     /// 0012).
     pub(crate) entries: Entries,
     /// The orders not ours in view, which decide whether the kill switch's cancel everything
-    /// may be an instrument cancel-all (0005's I7; [`Registry::cancel_everything`]).
+    /// may be an instrument cancel-all (0005's I7; [`Registry::cancel_everything`]), and those
+    /// shown resting, which hold a market's places and amends that could add to its position
+    /// (decision 0158; [`Registry::not_ours_resting`]).
     pub(crate) foreign: ForeignView,
     /// The consumer's declaration of an owner-assisted testnet run, under which a market seeded
     /// by hand may be armed (decision 0067; [`Registry::for_testnet_run`]).
@@ -64,8 +71,9 @@ pub struct Registry {
     /// declaration (decision 0148 item 3).
     pub(crate) cod_probe: Option<CodProbeRun>,
     /// Per market, how many times its inventory moved: a place's, a batch's or an amend's
-    /// authorization is refused at submit once it moved since its build in Exit or under an
-    /// orphan cooldown (decisions 0066, 0108), or else since its authorization (decision 0153).
+    /// authorization is refused at submit once it moved since its build in Exit, under an
+    /// orphan cooldown or while an order not ours was shown resting there (decisions 0066, 0108,
+    /// 0158), or else since its authorization (decision 0153).
     positions: Counters,
     /// Which of the process's registries this is: the execution planner plans each account
     /// through one registry only (decision 0068), and only this registry authorizes or
@@ -86,6 +94,14 @@ pub struct Registry {
     /// client ids live events showed while the registry did not hold them (0005's I7,
     /// decision 0108; [`Registry::cancel_orphans`]).
     pub(crate) orphans: Orphans,
+    /// Per namespace, the lowest and highest sequence of the orders this registry built and a
+    /// retention pass forgot (decision 0157 item 5): a place or an insert under a client id
+    /// within it is refused, and a late fill under one is placed as its held record's would be.
+    pub(crate) built_span: Spans,
+    /// Per namespace, the lowest and highest sequence of every order a retention pass forgot
+    /// (decision 0157 item 5): an outcome or a sent report under a client id within it gets a
+    /// terminal record's answer.
+    pub(crate) answer_span: Spans,
     /// A trip the next admission of a place or batch item makes right after it, once: the unit
     /// tests' stand-in for another thread tripping the registry between an admission and its
     /// registration (decision 0139).
@@ -164,8 +180,12 @@ pub enum Routed {
 /// What the registry refused.
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
 pub enum OmsError {
-    /// The registry already holds an order under this client id: a client id is never reused,
-    /// so an order (an Unknown one included) is never placed again under it.
+    /// The registry already holds an order under this client id, or the client id lies within
+    /// the span of the orders it built and a retention pass forgot (decision 0157 item 7): a
+    /// client id is never reused, so an order (an Unknown one included) is never placed again
+    /// under it. A client id within that span the registry never registered is refused too:
+    /// one whose place was refused before its registration and retried after later client ids
+    /// were built and forgotten, so a consumer mints afresh for each place.
     DuplicateCid(ClientOrderId),
     /// The registry holds no order under this client id.
     UnknownCid(ClientOrderId),
@@ -211,6 +231,11 @@ pub enum OmsError {
     /// 0108) and the place or batch item is on `side`, which does not reduce the known,
     /// non-zero position within its size: it was never built.
     OrphanCooldown { inst: InstrumentId, side: Side },
+    /// An order not ours is shown resting on the market (decision 0158) and the place or batch
+    /// item is on `side`, where it does not reduce the known, non-zero position, or does and,
+    /// without the venue's reduce-only flag, takes the side's total past the position's size:
+    /// it was never built.
+    NotOursResting { inst: InstrumentId, side: Side },
 }
 
 impl fmt::Display for OmsError {
@@ -263,6 +288,11 @@ impl fmt::Display for OmsError {
                 f,
                 "the adding side of {inst:?} is suppressed for an orphan cooldown, and a \
                  {side:?} order does not reduce its position within its size"
+            ),
+            OmsError::NotOursResting { inst, side } => write!(
+                f,
+                "an order not ours is shown resting on {inst:?}, and a {side:?} order does not \
+                 reduce its position within its size or carry the venue's reduce-only flag there"
             ),
         }
     }
@@ -412,6 +442,20 @@ impl Registry {
         }
     }
 
+    /// The sum of the exposures of our orders on `inst` and `side`, Exit's admission's measure
+    /// (decision 0063 rule 4), with each order in `ending` counted as it will be once terminal
+    /// with no further fill ([`OrderRecord::exposure_once_ended`]); `None` when it does not fit a
+    /// lot count. The execution planner sizes an unflagged crossing order with it (decision 0156
+    /// item 3).
+    pub(crate) fn exposure_on(
+        &self,
+        inst: InstrumentId,
+        side: Side,
+        ending: &[ClientOrderId],
+    ) -> Option<Lots> {
+        self.exposure_ending(inst, side, &[], ending).others
+    }
+
     /// Whether the market's state and the pre-trade caps would admit the place of `qty` on
     /// `side` of `inst` (reduce-only or classified reducing when `marked`; carrying the venue's
     /// reduce-only flag when `reduce_only`) once each of our
@@ -430,6 +474,9 @@ impl Registry {
         let exposure = self.exposure_ending(inst, side, &[], ending);
         if self.orphan_suppressed(&exposure, Adds::placing(qty).exposure) {
             return Err(OmsError::OrphanCooldown { inst, side });
+        }
+        if self.not_ours_held(&exposure, qty, reduce_only) {
+            return Err(OmsError::NotOursResting { inst, side });
         }
         judge_place(admits, &exposure, qty, (marked, reduce_only))
     }
@@ -453,10 +500,11 @@ impl Registry {
         let exposure = self.exposure_ending(placed.inst, placed.side, &[cid], ending);
         let state = self.entries.admits(placed.inst);
         let suppressed = self.orphans.cooldown(placed.inst).is_some();
+        let held = self.foreign.resting_on(placed.inst);
         permit::judge_amend(
             rec,
             caps,
-            (state, suppressed),
+            (state, suppressed, held),
             &exposure,
             (px, qty, reducing),
         )
@@ -509,20 +557,26 @@ impl Registry {
         #[cfg(test)]
         self.after_admission();
         self.register(order.clone())?;
-        self.held(order.cid);
+        let names = self.held(order.cid);
         Ok(PermittedCommand::holding(
             VenueCommand::Place(order),
             guard,
             self.instance,
             &self.dropped,
-        ))
+        )
+        .naming(names))
     }
 
-    /// Marks the order `cid`'s place built and its command held (decision 0082).
-    fn held(&mut self, cid: ClientOrderId) {
-        if let Some(rec) = self.orders.get_mut(&cid) {
-            rec.set_unissued(true);
-        }
+    /// Marks the order `cid`'s place built here and its command held (decision 0082), giving a
+    /// share of its handle for the command (decision 0157 item 3d).
+    fn held(&mut self, cid: ClientOrderId) -> Vec<Arc<()>> {
+        let rec = self
+            .orders
+            .get_mut(&cid)
+            .expect("the order was just registered");
+        rec.set_unissued(true);
+        rec.set_built_here();
+        vec![rec.handle()]
     }
 
     /// Builds a batch of places of one market from the items the pre-trade caps admit, in the
@@ -543,6 +597,7 @@ impl Registry {
         let guard = orders.first().map(|first| self.state_guard(first.inst));
         let mut plan = PlacePlan::default();
         let mut admitted = Vec::new();
+        let mut names = Vec::new();
         for order in orders {
             let cid = order.cid;
             match self.admit_placement(&order).and_then(|()| {
@@ -551,7 +606,7 @@ impl Registry {
                 self.register(order.clone()).map(|_| ())
             }) {
                 Ok(()) => {
-                    self.held(cid);
+                    names.extend(self.held(cid));
                     admitted.push(order);
                 }
                 Err(refusal) => plan.refused.push((cid, refusal)),
@@ -560,12 +615,15 @@ impl Registry {
         if let Some(guard) = guard
             && !admitted.is_empty()
         {
-            plan.command = Some(PermittedCommand::holding(
-                VenueCommand::PlaceBatch(admitted),
-                guard,
-                self.instance,
-                &self.dropped,
-            ));
+            plan.command = Some(
+                PermittedCommand::holding(
+                    VenueCommand::PlaceBatch(admitted),
+                    guard,
+                    self.instance,
+                    &self.dropped,
+                )
+                .naming(names),
+            );
         }
         Ok(plan)
     }
@@ -577,10 +635,13 @@ impl Registry {
     /// with the earlier ones counted, then batches them.
     pub(crate) fn merge_places(&self, places: Vec<PermittedCommand>) -> PermittedCommand {
         let mut orders = Vec::with_capacity(places.len());
+        let mut names = Vec::with_capacity(places.len());
         let mut guard = None;
-        for place in places {
+        for mut place in places {
             debug_assert_eq!(place.origin(), self.instance);
-            // Each place's hold is spent: the batch holds its order from now on.
+            // Each place's hold is spent: the batch holds its order from now on, and carries
+            // the place's share of its handle (decision 0157 item 3d).
+            names.extend(place.take_names().into_handles());
             let (cmd, built_under, mut hold) = place.into_parts();
             hold.spend();
             match cmd {
@@ -596,12 +657,14 @@ impl Registry {
             self.instance,
             &self.dropped,
         )
+        .naming(names)
     }
 
     /// The guard of a place, a batch or an amend built now on `market`: its state generation,
-    /// checked again at submit (decision 0060), and, in Exit or while an orphan cooldown
-    /// suppresses its adding side, its position revision (0066, 0108); any other's
-    /// authorization watches the revision instead ([`Registry::authorize`], decision 0153).
+    /// checked again at submit (decision 0060), and, in Exit, while an orphan cooldown
+    /// suppresses its adding side or while an order not ours is shown resting there, its
+    /// position revision (0066, 0108, 0158); any other's authorization watches the revision
+    /// instead ([`Registry::authorize`], decision 0153).
     fn state_guard(&mut self, market: InstrumentId) -> Guard {
         let position = self.sized_position_watch(market);
         Guard::state(self.entries.watch(market), position)
@@ -610,12 +673,14 @@ impl Registry {
     /// `market`'s position revision now, watched for a command about to be built under it,
     /// while its admission is judged against the position: in Exit (decision 0066) and while
     /// an orphan cooldown suppresses the adding side (decision 0108; Reviewer B's RB840-2 on
-    /// PR #171). Such a command is refused at submit once a fill or a resync moved the
-    /// inventory since. `None` otherwise, when the position does not size the build: the
-    /// command's authorization watches it then (decision 0153).
+    /// PR #171), and while an order not ours is shown resting on the market (decision 0158 item
+    /// 2). Such a command is refused at submit once a fill or a resync moved the inventory
+    /// since. `None` otherwise, when the position does not size the build: the command's
+    /// authorization watches it then (decision 0153).
     fn sized_position_watch(&mut self, market: InstrumentId) -> Option<Watch> {
-        (self.entries.admits(market) == Ok(Admits::ExitOnly)
-            || self.orphans.cooldown(market).is_some())
+        (matches!(self.entries.admits(market), Ok(Admits::ExitOnly { .. }))
+            || self.orphans.cooldown(market).is_some()
+            || self.foreign.resting_on(market))
         .then(|| self.positions.watch(market))
     }
 
@@ -634,16 +699,23 @@ impl Registry {
     }
 
     /// The one pre-trade path of a place and a batch item: the market's state first (decision
-    /// 0012), then an orphan cooldown's suppression of the adding side (decision 0108), then,
-    /// in Exit, Exit's admission, then both caps (0013 rule 2).
+    /// 0012), then an orphan cooldown's suppression of the adding side (decision 0108), then
+    /// the refusal beside an order not ours shown resting (decision 0158), then, in Exit, Exit's
+    /// admission, then both caps (0013 rule 2).
     fn admit_placement(&self, order: &NewOrder) -> Result<(), OmsError> {
         let admits = self.entries.admits(order.inst).map_err(OmsError::State)?;
-        if self.orders.contains_key(&order.cid) {
+        if self.orders.contains_key(&order.cid) || self.forgot_here(order.cid) {
             return Err(OmsError::DuplicateCid(order.cid));
         }
         let exposure = self.exposure(order.inst, order.side, &[]);
         if self.orphan_suppressed(&exposure, Adds::placing(order.qty).exposure) {
             return Err(OmsError::OrphanCooldown {
+                inst: order.inst,
+                side: order.side,
+            });
+        }
+        if self.not_ours_held(&exposure, order.qty, order.reduce_only) {
+            return Err(OmsError::NotOursResting {
                 inst: order.inst,
                 side: order.side,
             });
@@ -658,8 +730,10 @@ impl Registry {
 
     /// Registers a placement about to be sent, PendingNew, without building its command (an
     /// order learnt otherwise, say). Refused when an order is already registered under its
-    /// client id. A place is built only through [`Registry::place`] or
-    /// [`Registry::place_batch`], under the pre-trade caps.
+    /// client id, or its client id lies within the span of the orders this registry built and
+    /// a retention pass forgot ([`OmsError::DuplicateCid`], decision 0157 item 7). A place is
+    /// built only through [`Registry::place`] or [`Registry::place_batch`], under the pre-trade
+    /// caps.
     pub fn insert(&mut self, placed: NewOrder) -> Result<&OrderRecord, OmsError> {
         self.reap_dropped();
         self.register(placed)
@@ -671,6 +745,9 @@ impl Registry {
     /// 0139).
     fn register(&mut self, placed: NewOrder) -> Result<&OrderRecord, OmsError> {
         let cid = placed.cid;
+        if self.forgot_here(cid) {
+            return Err(OmsError::DuplicateCid(cid));
+        }
         match self.orders.entry(cid) {
             std::collections::hash_map::Entry::Occupied(_) => Err(OmsError::DuplicateCid(cid)),
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -689,6 +766,80 @@ impl Registry {
         self.by_vid.get(vid).copied()
     }
 
+    /// Whether the registry holds `vid` as an order of ours not ended Lost or never sent: such
+    /// an order is that order, whatever client id an event or a row carries, and no order not
+    /// ours is shown resting under it (decision 0158 item 1).
+    ///
+    /// The index names the order that learnt `vid` first. When that order counts on neither
+    /// cap, a live order of ours that learnt `vid` since holds it all the same, as it did when it
+    /// learnt it (item 4).
+    pub(crate) fn held_live(&self, vid: &VenueOrderId) -> bool {
+        match self.cid_of(vid).and_then(|cid| self.orders.get(&cid)) {
+            None => false,
+            Some(rec) if !counts_on_neither(rec.state()) => true,
+            Some(_) => self
+                .orders
+                .values()
+                .any(|rec| !counts_on_neither(rec.state()) && rec.known_vids().any(|v| v == vid)),
+        }
+    }
+
+    /// Whether an order not ours is shown resting on the market of our order `rec` and `rec`,
+    /// as it rests, would be refused beside it (decision 0158 item 2): the planner cancels such
+    /// an order the consumer moves, and places it again once it has ended.
+    pub(crate) fn not_ours_pulls(&self, rec: &OrderRecord) -> bool {
+        let placed = rec.placed();
+        self.foreign.resting_on(placed.inst)
+            && !self
+                .exposure(placed.inst, placed.side, &[placed.cid])
+                .admit_beside_not_ours(rec.exposure(), placed.reduce_only)
+    }
+
+    /// Why Exit's admission would refuse our order `cid` as it rests (decision 0168): its market
+    /// is in Exit, and 0063's rules, judged on the order's mark ([`OrderRecord::reduces`]; on a
+    /// market armed under lease names declaring the venue's reduce-only flag, the flag it was
+    /// placed with alone, decision 0170 item 6), its own [`OrderRecord::exposure`] and every
+    /// other order of ours on its side at its exposure, refuse it. `None` otherwise, or when the
+    /// registry does not hold it.
+    pub(crate) fn exit_refuses(&self, cid: ClientOrderId) -> Option<ExitRefusal> {
+        let rec = self.orders.get(&cid)?;
+        let placed = rec.placed();
+        let venue_flag = self.entries.venue_reduce_only(placed.inst);
+        let mark = ExitMark::of(venue_flag, (rec.reduces(), placed.reduce_only));
+        matches!(self.entries.entry(placed.inst).state(), EntryState::Exit(_))
+            .then(|| self.exposure(placed.inst, placed.side, &[cid]))
+            .and_then(|side| side.admit_exit(mark, rec.exposure()).err())
+    }
+
+    /// Every order of ours on `inst`, not terminal, that Exit's admission refuses as it rests,
+    /// with why, in client id order (decision 0172 item 2): judged as the planner judges the
+    /// orders it holds (decision 0168 item 1), the planner's own included. Empty while `inst` is
+    /// not in Exit. It sends nothing, takes no lease and needs no arming; like every mutating
+    /// call it first applies a trip of the registry's markets to Cancel-only that came since
+    /// (decision 0139) and releases what dropped commands and authorizations held (decisions
+    /// 0084, 0152). fbc-live's Exit path cancels those of them no planner holds
+    /// ([`ExecutionPlanner::holds`](crate::ExecutionPlanner::holds)).
+    pub fn exit_refused_on(&mut self, inst: InstrumentId) -> Vec<(ClientOrderId, ExitRefusal)> {
+        self.reap_dropped();
+        let on = |rec: &&OrderRecord| rec.placed().inst == inst && !rec.state().is_terminal();
+        let mut refused: Vec<(ClientOrderId, ExitRefusal)> = self
+            .orders
+            .values()
+            .filter(on)
+            .filter_map(|rec| Some((rec.cid(), self.exit_refuses(rec.cid())?)))
+            .collect();
+        refused.sort_by_key(|(cid, _)| *cid);
+        refused
+    }
+
+    /// Whether a place or batch item on `exposure`'s side bringing `qty` (carrying the venue's
+    /// reduce-only flag when `flagged`) is refused while an order not ours is shown resting on
+    /// its market (decision 0158 item 2).
+    fn not_ours_held(&self, exposure: &Exposure, qty: Lots, flagged: bool) -> bool {
+        self.foreign.resting_on(exposure.inst)
+            && !exposure.admit_beside_not_ours(Adds::placing(qty).exposure, flagged)
+    }
+
     /// Every venue id the registry knows the order `cid` by.
     pub(crate) fn vids_of(&self, cid: ClientOrderId) -> impl Iterator<Item = &VenueOrderId> {
         self.by_vid
@@ -697,12 +848,35 @@ impl Registry {
             .map(|(vid, _)| vid)
     }
 
-    /// How many orders are registered.
+    /// Removes every venue id the index maps to an order in `gone`, which a retention pass at
+    /// `now` forgets (decision 0157 item 4): ids a fill taught included, so no index names a
+    /// record that is gone. Each such id of an order in `kept`, on the market it names, is kept
+    /// as ended among the orders not ours, stamped `now` (decision 0158 item 6).
+    pub(crate) fn unindex(
+        &mut self,
+        gone: &HashSet<ClientOrderId>,
+        kept: &HashMap<ClientOrderId, InstrumentId>,
+        now: MonoNs,
+    ) {
+        let foreign = &mut self.foreign;
+        self.by_vid.retain(|vid, cid| {
+            if !gone.contains(cid) {
+                return true;
+            }
+            if let Some(&market) = kept.get(cid) {
+                foreign.forgotten(market, vid, now);
+            }
+            false
+        });
+    }
+
+    /// How many orders the registry holds: those a retention pass forgot are not among them
+    /// ([`Registry::retain_ended`]).
     pub fn len(&self) -> usize {
         self.orders.len()
     }
 
-    /// Whether no order is registered.
+    /// Whether the registry holds no order.
     pub fn is_empty(&self) -> bool {
         self.orders.is_empty()
     }
@@ -714,14 +888,25 @@ impl Registry {
     /// namespace's, a non-canonical client id, or no client id and a venue id no order of ours
     /// had) moves that order into or out of view ([`Registry::foreign_in_view`]).
     ///
+    /// Apart from the view, an update under another namespace's, a non-canonical or no client
+    /// id, under no venue id or one no order the registry holds had or one of an order it holds
+    /// as ended Lost or never sent, shows that order resting when it is open or amended, and an
+    /// end shows it gone ([`Registry::not_ours_resting`], decision 0158 items 1 and 4); an end or
+    /// an amend under a new id of an order shown resting does so whatever client id it carries,
+    /// and an end under a venue id no order of ours not ended Lost or never sent holds keeps that
+    /// id as ended (item 6).
+    ///
     /// Every update is a raw order event for the audit sink (decision 0005, I8;
     /// [`Registry::set_audit_sink`]): it reaches the sink before any of it is applied, and the
     /// verdict this returns follows it there, whatever it is (ignored late, stale or for a
     /// superseded venue id, or routed to no order of ours). The consumer calls this in the
-    /// order it receives the events, so the sink holds them in receive order.
+    /// order it receives the events, so the sink holds them in receive order; one that has the
+    /// event's receive time calls [`Self::apply_update_at`], which records it as the order's
+    /// acknowledgement time.
     pub fn apply_update(&mut self, u: &OrderUpdate, key: OrderKey) -> Routed {
         let seq = self.audit.received(u, key);
         let routed = self.route_update(u, key);
+        self.shown_by_update(u);
         // The consumer's tag and removal reason of the order it went to (0098).
         let rec = match &routed {
             Routed::Ours(cid, _) => self.orders.get(cid),
@@ -732,6 +917,21 @@ impl Registry {
             rec.and_then(OrderRecord::removal),
         );
         self.audit.verdict(seq, &routed, tag, removal);
+        routed
+    }
+
+    /// [`Self::apply_update`] of an event received at `now`, on the shard's monotonic clock:
+    /// applied to our order (not ignored), it records `now` as when the order's placement was
+    /// acknowledged unless a time is already ([`OrderRecord::acked_at`]), which the execution
+    /// planner measures a venue's risk-reject window from (decision 0156 item 5). A consumer
+    /// with the event's receive time applies it this way.
+    pub fn apply_update_at(&mut self, u: &OrderUpdate, key: OrderKey, now: MonoNs) -> Routed {
+        let routed = self.apply_update(u, key);
+        if let Routed::Ours(cid, Applied::Advanced | Applied::Amended) = &routed
+            && let Some(rec) = self.orders.get_mut(cid)
+        {
+            rec.note_acked(now);
+        }
         routed
     }
 
@@ -776,6 +976,60 @@ impl Registry {
         };
         let applied = self.with_record(cid, |rec| rec.apply_update(u, key));
         Routed::Ours(cid, applied)
+    }
+
+    /// What `u`, already routed, shows of an order not ours resting (decision 0158 items 1, 4
+    /// and 6).
+    fn shown_by_update(&mut self, u: &OrderUpdate) {
+        let live = u.vid.as_ref().is_some_and(|v| self.held_live(v));
+        let not_ours = !matches!(u.cid, Some(CidMatch::Ours(_)));
+        let terminal = !matches!(
+            u.state,
+            VenueOrderState::Open | VenueOrderState::Amended { .. }
+        );
+        let moves = terminal || matches!(u.state, VenueOrderState::Amended { new_vid: Some(_) });
+        if not_ours && !live {
+            self.not_ours_update(u);
+        } else if moves
+            && u.vid
+                .as_ref()
+                .is_some_and(|v| self.foreign.has_sighting(u.inst, v))
+        {
+            // An end or a move of an order shown resting, under our client id: one of an order
+            // ended Lost or never sent, or one the registry does not hold (item 4).
+            self.not_ours_update(u);
+        } else if terminal && !live {
+            // An end under a venue id no order of ours holds live: kept as ended (item 6).
+            self.foreign.ended(u.inst, u.vid.as_ref());
+        }
+    }
+
+    /// An order event of an order not ours (decision 0158 item 1): open or amended in place, it
+    /// is shown resting, stamped again; amended under a new id, it moves there unless an order of
+    /// ours not ended Lost or never sent holds that id or its old id is kept as ended (item 6);
+    /// ended, it is shown gone.
+    fn not_ours_update(&mut self, u: &OrderUpdate) {
+        match &u.state {
+            VenueOrderState::Open | VenueOrderState::Amended { new_vid: None } => {
+                self.foreign.shown(u.inst, u.vid.as_ref());
+            }
+            VenueOrderState::Amended { new_vid: Some(new) } => {
+                // An amend of an order kept as ended shows nothing resting, under either id
+                // (item 6).
+                let kept_ended = u
+                    .vid
+                    .as_ref()
+                    .is_some_and(|v| self.foreign.kept_ended(u.inst, v));
+                self.foreign.ended(u.inst, u.vid.as_ref());
+                if !kept_ended && !self.held_live(new) {
+                    self.foreign.shown(u.inst, Some(new));
+                }
+            }
+            VenueOrderState::Filled
+            | VenueOrderState::Canceled(_)
+            | VenueOrderState::Rejected(_)
+            | VenueOrderState::Expired => self.foreign.ended(u.inst, u.vid.as_ref()),
+        }
     }
 
     /// Seeds the position on `inst` by hand, from which the fills the ledger accepts then all
@@ -851,6 +1105,13 @@ impl Registry {
     /// nothing and leaving the ledger as it was, when the order's fill sum or the inventory
     /// would overflow, or when the fill comes from another ledger than the first one the
     /// registry took a fill from.
+    ///
+    /// A fill under the client id of an order this registry built and a retention pass forgot
+    /// (within its namespace's built span) is placed against its market's seed as its held
+    /// record's fill would be, and records no live sighting; it is reported
+    /// [`FillRouted::OursUntracked`] when it moves the inventory (decision 0157 item 6). It is
+    /// not checked against the order's instrument and side, which are gone, and the cumulative
+    /// fill it reports is not kept.
     pub fn apply_fill(&mut self, accepted: AcceptedFill<'_, '_>) -> Result<FillRouted, OmsError> {
         self.reap_dropped();
         let ledger = accepted.ledger_id();
@@ -902,7 +1163,10 @@ impl Registry {
             accepted.time(),
             accepted.arrived(),
         );
-        let placement = self.placement(fill.inst, cid.is_some(), &placed);
+        // An order this registry built and forgot was held: its fill is placed as its record's
+        // would be (decision 0157 item 6).
+        let forgot = cid.is_none() && self.forgot_here(ours);
+        let placement = self.placement(fill.inst, cid.is_some() || forgot, &placed);
         let overflow = OmsError::FillOverflow(fill.inst);
         let signed = SignedLots::of(fill.side, fill.qty);
         let inventory = match placement {
@@ -940,13 +1204,21 @@ impl Registry {
                 // another (an amend's new id, before the Amended update), so a later update
                 // naming only that id still reaches it.
                 if let Some(v) = fill.vid() {
-                    self.by_vid.entry(v.clone()).or_insert(cid);
+                    let held = *self.by_vid.entry(v.clone()).or_insert(cid);
+                    // Held as ours from now on, unless ended Lost or never sent (decision 0158
+                    // item 4): no order not ours rests under it.
+                    if held == cid && !counts_on_neither(self.orders[&cid].state()) {
+                        self.foreign.learnt(v);
+                    }
                 }
                 FillRouted::Ours(cid, applied)
             }
             _ => {
-                // A live sighting an untrustworthy snapshot's orphan needs (0005's I7).
-                self.orphans.seen_fill(ours);
+                // A live sighting an untrustworthy snapshot's orphan needs (0005's I7), unless
+                // the registry built and forgot the order (decision 0157 item 6).
+                if !forgot {
+                    self.orphans.seen_fill(ours);
+                }
                 FillRouted::OursUntracked(ours)
             }
         };
@@ -1007,6 +1279,10 @@ impl Registry {
     /// command, so it is never sent on top of what the report claims: the order ends not sent
     /// ([`NotSentReason::StaleAuthorization`]), freeing what it counts, and its command, or
     /// its batch's, is refused at authorization ([`IssueRefusal::Released`]; decision 0084).
+    ///
+    /// For a client id within the span of the orders a retention pass forgot, which the
+    /// registry no longer holds, it changes nothing ([`OutcomeApplied::Unchanged`], as for a
+    /// terminal record; decision 0157 item 6).
     pub fn on_outcome(
         &mut self,
         cid: ClientOrderId,
@@ -1020,6 +1296,9 @@ impl Registry {
             && named != cid
         {
             return Err(OmsError::ItemNamesAnother { cid, item: named });
+        }
+        if self.forgot_any(cid) {
+            return Ok(OutcomeApplied::Unchanged);
         }
         let rec = self.orders.get_mut(&cid).ok_or(OmsError::UnknownCid(cid))?;
         if op == OrderOp::Place && rec.unissued() {
@@ -1043,9 +1322,14 @@ impl Registry {
     }
 
     /// Records the nonce the placement of `cid` was sent with (from its encode receipt), for
-    /// venues that cancel by it. The same nonce again changes nothing; another is refused.
+    /// venues that cancel by it. The same nonce again changes nothing; another is refused. For
+    /// a client id within the span of the orders a retention pass forgot, nothing is recorded
+    /// and nothing refused (decision 0157 item 6).
     pub fn placement_nonce_used(&mut self, cid: ClientOrderId, nonce: u64) -> Result<(), OmsError> {
         self.reap_dropped();
+        if self.forgot_any(cid) {
+            return Ok(());
+        }
         let rec = self.orders.get_mut(&cid).ok_or(OmsError::UnknownCid(cid))?;
         match rec.placement_nonce() {
             Some(known) if known != nonce => Err(OmsError::NonceRecorded(cid)),
@@ -1057,7 +1341,10 @@ impl Registry {
     }
 
     /// Records the amend of `cid` to `px` and `qty` sent at `now` under `rpc`
-    /// ([`OrderRecord::amend_sent`]): false once the order is terminal.
+    /// ([`OrderRecord::amend_sent`]): false once the order is terminal, and for a client id
+    /// within the span of the orders a retention pass forgot (decision 0157 item 6). Whatever
+    /// the order's state, its record then owes the request's outcome, which a retention pass
+    /// keeps it for (item 3d).
     pub fn amend_sent(
         &mut self,
         cid: ClientOrderId,
@@ -1067,7 +1354,11 @@ impl Registry {
         now: MonoNs,
     ) -> Result<bool, OmsError> {
         self.reap_dropped();
+        if self.forgot_any(cid) {
+            return Ok(false);
+        }
         let rec = self.orders.get_mut(&cid).ok_or(OmsError::UnknownCid(cid))?;
+        rec.owe(rpc);
         Ok(rec.amend_sent(px, qty, rpc, now))
     }
 
@@ -1129,8 +1420,14 @@ impl Registry {
     /// now, must stay within both caps ([`IssueRefusal::Capped`]), and, while an orphan
     /// cooldown suppresses the market's adding side, reduce the known, non-zero position
     /// within its size as at build ([`IssueRefusal::OrphanCooldown`]; decision 0108, Reviewer
-    /// B's RB840-2 on PR #171). Cancels and cancel-alls pass, as they pass at build.
-    pub(crate) fn rejudge(&self, cmd: &PermittedCommand) -> Result<(), IssueRefusal> {
+    /// B's RB840-2 on PR #171), and, while an order not ours is shown resting on the market,
+    /// pass 0158's refusal as at build ([`IssueRefusal::NotOursResting`]). Cancels and
+    /// cancel-alls pass, as they pass at build.
+    ///
+    /// Admitted, it says whether 0158's refusal would refuse the place, batch or amend if an
+    /// order not ours came to be shown resting on its market (decision 0158 item 7); false for
+    /// a cancel or a cancel-all.
+    pub(crate) fn rejudge(&self, cmd: &PermittedCommand) -> Result<bool, IssueRefusal> {
         let cids = match (cmd.command(), cmd.built()) {
             (VenueCommand::Amend(_), Some((cid, build))) => {
                 if !self.orders.get(&cid).is_some_and(|r| r.holds_build(build)) {
@@ -1148,8 +1445,9 @@ impl Registry {
                 }
                 cids
             }
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
+        let mut beside = true;
         for side in [Side::Buy, Side::Sell] {
             let ours: Vec<&OrderRecord> = cids
                 .iter()
@@ -1171,17 +1469,22 @@ impl Registry {
             };
             let inst = first.placed().inst;
             let exposure = self.exposure(inst, side, &cids);
+            // The venue's reduce-only exemption holds for the side only when every order of
+            // the command on it carries the flag (decision 0112), for 0158's refusal too.
+            let flagged = ours.iter().all(|r| r.placed().reduce_only);
             if self.orphan_suppressed(&exposure, adds.exposure) {
                 return Err(IssueRefusal::OrphanCooldown { inst, side });
             }
-            // The venue's reduce-only exemption holds for the side only when every order of
-            // the command on it carries the flag (decision 0112).
-            let flagged = ours.iter().all(|r| r.placed().reduce_only);
+            let admitted = exposure.admit_beside_not_ours(adds.exposure, flagged);
+            if !admitted && self.foreign.resting_on(inst) {
+                return Err(IssueRefusal::NotOursResting { inst, side });
+            }
+            beside &= admitted;
             exposure
                 .admit(adds, flagged)
                 .map_err(IssueRefusal::Capped)?;
         }
-        Ok(())
+        Ok(!beside)
     }
 
     /// Releases what `cmd`, a command this registry built and refused at authorization,
@@ -1209,12 +1512,16 @@ impl Registry {
         for cid in places_of(cmd.command()) {
             if let Some(rec) = self.orders.get_mut(&cid) {
                 rec.set_unissued(false);
+                // An outcome of its place is owed from now on (decision 0157 item 3d).
+                rec.set_place_owed();
             }
         }
     }
 
     /// Records the cancel of `cid` sent at `now` under `rpc` ([`OrderRecord::cancel_sent`]):
-    /// false once the order is terminal.
+    /// false once the order is terminal, and for a client id within the span of the orders a
+    /// retention pass forgot (decision 0157 item 6). Whatever the order's state, its record then
+    /// owes the request's outcome, which a retention pass keeps it for (item 3d).
     pub fn cancel_sent(
         &mut self,
         cid: ClientOrderId,
@@ -1222,7 +1529,11 @@ impl Registry {
         now: MonoNs,
     ) -> Result<bool, OmsError> {
         self.reap_dropped();
+        if self.forgot_any(cid) {
+            return Ok(false);
+        }
         let rec = self.orders.get_mut(&cid).ok_or(OmsError::UnknownCid(cid))?;
+        rec.owe(rpc);
         Ok(rec.cancel_sent(rpc, now))
     }
 
@@ -1240,13 +1551,14 @@ impl Registry {
         let exposure = self.exposure(placed.inst, placed.side, &[cid]);
         let state = self.entries.admits(placed.inst);
         let suppressed = self.orphans.cooldown(placed.inst).is_some();
+        let held = self.foreign.resting_on(placed.inst);
         let guard = self.state_guard(placed.inst);
         let origin = self.instance;
         let rec = self
             .orders
             .get_mut(&cid)
             .expect("the order was found above");
-        Live::check(rec, origin, state, suppressed, guard, exposure)
+        Live::check(rec, origin, state, (suppressed, held), guard, exposure)
     }
 
     /// The permit to cancel our order `cid`: it is not terminal (PendingNew, Unknown and an
@@ -1300,10 +1612,11 @@ impl Registry {
     /// apiece; an item with only a reference the batch does not declare goes as a single
     /// cancel (on a venue whose batch cancel takes venue ids only, a client-id cancel carrying
     /// its market); one with no usable reference yet waits for its acknowledgement
-    /// ([`CancelChoice::AwaitAck`]); one with no permit is refused.
+    /// ([`CancelChoice::AwaitAck`](crate::CancelChoice::AwaitAck)); one with no permit is
+    /// refused. Whether an item waits is what [`Registry::cancel_can_name`] answers before.
     pub fn cancel_many(&mut self, cids: &[ClientOrderId], caps: &OrderCaps) -> CancelPlan {
         self.reap_dropped();
-        let batch = caps.batch_cancel.filter(|b| b.max_items > 0);
+        let batch = permit::usable_batch(caps);
         let mut plan = CancelPlan::default();
         let mut items = Vec::new();
         let mut singles = Vec::new();
@@ -1319,15 +1632,10 @@ impl Registry {
                     continue;
                 }
             };
-            if let Some(b) = batch
-                && let Some(item) = permit.batch_item(caps, b.refs)
-            {
-                items.push(item);
-                continue;
-            }
-            match permit.cancel(caps) {
-                CancelChoice::Send(cmd) => singles.push(cmd),
-                CancelChoice::AwaitAck => plan.awaiting_ack.push(cid),
+            match permit.choose(caps) {
+                Some(CancelForm::Item(item)) => items.push((item, permit.order().handle())),
+                Some(CancelForm::Single(cancel)) => singles.push(permit.single(cancel)),
+                None => plan.awaiting_ack.push(cid),
             }
         }
         if let Some(b) = batch {
@@ -1335,6 +1643,18 @@ impl Registry {
         }
         plan.commands.extend(singles);
         plan
+    }
+
+    /// Whether a cancel of our order `cid` built now under `caps` could name it, as
+    /// [`Registry::cancel_many`] would build it (decision 0172 item 2): as an item of the venue's
+    /// cancel-many, where it declares one with room for an item, or as a single cancel. False for
+    /// an order the registry does not hold or that is terminal. It marks nothing, where
+    /// `cancel_many` marks an order no reference can name yet as waiting for its acknowledgement
+    /// ([`OrderRecord::cancel_awaits_ack`]).
+    pub fn cancel_can_name(&self, cid: ClientOrderId, caps: &OrderCaps) -> bool {
+        self.orders.get(&cid).is_some_and(|rec| {
+            !rec.state().is_terminal() && permit::choose_cancel(rec, caps).is_some()
+        })
     }
 
     /// Our orders whose cancel waited for their acknowledgement and can now be built: a
@@ -1420,7 +1740,9 @@ impl Registry {
             .is_some_and(|release| self.release_held(release))
     }
 
-    /// Runs `change` on the registered order `cid`, then indexes every venue id it has.
+    /// Runs `change` on the registered order `cid`, then indexes every venue id it has; unless
+    /// it ended Lost or never sent, no order not ours is shown resting under any of them from
+    /// then on (decision 0158 item 4).
     pub(crate) fn with_record<R>(
         &mut self,
         cid: ClientOrderId,
@@ -1434,8 +1756,25 @@ impl Registry {
         for vid in rec.known_vids() {
             self.by_vid.entry(vid.clone()).or_insert(cid);
         }
+        // Defensive: no `change` today gives a record ended Lost or never sent a venue id it did
+        // not know (a terminal record absorbs every update; the fill path indexes one apart,
+        // under its own guard), but should one, it lifts nothing (item 4).
+        if !counts_on_neither(rec.state()) {
+            for vid in rec.known_vids() {
+                self.foreign.learnt(vid);
+            }
+        }
         out
     }
+}
+
+/// Whether an order in `state` counts on neither cap though the registry holds it: ended Lost
+/// or never sent (decision 0158 item 1).
+fn counts_on_neither(state: OrdState) -> bool {
+    matches!(
+        state,
+        OrdState::Terminal(TerminalKind::Lost | TerminalKind::NotSent(_))
+    )
 }
 
 /// Whether a place of `qty` on `exposure`'s side (reduce-only or classified reducing when
@@ -1449,7 +1788,7 @@ fn judge_place(
 ) -> Result<(), OmsError> {
     let adds = Adds::placing(qty);
     admits
-        .judge(exposure, marked, adds.exposure)
+        .judge(exposure, (marked, reduce_only), adds.exposure)
         .map_err(OmsError::State)?;
     exposure.admit(adds, reduce_only).map_err(OmsError::Capped)
 }

@@ -2,10 +2,13 @@
 //! subscribes to the account's private channels, feeds every rate refusal back to the shared
 //! provider-user budgets, reads the private state QFEX sends, and encodes the v1 order
 //! commands (FBC-blcw, `order.rs`). Recording-only it normalizes nothing and settles no
-//! command; in a probe mode it decodes the private state into events, and settles the arm by
-//! its own echo and a cancel by the `order_response` naming its order (FBC-jxau).
+//! command; in a probe mode, under `production_supervised` or `production_reconnecting`, or with
+//! no mode, it decodes the
+//! private state into events, and settles the arm by its own echo, a cancel by the
+//! `order_response` naming its order (FBC-jxau), and a place by the `order_response` echoing its
+//! client id and symbol exactly (FBC-jdj7).
 //!
-//! It runs in one of two modes:
+//! It runs in one of five modes:
 //!
 //! - **Recording-only** ([`QfexExec::new`]), what a test builds: it refuses the
 //!   cancel-on-disconnect arm, and ends its epoch on every private state frame and on a resync.
@@ -39,6 +42,104 @@
 //!   0132 item 5's (`resync.rs`): a signed positions read, the open orders' pages and the trades of
 //!   the orders it placed, pushed in one bracket once every read has answered, or a reconnect at
 //!   its own deadline; its caps declare the snapshot untrustworthy, so no resync seeds a position.
+//! - **No probe mode** ([`QfexExec::unprobed`], FBC-aecm), for a configuration with no
+//!   `qfex.exec.mode`: the probe's codec without the probe's fences. It authenticates, arms,
+//!   decodes, settles and resyncs as under `preprod_probe`, but for the resync's trades read and
+//!   the orders it holds, which decision 0164 decides (below), so every paragraph below that
+//!   says "in a probe mode" describes it too, and what it refuses unsent is what `order.rs`
+//!   refuses in every mode, the instrument's listed shapes included (decision 0136): neither
+//!   0145's refusal of every place nor 0148 item 4's place stages' fence applies to it. Its
+//!   settings are the probe's keys, read by the probe's rules, and its trade and REST origins
+//!   must be loopback addresses ([`crate::probe::unprobed`]). That rule assumes a direct
+//!   connector, which the caller ensures as the probe ensures it for its own (decision 0132
+//!   item 6): through a SOCKS5 proxy a loopback origin is the proxy host's.
+//!
+//!   The factory never builds it: with `qfex.exec.mode` absent, `caps.exec` stays `None` and
+//!   the factory builds no order-entry codec (decisions 0117 and 0122 item 4, 0143 item 2). Its
+//!   constructor is public, and this crate's tests build it, through a factory of their own that
+//!   declares the probe's caps and plans a loopback stub alone (`tests/unprobed.rs`). Decision
+//!   0166 wires the same codec into the factory under `production_supervised`, through a
+//!   constructor of its own and under three fences (below), as decision 0175 does under
+//!   `production_reconnecting`, and leaves this one's loopback rule
+//!   standing (its item 2). Decision 0163 decides both:
+//!   - its item 3 keeps FBC-blcw's refusal of the arm and FBC-zeb0's rule that a private state
+//!     frame ends the epoch for the recording-only codec alone, amending decision 0132's Order
+//!     of work as 0143 item 4 reads it, so this codec arms and keeps its epoch open as the
+//!     probe's does;
+//!   - its item 4 reads decision 0122 item 4's offline synthetic proof as including those
+//!     tests' sessions against a loopback stub, through a factory a test defines, while no
+//!     `ExecSession` opens QFEX's own plan outside a probe mode.
+//!
+//!   Its resync's read of missed fills is decision 0164's (`resync.rs`, amending 0132 item 5,
+//!   0147 items 2 and 3 and 0163 items 2 and 5), since QFEX production listed an account's
+//!   earlier trades whatever `start_ts` said (FBC-qc6y): once the `get_user_orders` pages end it
+//!   reads, one page in flight, the `get_user_trades` of each order it holds with a venue id and
+//!   placed on an earlier opening, in the order sent, by that venue id
+//!   (`{"type":"get_user_trades","params":{"limit":L,"offset":O,"order_id":"V"}}`, no start
+//!   time), and replays every fill its rows list. A row of another order, or of the order on
+//!   another symbol, rows past its quantity, a full page adding no new trade, a page past
+//!   `floor(q / L) + 1`, or a trade heard live on an earlier opening that the read leaves out each
+//!   ends the epoch, counted. An order shown ended while its fills heard live fall short of the
+//!   filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated is held, owing (FBC-tfxk's race),
+//!   and at each `ResyncEnd` the codec forgets every order but those the pages listed open and an
+//!   owing order not yet read since it became owing. Under either probe mode decision 0132 item 5
+//!   and 0147 stand as decision 0173 amends them (`resync.rs`): an order shown ended short of its
+//!   stated part is held owing there too, its send time bounding the start time, until a
+//!   `fill_response` makes up the part or a finished resync whose trades read began after it went
+//!   owing forgets it. Decision 0166 item 12 admits the read on production on FBC-0hkx's capture;
+//!   under `production_supervised` its fence (a) leaves no order placed on an earlier opening, so
+//!   the read is never sent.
+//!
+//!   With both of the consumer's history keys set (`qfex.exec.history_reread` and
+//!   `qfex.exec.history_wait`, decision 0174 items 1 and 2, read by [`crate::probe::unprobed`] and
+//!   refused under every mode), the epoch's own resync, as it pushes `ResyncEnd` and before it
+//!   forgets anything, watches each order it holds with a venue id, not seen ended, that its
+//!   pages did not list open, and arms a timer of its own at once (`resync.rs`; item 3). Each
+//!   firing lets an order go once `history_wait` has passed since its first read, then, while
+//!   anything is watched, writes a signed `GET /user/historic-orders` read, Normal traffic, from
+//!   the oldest watched send time in whole seconds less 600 s (item 4). A whole answer (2xx,
+//!   decoded, fewer than 1000 rows) lists an order when exactly one row names it, written as
+//!   `add_order` wrote its client id, and says `CANCELLED` (item 5; a row naming it with an
+//!   escape lists nothing and counts as a row naming it); each listed order's trades are read
+//!   again by its venue id as decision 0164 reads
+//!   them, pushing no fill, and their short last page ends it with one `Canceled(Venue)` update
+//!   carrying the larger of its filled part and the lots its trades show. Every other answer
+//!   ends nothing and is counted, and the timer fires again `history_reread` after the reads
+//!   end. Nothing is cancelled or placed. A new opening clears the read in flight, its trades
+//!   reads and the pending timer, keeping the watch; with neither key, none of this runs.
+//! - **`production_reconnecting`** ([`QfexExec::supervised`], decision 0175): the codec under
+//!   `production_supervised` below, whatever is said of that mode holding for it, but that fence
+//!   (a) is lifted and fence (b) asks for no flatness. Every opening authenticates, arms and
+//!   resyncs, having forgotten every order an earlier one placed, so its resync sends no trades
+//!   read; a page listing a row, or a positions row counting an open order, still ends the epoch;
+//!   each non-zero position on a held symbol is a `ResyncPosition`, and one on a symbol not held
+//!   ends the epoch. What the consumer keeps is item 6, which nothing here checks: at each
+//!   epoch's end it starts its registry, fill ledger and link over, and it reconnects after at
+//!   least the lag bound and places on a market it held only once a `position_response` equals
+//!   the position stated.
+//! - **`production_supervised`** ([`QfexExec::supervised`], decision 0166), which the factory
+//!   builds under that mode alone, its caps [`supervised_exec_caps`]: the probe's, with the
+//!   resync's snapshot trustworthy and a 6 s lag bound. It is the codec with no probe mode, every
+//!   paragraph below that says "with no probe mode" describing it too, its request deadline at
+//!   least the 1.5 s risk window (item 3), on `production_probe`'s origins or a loopback stub,
+//!   under three fences (item 4), each counted:
+//!   - **(a) One connection epoch.** Its second or later `on_open` asks for no nonce
+//!     (`nonces_for`), writes nothing, the authentication included, and ends the epoch
+//!     (`openings_refused`), so it never authenticates, arms, resyncs or places again; a
+//!     connection may still open as the consumer's pacing allows.
+//!   - **(b) An empty and flat start.** Its resync ends the epoch before `ResyncEnd` when the
+//!     `get_user_orders` page lists any row (`start_listed`), or a row of `GET /user/positions`,
+//!     on any symbol, counts an open order or states a non-zero position (`start_not_flat`), so
+//!     the session's gate places nothing and nothing is seeded (`resync.rs`).
+//!   - **(c) No filled part from a cancel.** The order update it pushes for a `CANCELLED` or an
+//!     `IOC_CANCELLED` carries `cum_filled` 0, set once decision 0162 item 2 has read the frame's
+//!     own fields, which it still does for the place's second phase; fbc-oms keeps the larger
+//!     part an earlier `FILLED` or `IOC_PARTIALLY_FILLED` stated, and fills settle by
+//!     `fill_response`. Never `quantity` less the unmeasured `quantity_remaining`, which read as
+//!     zero would make each cancel an owed phantom fill.
+//!
+//!   Neither 0145's refusal nor 0148 item 4's fence applies to it. What the record leaves to the
+//!   consumer and the owner (its items 9 and 10) the codec does not check.
 //!
 //! - **Authentication.** On opening, the authentication frame from `src/auth` (its two nonces
 //!   reserved for the open, `nonces_for`) and a timer for QFEX's deadline: the server closes a
@@ -100,18 +201,41 @@
 //!   as a run of `2`s), is refused (`DecodeError::Malformed`) and ends the epoch, in every state
 //!   (0134 item 6). So does a frame that repeats a member or matches two envelopes.
 //! - **Private state.** An `order_response` whose status is `RATE_LIMITED` holds every frame
-//!   budget, as an echo naming no bucket does. Recording-only, every other private state frame
+//!   budget, cancels included, and so, in the modes that decode, does a `get_order_response`
+//!   with that status: only a request's echo names a bucket (0126), and neither frame carries
+//!   one, though the second answers queries alone. Recording-only, every other private state frame
 //!   is inspected, each number exactly ([`PrivateState`]), with no event, and ends the epoch
 //!   (FBC-zeb0), and a resync asks to reconnect. In a probe mode, where FBC-zeb0's rule no
-//!   longer holds (decision 0143 item 4), each is decoded (`private.rs`, decision 0132 items 5
-//!   and 8) with the epoch kept open: an `order_response` into an order update, a live `FILLED`
-//!   ending the order only when its `quantity_remaining` is zero; a `fill_response` into a
-//!   fill keyed by its `trade_id`; a `position_response` into the account's position; a page no
-//!   read asked for into nothing; and one on a symbol the spec table does not hold into
-//!   nothing, counted (decision 0147 item 2). Each event carries no venue time. A frame not as
-//!   documented, an unmapped status among them, is a decode error and pushes nothing; only a
-//!   frame the codec does not recognise ends the epoch. A page the resync asked for is read by
-//!   the resync (`resync.rs`).
+//!   longer holds (decision 0143 item 4), and in the codec with no probe mode (FBC-aecm, where
+//!   decision 0163 item 3 keeps it from holding), each is decoded (`private.rs`, decision
+//!   0132 items 5 and 8) with the epoch kept open: an `order_response` into an order update, a
+//!   live `FILLED` ending the order only when its `quantity_remaining` is zero, its post-only
+//!   and reduce-only flags where it echoes them (FBC-jdj7); one of a reject status into no
+//!   update, but the refusal of the place it names or an error no request carries, as the
+//!   commands' paragraphs below say; a `fill_response` into a fill keyed by its `trade_id`; a
+//!   `position_response` into the account's position; a page no read asked for into nothing; a
+//!   `get_order_response` into nothing, as the next paragraph says; and one on a symbol the spec
+//!   table does not hold into nothing, counted (decision 0147 item 2).
+//!   Each event carries no venue time. A frame not as documented, an unmapped status among them,
+//!   is a decode error and pushes nothing; only a frame the codec does not recognise ends the
+//!   epoch. A page the resync asked for is read by the resync (`resync.rs`).
+//! - **The answer to a query (FBC-1ef2).** QFEX's
+//!   [get_order page](https://docs.qfex.com/websocket/channels/trade/get_order) and trade
+//!   AsyncAPI, read 2026-12-11, answer a `get_order` in an envelope of its own, a
+//!   `get_order_response` holding an `order_response`'s members. No capture shows this answer:
+//!   the probe, which took the captures, sends no `get_order`. In every mode that decodes it is
+//!   held to an `order_response`'s shape (`private.rs` says where more loosely), counted
+//!   (`order_answers`) and pushes nothing, asked for or not, with the epoch kept open; one not
+//!   as documented is a decode error, as above. So a query still ends `Unknown` at its deadline
+//!   and leaves its order to fbc-oms's Unknown ladder as it was (decision 0156's Consequences).
+//!   The answer ends, revives and shrinks no order, settles no cancel or place, and holds no
+//!   query as answered, whatever it states: the records do not say which query it answers, what
+//!   its `status` and `quantity_remaining` mean or how QFEX answers for an order that has ended
+//!   (FBC-39up). Until its deadline, then, the query counts as in flight, answered or not, and a
+//!   cancel of the same order sent meanwhile is settled by no reply, as the cancels' paragraph
+//!   below says: a `CANCELLED` ends the order, and the cancel ends `Unknown`. The recording-only
+//!   codec does not recognise the answer and ends its epoch on it, as it does on every private
+//!   state frame.
 //! - **Commands.** A limit GTC, ALO (post-only) or limit IOC place, and a cancel or an order
 //!   query by the venue's order UUID, each one frame naming its request with the consumer's
 //!   deadline and labelled with its command's traffic class, sent only on an authenticated
@@ -120,17 +244,76 @@
 //!   with `qfex.exec.production_places` every place but the place stages' two shapes at the
 //!   minimum (`order::staged`, decision 0148 item 4), but the probe's one arm per epoch, [`ARM`],
 //!   charged as the rate page's 0.1 for `cancel_on_disconnect` under `Control`, which charges both
-//!   buckets since the page names none for it. While the resync's open-order pages run, a query,
-//!   answered in the same kind of frame, is refused `NotSent(Backpressure)` with nothing written
-//!   (item 5).
-//!   No reply settles a request but the probe's arm, as above, and its cancels (decision 0132
-//!   item 8): a `CANCELLED` `order_response` naming a cancel's order accepts it at
-//!   `AckLevel::Final`, pushed before the order's update, and a `NO_SUCH_ORDER` one rejects it
-//!   `RejectKind::NotFound` and ends nothing, each only while that cancel is the one request in
-//!   flight naming the order, a query of it counted, and the order id compared exactly. An err
-//!   or an ack settles no cancel, whatever it echoes, and nothing settles a place, whose
-//!   client-id echo no capture shows yet: each other request ends `Unknown` at its deadline.
-//!   Recording-only, no reply settles anything but its deadline.
+//!   buckets since the page names none for it. While the resync's open-order pages run, a query
+//!   is refused `NotSent(Backpressure)` with nothing written: item 5 allows one reply of a kind
+//!   in flight and takes a query's answer for an `all_orders_response`, as the pages'. QFEX's
+//!   pages now give each an envelope of its own, so by them neither could be read as the other,
+//!   but no capture shows it, and the refusal stands until a record changes it (FBC-39up).
+//!   No reply settles a request but the probe's arm, as above, its cancels and its places
+//!   (decision 0132 item 8), each answer pushed before the order's update:
+//!   - **A cancel.** A `CANCELLED` `order_response` naming a cancel's order accepts it at
+//!     `AckLevel::Final`, and a `NO_SUCH_ORDER` one rejects it `RejectKind::NotFound` and ends
+//!     nothing, each only while that cancel is the one request in flight naming the order, a
+//!     query of it counted, and the order id compared exactly.
+//!   - **A place** (FBC-jdj7), once the place stages' captures showed every `ACK`, end and fill
+//!     echoing our client id byte for byte (`fixtures/qfex/exec-recorded/places-production/`):
+//!     the first `order_response` while it is in flight whose `client_order_id` and `symbol`
+//!     are the place's, byte for byte as written (an escaped or re-cased echo is not), answers
+//!     it, its item naming our client id and the `order_id`. `ACK` accepts it at
+//!     `AckLevel::Provisional`, as the caps' `AckModel::TwoPhase` gives (item 6); `FILLED`,
+//!     `IOC_PARTIALLY_FILLED` or `IOC_CANCELLED` accepts it at Final, as executed; and a status
+//!     of the enums page's refusals (`private::REJECTS`) rejects it with the status as its
+//!     code, and is no update.
+//!   - **A place's second phase** (decision 0085's `two_phase_ack`: a final acceptance or an
+//!     asynchronous reject within the window; Paradex's is decision 0092). A place accepted
+//!     provisionally awaits its second phase on its epoch:
+//!     - an executed status naming its order accepts it at Final;
+//!     - a `CANCELLED` naming it with nothing filled and no cancel of ours standing for it
+//!       refuses it, as the crossing post-only's `ACK` then `CANCELLED` showed
+//!       (`ExecEvent::AsyncReject`, `PostOnlyWouldCross` for a post-only place and `Other`
+//!       otherwise, as 0092 has Paradex's order closed unfilled; QFEX ends an IOC unfilled with
+//!       `IOC_CANCELLED`, an executed status, and a plain `CANCELLED` of an IOC, which no page
+//!       describes and no capture shows, is read as any place's). Something filled is a
+//!       `fill_response` naming the order since its `ACK`, or a `CANCELLED` stating a part
+//!       filled and a part left; its `quantity_remaining` alone is not read for it, since the
+//!       committed captures zero it and no page says whether a cancelled order's is what was
+//!       left or zero. A `CANCELLED` after something filled accepts it at Final. One our cancel
+//!       asked for ends the wait with nothing more; a cancel of ours answered `NO_SUCH_ORDER`
+//!       stands no longer, while one gone `Unknown`, or refused by the session's buckets after
+//!       its encode (no call tells the codec), still does;
+//!     - a reject status echoing its client id and symbol exactly refuses it, with the status as
+//!       its code;
+//!     - and otherwise the first `position_response` of its instrument after its `ACK` accepts
+//!       it at Final. QFEX sends nothing more of an order that rests, and the codec has no clock
+//!       and can push nothing from a timer (fbc-core's `ExecCodec::on_timer` takes no sink), so
+//!       the window's end cannot be its final phase. In every capture QFEX followed each order's
+//!       changes with a `position_response`, after the crossing post-only's `CANCELLED` too, so
+//!       that frame is the first that shows the order passed. The scrub wrote every symbol as
+//!       one placeholder, so the captures cannot show that the position after an `ACK` was of
+//!       the order's own instrument, and positions also came with no order event before them.
+//!       This frame is no reply naming the order: decision 0162 makes it the one exception to
+//!       decision 0132 item 8's rule that nothing is matched by arrival order. Where it reads
+//!       wrong the place is labelled, never moved: no position leaves it provisional, and after
+//!       the position a `CANCELLED` is an order update alone and a reject status answers no
+//!       place, as below, while an `AsyncReject` would change nothing in fbc-oms either.
+//!
+//!     A new epoch forgets what awaits.
+//!   - **A reject status that answers no place** (FBC-valg), no place in flight or awaiting its
+//!     second phase being echoed exactly: it names none, or one inexactly (a re-cased or escaped
+//!     client id, another symbol), or the place it names was made final by a position, was
+//!     answered or is past its deadline already, or is not one this codec sent on the epoch. It
+//!     settles nothing and ends no order, so an order it names goes on counting as resting in
+//!     fbc-oms (decision 0162 item 3), and the consumer is told: it is counted
+//!     (`rejects_unmatched`) and pushed as `ExecEvent::UncorrelatedError`, with its kind and the
+//!     status as its code, which fbc-live's link notes as a problem. One read before the stream
+//!     is authenticated is pushed right after the event that reports it so, since a consumer
+//!     reads an error before that event as a refused login, and is dropped, counted alone, when
+//!     the epoch ends first. One on a symbol the spec table does not hold is counted and pushes
+//!     nothing, as every order frame on one is (decision 0147 item 2).
+//!
+//!   An err or an ack settles no cancel and no place, whatever it echoes, and an
+//!   `order_response` echoing no place in flight answers none: each such request ends `Unknown`
+//!   at its deadline. Recording-only, no reply settles anything but its deadline.
 //!
 //! Each frame and its rate charge: the authentication as one tenth of a weight unit under
 //! `Control` (the rate page lists no weight for it, and `Control` charges both buckets), each
@@ -150,26 +333,31 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fbc_core::{
-    AckLevel, ConfigError, ConnState, CtxCall, DecodeError, DecodeScope, Effect, Effects,
-    EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpResponse, HttpTag,
-    Inbound, InboundSpans, ItemRef, NotSentReason, OpKind, PathStamps, RateCharge, RawFrame,
-    Reject, RejectKind, RpcCall, RpcId, SpecTable, StreamId, SubmitOutcome, TimerTag, TrafficClass,
-    VenueCommand, VenueConfig, VenueMeta, VenueOrderId, WireSlice,
+    AccountKey, AckLevel, ConfigError, ConnState, CtxCall, DecodeError, DecodeScope, Effect,
+    Effects, EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpResponse,
+    HttpTag, Inbound, InboundSpans, ItemRef, Lots, NotSentReason, OpKind, OrderRef, OrderUpdate,
+    PathStamps, RateCharge, RawFrame, Reject, RejectKind, RpcCall, RpcId, SpecTable, StreamId,
+    SubmitOutcome, TimerTag, TrafficClass, VenueCommand, VenueConfig, VenueMeta, VenueOrderId,
+    WireSlice,
 };
 
 use self::echo::Envelope;
 use self::json::{Kind, Member, Node};
-use self::private::{Decoded, Misread, Status};
+use self::order::PlaceKey;
+use self::private::{Decoded, Echo, Misread, Status};
 use crate::account_reads;
 use crate::auth::TradeAuth;
-use crate::probe::{Environment, KEY_EXEC_MODE, Probe};
+use crate::probe::{Environment, ExecMode, HistoryKeys, KEY_EXEC_MODE, Probe, Settings};
 use crate::rate;
 
-pub use self::caps::{RISK_REJECT_WINDOW, probe_exec_caps};
+pub use self::caps::{
+    RISK_REJECT_WINDOW, SUPERVISED_SNAPSHOT_LAG_BOUND, probe_exec_caps, supervised_exec_caps,
+};
 pub use self::echo::{ARM, ErrCode};
 pub use self::ids::{CLIENT_ID_FORMAT, is_venue_order_id};
+pub(crate) use self::order::json_string;
 pub(crate) use self::private::exact;
-pub use self::private::{OrderStatus, PrivateState};
+pub use self::private::{OrderStatus, PrivateState, REJECTS};
 pub use self::resync::{ResyncEvidence, TRADES_WEIGHT};
 
 /// The trade WebSocket, the codec's one stream.
@@ -212,23 +400,50 @@ pub struct QfexExecCounts {
     /// Private state frames inspected or decoded, valid or not; recording-only, each ended its
     /// epoch.
     pub private_state: u64,
-    /// `order_response` frames, in a probe mode, whose status it does not map (decision 0132
-    /// item 8); each was a decode error with the epoch open.
+    /// `order_response` frames, in a probe mode or with none, whose status it does not map
+    /// (decision 0132 item 8); each was a decode error with the epoch open.
     pub unmapped_statuses: u64,
-    /// Order, fill and position frames, in a probe mode, on a symbol the spec table does not
-    /// hold: each pushed nothing (decision 0147 item 2).
+    /// Order, fill and position frames, in a probe mode or with none, on a symbol the spec
+    /// table does not hold: each pushed nothing (decision 0147 item 2).
     pub unheld: u64,
-    /// Pages of open orders and of trades, in a probe mode, that no read of the codec asked
-    /// for: each was inspected and pushed nothing.
+    /// Pages of open orders and of trades, in a probe mode or with none, that no read of the
+    /// codec asked for, and with no mode a trades page of the history's that came after its
+    /// deadline (decision 0174 item 4): each was inspected and pushed nothing.
     pub pages_unasked: u64,
+    /// In every mode that decodes, `get_order_response` frames read, the documented answer to a
+    /// `get_order` query, which no capture shows (FBC-1ef2), one refusing the query included:
+    /// each pushed nothing and settled nothing, whether a query of its order was in flight or not
+    /// (decision 0156's Consequences). One whose status is `RATE_LIMITED` is counted in
+    /// `rate_holds` alone, and one not as documented is a decode error, not counted here.
+    pub order_answers: u64,
     /// Cancels accepted, each by a `CANCELLED` `order_response` naming its order (decision
     /// 0132 item 8).
     pub cancels_accepted: u64,
     /// Cancels rejected, each by a `NO_SUCH_ORDER` `order_response` naming its order (decision
     /// 0132 item 8).
     pub cancels_not_found: u64,
+    /// Places accepted by the first `order_response` echoing their client id and symbol exactly:
+    /// provisionally by an `ACK`, at Final by an executed status (decision 0132 item 8).
+    pub places_accepted: u64,
+    /// Places rejected, each by a status of the enums page's refusals echoing it exactly while
+    /// in flight (decision 0132 item 8).
+    pub places_rejected: u64,
+    /// Reject statuses that echoed no place in flight and none awaiting its second phase
+    /// (decision 0132 item 8): each settled nothing and was pushed as an
+    /// `ExecEvent::UncorrelatedError` (FBC-valg), but one on a symbol the spec table does not
+    /// hold (decision 0147 item 2) and one whose epoch ended before it was authenticated.
+    pub rejects_unmatched: u64,
+    /// Provisional acceptances followed by a final one: an executed status naming the order, a
+    /// `CANCELLED` after something filled, or the next position of its instrument (decision
+    /// 0085, FBC-jdj7).
+    pub places_final: u64,
+    /// Provisional acceptances followed by an asynchronous reject (decision 0085): a `CANCELLED`
+    /// with nothing filled and no cancel of ours standing for the order, or a reject status
+    /// echoing the place exactly.
+    pub places_refused: u64,
     /// `CANCELLED` and `NO_SUCH_ORDER` frames naming an order more than one request in flight
-    /// names, a cancel or a query: each settled nothing (decision 0132 item 8).
+    /// names, a cancel or a query, one whose answer was read included: each settled nothing
+    /// (decision 0132 item 8).
     pub replies_naming_several: u64,
     /// Frames refused as not a JSON object, a repeated member, or two envelopes at once.
     pub undecodable: u64,
@@ -240,11 +455,80 @@ pub struct QfexExecCounts {
     pub full_pages: u64,
     /// Order rows and trade rows a resync's pages listed again, by `order_id` or `trade_id`.
     pub duplicate_rows: u64,
-    /// Trade rows a resync read for an order this codec did not place: none was pushed.
+    /// Trade rows a resync read, under either probe mode, for an order this codec did not place:
+    /// none was pushed. With no probe mode such a row ends the epoch (`trades_other_order`).
     pub unplaced_trades: u64,
     /// Order rows and positions a resync read on a symbol the spec table does not hold: none
     /// was pushed (decision 0147 item 2).
     pub unheld_rows: u64,
+    /// With no probe mode, held orders with no venue id when a resync fixed its read list: none
+    /// was read, since no row could be matched to it (decision 0164 item 4).
+    pub orders_unbound: u64,
+    /// With no probe mode, epochs a trades row ended by naming no order or another order than
+    /// the one its page was asked for (decision 0164 item 6).
+    pub trades_other_order: u64,
+    /// With no probe mode, epochs a trades row of the order asked for ended by naming a symbol
+    /// that is not the order's instrument, held or not (decision 0164 item 6).
+    pub trades_other_symbol: u64,
+    /// With no probe mode, epochs ended by an order's trades rows passing its quantity
+    /// (decision 0164 item 6).
+    pub trades_overfilled: u64,
+    /// With no probe mode, epochs ended by an order's read missing a trade id heard live on an
+    /// earlier opening since the last resync that pushed `ResyncEnd` (decision 0164 item 7).
+    pub trades_heard_unlisted: u64,
+    /// With no probe mode, epochs ended by a full trades page adding no new `trade_id` (decision
+    /// 0164 item 7).
+    pub trades_repeated: u64,
+    /// With no probe mode, epochs ended by an order's read asking past its last page, `floor(q /
+    /// L) + 1` pages at most, or past `u32`'s offsets (decision 0164 item 7).
+    pub trades_past_bound: u64,
+    /// With no probe mode, orders a resync's `ResyncEnd` forgot (decision 0164 item 8).
+    pub orders_forgotten: u64,
+    /// In every mode that decodes, orders that became owing: their end shown while their fills'
+    /// lots fell short of the filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated (decision
+    /// 0164 item 3; under either probe mode decision 0173 item 3).
+    pub orders_owing: u64,
+    /// Under `production_supervised`, openings after the first: each wrote nothing and ended its
+    /// epoch (decision 0166's fence (a)). Zero under `production_reconnecting`, which serves every
+    /// opening (decision 0175 item 2).
+    pub openings_refused: u64,
+    /// Under `production_supervised` or `production_reconnecting`, resyncs whose
+    /// `get_user_orders` page listed a row: each ended its epoch before `ResyncEnd` (decision
+    /// 0166's fence (b), decision 0175 item 3). Under the second an order still open after a drop
+    /// counts here on every attempt to start.
+    pub start_listed: u64,
+    /// Under `production_supervised`, resyncs whose `GET /user/positions` counted an open order
+    /// or stated a position on any symbol, and under `production_reconnecting` those that counted
+    /// an open order or stated a position on a symbol the spec table does not hold: each ended its
+    /// epoch before `ResyncEnd` (decision 0166's fence (b), decision 0175 item 3).
+    pub start_not_flat: u64,
+    /// With no mode and both history keys, `GET /user/historic-orders` reads written (decision
+    /// 0174 item 7).
+    pub history_reads: u64,
+    /// History reads that came back an `HttpFailure`, a status outside 2xx, or an answer
+    /// `decode_historic` refuses: each ended nothing (decision 0174 items 6 and 7).
+    pub history_failed: u64,
+    /// History reads whose page held 1000 rows or more: each ended nothing (decision 0174
+    /// items 6 and 7).
+    pub history_full: u64,
+    /// History answers that came when no history read of the codec's own was in flight on its
+    /// epoch: each was refused and ended nothing (decision 0174 items 6 and 7).
+    pub history_unasked: u64,
+    /// Watched orders a whole history read named in one row under a `terminal_status` other than
+    /// `CANCELLED`: each was not listed (decision 0174 items 6 and 7).
+    pub history_other_status: u64,
+    /// Watched orders two or more rows of a whole history read named: each was not listed
+    /// (decision 0174 items 6 and 7).
+    pub history_repeated: u64,
+    /// Trades reads of listed orders that ended nothing: a page 0164 items 6 and 7 would refuse,
+    /// or one past its deadline; each order stayed watched (decision 0174 items 5 and 7).
+    pub history_trades_failed: u64,
+    /// Watched orders the history ended, each by one `Canceled(Venue)` update (decision 0174
+    /// item 5).
+    pub history_ended: u64,
+    /// Watched orders that left the watch at the bound, `qfex.exec.history_wait` past their
+    /// first read (decision 0174 item 7).
+    pub history_expired: u64,
 }
 
 impl QfexExecCounts {
@@ -271,20 +555,100 @@ enum Phase {
 /// Every channel confirmed.
 const ALL_CONFIRMED: u8 = (1 << CHANNELS.len()) - 1;
 
-/// What a request in flight on the current epoch was sent as: the arm, a place, or a cancel or
-/// a query naming the venue's order id.
+/// What a request in flight on the current epoch was sent as: the arm, a place by what a reply
+/// must echo of it, or a cancel or a query naming the venue's order id.
 #[derive(Clone, Debug)]
 enum Sent {
     Arm,
-    Place,
+    Place(PlaceKey),
     Cancel(VenueOrderId),
     Query(VenueOrderId),
+}
+
+/// A place an `ACK` accepted provisionally on the current epoch, awaiting its second phase
+/// (decision 0132 items 6 and 8, decision 0085, FBC-jdj7): its request, what a reject status must
+/// echo of it ([`PlaceKey`]), its order, and what decides the phase.
+#[derive(Clone, Debug)]
+struct Awaiting {
+    rpc: RpcId,
+    key: PlaceKey,
+    vid: VenueOrderId,
+    /// Whether a cancel of ours naming the order stands: sent, and not answered `NO_SUCH_ORDER`.
+    /// Its `CANCELLED` is then ours, and refuses nothing.
+    cancelled: bool,
+    /// Whether a `fill_response` naming the order came since its `ACK`.
+    filled: bool,
+}
+
+impl Awaiting {
+    /// Its request's item: the order by our client id and the venue's.
+    fn item(&self) -> ItemRef {
+        ItemRef {
+            idx: 0,
+            cid: Some(self.key.cid),
+            vid: Some(self.vid.clone()),
+        }
+    }
+
+    /// Its refusal, with `kind`, the status QFEX gave as its `raw`, and `code` where the status
+    /// is one of [`private::REJECTS`]: the order by our client id and the venue's.
+    fn refusal(&self, kind: RejectKind, code: Option<&str>, raw: &str) -> ExecEvent {
+        ExecEvent::AsyncReject {
+            target: OrderRef::Both(self.key.cid, self.vid.clone()),
+            op: OpKind::Place,
+            reject: Reject {
+                kind,
+                venue_code: code.map(Into::into),
+                raw: Arc::from(raw),
+            },
+        }
+    }
+}
+
+/// Which of its five modes the codec runs in: what it decodes, answers and lets through.
+#[derive(Copy, Clone, Debug)]
+enum Mode {
+    /// Recording-only ([`QfexExec::new`]).
+    Recording,
+    /// Either probe mode ([`QfexExec::probe`]), with its settings.
+    Probe(Probe),
+    /// No probe mode ([`QfexExec::unprobed`], FBC-aecm), with its settings.
+    Unprobed(Settings),
+    /// `production_supervised` ([`QfexExec::supervised`], decision 0166): the codec with no
+    /// probe mode under three fences, with its settings.
+    Supervised(Settings),
+    /// `production_reconnecting` ([`QfexExec::supervised`], decision 0175): every epoch served,
+    /// each one the first of a codec that placed nothing, started with no order open and
+    /// whatever position the account holds.
+    Reconnecting(Settings),
+}
+
+impl Mode {
+    /// The settings of a mode that decodes: either probe mode's, or those of the codec with no
+    /// probe mode; `None` for the recording-only codec.
+    fn settings(self) -> Option<Settings> {
+        match self {
+            Mode::Recording => None,
+            Mode::Probe(probe) => Some(probe.settings()),
+            Mode::Unprobed(settings)
+            | Mode::Supervised(settings)
+            | Mode::Reconnecting(settings) => Some(settings),
+        }
+    }
+
+    /// Whether it trades on production: `production_supervised` or `production_reconnecting`,
+    /// whose start lists no order and whose cancels state no filled part (decision 0166's
+    /// fences (b) and (c), decision 0175 items 3 and 5).
+    fn production(self) -> bool {
+        matches!(self, Mode::Supervised(_) | Mode::Reconnecting(_))
+    }
 }
 
 /// How the codec's mode lets places through (decisions 0145 and 0148 item 4). It derives
 /// nothing: it is only matched by value.
 enum Placing {
-    /// Recording-only and `preprod_probe`: every place `order.rs` sends.
+    /// Recording-only, `preprod_probe`, no probe mode, `production_supervised` (decision 0166
+    /// item 2) and `production_reconnecting` (decision 0175): every place `order.rs` sends.
     Sent,
     /// `production_probe` without `qfex.exec.production_places`: none (decision 0145).
     Refused,
@@ -292,19 +656,23 @@ enum Placing {
     Stages,
 }
 
-/// The order-entry codec for one QFEX account's trade WebSocket, recording-only or in a probe
-/// mode. It sends no client keepalive: QFEX's server pings keep an authenticated connection
-/// alive, as its authenticate page says and an hour-long hold measured on production only (the
-/// module's liveness paragraph, FBC-sbbl).
+/// The order-entry codec for one QFEX account's trade WebSocket. It sends no client keepalive:
+/// QFEX's server pings keep an authenticated connection alive, as its authenticate page says and
+/// an hour-long hold measured on production only (the module's liveness paragraph, FBC-sbbl). It
+/// runs recording-only, in a probe mode, under `production_supervised` (decision 0166) or
+/// `production_reconnecting` (decision 0175), or with none.
 pub struct QfexExec {
     auth: TradeAuth,
     /// Each command's deadline, after which it ends `Unknown`.
     rpc_timeout: Duration,
-    /// The probe mode's settings; `None` for the recording-only codec.
-    probe: Option<Probe>,
+    /// Its mode, and the mode's settings.
+    mode: Mode,
     phase: Phase,
     /// How many times a stream opened: the current epoch's number.
     opens: u32,
+    /// Whether the trade stream opened before: under `production_supervised` every later
+    /// opening writes nothing and ends its epoch (decision 0166's fence (a)).
+    opened: bool,
     /// The request the current epoch's arm was encoded as, once it was. It stays set once the
     /// arm is answered, so a later arm on the epoch is still refused and the arm's echo is still
     /// kept as its own.
@@ -328,8 +696,9 @@ pub struct QfexExec {
     arm_rate_refused: bool,
     /// The requests encoded on the current epoch that neither their deadline nor an answer has
     /// ended, in order, each with what it was sent as: the arm is answered by its own echo
-    /// (decision 0132 item 1), and a cancel by an `order_response` naming its order while no
-    /// other request in flight names it (item 8). Nothing else settles here.
+    /// (decision 0132 item 1), a cancel by an `order_response` naming its order while no
+    /// other request in flight names it, and a place by one echoing its client id and symbol
+    /// exactly (item 8). Nothing else settles here.
     ///
     /// As `armed` says, a request the session's buckets refused after it was encoded stays here
     /// until the epoch ends: a `CANCELLED` or `NO_SUCH_ORDER` naming its order would then answer
@@ -337,28 +706,44 @@ pub struct QfexExec {
     /// nothing), and a second cancel of that order would leave each unsettled until its
     /// deadline. A runtime callback for an encoded request left unwritten would make it exact.
     in_flight: Vec<(RpcId, Sent)>,
+    /// The places accepted provisionally on the current epoch that await their second phase,
+    /// in the order accepted; a new epoch forgets them, as Paradex's codec does (decision 0092).
+    awaiting: Vec<Awaiting>,
+    /// The reject statuses the current epoch read before it was authenticated that answered no
+    /// place, in order, pushed once it is (`confirmed`); a new epoch drops them.
+    refused_early: Vec<Reject>,
     counts: QfexExecCounts,
     last: Option<PrivateState>,
-    /// The REST origin the probe's guard admitted, without a trailing `/`; empty for the
+    /// The REST origin its mode's guard admitted, without a trailing `/`; empty for the
     /// recording-only codec, which reads nothing over REST.
     rest: String,
     /// The orders this codec placed and has not seen end, across its epochs (decision 0132
     /// item 5): each leaves on an order update showing it ended, for `ended` or for good
-    /// (`resync.rs`). As `armed` says, a place the session's buckets refused after it was
-    /// encoded is recorded all the same; it only moves the trades read's start time earlier,
-    /// the cautious side.
+    /// (`resync.rs`), or, with no probe mode, when a resync forgets it (decision 0164 item 8). As
+    /// `armed` says, a place the session's buckets refused after it was encoded is recorded all
+    /// the same; it only moves the trades read's start time earlier, the cautious side, or, with
+    /// no probe mode, is counted unbound and forgotten at the next `ResyncEnd`, since no reply
+    /// binds it a venue id.
     placed: Vec<resync::Placed>,
     /// The orders an order update ended on an epoch whose resync had not ended, placed on an
     /// earlier epoch, until a resync ends: the fills they missed are not read yet (`resync.rs`).
+    /// In every mode that decodes, also each owing order, whatever its epoch (decision 0164 item
+    /// 3; under either probe mode decision 0173 item 3).
     ended: Vec<resync::Placed>,
     /// Whether the current epoch's resync has pushed its `ResyncEnd`.
     resynced: bool,
     /// The latest `fill_response` time this codec decoded, in whole Unix seconds.
     latest_fill_secs: Option<u64>,
+    /// How many places it recorded: the next place's place in the order sent (decision 0164
+    /// item 4).
+    places: u64,
     /// The resync in flight on the current epoch.
     resync: Option<resync::Resync>,
     /// What the last resync showed, finished or not.
     last_resync: Option<ResyncEvidence>,
+    /// With no probe mode and both of decision 0174's keys set, the orders it watches and the
+    /// reads that may end them (`resync.rs`); `None` otherwise.
+    history: Option<resync::History>,
 }
 
 impl QfexExec {
@@ -366,7 +751,7 @@ impl QfexExec {
     /// awaiting its reply for `rpc_timeout`, the consumer's request deadline. It refuses the
     /// cancel-on-disconnect arm, and the factory never builds it.
     pub fn new(auth: TradeAuth, rpc_timeout: Duration) -> QfexExec {
-        QfexExec::with(auth, rpc_timeout, None, String::new())
+        QfexExec::with(auth, rpc_timeout, Mode::Recording, String::new())
     }
 
     /// The codec in the probe mode `cfg` sets (decision 0132 item 6, decision 0143 item 2), alike
@@ -384,35 +769,112 @@ impl QfexExec {
     pub fn probe(auth: TradeAuth, cfg: &VenueConfig) -> Result<QfexExec, ConfigError> {
         let probe = crate::probe::mode(cfg)?.ok_or(ConfigError::Missing(KEY_EXEC_MODE))?;
         let connections = crate::probe::connections(cfg)?;
-        let subaccount = matches!(
-            crate::auth::account_selection(cfg)?,
-            crate::auth::AccountSelection::Subaccount(_)
-        );
-        if auth.account() != connections.account || auth.is_subaccount() != subaccount {
-            return Err(ConfigError::Invalid {
-                key: crate::auth::ACCOUNT_KEY,
-                reason: "the trade handle was built for another account",
-            });
-        }
+        bound(&auth, connections.account, cfg)?;
         let rest = connections.rest.to_owned();
-        Ok(QfexExec::with(auth, probe.rpc_timeout(), Some(probe), rest))
+        Ok(QfexExec::with(
+            auth,
+            probe.rpc_timeout(),
+            Mode::Probe(probe),
+            rest,
+        ))
     }
 
-    fn with(
-        auth: TradeAuth,
-        rpc_timeout: Duration,
-        probe: Option<Probe>,
-        rest: String,
-    ) -> QfexExec {
+    /// The codec with no probe mode (FBC-aecm), for a configuration with no `qfex.exec.mode`:
+    /// the probe's codec without the probe's fences, for the account `auth` authenticates as. It
+    /// authenticates, subscribes, answers its one arm per epoch by its own echo, decodes the
+    /// private state, settles places and cancels and resyncs as under `preprod_probe`, but for
+    /// the resync's trades read and the orders it holds, which decision 0164 decides (its item
+    /// 10: one held order at a time, by its venue id, the module documentation);
+    /// what it refuses unsent is what `order.rs` refuses in every mode, the instrument's listed
+    /// shapes included (decision 0136), with no `production_probe` refusal of places (decision
+    /// 0145) and no place stages' fence (decision 0148 item 4). Its settings are the probe's keys
+    /// read by the probe's rules ([`crate::probe::settings`]), each command awaiting its reply
+    /// for `qfex.exec.rpc_timeout`, and its resync reads positions from the REST origin
+    /// [`crate::probe::unprobed`] admits: a loopback address alone, as its trade origin must be
+    /// (decision 0163 item 1). The rule assumes a direct connector, which the caller ensures (the
+    /// module documentation). With both of decision 0174's history keys set, it also reads
+    /// `GET /user/historic-orders` after its epoch's own `ResyncEnd` and ends each order of ours
+    /// the read lists `CANCELLED` (the module documentation). The factory declares `exec: None`
+    /// and builds no codec for a configuration with no mode (decisions 0117 and 0122 item 4, 0143
+    /// item 2), so the factory never builds this one; this crate's tests do, as decision 0163
+    /// allows them (the module documentation). Decision 0166 admits QFEX order entry on
+    /// production under `production_supervised`, and decision 0175 under
+    /// `production_reconnecting`, through [`QfexExec::supervised`], and each leaves this rule
+    /// standing (0166's items 2 and 15).
+    /// Refused, naming the key and never a value, for everything `probe::unprobed` refuses, a
+    /// probe mode and both production modes among it, and when `auth` was built for another
+    /// account key than `cfg` binds, or for the primary account where `cfg` selects a subaccount
+    /// or the other way round.
+    pub fn unprobed(auth: TradeAuth, cfg: &VenueConfig) -> Result<QfexExec, ConfigError> {
+        let unprobed = crate::probe::unprobed(cfg)?;
+        bound(&auth, unprobed.account, cfg)?;
+        let settings = unprobed.settings;
+        let rest = unprobed.rest.to_owned();
+        let mode = Mode::Unprobed(settings);
+        let history = unprobed
+            .history
+            .map(|keys| resync::History::new(keys, settings));
+        let codec = QfexExec::with(auth, settings.rpc_timeout(), mode, rest);
+        Ok(QfexExec { history, ..codec })
+    }
+
+    /// The codec under `production_supervised` (decision 0166 items 2 to 4) or
+    /// `production_reconnecting` (decision 0175 items 1 to 5), for the account
+    /// `auth` authenticates as: the codec with no probe mode under three fences (the module
+    /// documentation), each command it sends, its one arm an epoch included, awaiting its reply for
+    /// `qfex.exec.rpc_timeout`, at least the 1.5 s risk window. Its settings are those
+    /// [`crate::probe::exec_mode`] admitted under `production_probe`'s guard, and its resync
+    /// reads positions from the REST origin that guard admitted. Refused, naming the key and
+    /// never a value, when `qfex.exec.mode` is absent or a probe mode, for everything that
+    /// reading refuses, when the account binding is missing or invalid, and when `auth` was
+    /// built for another account key than `cfg` binds, or for the primary account where `cfg`
+    /// selects a subaccount or the other way round (decision 0122).
+    pub fn supervised(auth: TradeAuth, cfg: &VenueConfig) -> Result<QfexExec, ConfigError> {
+        let supervised = match crate::probe::exec_mode(cfg)? {
+            ExecMode::Supervised(supervised) => supervised,
+            ExecMode::MarketData => return Err(ConfigError::Missing(KEY_EXEC_MODE)),
+            ExecMode::Probe(_) => {
+                return Err(ConfigError::Invalid {
+                    key: KEY_EXEC_MODE,
+                    reason: "a probe mode's codec is the probe's",
+                });
+            }
+        };
+        bound(&auth, crate::auth::account_key(cfg)?, cfg)?;
+        let settings = supervised.settings;
+        let rest = supervised.rest.to_owned();
+        let mode = if supervised.reconnects {
+            Mode::Reconnecting(settings)
+        } else {
+            Mode::Supervised(settings)
+        };
+        Ok(QfexExec::with(auth, settings.rpc_timeout(), mode, rest))
+    }
+
+    /// The codec the factory builds for `cfg`'s mode: [`QfexExec::supervised`] under
+    /// `production_supervised` (decision 0166) or `production_reconnecting` (decision 0175),
+    /// [`QfexExec::probe`] otherwise, which refuses a
+    /// configuration with no mode.
+    pub fn for_mode(auth: TradeAuth, cfg: &VenueConfig) -> Result<QfexExec, ConfigError> {
+        match crate::probe::exec_mode(cfg)? {
+            ExecMode::Supervised(_) => QfexExec::supervised(auth, cfg),
+            ExecMode::MarketData | ExecMode::Probe(_) => QfexExec::probe(auth, cfg),
+        }
+    }
+
+    fn with(auth: TradeAuth, rpc_timeout: Duration, mode: Mode, rest: String) -> QfexExec {
         QfexExec {
             auth,
             rpc_timeout,
-            probe,
+            mode,
             phase: Phase::Closed,
             opens: 0,
+            opened: false,
             armed: None,
             arm_rate_refused: false,
             in_flight: Vec::new(),
+            awaiting: Vec::new(),
+            refused_early: Vec::new(),
             counts: QfexExecCounts::default(),
             last: None,
             rest,
@@ -420,14 +882,38 @@ impl QfexExec {
             ended: Vec::new(),
             resynced: false,
             latest_fill_secs: None,
+            places: 0,
             resync: None,
             last_resync: None,
+            history: None,
         }
     }
 
-    /// The probe mode's settings, `None` for the recording-only codec.
+    /// The probe mode's settings, `None` for the recording-only codec, the codec with no probe
+    /// mode and the codec under either production mode.
     pub fn probe_settings(&self) -> Option<Probe> {
-        self.probe
+        match self.mode {
+            Mode::Probe(probe) => Some(probe),
+            Mode::Recording | Mode::Unprobed(_) | Mode::Supervised(_) | Mode::Reconnecting(_) => {
+                None
+            }
+        }
+    }
+
+    /// The settings it reads, under either probe mode, under either production mode or with
+    /// none; `None` for the recording-only codec.
+    pub fn settings(&self) -> Option<Settings> {
+        self.mode.settings()
+    }
+
+    /// Decision 0174's keys it read (items 1 and 2): with no probe mode, when both are set.
+    pub fn history_keys(&self) -> Option<HistoryKeys> {
+        self.history.as_ref().map(resync::History::keys)
+    }
+
+    /// How many orders it watches for decision 0174's history read (item 3).
+    pub fn watched(&self) -> usize {
+        self.history.as_ref().map_or(0, resync::History::watched)
     }
 
     /// What it counted so far.
@@ -436,7 +922,8 @@ impl QfexExec {
     }
 
     /// The last private state frame the recording-only codec read whole, before that frame
-    /// ended its epoch; a probe codec decodes its frames instead, and leaves this `None`.
+    /// ended its epoch; a codec in a probe mode, or with none, decodes its frames instead, and
+    /// leaves this `None`.
     pub fn last_private(&self) -> Option<&PrivateState> {
         self.last.as_ref()
     }
@@ -460,7 +947,8 @@ impl QfexExec {
         match (self.armed, frame) {
             (Some(arm), RawFrame::Text(text)) if rate::can_echo(frame.bytes()) => {
                 let only = matches!(self.in_flight.as_slice(), [(rpc, Sent::Arm)] if *rpc == arm)
-                    && !self.resync_reading();
+                    && !self.resync_reading()
+                    && !self.history_reading();
                 echo::armed_spans(text, account.body(), only)
             }
             _ => frame_spans(account.body(), frame),
@@ -496,28 +984,32 @@ impl QfexExec {
     /// How this codec's mode lets places through, whatever the epoch: under `production_probe`,
     /// loopback origins included, none (FBC-5d7x, decision 0145), or with
     /// `qfex.exec.production_places` the place stages' two shapes at the minimum (decision 0148
-    /// item 4).
+    /// item 4). Every mode is named, so a mode added later must say which fence it takes.
     fn placing(&self) -> Placing {
-        match self.probe {
-            Some(p) if p.environment() == Environment::Production && p.place_stages() => {
+        match self.mode {
+            Mode::Probe(p) if p.environment() == Environment::Production && p.place_stages() => {
                 Placing::Stages
             }
-            Some(p) if p.environment() == Environment::Production => Placing::Refused,
-            _ => Placing::Sent,
+            Mode::Probe(p) if p.environment() == Environment::Production => Placing::Refused,
+            Mode::Recording
+            | Mode::Probe(_)
+            | Mode::Unprobed(_)
+            | Mode::Supervised(_)
+            | Mode::Reconnecting(_) => Placing::Sent,
         }
     }
 
-    /// The request the probe's arm is sent as: `on`, in the probe, on an epoch that has not
-    /// armed yet (decision 0132 item 1). Every disarm, a later arm on the epoch, and any arm of
-    /// the recording-only codec are refused `Unsupported`, unsent.
+    /// The request the arm is sent as: `on`, under either probe mode or with none, on an epoch
+    /// that has not armed yet (decision 0132 item 1). Every disarm, a later arm on the epoch,
+    /// and any arm of the recording-only codec are refused `Unsupported`, unsent.
     fn arm(&self, on: bool) -> Result<order::Request, NotSentReason> {
-        if self.probe.is_none() || !on || self.armed.is_some() {
+        if self.mode.settings().is_none() || !on || self.armed.is_some() {
             return Err(NotSentReason::Unsupported);
         }
         Ok(order::Request {
             frame: ARM.as_bytes().to_vec(),
             charge: RateCharge::one(OpKind::Control, None),
-            target: None,
+            sent: Sent::Arm,
         })
     }
 
@@ -587,6 +1079,182 @@ impl QfexExec {
         }
     }
 
+    /// The place in flight whose `client_order_id` and symbol `echo` repeats exactly, byte for
+    /// byte (decision 0132 item 8): its request and key. A reply echoing no place in flight, an
+    /// escaped or re-cased client id among them, names none.
+    fn place_echoed(&self, echo: &Echo) -> Option<(RpcId, PlaceKey)> {
+        let (cid, symbol) = (echo.cid.as_deref()?, echo.symbol.as_deref()?);
+        self.in_flight.iter().find_map(|(rpc, sent)| match sent {
+            Sent::Place(key) if key.wire == cid && key.symbol == symbol => {
+                Some((*rpc, key.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    /// Answers the place in flight `update`'s order response echoes with `outcome`, its item
+    /// naming our client id and the `order_id`; a provisional acceptance then awaits its second
+    /// phase. Whether a place was answered.
+    fn settle_place(
+        &mut self,
+        update: &OrderUpdate,
+        echo: &Echo,
+        outcome: SubmitOutcome,
+        sink: &mut dyn ExecSink,
+    ) -> bool {
+        let Some((rpc, key)) = self.place_echoed(echo) else {
+            return false;
+        };
+        let item = ItemRef {
+            idx: 0,
+            cid: Some(key.cid),
+            vid: update.vid.clone(),
+        };
+        let provisional = outcome == accepted_at(AckLevel::Provisional);
+        self.answer(rpc, Some(item), outcome, sink);
+        self.counts.places_accepted += 1;
+        if let (true, Some(vid)) = (provisional, update.vid.clone()) {
+            self.awaiting.push(Awaiting {
+                rpc,
+                key,
+                vid,
+                cancelled: false,
+                filled: false,
+            });
+        }
+        true
+    }
+
+    /// Accepts at Final every place awaiting its second phase that `pick` names, in the order
+    /// they were accepted, each for its request and item (decision 0085).
+    fn finalize(&mut self, pick: impl Fn(&Awaiting) -> bool, sink: &mut dyn ExecSink) {
+        let done: Vec<Awaiting> = self.awaiting.extract_if(.., |a| pick(a)).collect();
+        for place in done {
+            self.counts.places_final += 1;
+            let event = ExecEvent::Outcome {
+                rpc: place.rpc,
+                item: Some(place.item()),
+                outcome: accepted(),
+            };
+            sink.push(VenueMeta::NONE, event);
+        }
+    }
+
+    /// A `CANCELLED` of `update`'s order while its place awaits its second phase: ours, when a
+    /// cancel of ours stands for it, ends the wait with nothing more; after something filled
+    /// (a `fill_response` naming the order since its `ACK`, or this `CANCELLED` stating a part
+    /// filled and a part left), the place passed and is final; with nothing filled, it was
+    /// refused, a crossing post-only as such (decision 0132 item 8 leaves this to FBC-jdj7: the
+    /// enums page's ALO "is cancelled" if it would cross, and the place stages captured exactly
+    /// this, an `ACK` then a `CANCELLED` with no fill, `places-production/`; Paradex's order
+    /// closed unfilled is refused alike, decision 0092). Its `quantity_remaining` alone never
+    /// says something filled: the captures zero it, and no page says whether a cancelled
+    /// order's is what was left of it or zero.
+    fn cancelled_while_awaiting(&mut self, update: &OrderUpdate, sink: &mut dyn ExecSink) {
+        let Some(at) = self
+            .awaiting
+            .iter()
+            .position(|a| update.vid.as_ref() == Some(&a.vid))
+        else {
+            return;
+        };
+        let place = self.awaiting.remove(at);
+        if place.cancelled {
+            return;
+        }
+        let cum = update.cum_filled;
+        let part_left = cum.get() > 0 && update.qty.is_some_and(|qty| cum < qty);
+        if place.filled || part_left {
+            self.counts.places_final += 1;
+            let event = ExecEvent::Outcome {
+                rpc: place.rpc,
+                item: Some(place.item()),
+                outcome: accepted(),
+            };
+            return sink.push(VenueMeta::NONE, event);
+        }
+        self.counts.places_refused += 1;
+        let kind = match place.key.post_only {
+            true => RejectKind::PostOnlyWouldCross,
+            false => RejectKind::Other,
+        };
+        sink.push(VenueMeta::NONE, place.refusal(kind, None, "CANCELLED"));
+    }
+
+    /// A status of [`private::REJECTS`] (decision 0132 item 8): rejects the place in flight it
+    /// echoes exactly, with the status as its code; refuses the place awaiting its second phase
+    /// it echoes exactly, a refusal after its `ACK` (`ExecEvent::AsyncReject`, decision 0085),
+    /// which ends the wait and no order, as no page shows what QFEX did with it; and one echoing
+    /// neither answers nothing and is told as such ([`Self::refused_unmatched`]), `unheld` when it
+    /// names a symbol the spec table does not hold.
+    fn refused(
+        &mut self,
+        status: &'static str,
+        kind: RejectKind,
+        echo: &Echo,
+        unheld: bool,
+        sink: &mut dyn ExecSink,
+    ) {
+        let Some((rpc, key)) = self.place_echoed(echo) else {
+            if !self.refused_after_ack(status, kind, echo, sink) {
+                self.refused_unmatched(status, kind, unheld, sink);
+            }
+            return;
+        };
+        self.counts.places_rejected += 1;
+        let item = ItemRef {
+            idx: 0,
+            cid: Some(key.cid),
+            vid: None,
+        };
+        let outcome = SubmitOutcome::Rejected(refusal_of(status, kind));
+        self.answer(rpc, Some(item), outcome, sink);
+    }
+
+    /// [`Self::refused`] for a place awaiting its second phase whose client id and symbol `echo`
+    /// repeats exactly, byte for byte, as a place in flight is matched. Whether one was refused.
+    fn refused_after_ack(
+        &mut self,
+        status: &'static str,
+        kind: RejectKind,
+        echo: &Echo,
+        sink: &mut dyn ExecSink,
+    ) -> bool {
+        let (cid, symbol) = (echo.cid.as_deref(), echo.symbol.as_deref());
+        let echoes = |a: &Awaiting| cid == Some(&a.key.wire) && symbol == Some(&a.key.symbol);
+        let Some(at) = self.awaiting.iter().position(echoes) else {
+            return false;
+        };
+        let place = self.awaiting.remove(at);
+        self.counts.places_refused += 1;
+        sink.push(VenueMeta::NONE, place.refusal(kind, Some(status), status));
+        true
+    }
+
+    /// [`Self::refused`] for a status that answers no place (FBC-valg): counted, and told to the
+    /// consumer as an error no request carries, which settles nothing and ends no order, so the
+    /// order it may name counts as resting as before (decision 0162 item 3). Before the stream is
+    /// authenticated it is held until [`Self::confirmed`] reports it so, since a consumer reads an
+    /// error before that as a refused login. An `unheld` one pushes nothing (decision 0147 item 2).
+    fn refused_unmatched(
+        &mut self,
+        status: &'static str,
+        kind: RejectKind,
+        unheld: bool,
+        sink: &mut dyn ExecSink,
+    ) {
+        self.counts.rejects_unmatched += 1;
+        if unheld {
+            return;
+        }
+        let reject = refusal_of(status, kind);
+        if self.phase == Phase::Authenticated {
+            sink.push(VenueMeta::NONE, ExecEvent::UncorrelatedError(reject));
+        } else {
+            self.refused_early.push(reject);
+        }
+    }
+
     /// An err: the arm's rejection when it echoes the arm in flight (`arm`) with a code other
     /// than `RateLimited` (decision 0132 item 1, as 0147 item 1 reads 0134 item 5), decided
     /// before the err is read as every err is, which may end the epoch. The rejection carries
@@ -653,8 +1321,8 @@ impl QfexExec {
     }
 
     /// QFEX confirmed the subscription of `CHANNELS[at]`. The confirmation that completes the
-    /// epoch's three reports the stream authenticated; a repeat, or one once reported, changes
-    /// nothing.
+    /// epoch's three reports the stream authenticated, and then tells each refusal held until it
+    /// was ([`Self::refused_unmatched`]); a repeat, or one once reported, changes nothing.
     fn confirmed(&mut self, at: usize, sink: &mut dyn ExecSink) {
         self.counts.subscribed += 1;
         let Phase::Subscribing(mask) = self.phase else {
@@ -673,6 +1341,9 @@ impl QfexExec {
                 state: ConnState::Authenticated,
             },
         );
+        for reject in self.refused_early.drain(..) {
+            sink.push(VenueMeta::NONE, ExecEvent::UncorrelatedError(reject));
+        }
     }
 
     /// A frame past the auth reply, whether or not every subscription is confirmed yet.
@@ -698,20 +1369,25 @@ impl QfexExec {
                 _ => {}
             }
         }
+        let decodes = self.mode.settings().is_some();
         if let [(name, value)] = top
-            && name == "order_response"
+            && (name == "order_response" || decodes && name == private::ORDER_ANSWER)
             && value
                 .members()
                 .and_then(|order| json::get(order, "status"))
                 .and_then(Node::str)
                 == Some("RATE_LIMITED")
         {
-            // The order's state echoes no request, so it names no bucket: hold them all.
+            // Only a request's echo names a bucket (0126), and neither frame carries one: hold
+            // them all.
             self.hold(None, None, fx);
             return Ok(());
         }
-        if self.probe.is_some() {
+        if decodes {
             if let Some(read) = self.on_resync_page(top, scope, specs, sink, fx) {
+                return read;
+            }
+            if let Some(read) = self.on_history_page(top, scope, specs, sink, fx) {
                 return read;
             }
             return self.on_decoded(top, scope, specs, sink, fx);
@@ -728,12 +1404,17 @@ impl QfexExec {
         Ok(())
     }
 
-    /// A private state frame in a probe mode (FBC-jxau, decision 0132 items 5 and 8, decision
-    /// 0143 item 4), decoded into its events with the epoch kept open: a frame not as
-    /// documented is a decode error, and only one the codec does not recognise ends the epoch.
-    /// A `CANCELLED` order settles the cancel naming it before its update is pushed, and a
-    /// `NO_SUCH_ORDER` settles it and is no update; nothing settles a place, which ends
-    /// `Unknown` at its deadline (item 8).
+    /// A private state frame in a probe mode or with none (FBC-jxau, decision 0132 items 5 and
+    /// 8, decision 0143 item 4, FBC-aecm), decoded into its events with the epoch kept open: a
+    /// frame not as documented is a decode error, and only one the codec does not recognise
+    /// ends the epoch.
+    /// Each answer is pushed before the order's update or the position that gives it: an order
+    /// response answers the place echoing it exactly (FBC-jdj7) and the cancel naming its order,
+    /// a `CANCELLED` and an executed status give a provisionally accepted place its second
+    /// phase, a reject status rejects or refuses its place, or with none to answer is told as an
+    /// error no request carries, and is no update, a `NO_SUCH_ORDER` settles its
+    /// cancel and is no update, and a position makes final every place of its instrument still
+    /// awaiting its second phase (the module documentation, item 8).
     fn on_decoded(
         &mut self,
         top: &[Member<'_>],
@@ -758,16 +1439,47 @@ impl QfexExec {
             }
         };
         match decoded {
-            Decoded::Order { update, status } => {
-                self.track_update(&update);
-                if status == Status::Cancelled
-                    && let Some(vid) = update.vid.clone()
-                    && self.settle_cancel(&vid, accepted(), sink)
-                {
-                    self.counts.cancels_accepted += 1;
+            Decoded::Order {
+                mut update,
+                status,
+                echo,
+            } => {
+                self.track_update(&update, status);
+                match status {
+                    Status::Ack => {
+                        let provisional = accepted_at(AckLevel::Provisional);
+                        self.settle_place(&update, &echo, provisional, sink);
+                    }
+                    Status::Cancelled => {
+                        if let Some(vid) = update.vid.clone()
+                            && self.settle_cancel(&vid, accepted(), sink)
+                        {
+                            self.counts.cancels_accepted += 1;
+                        }
+                        self.cancelled_while_awaiting(&update, sink);
+                    }
+                    Status::Filled | Status::IocPartiallyFilled | Status::IocCancelled => {
+                        if !self.settle_place(&update, &echo, accepted(), sink) {
+                            self.finalize(|a| update.vid.as_ref() == Some(&a.vid), sink);
+                        }
+                    }
+                }
+                // Decision 0166's fence (c): under production_supervised a cancel's update states
+                // no filled part, once decision 0162 item 2 has read the frame's own fields
+                // above; fbc-oms keeps the larger part an earlier FILLED or IOC_PARTIALLY_FILLED
+                // stated, and fills settle by fill_response.
+                let cancelled = matches!(status, Status::Cancelled | Status::IocCancelled);
+                if cancelled && self.mode.production() {
+                    update.cum_filled = Lots::ZERO;
                 }
                 sink.push(VenueMeta::NONE, ExecEvent::Order(update));
             }
+            Decoded::Refused {
+                status,
+                kind,
+                echo,
+                unheld,
+            } => self.refused(status, kind, &echo, unheld, sink),
             Decoded::NoSuchOrder(vid) => {
                 let reject = Reject {
                     kind: RejectKind::NotFound,
@@ -776,37 +1488,80 @@ impl QfexExec {
                 };
                 if self.settle_cancel(&vid, SubmitOutcome::Rejected(reject), sink) {
                     self.counts.cancels_not_found += 1;
+                    // Our cancel cancelled nothing: a later CANCELLED is not its answer.
+                    for place in self.awaiting.iter_mut().filter(|a| a.vid == vid) {
+                        place.cancelled = false;
+                    }
                 }
             }
             Decoded::Fill { fill, secs } => {
                 self.latest_fill_secs = self.latest_fill_secs.max(Some(secs));
+                self.credit_fill(&fill);
+                for place in self.awaiting.iter_mut() {
+                    place.filled |= fill.vid() == Some(&place.vid);
+                }
                 sink.push(VenueMeta::NONE, ExecEvent::Fill(fill));
             }
             Decoded::Position {
                 inst,
                 qty,
                 avg_entry,
-            } => sink.push(
-                VenueMeta::NONE,
-                ExecEvent::Position {
-                    inst,
-                    qty,
-                    avg_entry,
-                },
-            ),
+            } => {
+                self.finalize(|a| a.key.inst == inst, sink);
+                sink.push(
+                    VenueMeta::NONE,
+                    ExecEvent::Position {
+                        inst,
+                        qty,
+                        avg_entry,
+                    },
+                );
+            }
             Decoded::Page => self.counts.pages_unasked += 1,
+            // It answers no request in flight: a query of the order stands until its deadline,
+            // and until then no reply settles a cancel of the same order.
+            Decoded::Answer => self.counts.order_answers += 1,
             Decoded::Unheld => self.counts.unheld += 1,
         }
         Ok(())
     }
 }
 
+/// Whether `auth` was built for the account `cfg` binds, `account` its consumer's key as the
+/// configuration's guard read it: refused, naming the account key, for another key, or for the
+/// primary account where `cfg` selects a subaccount or the other way round (decision 0122).
+fn bound(auth: &TradeAuth, account: AccountKey, cfg: &VenueConfig) -> Result<(), ConfigError> {
+    let subaccount = matches!(
+        crate::auth::account_selection(cfg)?,
+        crate::auth::AccountSelection::Subaccount(_)
+    );
+    if auth.account() != account || auth.is_subaccount() != subaccount {
+        return Err(ConfigError::Invalid {
+            key: crate::auth::ACCOUNT_KEY,
+            reason: "the trade handle was built for another account",
+        });
+    }
+    Ok(())
+}
+
 /// A request accepted at `AckLevel::Final`: the arm by its ack, a cancel by a `CANCELLED`
-/// naming its order. Final, since fbc-oms ends a tombstone order only on a cancel accepted at
-/// Final (decision 0132 items 1 and 8).
+/// naming its order, a place by an executed status or its second phase. Final, since fbc-oms
+/// ends a tombstone order only on a cancel accepted at Final (decision 0132 items 1 and 8).
 fn accepted() -> SubmitOutcome {
-    SubmitOutcome::Accepted {
-        ack: AckLevel::Final,
+    accepted_at(AckLevel::Final)
+}
+
+fn accepted_at(ack: AckLevel) -> SubmitOutcome {
+    SubmitOutcome::Accepted { ack }
+}
+
+/// A `status` of [`private::REJECTS`], of `kind`, as fbc-core carries a refusal: the status is its
+/// code and all QFEX's frame says of it.
+fn refusal_of(status: &str, kind: RejectKind) -> Reject {
+    Reject {
+        kind,
+        venue_code: Some(status.into()),
+        raw: Arc::from(status),
     }
 }
 
@@ -874,8 +1629,14 @@ pub(crate) fn auth_success(top: &[Member<'_>]) -> bool {
 impl ExecCodec for QfexExec {
     fn nonces_for(&self, call: CtxCall) -> u16 {
         match call {
+            // Decision 0166's fence (a): an opening under production_supervised after the first
+            // writes nothing, so it asks for no nonce, and no nonce source can end the session
+            // before the fence ends the epoch, counted.
+            CtxCall::Open(TRADE) if self.opened && matches!(self.mode, Mode::Supervised(_)) => 0,
             CtxCall::Open(TRADE) => TradeAuth::NONCES,
-            CtxCall::Resync if self.probe.is_some() => TradeAuth::REST_NONCES,
+            CtxCall::Resync if self.mode.settings().is_some() => TradeAuth::REST_NONCES,
+            // Decision 0174 item 4: the pending history timer's firing signs its read.
+            CtxCall::Timer(tag) if self.history_firing(tag) => TradeAuth::REST_NONCES,
             _ => 0,
         }
     }
@@ -884,14 +1645,33 @@ impl ExecCodec for QfexExec {
         self.opens = self.opens.wrapping_add(1);
         self.phase = Phase::Closed;
         // A new connection: nothing sent on it, no arm (QFEX's flag is per connection), and no
-        // resync; the orders placed, those kept ended and the latest fill time span epochs.
+        // resync; the orders placed, those kept ended and the latest fill time span epochs, as
+        // the history's watch does, its reads and pending timer cleared (decision 0174 item 9).
         self.drop_resync();
         self.resynced = false;
         self.armed = None;
         self.arm_rate_refused = false;
         self.in_flight.clear();
+        self.awaiting.clear();
+        self.refused_early.clear();
+        self.history_open();
         if stream != TRADE {
             return;
+        }
+        // Decision 0166's fence (a): one connection epoch per codec under production_supervised.
+        // A later opening writes nothing, the authentication included, and ends its epoch, so the
+        // codec never authenticates, arms, resyncs or places again.
+        let again = std::mem::replace(&mut self.opened, true);
+        if again && matches!(self.mode, Mode::Supervised(_)) {
+            self.counts.openings_refused += 1;
+            return self.end(fx, "QFEX production_supervised serves one connection epoch");
+        }
+        // Decision 0175 item 2: each epoch is a fresh start, beside a registry that starts over
+        // with it, so nothing an earlier one placed is read or matched again.
+        if matches!(self.mode, Mode::Reconnecting(_)) {
+            self.placed.clear();
+            self.ended.clear();
+            self.latest_fill_secs = None;
         }
         let Ok(frame) = self.auth.frame(ctx) else {
             return self.end(fx, "QFEX authentication could not be signed");
@@ -944,21 +1724,22 @@ impl ExecCodec for QfexExec {
         if self.phase != Phase::Authenticated {
             return Err(NotSentReason::Disconnected);
         }
-        // One reply of a kind in flight: a query answers in the resync's pages' frame.
+        // One reply of a kind in flight (decision 0132 item 5), which takes a query's answer for
+        // a frame of the resync's pages: refused while they run, until a record changes it.
         if matches!(cmd, VenueCommand::Query(_)) && self.orders_paging() {
             return Err(NotSentReason::Backpressure);
         }
-        self.record_place(cmd, ctx);
-        let sent = match (cmd, request.target) {
-            (VenueCommand::ArmCancelOnDisconnect(_), _) => {
-                self.armed = Some(rpc);
-                Sent::Arm
+        self.record_place(cmd, &request.sent, ctx);
+        match &request.sent {
+            Sent::Arm => self.armed = Some(rpc),
+            Sent::Cancel(vid) => {
+                for place in self.awaiting.iter_mut().filter(|a| a.vid == *vid) {
+                    place.cancelled = true;
+                }
             }
-            (VenueCommand::Cancel(_), Some(vid)) => Sent::Cancel(vid),
-            (VenueCommand::Query(_), Some(vid)) => Sent::Query(vid),
-            _ => Sent::Place,
-        };
-        self.in_flight.push((rpc, sent));
+            Sent::Place(_) | Sent::Query(_) => {}
+        }
+        self.in_flight.push((rpc, request.sent));
         fx.push(Effect::Send {
             stream: TRADE,
             frame: WireSlice::plain(request.frame),
@@ -1028,7 +1809,8 @@ impl ExecCodec for QfexExec {
         }
     }
 
-    /// The resync's positions read (`resync.rs`); every other answer is refused.
+    /// The resync's positions read (`resync.rs`), and with both history keys set decision 0174's
+    /// history read, judged by its tag's kind; every other answer is refused.
     fn on_http(
         &mut self,
         tag: HttpTag,
@@ -1038,13 +1820,20 @@ impl ExecCodec for QfexExec {
         sink: &mut dyn ExecSink,
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
+        if self.history_answer(tag) {
+            return self.on_history_answer(tag, resp, fx);
+        }
         self.on_positions(tag, resp, scope, specs, sink, fx)
     }
 
     /// QFEX's authentication deadline, which runs from the opening until the last subscription
-    /// is confirmed, and the resync's own: past either, the epoch ends.
-    fn on_timer(&mut self, tag: TimerTag, _ctx: &EncodeCtx, fx: &mut Effects) {
-        if self.on_resync_timer(tag, fx) || tag != self.deadline() {
+    /// is confirmed, and the resync's own: past either, the epoch ends. With both history keys
+    /// set, decision 0174's history timer and trades pages' deadlines (`resync.rs`).
+    fn on_timer(&mut self, tag: TimerTag, ctx: &EncodeCtx, fx: &mut Effects) {
+        if self.on_resync_timer(tag, fx)
+            || self.on_history_timer(tag, ctx, fx)
+            || tag != self.deadline()
+        {
             return;
         }
         match self.phase {
@@ -1056,8 +1845,8 @@ impl ExecCodec for QfexExec {
         }
     }
 
-    /// A sent command no reply answered ends `Unknown` at its deadline: every place, and the
-    /// probe's arm and cancels when nothing answered them.
+    /// A sent command no reply answered ends `Unknown` at its deadline: the probe's arm, places
+    /// and cancels when nothing answered them, and every command of the recording-only codec.
     fn on_rpc_timeout(&mut self, rpc: RpcId, sink: &mut dyn ExecSink) {
         self.in_flight.retain(|(sent, _)| *sent != rpc);
         sink.push(
@@ -1070,9 +1859,9 @@ impl ExecCodec for QfexExec {
         );
     }
 
-    /// In a probe mode, decision 0132 item 5's resync (`resync.rs`): its positions read, signed
-    /// with the two nonces `nonces_for` asks, its first page and its own deadline. Recording-only,
-    /// the epoch ends, since a session must never believe it resynced.
+    /// In a probe mode or with none, decision 0132 item 5's resync (`resync.rs`): its positions
+    /// read, signed with the two nonces `nonces_for` asks, its first page and its own deadline.
+    /// Recording-only, the epoch ends, since a session must never believe it resynced.
     fn resync(&mut self, ctx: &EncodeCtx, fx: &mut Effects) {
         self.start_resync(ctx, fx);
     }

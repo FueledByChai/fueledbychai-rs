@@ -11,16 +11,21 @@ use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use fbc_core::{ConnKey, CtxCall, Effects, ExecCodec, Inbound, KernelRxNs, Stamp, StreamId};
 use fbc_journal::ControlEvent;
 use futures_util::{FutureExt, StreamExt};
 use tokio::time::Instant;
 
-use super::{Decoding, ExecHandler, ExecSessionError, Feed, Sink, context, together};
+use super::{
+    Decoding, DrainRun, Drained, ExecHandler, ExecSessionError, Feed, Sink, context, poll_drained,
+    read_drained, together,
+};
 use crate::auth::HandshakeHeaders;
 use crate::in_process::Link;
 use crate::journal::Journal;
+use crate::liveness::Alive;
 use crate::session_core::{
     Answered, Core, EpochInputs, Wire, WsError, close, next_frame, sleep_or_never, stream_of,
 };
@@ -59,6 +64,13 @@ pub(super) struct Leg {
     turn: u8,
     /// The epoch journaled closed as the control dropped, so it is not journaled closed again.
     closed_early: Option<ConnKey>,
+    /// The consumer's silence window (decision 0160).
+    silence: Duration,
+    /// How long after its open each epoch rotates: `None` where the venue declares no
+    /// order-entry lifetime (decision 0160).
+    rotate_after: Option<Duration>,
+    /// The open epoch's window and rotation, while the leg is [`State::Open`].
+    alive: Option<Alive>,
 }
 
 /// What woke a leg.
@@ -78,6 +90,19 @@ pub(super) enum LegWake {
     Timer,
     /// An HTTP request the leg's codec calls asked for came back.
     Http(Answered),
+    /// The open epoch's silence window ran out with no frame waiting (decision 0160 item 3).
+    Silent,
+    /// Epoch `key`'s rotation fell due (decision 0160 item 6).
+    Rotate(ConnKey),
+}
+
+/// What follows a leg's end: nothing (a stop or a session error), the pacing told of a drop,
+/// or a rotation's next epoch, opened without the floor (decision 0160 item 6).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Then {
+    Stop,
+    Drop,
+    Rotate,
 }
 
 /// The session's other endpoints, in plan order.
@@ -97,7 +122,14 @@ pub(super) struct Primary<'a> {
 }
 
 impl Leg {
-    pub(super) fn new(core: Core, stream: StreamId, url: String, headers: HandshakeHeaders) -> Leg {
+    pub(super) fn new(
+        core: Core,
+        stream: StreamId,
+        url: String,
+        headers: HandshakeHeaders,
+        silence: Duration,
+        rotate_after: Option<Duration>,
+    ) -> Leg {
         Leg {
             core,
             stream,
@@ -107,6 +139,9 @@ impl Leg {
             ws: None,
             turn: 0,
             closed_early: None,
+            silence,
+            rotate_after,
+            alive: None,
         }
     }
 
@@ -128,11 +163,15 @@ impl Leg {
         let http = &mut self.core.http;
         // No result waits: none can be added while the leg waits.
         let mut no_http = false;
-        let mut conn = pin!(connection(&mut self.state, &mut self.ws));
+        let alive = self.alive.as_ref();
+        let deadlines = alive.map(|a| (a.silent_at, a.rotate_at));
+        let mut conn = pin!(connection(&mut self.state, &mut self.ws, deadlines));
         poll_fn(|cx| {
             for n in 0..LEG_WAKES {
                 let wake = match (first + n) % LEG_WAKES {
                     0 => conn.as_mut().poll(cx),
+                    // No codec timer fires once the window has run out (decision 0160 item 3).
+                    1 if alive.is_some_and(|a| a.silent_by(Instant::now())) => Poll::Pending,
                     1 => timer.as_mut().poll(cx).map(|()| LegWake::Timer),
                     _ if no_http => Poll::Pending,
                     _ => match http.poll_next_unpin(cx) {
@@ -171,6 +210,21 @@ impl Leg {
             ws.ok().map(Link::Socket)
         };
         self.state = State::Dialing(Box::pin(dial), deadline);
+    }
+
+    /// Whether the open epoch's rotation has fallen due by now with its window not run out
+    /// (decision 0160 item 6): a window run out is left to the next wait, which hears a frame
+    /// already waiting before it finds the silence (item 3).
+    fn rotation_due(&self) -> bool {
+        let now = Instant::now();
+        let due = |alive: &Alive| alive.rotates_by(now) && !alive.silent_by(now);
+        self.alive.as_ref().is_some_and(due)
+    }
+
+    /// Rotates epoch `key`: counted, and ended with no floor to wait (decision 0160 item 6).
+    fn rotate(&mut self, feed: &mut Feed<'_>, key: ConnKey) -> Result<(), ExecSessionError> {
+        self.core.counters.rotations += 1;
+        self.end(feed, key, Then::Rotate)
     }
 
     /// An attempt that did not open, by its deadline or at all: the next waits on the pacing.
@@ -219,25 +273,29 @@ impl Leg {
 
     /// Ends epoch `key`: its buckets forgotten, its HTTP requests' deadlines standing, its close
     /// journaled (unless it was as the control dropped) and the handler told. A drop also tells
-    /// the pacing and opens the next epoch, to be connected as the pacing allows; a stop or a
+    /// the pacing and opens the next epoch, to be connected as the pacing allows; a rotation
+    /// opens the next with no floor to wait, within the budget (decision 0160); a stop or a
     /// session error leaves no attempt to come.
     fn end(
         &mut self,
         feed: &mut Feed<'_>,
         key: ConnKey,
-        dropped: bool,
+        then: Then,
     ) -> Result<(), ExecSessionError> {
         self.state = State::Waiting(None);
         self.ws = None;
+        self.alive = None;
         feed.rpcs.ended(key);
         self.core.rates.closed(key);
         if self.closed_early.take() != Some(key) {
             self.core.control(|| ControlEvent::Closed(key));
         }
         feed.handler.on_epoch_end(key);
-        if dropped {
+        if then != Then::Stop {
             let now = Instant::now();
-            self.core.pacer.dropped(now);
+            if then == Then::Drop {
+                self.core.pacer.dropped(now);
+            }
             self.core.epochs.advance()?;
             self.state = State::Waiting(self.core.pacer.next_attempt(now));
         }
@@ -245,9 +303,16 @@ impl Leg {
     }
 }
 
-/// What the leg's connection has next: its attempt due, its dial done or out of time, or a frame
-/// read off `ws`.
-async fn connection(state: &mut State, ws: &mut Option<Link>) -> LegWake {
+/// What the leg's connection has next: its attempt due, its dial done or out of time, or, while
+/// open, a frame read off `ws`, its silence window run out or its rotation due, by `deadlines`,
+/// in that order, so a frame already waiting is heard and a window run out beats a rotation
+/// (decisions 0033, 0160). A rotation due while frames keep arriving is taken after the input
+/// instead ([`take`]), so they starve none (Codex P2 r4734784268 on PR #310).
+async fn connection(
+    state: &mut State,
+    ws: &mut Option<Link>,
+    deadlines: Option<(Option<Instant>, Option<Instant>)>,
+) -> LegWake {
     match state {
         State::Waiting(at) => {
             sleep_or_never(*at).await;
@@ -264,8 +329,30 @@ async fn connection(state: &mut State, ws: &mut Option<Link>) -> LegWake {
             .await
         }
         State::Open(key) => {
-            let frame = next_frame(ws).await;
-            LegWake::Frame(frame, *key, ws.as_ref().and_then(Wire::kernel_rx))
+            let key = *key;
+            let (silent_at, rotate_at) = deadlines.unwrap_or((None, None));
+            let wake = {
+                let mut frame = pin!(next_frame(ws));
+                let mut silent = pin!(sleep_or_never(silent_at));
+                let mut rotate = pin!(sleep_or_never(rotate_at));
+                poll_fn(|cx: &mut Context<'_>| {
+                    if let Poll::Ready(frame) = frame.as_mut().poll(cx) {
+                        return Poll::Ready(LegWake::Frame(frame, key, None));
+                    }
+                    if silent.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(LegWake::Silent);
+                    }
+                    rotate.as_mut().poll(cx).map(|()| LegWake::Rotate(key))
+                })
+                .await
+            };
+            // The kernel receive time of the frame read, once its read no longer borrows `ws`.
+            match wake {
+                LegWake::Frame(frame, key, _) => {
+                    LegWake::Frame(frame, key, ws.as_ref().and_then(Wire::kernel_rx))
+                }
+                wake => wake,
+            }
         }
     }
 }
@@ -281,6 +368,21 @@ impl Legs {
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &Leg> {
         self.legs.iter()
+    }
+
+    /// The streams whose reconnect a leg's core did not execute because the session drains
+    /// ([`Core::reconnects_dropped`]), taken from every leg.
+    pub(super) fn take_reconnects_dropped(&mut self) -> Vec<StreamId> {
+        let legs = self.legs.iter_mut();
+        let dropped = legs.map(|leg| std::mem::take(&mut leg.core.reconnects_dropped));
+        dropped.flatten().collect()
+    }
+
+    /// Whether a leg's core did not execute a reconnect of `stream` because the session drains
+    /// ([`Core::reconnects_dropped`]).
+    pub(super) fn reconnect_dropped(&self, stream: StreamId) -> bool {
+        let mut legs = self.legs.iter();
+        legs.any(|leg| leg.core.reconnects_dropped.contains(&stream))
     }
 
     /// Every leg journals into `journal` from now on.
@@ -347,21 +449,28 @@ impl Legs {
 
     /// The run ended: each open leg's epoch ends, journaled closed with a frame waiting on it
     /// stamped behind the close ([`Self::stop`]) and its socket closed (a close frame, if the
-    /// buckets admit one) when the session stopped, retired as a drop when it failed, as the
-    /// order connection's (0053), the handler told; no leg connects again, and the requests
-    /// still in flight are dropped.
-    pub(super) fn finish(&mut self, feed: &mut Feed<'_>) -> Result<(), ExecSessionError> {
+    /// buckets admit one) when the session stopped, closed so once `drained` after every input
+    /// the drain took (decision 0169 item 6), retired as a drop when it failed, as the order
+    /// connection's (0053), the handler told; no leg connects again, and the requests still in
+    /// flight are dropped.
+    pub(super) fn finish(
+        &mut self,
+        feed: &mut Feed<'_>,
+        drained: bool,
+    ) -> Result<(), ExecSessionError> {
         let stopped = stopped(feed);
         if stopped {
             self.stop(&*feed.codec);
         }
+        let closing = stopped || drained;
         for leg in &mut self.legs {
             leg.core.http.clear();
             if let Some(key) = leg.open_key() {
-                if let Some(socket) = leg.ws.as_mut().filter(|_| stopped) {
+                if let Some(socket) = leg.ws.as_mut().filter(|_| closing) {
                     close(socket, &leg.core.rates, key);
                 }
-                leg.end(feed, key, !stopped)?;
+                let then = if closing { Then::Stop } else { Then::Drop };
+                leg.end(feed, key, then)?;
             }
             leg.state = State::Waiting(None);
         }
@@ -377,7 +486,7 @@ impl Legs {
         let unwinding = handler.is_none();
         for leg in &mut self.legs {
             if let Some(key) = leg.open_key() {
-                (leg.state, leg.ws) = (State::Waiting(None), None);
+                (leg.state, leg.ws, leg.alive) = (State::Waiting(None), None, None);
                 leg.core.rates.closed(key);
                 let journaled = leg.closed_early.take() == Some(key);
                 if !journaled && unwinding {
@@ -398,9 +507,13 @@ impl Legs {
 /// charged together as the order connection's are) or an attempt failed; a frame decoded, a
 /// timer fired or an HTTP result answered, of the leg's current epoch, its effects executed
 /// (those of an ended epoch dropped and counted). A leg whose epoch ended by a drop, a reconnect
-/// it asked for or a failed write reconnects through its own pacing while every other
-/// connection's epoch stays open. What the codec asked for on another stream is then executed
-/// there ([`route`]). Whether the order connection's epoch is still open, when it is given.
+/// it asked for, a failed write or its silence reconnects through its own pacing, and one that
+/// rotated with no floor to wait (decision 0160), while every other connection's epoch stays
+/// open. A leg still open whose rotation has fallen due, its window not run out, rotates on the
+/// turn that finds it due, whatever input that turn took, as the order connection does, so
+/// frames that keep arriving starve no rotation (decision 0160 item 6; Codex P2 r4734784268 on
+/// PR #310). What the codec asked for on another stream is then executed there ([`route`]).
+/// Whether the order connection's epoch is still open, when it is given.
 pub(super) async fn take(
     feed: &mut Feed<'_>,
     primary: Option<Primary<'_>>,
@@ -412,6 +525,14 @@ pub(super) async fn take(
     // stamped: the run's end stamps only what still waits (decision 0115).
     if stopped(feed) {
         return Ok(false);
+    }
+    // Once the drain is asked, no attempt is made, a connection that opens is let go with the
+    // wake that brought it, not journaled opened and its codec never told, no codec timer
+    // fires, no silence is judged and no rotation taken; a frame or a result is taken as ever,
+    // its effects not executed (decision 0169 item 2). No leg is polled again: the drain reads
+    // only the open epochs, and the run's end leaves every leg waiting for nothing.
+    if draining(feed) && !matches!(wake, LegWake::Frame(..) | LegWake::Http(_)) {
+        return route(feed, primary, legs).await;
     }
     let leg = &mut legs.legs[i];
     let open = match wake {
@@ -428,6 +549,8 @@ pub(super) async fn take(
             let key = leg.core.current();
             leg.core.control(|| ControlEvent::Opened(key));
             (leg.state, leg.ws) = (State::Open(key), Some(link));
+            // The window and the rotation run from the open, before `on_open` (decision 0160).
+            leg.alive = Some(Alive::open(true, None, leg.silence, leg.rotate_after).0);
             // A control that dropped as the connection opened stops the session before the
             // codec is told of it, so nothing is reserved or sent.
             !stopped(feed) && {
@@ -441,11 +564,29 @@ pub(super) async fn take(
             }
         }
         LegWake::Frame(Some(Ok(message)), key, rx) => {
+            // A message heard starts the window again (decision 0160 item 2).
+            if leg.open_key() == Some(key)
+                && let Some(alive) = leg.alive.as_mut()
+            {
+                alive.heard();
+            }
             let mut fx = Effects::new();
             let origin = leg.decode(feed, key, rx, &message, &mut fx);
             execute(leg, feed, fx, origin).await?
         }
         LegWake::Frame(..) => false,
+        // A silence ends the epoch as a drop below, the socket let go with no close frame
+        // (decision 0160 item 3).
+        LegWake::Silent => {
+            leg.core.counters.silences += 1;
+            false
+        }
+        // A rotation takes no command, since a leg carries none (decision 0115 item 1), and lets
+        // the socket go with no close frame, as a silence (decision 0160 item 6).
+        LegWake::Rotate(key) => {
+            leg.rotate(feed, key)?;
+            return route(feed, primary, legs).await;
+        }
         LegWake::Timer => match leg.core.take_timer()? {
             Some((stamp, tag)) => {
                 let mut fx = Effects::new();
@@ -469,8 +610,17 @@ pub(super) async fn take(
             }
         }
     };
-    if let Some(key) = leg.open_key().filter(|_| !open && !stopped(feed)) {
-        leg.end(feed, key, true)?;
+    // Once the control has dropped, nothing here ends or rotates the epoch: the run's end
+    // closes it (`Legs::finish`), as the order connection rotates nothing once stopped.
+    if let Some(key) = leg.open_key().filter(|_| !stopped(feed)) {
+        if !open {
+            leg.end(feed, key, Then::Drop)?;
+        } else if leg.rotation_due() && !draining(feed) {
+            // Found due after the input, whatever it was: `connection` hears a frame waiting
+            // before the rotation, so a leg whose frames never stop would otherwise never rotate
+            // (Codex P2 r4734784268 on PR #310).
+            leg.rotate(feed, key)?;
+        }
     }
     route(feed, primary, legs).await
 }
@@ -496,6 +646,58 @@ fn stopped(feed: &Feed<'_>) -> bool {
     feed.stop.has_changed().is_err()
 }
 
+/// Whether the drain has been asked (decision 0169).
+fn draining(feed: &Feed<'_>) -> bool {
+    feed.draining()
+}
+
+/// The drain of every other endpoint with an open epoch, in plan order, once the order
+/// connection's is done (decision 0169 item 3): on each, every message a read gives without
+/// waiting, until one would wait, the connection ends or a drained input, here or on a
+/// connection drained before, asked to reconnect its stream, none when an input taken before
+/// the call did (decision 0169 item 2); then every result that has come back of the HTTP
+/// requests its calls asked for. Each is stamped, journaled in its open epoch and handed to the
+/// codec, its events to the handler, and counted; nothing the codec asks for is executed.
+/// Nothing more is read once the bound has passed (item 4) or the control has dropped (item 7).
+/// Each epoch stays open, for [`Legs::finish`] to end.
+pub(super) async fn drain(
+    feed: &mut Feed<'_>,
+    legs: &mut Legs,
+    run: &mut DrainRun,
+) -> Result<(), ExecSessionError> {
+    for leg in &mut legs.legs {
+        let Some(key) = leg.open_key() else {
+            continue;
+        };
+        while !stopped(feed) && !run.ended.contains(&leg.stream) {
+            let Drained::Took(Some(Ok(message))) = read_drained(&mut leg.ws, run, feed.stop).await
+            else {
+                break;
+            };
+            run.taken += 1;
+            let rx = leg.ws.as_ref().and_then(Wire::kernel_rx);
+            let mut fx = Effects::new();
+            leg.decode(feed, key, rx, &message, &mut fx);
+            run.asked(&fx, leg.stream);
+        }
+        while !stopped(feed) {
+            let Drained::Took(done) = poll_drained(&mut leg.core.http, run, feed.stop).await else {
+                break;
+            };
+            run.taken += 1;
+            let codec = &*feed.codec;
+            let redact = |input: Inbound<'_>| codec.redact_inbound(input);
+            let stamped = leg.core.stamp_http(Some(&redact), done);
+            if let Some((stamp, done)) = leg.core.admit_http(stamped)? {
+                let mut fx = Effects::new();
+                feed.answer(&mut leg.core.epochs, stamp, done, &mut fx);
+                run.asked(&fx, leg.stream);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The session's error when a timer firing's nonces were mis-reserved.
 fn faulted(feed: &mut Feed<'_>) -> Result<(), ExecSessionError> {
     feed.fault.take().map_or(Ok(()), Err)
@@ -507,7 +709,8 @@ fn faulted(feed: &mut Feed<'_>) -> Result<(), ExecSessionError> {
 /// turn comes and attributed to the input that asked for it; one for a connection not open
 /// (the order connection while it waits to connect, `primary` `None`, or a leg between
 /// epochs) is refused and counted where it was asked for. A leg whose epoch it ends reconnects
-/// through its own pacing. Once the session has stopped, nothing more is executed. Whether the
+/// through its own pacing. Once the session has stopped or reads its drain call, nothing more
+/// is executed, a reconnect so dropped noted for the drain (decision 0169 item 2). Whether the
 /// order connection's epoch is still open (false when it is not given). Once that epoch has
 /// ended, in the batch that handed these back or as one of them ends it, the session takes no
 /// place before anything more is awaited, so no input taken meanwhile finds it placing on a
@@ -521,11 +724,11 @@ pub(super) async fn route(
         if primary.as_ref().is_some_and(|p| !p.open) {
             feed.orders.set_ready(None);
         }
-        if stopped(feed) {
-            primary.iter_mut().for_each(|p| p.core.spilled.clear());
-            legs.legs
-                .iter_mut()
-                .for_each(|leg| leg.core.spilled.clear());
+        // Nothing is routed once the drain is asked, and a reconnect so dropped ends the drain's
+        // reads on the stream it names (decision 0169 item 2).
+        if stopped(feed) || draining(feed) {
+            primary.iter_mut().for_each(|p| p.core.drop_spilled());
+            legs.legs.iter_mut().for_each(|leg| leg.core.drop_spilled());
             break;
         }
         let spilled = primary.as_mut().and_then(|p| p.core.spilled.pop_front());
@@ -554,7 +757,7 @@ pub(super) async fn route(
                 let leg = &mut legs.legs[j];
                 let open = execute(leg, feed, fx, origin).await?;
                 if let Some(key) = leg.open_key().filter(|_| !open && !stopped(feed)) {
-                    leg.end(feed, key, true)?;
+                    leg.end(feed, key, Then::Drop)?;
                 }
                 false
             }

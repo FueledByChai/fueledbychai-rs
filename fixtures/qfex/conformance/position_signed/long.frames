@@ -1,0 +1,3 @@
+# A position_response of XMPL-USD in the members and order QFEX production sent
+# (fixtures/qfex/exec-recorded/), long 0.05: a position above zero. Every value is made up.
+text {"position_response":{"id":"0000ffff-0000-4000-8000-0000000000d1","symbol":"XMPL-USD","position":0.05,"margin_alloc":0,"realised_pnl":0,"unrealised_pnl":0,"net_funding":0,"open_orders":0,"open_quantity":0,"leverage":0,"margin":0,"maintenance_margin":0,"average_price":200.5,"margin_mode":"cross"}}

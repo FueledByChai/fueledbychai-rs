@@ -228,13 +228,14 @@ fn statuses(of: &Of<'_>) -> String {
     format!("{run}; this account's crossing post-only: {crossed}")
 }
 
-/// The `terminal_status` of each order read on historic-orders.
+/// The `terminal_status` of each order read on historic-orders, and, for a read that waited for
+/// its orders to be listed, how long each took (FBC-wwoo): QFEX's history lags its cancels.
 fn historic(of: &Of<'_>) -> String {
     let mut each: Vec<String> = Vec::new();
     if let Some(d) = of.drop {
-        each.push(format!("X {}", crate::places::terminal_said(d, 0)));
+        each.push(format!("X {}", crate::places::historic_said(d, 0)));
         if d.two.as_ref().is_some_and(|t| t.y.submitted) {
-            each.push(format!("Y {}", crate::places::terminal_said(d, 1)));
+            each.push(format!("Y {}", crate::places::historic_said(d, 1)));
         }
     }
     if let Some(traded) = of.take.and_then(|t| t.traded.as_ref()) {
@@ -243,14 +244,21 @@ fn historic(of: &Of<'_>) -> String {
             true => "not listed".to_owned(),
             false => "not read".to_owned(),
         });
-        each.push(format!("the taker IOC {status}"));
+        let lag = crate::places::listed_said(traded, 0);
+        let lag = lag.map_or(String::new(), |lag| format!(" ({lag})"));
+        each.push(format!("the taker IOC {status}{lag}"));
         let flattens = traded.terminal.iter().skip(1);
         let listed = flattens.clone().filter(|t| t.is_some()).count();
+        // The longest lag among the flatten IOCs listed, once the read waited for them.
+        let longest = traded.listed.iter().skip(1).flatten().max();
+        let longest = (longest.filter(|_| traded.wait.is_some())).map_or(String::new(), |s| {
+            format!(", the last within {s} s of the read's start")
+        });
         // A flatten IOC not listed on pages not all read is not shown unlisted (PR #284's
         // review).
         if traded.terminal.len() > 1 {
             each.push(format!(
-                "its flatten IOCs {listed} of {} listed{}",
+                "its flatten IOCs {listed} of {} listed{longest}{}",
                 traded.terminal.len() - 1,
                 match traded.historic_whole {
                     true => "",
@@ -277,6 +285,9 @@ struct Rows {
     maker: Sides,
     taker: Sides,
     foreign: usize,
+    /// Whether a read listed a row the read of the account's trades before its session had
+    /// listed ([`Traded::earlier`]).
+    earlier: bool,
     fields: Vec<String>,
     /// Whether any read of the account read a `get_user_trades` page.
     read: bool,
@@ -319,16 +330,19 @@ fn rows(of: &Of<'_>) -> Rows {
         maker: Sides::default(),
         taker: Sides::default(),
         foreign: 0,
+        earlier: false,
         fields: Vec::new(),
         read: false,
         unwhole: Vec::new(),
     };
     let mut add = |kinds: &[&'static str],
                    ids: TradeIds,
-                   foreign: usize,
+                   (foreign, earlier): (usize, bool),
                    fields: &[String],
                    history: History<'_>| {
         rows.unwhole.extend(history.unwhole());
+        // A row left out was on a page read, so it is said whether or not a row was counted.
+        rows.earlier |= earlier;
         if !history.paged() {
             return;
         }
@@ -353,6 +367,7 @@ fn rows(of: &Of<'_>) -> Rows {
             trade_ids,
             sides,
             foreign,
+            earlier,
             fields,
             trades,
             trades_read,
@@ -366,14 +381,20 @@ fn rows(of: &Of<'_>) -> Rows {
                 trades: *trades,
                 error: error.as_deref(),
             };
-            add(time_kinds, *trade_ids, *foreign, fields, history);
+            add(
+                time_kinds,
+                *trade_ids,
+                (*foreign, *earlier),
+                fields,
+                history,
+            );
             maker = plus(maker, *sides);
         }
         if let Some(t) = d.two.as_ref().and_then(|t| t.after.as_ref()) {
             add(
                 &t.time_kinds,
                 t.trade_ids,
-                t.foreign,
+                (t.foreign, t.earlier),
                 &t.fields,
                 traded(AFTER_DROP, t),
             );
@@ -385,7 +406,7 @@ fn rows(of: &Of<'_>) -> Rows {
         add(
             &t.time_kinds,
             t.trade_ids,
-            t.foreign,
+            (t.foreign, t.earlier),
             &t.fields,
             traded(AFTER_TAKE, t),
         );
@@ -708,13 +729,19 @@ fn full_pages(of: &Of<'_>) -> String {
 
 /// The trades rows naming none of the orders read for: none only when every read of the
 /// account read its pages whole, so a history not read whole never reads as none (PR #284's
-/// review).
+/// review). The rows counted are those the reads after a session judge, new since the read of
+/// the account's trades before it (FBC-qc6y); when a read also listed rows that read had listed,
+/// that is said, with no count of them.
 fn foreign(of: &Of<'_>) -> String {
     let rows = rows(of);
     if let Some(not_read) = rows.not_read() {
         return not_read;
     }
-    match (rows.foreign, rows.unwhole.is_empty()) {
+    let earlier = match rows.earlier {
+        true => EARLIER_LISTED,
+        false => "",
+    };
+    let said = match (rows.foreign, rows.unwhole.is_empty()) {
         (0, true) => "none".to_owned(),
         (0, false) => format!(
             "not measured: none on the pages read, but a get_user_trades read was not read whole \
@@ -727,8 +754,15 @@ fn foreign(of: &Of<'_>) -> String {
             s(n),
             rows.partly()
         ),
-    }
+    };
+    format!("{said}{earlier}")
 }
+
+/// What the item on rows naming an order the codec did not place adds when a read after a
+/// session listed a row the read of the account's trades before it had listed (FBC-qc6y).
+pub const EARLIER_LISTED: &str = "; QFEX also listed trades the read of the account's trades \
+                                  before the session had listed, whatever start_ts said, none \
+                                  of them counted here (FBC-qc6y)";
 
 /// The provider rate refusals the account's sessions and read sockets met.
 fn refusals(ev: &Evidence, of: &Of<'_>) -> String {
@@ -767,7 +801,10 @@ pub fn markdown(s: &mut String, ev: &Evidence, sessions: &[SessionRun]) {
          add_order's encoding are the run's, every named account's sessions together.\n\n\
          - The environment: QFEX {}, under the probe mode `{}`, against {}\n\
          - The accounts, as the run's configuration names them, never listed by QFEX (decision \
-           0144): {}\n\
+           0144): {}; a subaccount the configuration does not name is never read, so of it the \
+           items below show nothing, and since no read shows which account a fill of ours traded \
+           with, the probe cannot show that none traded with such a subaccount (decision 0159 \
+           item 8)\n\
          - The key, the declarations, the fences met, the owner's unchecked confirmations and \
            every hand action: the section on what the run declares, below\n",
         ev.environment,

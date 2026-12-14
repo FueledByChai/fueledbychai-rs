@@ -687,9 +687,10 @@ impl AsEncoded {
     }
 }
 
-/// The `order_response` statuses the adapter maps (`fbc-venue-qfex`'s `exec/private.rs`, and the
-/// codec's `RATE_LIMITED`): every other is unmapped until captures show what it means (decision
-/// 0132 item 8, FBC-jdj7).
+/// The `order_response` statuses the adapter maps as order updates or answers
+/// (`fbc-venue-qfex`'s `exec/private.rs`, and the codec's `RATE_LIMITED`); beside them it maps
+/// each reject status of its enums-page table, `fbc_venue_qfex::exec::REJECTS` (FBC-jdj7,
+/// FBC-e0mj). Every other is unmapped (decision 0132 item 8): [`mapped`].
 pub const MAPPED: [&str; 7] = [
     "ACK",
     "FILLED",
@@ -699,6 +700,20 @@ pub const MAPPED: [&str; 7] = [
     "NO_SUCH_ORDER",
     "RATE_LIMITED",
 ];
+
+/// Whether the adapter maps `status`: one of [`MAPPED`] or of its reject statuses.
+pub fn mapped(status: &str) -> bool {
+    MAPPED.contains(&status) || is_reject(status)
+}
+
+/// Whether `status` is one of the adapter's reject statuses, its enums-page table
+/// (`fbc_venue_qfex::exec::REJECTS`, each status the page describes as refusing a new order but
+/// `RATE_LIMITED`), which reject a place they echo exactly.
+pub fn is_reject(status: &str) -> bool {
+    fbc_venue_qfex::exec::REJECTS
+        .iter()
+        .any(|(s, _)| *s == status)
+}
 
 /// The statuses that end an order by what it traded, or end an IOC: an end wherever it comes,
 /// before its order's `ACK` too, since an order that trades at once or an IOC that never rests
@@ -766,7 +781,7 @@ impl Statuses {
         let named = |list: &[String]| match list.is_empty() {
             true => "none".to_owned(),
             false => {
-                let each = list.iter().map(|s| match MAPPED.contains(&s.as_str()) {
+                let each = list.iter().map(|s| match mapped(s) {
                     true => s.clone(),
                     false => format!("{s} (unmapped by the adapter)"),
                 });
@@ -792,8 +807,11 @@ pub enum Crossed {
     /// An `order_response` `CANCELLED` before any `ACK`, naming our client id byte for byte
     /// (`exact`) or not.
     Cancelled { exact: bool },
-    /// An `order_response` whose status the adapter does not map ([`MAPPED`]), before any `ACK`.
+    /// An `order_response` whose status the adapter does not map ([`mapped`]), before any `ACK`.
     Unmapped { status: String, exact: bool },
+    /// An `order_response` of one of the adapter's reject statuses ([`is_reject`]) before any
+    /// `ACK`: a refusal the adapter maps.
+    Rejected { status: String, exact: bool },
     /// An `order_response` of another mapped status before any `ACK`.
     Ended { status: String, exact: bool },
     /// An `err` echo of its `add_order`, other than a `RateLimited` one, and how it gave back
@@ -807,8 +825,9 @@ pub enum Crossed {
     /// how QFEX refuses a crossing post-only, so that is not measured (decision 0148 item 8's
     /// stop).
     RateLimited,
-    /// A fill of it: a stop, `UnexpectedFill` (0151 item 9).
-    Filled,
+    /// A fill of it, as its first `fill_response` tells it ([`FilledAs`]): a stop,
+    /// `UnexpectedFill` (0151 item 9), whichever it was.
+    Filled(FilledAs),
     /// An `ACK`, then an `order_response` of it with this status, and no fill: QFEX acknowledged
     /// it, then ended it.
     AckedThenEnded(String),
@@ -821,13 +840,39 @@ pub enum Crossed {
     Unanswered,
 }
 
+/// How a fill of the crossing post-only came about, told by its `fill_response`'s
+/// `aggressor_side` against the side its `add_order` carried (FBC-erp4).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FilledAs {
+    /// The aggressor was its own side: it crossed and traded as a taker, so QFEX let a crossing
+    /// post-only take.
+    Taker,
+    /// The aggressor was the other side: it rested, not crossing on arrival, and an order on the
+    /// other side then filled it as a maker.
+    Maker,
+    /// The `aggressor_side`, or the side its `add_order` carried, is absent or unreadable.
+    NotKnown,
+}
+
+impl FilledAs {
+    /// A fill whose `aggressor_side` is `aggressor`, of an order sent on `ours`.
+    pub fn of(ours: Option<Side>, aggressor: Option<Side>) -> FilledAs {
+        match ours.zip(aggressor) {
+            Some((ours, took)) if ours == took => FilledAs::Taker,
+            Some(_) => FilledAs::Maker,
+            None => FilledAs::NotKnown,
+        }
+    }
+}
+
 impl Crossed {
     /// How `kept`, the run's tee, from its `from`th frame heard on (the session's first), shows
     /// the order whose `add_order` carried `cid`, and `state`, where its registry holds it. A
     /// fill comes first, then its first status other than `ACK`, after an `ACK` or before one,
     /// then an `ACK`, then an `err` echo of an `add_order` heard after it was sent, whatever
     /// client id it echoes, then a provider rate refusal, then an `err` echoing no message heard
-    /// after it was sent, then the registry's `Unknown`. The session sends one `add_order`, so
+    /// after it was sent, then the registry's `Unknown`. A fill is told by the first
+    /// `fill_response` naming it ([`FilledAs::of`]). The session sends one `add_order`, so
     /// such an echo or refusal after `from` is its. It is read once the order ended or met its
     /// deadline, before the session's Stop sends its cancels, so a status after its `ACK` is
     /// QFEX's own end of it, not an answer to a cancel of ours.
@@ -838,8 +883,11 @@ impl Crossed {
         // When its add_order was sent: an err heard before it answered something else.
         let sent_at = n.and_then(|n| kept.sent().get(n)).map(|s| s.at);
         let after = |at: &fbc_core::MonoNs| sent_at.is_some_and(|sent| *at >= sent);
-        if heard().any(|h| matches!(h, Heard::Fill { cid, .. } if mine(cid))) {
-            return Crossed::Filled;
+        let fill = (kept.heard.iter().enumerate().skip(from))
+            .find(|(_, h)| matches!(h, Heard::Fill { cid, .. } if mine(cid)));
+        if let Some((at, _)) = fill {
+            let ours = n.and_then(|n| kept.sent().get(n)).and_then(|s| s.side);
+            return Crossed::Filled(FilledAs::of(ours, kept.aggressor_of(at)));
         }
         let mut acked = false;
         for h in heard() {
@@ -848,9 +896,10 @@ impl Crossed {
                 Heard::Order { status, cid, .. } if mine(cid) => {
                     let exact = matches!(cid, Cid::Exact(_));
                     let (said, status) = (status.as_str(), status.clone());
-                    return match (acked, said, MAPPED.contains(&said)) {
+                    return match (acked, said, mapped(said)) {
                         (true, ..) => Crossed::AckedThenEnded(status),
                         (false, "CANCELLED", _) => Crossed::Cancelled { exact },
+                        (false, _, true) if is_reject(said) => Crossed::Rejected { status, exact },
                         (false, _, true) => Crossed::Ended { status, exact },
                         (false, _, false) => Crossed::Unmapped { status, exact },
                     };
@@ -905,6 +954,11 @@ impl Crossed {
                  not map (FBC-jdj7), {}",
                 Crossed::naming(*exact)
             ),
+            Crossed::Rejected { status, exact } => format!(
+                "refused: an order_response {status} before any ACK, a reject status the adapter \
+                 maps from QFEX's enums page (FBC-jdj7), {}",
+                Crossed::naming(*exact)
+            ),
             Crossed::Ended { status, exact } => format!(
                 "ended: an order_response {status} before any ACK, {}",
                 Crossed::naming(*exact)
@@ -930,11 +984,25 @@ impl Crossed {
                  says nothing of how QFEX refuses a crossing post-only (decision 0148 item 8)"
                     .to_owned()
             }
-            Crossed::Filled => {
-                "filled: it crossed and traded, a stop (UnexpectedFill, 0151 item 9)".to_owned()
+            Crossed::Filled(FilledAs::Taker) => {
+                "filled as a taker: it crossed and traded, its fill's aggressor_side its own side, \
+                 so QFEX let a crossing post-only take; a stop (UnexpectedFill, 0151 item 9)"
+                    .to_owned()
+            }
+            Crossed::Filled(FilledAs::Maker) => {
+                "filled as a maker: it rested, not crossing on arrival, and an order on the other \
+                 side filled it, its fill's aggressor_side the other side; a stop \
+                 (UnexpectedFill, 0151 item 9)"
+                    .to_owned()
+            }
+            Crossed::Filled(FilledAs::NotKnown) => {
+                "filled, as a taker or a maker not known: its fill's aggressor_side, or the side \
+                 its add_order carried, is absent or unreadable; a stop (UnexpectedFill, 0151 \
+                 item 9)"
+                    .to_owned()
             }
             Crossed::AckedThenEnded(status) => {
-                let unmapped = match MAPPED.contains(&status.as_str()) {
+                let unmapped = match mapped(status) {
                     true => "",
                     false => ", a status the adapter does not map (FBC-jdj7)",
                 };
@@ -1017,8 +1085,8 @@ pub struct CrossRun {
     /// Whether the session reached [`no_other_order`]: what the report says of another order
     /// of ours comes from that check alone, never from the session's shape.
     pub checked: bool,
-    /// The crossing post-only's request: whether it was handed to the session, shown resting by
-    /// an order event, echoed byte for byte by an `ACK`, its outcome and its time to its `ACK`.
+    /// The crossing post-only's request: whether it was handed to the session, acknowledged by an
+    /// order event, echoed byte for byte by an `ACK`, its outcome and its time to its `ACK`.
     pub placed: crate::places::XRun,
     /// How it came back, once it ended or met its deadline ([`Crossed::of`]).
     pub crossed: Option<Crossed>,
@@ -1265,15 +1333,15 @@ pub fn markdown(s: &mut String, two: &StageTwo, paged: &[&'static str]) {
     let _ = writeln!(
         s,
         "## Stage two (FBC-su9i, decision 0132 item 7)\n\n\
-         Once every named account's drop test passed, and only while an ACK in this run echoed \
-         one of our client ids byte for byte (decision 0148 item 2), each named account in turn \
-         places one post-only GTC at the instrument's minimum size at the far touch, through it, \
-         to show how QFEX refuses a crossing post-only and whether that refusal echoes our client \
-         id, then, in a session of its own, one limit IOC at the instrument's minimum size at the \
-         far touch, through it, whose fill is flattened through Exit (FBC-ou9g); each only while \
-         no registry of the run and no read of a named account shows another order of ours \
-         (decision 0148 item 6, 0151 item 5). What this run's frames show, read on every session \
-         (no id, no price and no size is shown):\n\n\
+         Once every named account's drop test passed, and only while an ACK in this run echoed one \
+         of our client ids byte for byte (decision 0148 item 2), each named account in turn places \
+         one post-only GTC at the instrument's minimum size --cross-through-bps through the far \
+         touch (FBC-erp4), to show how QFEX refuses a crossing post-only and whether that refusal \
+         echoes our client id, then, in a session of its own, one limit IOC at the instrument's \
+         minimum size at the far touch, through it, whose fill is flattened through Exit \
+         (FBC-ou9g); each only while no registry of the run and no read of a named account shows \
+         another order of ours (decision 0148 item 6, 0151 item 5). What this run's frames show, \
+         read on every session (no id, no price and no size is shown):\n\n\
          - The exact-echo gate: {gate}\n\
          - The characters our client ids exercised, by class of QFEX's client-id format \
            (decision 0132's Consequences; the rest not measured): {characters}\n\
@@ -1290,7 +1358,7 @@ pub fn markdown(s: &mut String, two: &StageTwo, paged: &[&'static str]) {
             None => "not measured: it was not placed".to_owned(),
         };
         let filled = match run.crossed {
-            Some(Crossed::Filled) => format!("; {CROSS_FILLED}"),
+            Some(Crossed::Filled(_)) => format!("; {CROSS_FILLED}"),
             _ => String::new(),
         };
         let resting = resting_said(run, Session::Cross);

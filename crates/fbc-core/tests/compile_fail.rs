@@ -53,7 +53,8 @@ fn fee_seal_does_not_compile() {
 /// one instant, and `SnapshotReads` has no `default()` (decision 0095), nor without saying how
 /// long the venue's open-order snapshot may lag its order stream (FBC-i8lp). Neither
 /// `SigningParams` nor `SessionCalendar` has a `default()` (decision 0125), nor `OrderShapes`
-/// (decision 0136).
+/// (decision 0136). An exec block cannot be written without how long the venue keeps an
+/// order-entry connection (decision 0160).
 #[test]
 fn caps_and_specs_declare_every_field() {
     let cases = trybuild::TestCases::new();

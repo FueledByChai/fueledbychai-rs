@@ -28,7 +28,8 @@ use std::time::Duration;
 
 use arm::{TEST_ACCT as ACCT, start};
 use common::{
-    canceled, cid, fill, ident, lots, no_fee, order_caps, placement, update, venue_fill, vid,
+    canceled, cid, fill, ident, lots, no_fee, no_flag, order_caps, placement, update, venue_fill,
+    vid,
 };
 use fbc_core::{
     AccountKey, AckLevel, AmendAck, AmendCaps, AmendQty, Bps, Channel, CidMatch, CidMint,
@@ -113,6 +114,13 @@ impl OrderGateway for Recording {
 /// testnet run (decision 0067), the one registry a hand seed arms, so every fill after the seed
 /// moves the position, as on the `testnet_trade` sample's (no snapshot holds one by absence).
 fn quoting(pos: i64) -> Registry {
+    quoting_on(true, pos)
+}
+
+/// [`quoting`] on the synthetic venue, which declares the reduce-only flag, when `flagged`, and
+/// otherwise on a venue declaring none, whose caps a test passes as `no_flag(..)` (decision
+/// 0170 item 1).
+fn quoting_on(flagged: bool, pos: i64) -> Registry {
     let caps = [INST, OTHER]
         .into_iter()
         .try_fold(PreTradeCaps::new(), |caps, m| {
@@ -125,8 +133,12 @@ fn quoting(pos: i64) -> Registry {
             )
         })
         .unwrap();
-    let mut reg =
-        arm::named(Registry::with_caps(caps).for_testnet_run(TestnetRun::owner_assisted()));
+    let reg = Registry::with_caps(caps).for_testnet_run(TestnetRun::owner_assisted());
+    let mut reg = if flagged {
+        arm::named(reg)
+    } else {
+        arm::named_without_flag(reg)
+    };
     for m in [INST, OTHER] {
         reg.seed_position(m, SignedLots(pos)).unwrap();
     }
@@ -492,31 +504,60 @@ fn a_fill_the_seed_already_held_leaves_a_quoting_authorization_passing() {
 
 /// An Exit command keeps the watch its build took (decision 0066): a fill between its build and
 /// its authorization refuses it at submit, though 0082's judgement at authorization admits it.
+/// So a place, a batch and an amend, on a venue declaring the reduce-only flag, their exits
+/// carrying it, and on one declaring none, where 0066 holds as written and their exits are
+/// classified reducing alone (decision 0170 item 1).
 #[test]
 fn an_exit_command_built_before_a_fill_and_authorized_after_it_is_still_refused_at_submit() {
-    // Long 10, Quoting and armed: Flatten moves it into Exit with no lease given again.
-    let mut reg = quoting(10);
-    reg.flatten(INST, fbc_oms::Leases::none()).unwrap();
-    let exit = NewOrder {
-        side: Side::Sell,
-        kind: OrderKind::Limit { px: Ticks(101) },
-        reduce_only: true,
-        reducing: true,
-        ..placement(cid(), 101, 5)
-    };
-    let cmd = reg.place(exit).unwrap();
-    let mut l = ledger();
-    let f = fill(Some(cid()), ident("f-exit"), Side::Sell, 2, false);
-    assert!(matches!(
-        apply(&mut reg, &mut l, &f),
-        FillRouted::OursUntracked(_)
-    ));
-    assert_eq!(reg.position(INST), Some(SignedLots(8)));
-    let auth = reg.authorize(ACCT, cmd).unwrap().hand_over();
-    assert_eq!(
-        auth.check_at_submit(),
-        Err(StaleAuthorization::PositionMoved(INST))
-    );
+    for flagged in [true, false] {
+        for kind in ["place", "batch", "amend"] {
+            let case = format!("{kind}, flagged {flagged}");
+            // Long 10, Quoting and armed: Flatten moves it into Exit with no lease given again.
+            let mut reg = quoting_on(flagged, 10);
+            reg.flatten(INST, fbc_oms::Leases::none()).unwrap();
+            let exit = |qty| NewOrder {
+                side: Side::Sell,
+                kind: OrderKind::Limit { px: Ticks(101) },
+                reduce_only: flagged,
+                reducing: true,
+                ..placement(cid(), 101, qty)
+            };
+            let cmd = match kind {
+                "place" => reg.place(exit(5)).unwrap(),
+                "batch" => {
+                    let plan = reg.place_batch(vec![exit(2), exit(3)]).unwrap();
+                    assert!(plan.refused.is_empty(), "{case}: {:?}", plan.refused);
+                    plan.command.unwrap()
+                }
+                "amend" => {
+                    let a = open(&mut reg, exit(2), "v-exit");
+                    let caps = if flagged {
+                        amending()
+                    } else {
+                        no_flag(amending())
+                    };
+                    reg.live(a)
+                        .unwrap()
+                        .amend(&caps, Ticks(101), lots(5), true)
+                        .unwrap()
+                }
+                other => unreachable!("{other}"),
+            };
+            let mut l = ledger();
+            let f = fill(Some(cid()), ident("f-exit"), Side::Sell, 2, false);
+            assert!(matches!(
+                apply(&mut reg, &mut l, &f),
+                FillRouted::OursUntracked(_)
+            ));
+            assert_eq!(reg.position(INST), Some(SignedLots(8)), "{case}");
+            let auth = reg.authorize(ACCT, cmd).unwrap().hand_over();
+            assert_eq!(
+                auth.check_at_submit(),
+                Err(StaleAuthorization::PositionMoved(INST)),
+                "{case}"
+            );
+        }
+    }
 }
 
 /// A client-id mint of its own under a namespace lease of its own.

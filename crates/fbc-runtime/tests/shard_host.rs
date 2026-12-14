@@ -7,7 +7,11 @@
 //! (`NotSent(StaleAuthorization)`) while the ladder's cancels still go out, and so does a fill
 //! the handler applies there that moves the market's position (decision 0153); and one `Cycle`
 //! record is journaled per decide pass, after every input stamped before it reached the
-//! handlers.
+//! handlers. And wherever on a current-thread runtime the host runs, the answer to each ladder
+//! command that is in the kernel before the next one's turn is handled before the next one is
+//! submitted, and a frame in the kernel as the shard drains before the pass is decided
+//! (FBC-y0cj); and so is, before its session ends, a frame in the kernel as a member's own
+//! drain begins (decision 0169, FBC-0imh).
 //!
 //! The reference frames are written from the shard's own thread during the decide pass, on a
 //! socket the test holds, after the pass drained every input; a byte then sent through a second
@@ -20,8 +24,9 @@ mod common;
 #[path = "../../fbc-conformance/src/toy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod exec_toy;
+mod places;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -34,15 +39,18 @@ use exec_toy::INST_A;
 use fbc_core::{
     AccountKey, AssetSym, CidMatch, ClientOrderId, EndpointPlan, Envelope, ExecEvent, FillEvent,
     FillIdent, FillOrigin, InstrumentId, Liquidity3, Lots, MdEvent, MdTransport, MonoNs,
-    NotSentReason, RpcId, Side, SubmitHandle, Ticks, TrafficClass, VenueConfig, WallNs, WireUrl,
+    NotSentReason, RpcId, Side, SubmitHandle, Ticks, TrafficClass, VenueCommand, VenueConfig,
+    WallNs, WireUrl,
 };
 use fbc_journal::{JournalSink, Record, Recorded};
 use fbc_oms::{Admission, ControlCommand, FillLedger, FillRouted, LedgerConfig};
 use fbc_runtime::{
-    Changed, Connector, Decide, ExecHandler, ExecOrders, ExecSession, ExecSessionError,
-    IngestClock, Journal, Ladder, Liveness, MdSession, MdSessionConfig, MdVenue, MdVenueConfig,
-    Member, ProxyConfig, ReconnectPacing, ShardError, ShardHost, Unsubmitted, WriteStall,
+    Changed, Connector, Decide, DrainBound, ExecControl, ExecHandler, ExecOrders, ExecSession,
+    ExecSessionError, IngestClock, Journal, Ladder, LadderSubmission, LadderWithdrawal, Liveness,
+    MdSession, MdSessionConfig, MdVenue, MdVenueConfig, Member, ProxyConfig, ReconnectPacing,
+    ShardError, ShardHost, Unsubmitted, WriteStall,
 };
+use places::{PLACES, Place, Sibling, run_at};
 
 /// The price of the toy's trade the market-data server sends with its upgrade answer.
 const FIRST_PX: i64 = 100;
@@ -156,15 +164,24 @@ fn trade(px: i64, seq: i64) -> String {
     format!("trade|sym=A|px={px}|qty=1|seq={seq}")
 }
 
-/// A market-data server for one connection on a 127.0.0.1 ephemeral port: it answers the
-/// upgrade by hand, with the trade at [`FIRST_PX`] in the same write, then leaves the socket in
-/// the returned slot as a blocking stream, so the test writes what else it sends from the
-/// shard's own thread. Its URL and the slot.
-async fn md_server() -> (String, Arc<Mutex<Option<std::net::TcpStream>>>) {
+/// The server's end of a connection, once its upgrade is answered: a blocking stream, so the
+/// test reads and writes it from the shard's own thread.
+type ServerEnd = Arc<Mutex<Option<std::net::TcpStream>>>;
+
+/// A market-data server ([`ws_server`]) that sends the trade at [`FIRST_PX`] with its upgrade
+/// answer.
+async fn md_server() -> (String, ServerEnd) {
+    ws_server(text_frame(&trade(FIRST_PX, 1))).await
+}
+
+/// A WebSocket server for one connection on a 127.0.0.1 ephemeral port: it answers the upgrade
+/// by hand, with `first` in the same write, then leaves its end of the connection in the returned
+/// slot. Its URL and the slot.
+async fn ws_server(first: Vec<u8>) -> (String, ServerEnd) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}/md", listener.local_addr().unwrap());
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let slot = Arc::new(Mutex::new(None));
     let filled = Arc::clone(&slot);
     tokio::spawn(async move {
@@ -188,7 +205,7 @@ async fn md_server() -> (String, Arc<Mutex<Option<std::net::TcpStream>>>) {
              Upgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         )
         .into_bytes();
-        reply.extend(text_frame(&trade(FIRST_PX, 1)));
+        reply.extend(first);
         tcp.write_all(&reply).await.unwrap();
         let std = tcp.into_std().unwrap();
         std.set_nonblocking(false).unwrap();
@@ -687,7 +704,27 @@ async fn a_members_error_ends_the_run_at_once_and_a_run_ends_once_every_member_h
     assert_eq!(host.passes(), 0);
 }
 
-/// What a decide pass of the hand-back test decided and was handed back.
+/// What reached a decide pass of the hand-back tests from the host, in order (decision 0167).
+#[derive(Clone, Debug, PartialEq)]
+enum Handed {
+    /// `Decide::unsubmitted`, with the control command it carried (`None` for an authorization).
+    Unsubmitted(Option<ControlCommand>),
+    /// `Decide::submitted`: the account, request id and command it named.
+    Submitted(AccountKey, RpcId, VenueCommand),
+    /// `Decide::withdrawn`: the account and request id it named, and the control command it
+    /// carried (`None` for an authorization).
+    Withdrawn(AccountKey, RpcId, Option<ControlCommand>),
+}
+
+/// The control command `command` carries, if it carries one.
+fn control_of(command: &Unsubmitted) -> Option<ControlCommand> {
+    match command {
+        Unsubmitted::Control(cmd) => Some(cmd.clone()),
+        Unsubmitted::Authorized(_) => None,
+    }
+}
+
+/// What a decide pass of the hand-back test decided, was handed over and was handed back.
 struct HandBack {
     passes: Rc<RefCell<Vec<Vec<InstrumentId>>>>,
     unsubmitted: Rc<RefCell<Vec<Unsubmitted>>>,
@@ -696,6 +733,12 @@ struct HandBack {
     ended: ExecOrders,
     /// The orders of a session that never runs: what is submitted to it stays there.
     unrun: ExecOrders,
+    /// Every call the host made of it, in order.
+    handed: Vec<Handed>,
+    /// The commands handed back withdrawn.
+    withdrawn: Vec<Unsubmitted>,
+    /// The command of the place it planned for the session that never runs.
+    placed: Option<VenueCommand>,
 }
 
 impl Decide for HandBack {
@@ -705,19 +748,38 @@ impl Decide for HandBack {
             return;
         }
         ladder.push_control(&self.ended, ControlCommand::FeeQuery);
-        ladder.push(&self.unrun, self.oms.place()).unwrap();
+        let place = self.oms.place();
+        self.placed = Some(place.command().clone());
+        ladder.push(&self.unrun, place).unwrap();
         ladder.push_control(&self.unrun, ControlCommand::RefreshDeadMan);
         assert_eq!(ladder.len(), 3);
     }
 
     fn unsubmitted(&mut self, command: Unsubmitted) {
+        self.handed.push(Handed::Unsubmitted(control_of(&command)));
         self.unsubmitted.borrow_mut().push(command);
+    }
+
+    fn submitted(&mut self, submission: LadderSubmission<'_>) {
+        let (account, rpc) = (submission.account(), submission.rpc());
+        let command = submission.command().clone();
+        self.handed.push(Handed::Submitted(account, rpc, command));
+    }
+
+    fn withdrawn(&mut self, withdrawal: LadderWithdrawal) {
+        let control = control_of(withdrawal.command());
+        let (account, rpc) = (withdrawal.account(), withdrawal.rpc());
+        self.handed.push(Handed::Withdrawn(account, rpc, control));
+        self.withdrawn.push(withdrawal.into_command());
     }
 }
 
 /// A ladder command whose session has ended when its turn comes, and every command the run's
-/// end leaves, are handed back unsubmitted, an authorization unspent, and counted; an
-/// authorization for another account than the session's is never planned.
+/// end leaves, are handed back unsubmitted, an authorization unspent, and counted, with no
+/// request id; the one the run's end leaves submitted and not taken is handed over at its
+/// submission and handed back withdrawn, under the account and request id it was handed over
+/// with (decision 0167 items 4 to 6); an authorization for another account than the session's is
+/// never planned.
 #[tokio::test]
 async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_handed_back_and_another_accounts_is_never_planned()
  {
@@ -784,6 +846,9 @@ async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_hande
         oms,
         ended: ended.orders(),
         unrun: unrun.orders(),
+        handed: Vec::new(),
+        withdrawn: Vec::new(),
+        placed: None,
     };
     let (watch, back) = (Rc::clone(&decide.passes), Rc::clone(&decide.unsubmitted));
     let script = async move {
@@ -810,17 +875,32 @@ async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_hande
     let members = vec![Member::md_venue(&mut md)];
     let (ran, _peer) = tokio::join!(host.run(members, &mut decide), script);
     ran.unwrap();
+    // The ended session's command, never submitted; the place, handed over and then withdrawn
+    // under the same account and request id, the first the session that never runs gives; and
+    // the command the run's end left, never submitted.
+    let place = decide.placed.clone().unwrap();
+    let want = [
+        Handed::Unsubmitted(Some(ControlCommand::FeeQuery)),
+        Handed::Submitted(armed_oms::ACCT, RpcId(1), place),
+        Handed::Withdrawn(armed_oms::ACCT, RpcId(1), None),
+        Handed::Unsubmitted(Some(ControlCommand::RefreshDeadMan)),
+    ];
+    assert_eq!(decide.handed, want);
     let back = decide.unsubmitted.borrow();
     assert!(
         matches!(
             back[..],
             [
                 Unsubmitted::Control(ControlCommand::FeeQuery),
-                Unsubmitted::Authorized(_),
                 Unsubmitted::Control(ControlCommand::RefreshDeadMan)
             ]
         ),
         "{back:?}"
+    );
+    let withdrawn = &decide.withdrawn;
+    assert!(
+        matches!(withdrawn[..], [Unsubmitted::Authorized(_)]),
+        "{withdrawn:?}"
     );
     assert_eq!(host.unsubmitted(), 3);
     assert_eq!(
@@ -834,6 +914,8 @@ async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_hande
 /// (decision 0019), and its `yield_now` hands the task's waker to the scheduler, which wakes it
 /// only once it has run out of ready tasks and polled the driver; this pins that, so a tokio
 /// that stops doing it fails here rather than leaving a delivered frame unread between commands.
+/// In `block_on`'s own future, as here, the yield lasts until that wake; elsewhere any wake of the
+/// task ends it, so the host waits for the scheduler's own (FBC-y0cj, the tests of where it runs).
 #[tokio::test]
 async fn one_yield_to_the_runtime_polls_the_io_driver_before_the_task_resumes() {
     use std::io::ErrorKind::WouldBlock;
@@ -871,13 +953,19 @@ impl fbc_core::NonceSource for ShortOnce {
 }
 
 /// A decide pass that, once its session takes places, plans one place and makes the session's
-/// nonce source short, keeping what it is handed back.
+/// nonce source short, keeping what it is handed over and back.
 struct ShortPlace {
     orders: ExecOrders,
     oms: Oms,
     short: Arc<std::sync::atomic::AtomicBool>,
     planned: bool,
     unsubmitted: Vec<Unsubmitted>,
+    /// Every call the host made of it, in order.
+    handed: Vec<Handed>,
+    /// The commands handed back withdrawn.
+    withdrawn: Vec<Unsubmitted>,
+    /// The command of the place it planned.
+    placed: Option<VenueCommand>,
 }
 
 impl Decide for ShortPlace {
@@ -887,17 +975,52 @@ impl Decide for ShortPlace {
         }
         self.planned = true;
         self.short.store(true, std::sync::atomic::Ordering::Relaxed);
-        ladder.push(&self.orders, self.oms.place()).unwrap();
+        let place = self.oms.place();
+        self.placed = Some(place.command().clone());
+        ladder.push(&self.orders, place).unwrap();
     }
 
     fn unsubmitted(&mut self, command: Unsubmitted) {
+        self.handed.push(Handed::Unsubmitted(control_of(&command)));
         self.unsubmitted.push(command);
+    }
+
+    fn submitted(&mut self, submission: LadderSubmission<'_>) {
+        let (account, rpc) = (submission.account(), submission.rpc());
+        let command = submission.command().clone();
+        self.handed.push(Handed::Submitted(account, rpc, command));
+    }
+
+    fn withdrawn(&mut self, withdrawal: LadderWithdrawal) {
+        let control = control_of(withdrawal.command());
+        let (account, rpc) = (withdrawal.account(), withdrawal.rpc());
+        self.handed.push(Handed::Withdrawn(account, rpc, control));
+        self.withdrawn.push(withdrawal.into_command());
+    }
+}
+
+/// A journal sink that keeps the request id each encode context it is offered names.
+#[derive(Default)]
+struct Contexts(Vec<Option<RpcId>>);
+
+impl JournalSink for Contexts {
+    fn record(&mut self, _: TrafficClass, _: WallNs, record: &Record) -> Recorded {
+        if let Record::EncodeCtx { rpc, .. } = record {
+            self.0.push(*rpc);
+        }
+        Recorded::Ok
+    }
+
+    fn omit(&mut self, _: TrafficClass, _: WallNs) -> Recorded {
+        Recorded::Ok
     }
 }
 
 /// Codex P1 r4309350872 on PR #164: a ladder command its session took and then failed to
 /// encode, its nonce source reserving another count, which ends the session with nothing
-/// reported (0057), is handed back to the consumer: it reaches the consumer once.
+/// reported (0057), is handed back to the consumer: it reaches the consumer once, handed over
+/// at its submission and then withdrawn under the same account and request id, which no
+/// context the session journaled names (decision 0167 items 5 and 6).
 #[tokio::test(start_paused = true)]
 async fn a_ladder_command_whose_session_fails_before_reporting_it_is_handed_back() {
     let (thaw, frozen) = std::sync::mpsc::channel::<()>();
@@ -924,12 +1047,17 @@ async fn a_ladder_command_whose_session_fails_before_reporting_it_is_handed_back
         }
     }
     let (mut exec, _control) = ExecSession::new(config, Log(Rc::clone(&log))).unwrap();
+    let contexts = Rc::new(RefCell::new(Contexts::default()));
+    exec.set_journal(Journal::new(Rc::clone(&contexts)));
     let mut decide = ShortPlace {
         orders: exec.orders(),
         oms: Oms::armed(),
         short,
         planned: false,
         unsubmitted: Vec::new(),
+        handed: Vec::new(),
+        withdrawn: Vec::new(),
+        placed: None,
     };
     let watch = Rc::clone(&log);
     let script = async move {
@@ -959,16 +1087,544 @@ async fn a_ladder_command_whose_session_fails_before_reporting_it_is_handed_back
         "{ran:?}"
     );
     assert!(log.borrow().1.is_empty(), "{:?}", log.borrow().1);
+    // Handed over with the request id after the session's arm's, then withdrawn under it.
+    let (place, rpc) = (decide.placed.clone().unwrap(), RpcId(2));
+    let want = [
+        Handed::Submitted(armed_oms::ACCT, rpc, place),
+        Handed::Withdrawn(armed_oms::ACCT, rpc, None),
+    ];
+    assert_eq!(decide.handed, want);
+    assert!(decide.unsubmitted.is_empty(), "{:?}", decide.unsubmitted);
     assert!(
-        matches!(decide.unsubmitted[..], [Unsubmitted::Authorized(_)]),
+        matches!(decide.withdrawn[..], [Unsubmitted::Authorized(_)]),
         "{:?}",
-        decide.unsubmitted
+        decide.withdrawn
     );
     assert_eq!(host.unsubmitted(), 1);
+    // The arm's context names its request; none names the withdrawn one.
+    let named = &contexts.borrow().0;
+    assert!(named.contains(&Some(RpcId(1))), "{named:?}");
+    assert!(!named.contains(&Some(rpc)), "{named:?}");
     // Given back unspent, though the session took it over before failing: withdrawn, it
     // releases its place (decision 0152).
-    let Some(Unsubmitted::Authorized(auth)) = decide.unsubmitted.pop() else {
+    let Some(Unsubmitted::Authorized(auth)) = decide.withdrawn.pop() else {
         unreachable!("matched above");
     };
     assert!(decide.oms.reg.withdraw(auth));
+}
+
+/// A decide pass that, on its first pass with an instrument, plans a fee query for its session
+/// and asks the session to drain, in that pass (`in_pass`) or as the host hands the command
+/// over; it keeps every call the host made of it.
+struct DrainsInPass {
+    orders: ExecOrders,
+    control: ExecControl,
+    in_pass: bool,
+    planned: bool,
+    handed: Vec<Handed>,
+}
+
+impl DrainsInPass {
+    fn drain(&self) {
+        let bound = DrainBound::new(Duration::from_secs(1)).unwrap();
+        self.control.drain_then_stop(bound);
+    }
+}
+
+impl Decide for DrainsInPass {
+    fn decide(&mut self, instruments: &[InstrumentId], ladder: &mut Ladder) {
+        if self.planned || instruments.is_empty() {
+            return;
+        }
+        self.planned = true;
+        ladder.push_control(&self.orders, ControlCommand::FeeQuery);
+        if self.in_pass {
+            self.drain();
+        }
+    }
+
+    fn unsubmitted(&mut self, command: Unsubmitted) {
+        self.handed.push(Handed::Unsubmitted(control_of(&command)));
+    }
+
+    fn submitted(&mut self, submission: LadderSubmission<'_>) {
+        let (account, rpc) = (submission.account(), submission.rpc());
+        let command = submission.command().clone();
+        self.handed.push(Handed::Submitted(account, rpc, command));
+        if !self.in_pass {
+            self.drain();
+        }
+    }
+
+    fn withdrawn(&mut self, withdrawal: LadderWithdrawal) {
+        let control = control_of(withdrawal.command());
+        let (account, rpc) = (withdrawal.account(), withdrawal.rpc());
+        self.handed.push(Handed::Withdrawn(account, rpc, control));
+    }
+}
+
+/// An order-entry handler that marks an instrument changed on its first event, so the host
+/// runs a pass, and keeps every report of a command.
+struct MarksOnce {
+    changed: Changed,
+    marked: bool,
+    reports: Rc<RefCell<Vec<SubmitHandle>>>,
+}
+
+impl ExecHandler for MarksOnce {
+    fn on_exec(&mut self, _: Envelope<ExecEvent>) {
+        if !std::mem::replace(&mut self.marked, true) {
+            self.changed.mark(InstrumentId::new(1));
+        }
+    }
+
+    fn on_submitted(&mut self, handle: SubmitHandle) {
+        self.reports.borrow_mut().push(handle);
+    }
+}
+
+/// One session whose first event calls for a pass whose decide asks its drain, in the pass or
+/// as the host hands its fee query over: what the host handed back, what the session
+/// reported, and every text frame the venue heard.
+async fn drained_in_a_pass(in_pass: bool) -> (Vec<Handed>, Vec<SubmitHandle>, Vec<String>, u64) {
+    let clock = IngestClock::new();
+    let mut host = ShardHost::new(clock.clone());
+    let mut server = ScriptedWs::start().await;
+    let reserved = Reserved::default();
+    let mut config = session_config(&server.url(), &reserved);
+    config.clock = clock.clone();
+    let reports = Rc::default();
+    let handler = MarksOnce {
+        changed: host.changed(),
+        marked: false,
+        reports: Rc::clone(&reports),
+    };
+    let (mut exec, control) = ExecSession::new(config, handler).unwrap();
+    let mut decide = DrainsInPass {
+        orders: exec.orders(),
+        control,
+        in_pass,
+        planned: false,
+        handed: Vec::new(),
+    };
+    let script = async move {
+        let mut peer = server.accept().await;
+        let mut heard = vec![peer.recv().await];
+        peer.send("auth|ok=1|token=toy-session-token");
+        while let Some(text) = peer.next().await {
+            heard.push(text);
+        }
+        (heard, peer)
+    };
+    let members = vec![Member::exec(&mut exec)];
+    let (ran, (heard, peer)) = tokio::join!(host.run(members, &mut decide), script);
+    ran.unwrap();
+    assert!(peer.client_closed());
+    let reports = reports.borrow().clone();
+    (decide.handed, reports, heard, host.unsubmitted())
+}
+
+/// A ladder command for a session the pass asked to drain is handed back, never submitted or
+/// written: the session's drain began as the host polled it before the command's turn, and
+/// the host finds it taking no more (decision 0169 item 5, 0100 item 7).
+#[tokio::test]
+async fn a_ladder_command_for_a_session_asked_to_drain_in_the_pass_is_handed_back_never_written() {
+    let (handed, reports, heard, unsubmitted) = drained_in_a_pass(true).await;
+    let want = [Handed::Unsubmitted(Some(ControlCommand::FeeQuery))];
+    assert_eq!(handed, want);
+    assert_eq!(unsubmitted, 1);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert!(
+        !heard.iter().any(|text| text.starts_with("fees|")),
+        "{heard:?}"
+    );
+}
+
+/// A ladder command submitted as its session is asked to drain, before the session took it, is
+/// withdrawn and handed back under the account and request id it was handed over with, never
+/// reported by the session or written: the drain's beginning leaves the host's kept command for
+/// it (decision 0169 item 5, 0167).
+#[tokio::test]
+async fn a_ladder_command_submitted_as_the_session_is_asked_to_drain_is_withdrawn_unreported() {
+    let (handed, reports, heard, unsubmitted) = drained_in_a_pass(false).await;
+    let [Handed::Submitted(account, rpc, ref command), ref withdrawn] = handed[..] else {
+        panic!("{handed:?}");
+    };
+    assert_eq!(command, &VenueCommand::FeeQuery);
+    let back = Handed::Withdrawn(account, rpc, Some(ControlCommand::FeeQuery));
+    assert_eq!((account, withdrawn), (armed_oms::ACCT, &back));
+    assert_eq!(unsubmitted, 1);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert!(
+        !heard.iter().any(|text| text.starts_with("fees|")),
+        "{heard:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Where the host runs (FBC-y0cj): the read before a pass and between two commands, wherever the
+// host is polled.
+// ---------------------------------------------------------------------------------------------
+
+/// Reads one masked text frame, as a client sends one, from `socket`.
+fn client_text(socket: &mut std::net::TcpStream) -> String {
+    let mut head = [0u8; 2];
+    socket.read_exact(&mut head).unwrap();
+    assert_eq!(
+        (head[0], head[1] & 0x80),
+        (0x81, 0x80),
+        "a masked text frame"
+    );
+    let len = match head[1] & 0x7f {
+        126 => {
+            let mut len = [0u8; 2];
+            socket.read_exact(&mut len).unwrap();
+            usize::from(u16::from_be_bytes(len))
+        }
+        len => usize::from(len),
+    };
+    let mut mask = [0u8; 4];
+    socket.read_exact(&mut mask).unwrap();
+    let mut text = vec![0u8; len];
+    socket.read_exact(&mut text).unwrap();
+    let keys = mask.iter().cycle();
+    text.iter_mut()
+        .zip(keys)
+        .for_each(|(byte, key)| *byte ^= key);
+    String::from_utf8(text).unwrap()
+}
+
+/// The venue's end of an order-entry connection, played on the shard's own thread from the
+/// session's journal. Told that the session wrote a frame, it reads it and writes its answer,
+/// and returns once that answer is in the kernel: so a command's answer is there, unread, as the
+/// host moves on from the command, with no timer and no other thread in it.
+struct AtOnce {
+    socket: ServerEnd,
+    delivered: Delivered,
+}
+
+impl JournalSink for AtOnce {
+    fn record(&mut self, _: TrafficClass, _: WallNs, record: &Record) -> Recorded {
+        let written = fbc_journal::WriteRes::Written;
+        if matches!(record, Record::WriteResult { result, .. } if *result == written) {
+            let mut socket = self.socket.lock().unwrap();
+            let socket = socket.as_mut().unwrap();
+            let asked = client_text(socket);
+            let answer = if asked.starts_with("auth|") {
+                text_frame("auth|ok=1|token=toy-session-token")
+            } else if asked.starts_with("resync|") {
+                let begin = format!("rsbegin|wm={}", watermark(&asked));
+                [text_frame(&begin), text_frame("rsend")].concat()
+            } else {
+                text_frame(&format!("item|rpc={}|i=0|res=ok", rpc_of(&asked).0))
+            };
+            socket.write_all(&answer).unwrap();
+            self.delivered.pass();
+        }
+        Recorded::Ok
+    }
+
+    fn omit(&mut self, _: TrafficClass, _: WallNs) -> Recorded {
+        Recorded::Ok
+    }
+}
+
+/// A step of a ladder whose every command the venue answers at once.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Rung {
+    /// The host submitted this command.
+    Submitted(RpcId),
+    /// The venue's answer to it reached the order-entry handler.
+    Answered(RpcId),
+}
+
+/// How many places [`answered_ladder`] plans.
+const RUNGS: usize = 4;
+
+/// The consumer of [`answered_ladder`]: it plans [`RUNGS`] places on the first pass that finds
+/// its session taking them, and drops the session's control once each was answered.
+struct Climber {
+    rungs: Vec<Rung>,
+    oms: Oms,
+    orders: ExecOrders,
+    control: Option<ExecControl>,
+    planned: bool,
+}
+
+/// [`Climber`]'s decide pass.
+struct Climbs(Rc<RefCell<Climber>>);
+
+impl Decide for Climbs {
+    fn decide(&mut self, _: &[InstrumentId], ladder: &mut Ladder) {
+        let climber = &mut *self.0.borrow_mut();
+        if climber.planned || !climber.orders.may_place() {
+            return;
+        }
+        climber.planned = true;
+        for _ in 0..RUNGS {
+            ladder.push(&climber.orders, climber.oms.place()).unwrap();
+        }
+    }
+
+    fn submitted(&mut self, submission: LadderSubmission<'_>) {
+        let rung = Rung::Submitted(submission.rpc());
+        self.0.borrow_mut().rungs.push(rung);
+    }
+}
+
+/// [`Climber`]'s order-entry handler, filled in once its session exists.
+#[derive(Clone, Default)]
+struct Answers(Rc<RefCell<Option<Rc<RefCell<Climber>>>>>);
+
+impl ExecHandler for Answers {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        let climber = self.0.borrow().clone().unwrap();
+        let climber = &mut *climber.borrow_mut();
+        let ExecEvent::Outcome { rpc, .. } = env.body else {
+            return;
+        };
+        // The session's own arm is answered before any command is planned.
+        if climber.planned {
+            climber.rungs.push(Rung::Answered(rpc));
+            let answered = |r: &&Rung| matches!(r, Rung::Answered(_));
+            if climber.rungs.iter().filter(answered).count() == RUNGS {
+                climber.control = None;
+            }
+        }
+    }
+}
+
+/// Runs a shard of one order-entry session whose venue answers every frame at once
+/// ([`AtOnce`]), and which plans one ladder of [`RUNGS`] places: each submission of the ladder
+/// and each answer, in the order the consumer saw them.
+async fn answered_ladder() -> Vec<Rung> {
+    let (url, socket) = ws_server(Vec::new()).await;
+    let clock = IngestClock::new();
+    let mut config = session_config(&url, &Reserved::default());
+    config.clock = clock.clone();
+    let answers = Answers::default();
+    let (mut exec, control) = ExecSession::new(config, answers.clone()).unwrap();
+    let delivered = Delivered::new();
+    let venue = AtOnce { socket, delivered };
+    exec.set_journal(Journal::new(Rc::new(RefCell::new(venue))));
+    let climber = Rc::new(RefCell::new(Climber {
+        rungs: Vec::new(),
+        oms: Oms::armed(),
+        orders: exec.orders(),
+        control: Some(control),
+        planned: false,
+    }));
+    *answers.0.borrow_mut() = Some(Rc::clone(&climber));
+    let mut host = ShardHost::new(clock);
+    let mut decide = Climbs(Rc::clone(&climber));
+    host.run(vec![Member::exec(&mut exec)], &mut decide)
+        .await
+        .unwrap();
+    std::mem::take(&mut climber.borrow_mut().rungs)
+}
+
+/// The answer to each of the ladder's commands, in the kernel before the host moves on from the
+/// command, was handled before the next command was submitted.
+#[track_caller]
+fn each_answer_before_the_next_command(place: Place, sibling: Sibling) {
+    let rungs = run_at(place, sibling, answered_ladder());
+    let submitted: Vec<RpcId> = rungs
+        .iter()
+        .filter_map(|rung| match rung {
+            Rung::Submitted(rpc) => Some(*rpc),
+            Rung::Answered(_) => None,
+        })
+        .collect();
+    assert_eq!(submitted.len(), RUNGS);
+    let want: Vec<Rung> = submitted
+        .iter()
+        .flat_map(|rpc| [Rung::Submitted(*rpc), Rung::Answered(*rpc)])
+        .collect();
+    assert_eq!(rungs, want, "{place:?} beside {sibling:?}");
+}
+
+/// Decision 0100 items 2 and 4, on `block_on`.
+#[test]
+fn on_block_on_the_answer_to_a_ladder_command_is_handled_before_the_next_is_submitted() {
+    each_answer_before_the_next_command(Place::BlockOn, Sibling::None);
+}
+
+/// Decision 0100 items 2 and 4, in a spawned task (FBC-y0cj): the submission of a command wakes
+/// the host's own task as it is polled, and tokio may poll a task already awake again before its
+/// drivers.
+#[test]
+fn in_a_spawned_task_the_answer_to_a_ladder_command_is_handled_before_the_next_is_submitted() {
+    each_answer_before_the_next_command(Place::Spawn, Sibling::None);
+}
+
+/// As in a spawned task, in one a `LocalSet` polls.
+#[test]
+fn in_a_local_sets_task_the_answer_to_a_ladder_command_is_handled_before_the_next_is_submitted() {
+    each_answer_before_the_next_command(Place::LocalSet, Sibling::None);
+}
+
+/// As in a spawned task, in one `spawn_local` puts in a `LocalRuntime`'s own queue.
+#[test]
+fn in_a_local_runtimes_task_the_answer_to_a_ladder_command_is_handled_before_the_next_is_submitted()
+{
+    each_answer_before_the_next_command(Place::LocalRuntime, Sibling::None);
+}
+
+/// However often the host's task is woken meanwhile: a fixed number of yields ends early once
+/// for each wake, so none is enough.
+#[test]
+fn a_task_woken_at_every_poll_still_handles_each_answer_before_the_next_command() {
+    for place in PLACES {
+        each_answer_before_the_next_command(place, Sibling::Wakes);
+    }
+}
+
+/// Where the task's coop budget was spent before the host was polled, its sockets report nothing
+/// ready, so the round that finds it so has read nothing and is run again (decision 0100 item 2).
+#[test]
+fn beside_a_branch_that_spends_the_budget_each_answer_is_handled_before_the_next_command() {
+    for place in PLACES {
+        each_answer_before_the_next_command(place, Sibling::Spends);
+    }
+}
+
+/// Runs a shard of one market-data session whose venue delivers a second trade while the handler
+/// has the first: how many trades had been handled as each decide pass ran.
+async fn trades_at_each_pass() -> Vec<usize> {
+    let (url, socket) = md_server().await;
+    let clock = IngestClock::new();
+    let trades = Rc::new(Cell::new(0));
+    let handled = Rc::clone(&trades);
+    let mut delivered = Delivered::new();
+    let handler = move |env: Envelope<MdEvent>| {
+        if !matches!(env.body, MdEvent::Trade { .. }) {
+            return;
+        }
+        handled.set(handled.get() + 1);
+        if handled.get() == 1 {
+            let mut socket = socket.lock().unwrap();
+            let second = text_frame(&trade(REFERENCE_PX[0], 2));
+            socket.as_mut().unwrap().write_all(&second).unwrap();
+            delivered.pass();
+        }
+    };
+    let (mut md, control) = MdSession::new(md_config(&url, &clock), handler).unwrap();
+    let mut control = Some(control);
+    let mut passes = Vec::new();
+    let mut decide = |_: &[InstrumentId], _: &mut Ladder| {
+        passes.push(trades.get());
+        if trades.get() == 2 {
+            control = None;
+        }
+    };
+    let mut host = ShardHost::new(clock);
+    host.run(vec![Member::md(&mut md)], &mut decide)
+        .await
+        .unwrap();
+    passes
+}
+
+/// Decision 0100 item 2, wherever the host runs: a pass decides only once what the kernel held
+/// was read, whatever wakes the host's task or spends its budget meanwhile.
+#[test]
+fn a_trade_in_the_kernel_as_the_shard_drains_is_handled_before_the_pass_wherever_the_host_runs() {
+    for place in PLACES {
+        for sibling in [Sibling::Wakes, Sibling::Spends] {
+            let passes = run_at(place, sibling, trades_at_each_pass());
+            assert_eq!(passes, [2], "{place:?} beside {sibling:?}");
+        }
+    }
+}
+
+/// A decide pass that, on the first pass that finds its session taking places, pushes `planned`
+/// fee queries, writes a venue mode to the session from the shard's own thread, sees it
+/// delivered and asks the session to drain, all in one poll of the host, so the runtime has not
+/// polled its I/O driver since.
+struct DrainsWithAFrameIn {
+    orders: ExecOrders,
+    control: ExecControl,
+    socket: ServerEnd,
+    planned: usize,
+    asked: bool,
+}
+
+impl Decide for DrainsWithAFrameIn {
+    fn decide(&mut self, _: &[InstrumentId], ladder: &mut Ladder) {
+        if !self.orders.may_place() || std::mem::replace(&mut self.asked, true) {
+            return;
+        }
+        for _ in 0..self.planned {
+            ladder.push_control(&self.orders, ControlCommand::FeeQuery);
+        }
+        let mut socket = self.socket.lock().unwrap();
+        let mode = text_frame("mode|m=halted");
+        socket.as_mut().unwrap().write_all(&mode).unwrap();
+        Delivered::new().pass();
+        let bound = DrainBound::new(Duration::from_secs(3_600)).unwrap();
+        self.control.drain_then_stop(bound);
+    }
+}
+
+/// An order-entry handler that counts the venue modes it is handed.
+struct Modes(Rc<Cell<usize>>);
+
+impl ExecHandler for Modes {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        if let ExecEvent::Mode { .. } = env.body {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+}
+
+/// Runs a shard of one order-entry session that [`DrainsWithAFrameIn`] drains with `planned`
+/// commands on the ladder: how many modes the handler was handed, what the session's drain took
+/// and whether it was cut, and the commands handed back.
+async fn drained_with_a_frame_in(planned: usize) -> (usize, (u64, u64), u64) {
+    let (url, socket) = ws_server(Vec::new()).await;
+    let clock = IngestClock::new();
+    let mut config = session_config(&url, &Reserved::default());
+    config.clock = clock.clone();
+    let modes = Rc::new(Cell::new(0));
+    let (mut exec, control) = ExecSession::new(config, Modes(Rc::clone(&modes))).unwrap();
+    let venue = AtOnce {
+        socket: Arc::clone(&socket),
+        delivered: Delivered::new(),
+    };
+    exec.set_journal(Journal::new(Rc::new(RefCell::new(venue))));
+    let mut decide = DrainsWithAFrameIn {
+        orders: exec.orders(),
+        control,
+        socket,
+        planned,
+        asked: false,
+    };
+    let mut host = ShardHost::new(clock);
+    host.run(vec![Member::exec(&mut exec)], &mut decide)
+        .await
+        .unwrap();
+    let counters = exec.counters();
+    let took = (counters.drained, counters.drains_cut);
+    (modes.get(), took, host.unsubmitted())
+}
+
+/// A member's drain hands on what the kernel held as it began (decision 0169 item 3, FBC-0imh),
+/// wherever the host runs, whatever wakes its task or spends its budget meanwhile, and with
+/// commands left on the ladder, which the host hands back. With one `yield_now` in place of the
+/// drain's wait for a driver poll, the frame was left in every case but `block_on`'s with no
+/// command on the ladder: asking the drain wakes the host's task, and with a command to hand
+/// back the host polls its members again in the same poll of it.
+#[test]
+fn a_members_drain_hands_on_a_frame_in_the_kernel_as_it_begins() {
+    let mut left = Vec::new();
+    for place in PLACES {
+        for sibling in [Sibling::None, Sibling::Wakes, Sibling::Spends] {
+            for planned in [0, 1, 2] {
+                let ran = run_at(place, sibling, drained_with_a_frame_in(planned));
+                if ran != (1, (1, 0), planned as u64) {
+                    left.push(format!("{place:?} {sibling:?} {planned}: {ran:?}"));
+                }
+            }
+        }
+    }
+    assert!(left.is_empty(), "{left:#?}");
 }

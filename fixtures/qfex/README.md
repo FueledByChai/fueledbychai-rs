@@ -185,3 +185,29 @@ README records:
 It also says why the trade codec sends no client keepalive, and that the result speaks for
 production only. `crates/venues/fbc-venue-qfex/tests/hold_production.rs` holds the README to
 both runs' evidence. There is no pre-production hold (`exec-recorded/hold/`).
+
+`exec-recorded/drop-production/`, `exec-recorded/places-production/` and
+`exec-recorded/pages-production/` hold the production run of the probe's place stages of
+2026-12-02 (FBC-9sk2, decision 0148), on the primary account and the subaccount: in
+`drop-production/` the frames of both sessions of each account's drop test (decision 0132 item
+4), in `places-production/` those of stage two's crossing and taker IOC sessions, and in
+`pages-production/` those of stage three's sessions and the pages its pager read. Each frame's
+identifiers are blanked to `2`s, its `symbol` replaced by `22222222`, and every number of a frame
+that echoes no request zeroed but each fee's sign (decision 0148 item 10). Each directory holds
+its README, which records what the run showed there, and the run's `report.md` and
+`evidence.json`, the same two files in each; the run's journal stays with the owner. Being
+recorded, none carries a `SYNTHETIC` marker.
+`crates/venues/fbc-venue-qfex/tests/place_stages_production.rs` holds each README's added
+sections to the run's evidence and frames, and every frame to a fixed list of the strings the
+scrub keeps.
+
+`exec-recorded/trades-by-order-production/` holds the probe's read-only capture on production
+of 2026-12-03 (FBC-cz6w's step, FBC-0hkx; decision 0164 item 11): on the primary account and the
+subaccount, a held order's trades asked by its `order_id` against the account's whole trade
+history, at page sizes of 1000 and 1, and a page asked for an id never placed. It holds the run's
+`report.md` and `evidence.json`, with every size of the accounts' history replaced by `blanked`
+at the owner's choice, and its README, which records what each of item 11's counts showed; no
+frame is kept, since the step journals none, and the journal stays with the owner. Being
+recorded, it carries no `SYNTHETIC` marker.
+`crates/venues/fbc-venue-qfex/tests/trades_by_order_production.rs` holds the README and the
+report to the evidence.

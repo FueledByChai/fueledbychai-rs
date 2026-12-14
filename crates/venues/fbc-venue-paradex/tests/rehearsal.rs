@@ -10,9 +10,23 @@
 //! **The seed.** Paradex's snapshot source is `Trustworthy` (decision 0094, on FBC-8xr's testnet
 //! evidence), so the first resync seeds the market's position and Start is taken after it with no
 //! hand seed, by a registry not declared a testnet run: the rehearsal runs as a mainnet session
-//! now does. The kill switch's cancel everything is then an instrument cancel-all (0005's I7). The
-//! codec's caps are Paradex's own, unchanged. A hand seed (decision 0067) is used only for the
-//! second registry that shows the market lease refused, declared a testnet run.
+//! now does. The codec's caps are Paradex's own, unchanged. A hand seed (decision 0067) is used
+//! only for the second registry that shows the market lease refused, declared a testnet run.
+//!
+//! **The view** (decision 0165). The glue reports the account's private stream live at each
+//! authentication, each epoch's end at its last envelope (decision 0161), and takes each resync
+//! as requested at the authentication before it. Paradex's snapshot may miss an order sent up to
+//! 6 s before it was requested (decision 0109), so no resync the session asks views the
+//! account's open orders, after the start or after the reconnect's end: the kill switch's
+//! cancel everything cancels our orders by venue id in `order.cancel_batch`
+//! (`CancelAllRefusal::NotViewed`), and no `order.cancel_all` is written. An order of another
+//! engine that no `GET /orders` read lists and no frame shows, which a cancel-all of the market
+//! would reach, is still open at the end.
+//!
+//! **On demand** (decision 0171). A resync the consumer asks mid-epoch reads `GET /orders` and
+//! `GET /positions` with the session's token on the epoch's own login; a failed read of it is
+//! `ResyncFailed` with the epoch kept, and the glue applies an answered one through
+//! `Registry::resync_on_demand` at its asked time.
 //!
 //! The values are the owner's first test values on BTC-USD-PERP at about 60000 on its 0.00001
 //! size step (a lot is about $0.60): $11 resting per side (18 lots) and $50 inventory (83 lots).
@@ -40,23 +54,23 @@ use common::secrets::{credential_needles, synthetic};
 use fbc_conformance::{Step, WsScript};
 use fbc_core::{
     AccountKey, AckLevel, Bps, Channel, CidMint, ClientOrderId, ConnState, InstrumentId, Lots,
-    MarketLease, Namespace, NamespaceLease, NewOrder, NonceBlock, NonceSource, OrderCaps,
+    MarketLease, MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock, NonceSource, OrderCaps,
     OrderKind, Secret, Secrets, Side, SignedLots, SizeStep, SpecTable, SubmitOutcome, Ticks, Tif,
-    TradingStatus, VenueConfig, VenueFactory, VenueMode, VenueSymbol, encode_cid,
+    TradingStatus, VenueConfig, VenueFactory, VenueMode, VenueSymbol, WallNs, encode_cid,
 };
 use fbc_journal::{
     JournalWriter, NonceSourceId, RedactionKey, SinkConfig, WriterThread, journal_queue,
 };
 use fbc_oms::{
-    AmendRefusal, ArmRefusal, Batching, CancelChoice, CancelEverything, CapRefusal, DesiredBook,
-    DesiredQuote, EntryState, ExecutionPlanner, ExitKind, ExitRefusal, FillLedger, LadderConfig,
-    LeaseKeys, Leases, LedgerConfig, MarketCapsConfig, OmsError, OrdState, PlanRefusal, PlanVenue,
-    PlannerConfig, PositionCheck, PreTradeCaps, RateView, ReduceFallback, Registry, Stage,
-    StateRefusal, TestnetRun,
+    AccountView, AmendRefusal, ArmRefusal, Batching, CancelAllRefusal, CancelChoice,
+    CancelEverything, CapRefusal, DesiredBook, DesiredQuote, EntryState, ExecutionPlanner,
+    ExitKind, ExitRefusal, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig,
+    MarketCapsConfig, OmsError, OrdState, PlanRefusal, PlanVenue, PlannerConfig, PositionCheck,
+    PreTradeCaps, RateView, ReduceFallback, Registry, Stage, StateRefusal, TestnetRun,
 };
 use fbc_runtime::{
     Connector, ExecControl, ExecOrders, ExecSession, ExecSessionConfig, IngestClock, Journal,
-    ProxyConfig, RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
+    OnDemandResync, ProxyConfig, RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
 };
 use fbc_venue_paradex::ParadexFactory;
 use fbc_venue_paradex::auth::{
@@ -302,6 +316,7 @@ fn wire(stub: &Stub, reg: Registry) -> Wired {
         limiter: RateLimiter::new(&caps.limits, SafetyReserve::percent(10).unwrap()).unwrap(),
         write_stall: WriteStall::new(Duration::from_secs(10)).unwrap(),
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1 << 20,
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),
@@ -667,6 +682,147 @@ async fn a_refused_login_reaches_the_consumer_with_its_status_and_paradexs_error
     secrets_absent(&traced, &signatures, "the TRACE output");
 }
 
+/// The on-demand resyncs the glue was told were asked, and those that failed, in order.
+fn on_demand(g: &Glue) -> (Vec<OnDemandResync>, Vec<WallNs>) {
+    let asked = g.notes.iter().filter_map(|n| match n {
+        Note::OnDemand(report) => Some(*report),
+        _ => None,
+    });
+    let failed = g.notes.iter().filter_map(|n| match n {
+        Note::ResyncFailed(watermark) => Some(*watermark),
+        _ => None,
+    });
+    (asked.collect(), failed.collect())
+}
+
+/// Decision 0171 on Paradex's own caps against the stub: once the epoch places, the consumer asks
+/// two resyncs mid-epoch. Each reads `GET /orders` and `GET /positions` with the session's token,
+/// with no second login, connection or authentication, nothing written on the socket and no
+/// `order.cancel_all`. The first, its `GET /orders` answered 500, is `ResyncFailed` under its
+/// watermark, the epoch kept and placing; the second is applied by fbc-oms's
+/// `Registry::resync_on_demand` at its asked time and agrees with the inventory at its watermark.
+/// No token, login signature or key in the TRACE output or the journal.
+#[tokio::test]
+async fn on_demand_resyncs_read_with_the_sessions_token_and_a_failed_one_keeps_the_epoch() {
+    capture::install();
+    log::debug!(target: "rehearsal", "{LIVE}");
+    let book: Shared = Arc::new(Mutex::new(Book::default()));
+    // One connection: the opening six, and nothing else written on it.
+    let stub = Stub::start(&book, &[6]);
+    let Wired {
+        glue,
+        mut session,
+        orders,
+        control,
+        writer,
+        journal,
+    } = wire(&stub, registry());
+
+    let (g, asking) = (Rc::clone(&glue), orders.clone());
+    let script = async move {
+        let glue = g;
+        until_ready(&glue, &asking, 1).await;
+        assert_eq!(lock(&book).reads.len(), 2);
+        // The first, its orders read refused by the venue.
+        lock(&book).failing_order_reads = 1;
+        assert_eq!(asking.resync(), Ok(()));
+        until(&glue, "the first on-demand resync failed", |g| {
+            !on_demand(g).1.is_empty()
+        })
+        .await;
+        assert!(asking.may_place());
+        // Both of its reads reached the venue before the next is asked.
+        let deadline = tokio::time::Instant::now() + STEP;
+        while lock(&book).reads.len() < 4 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the reads within the step"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The second, answered and applied.
+        assert_eq!(asking.resync(), Ok(()));
+        until(&glue, "the second on-demand resync applied", |g| {
+            resyncs(g) == 2
+        })
+        .await;
+        assert!(asking.may_place());
+        tokio::time::timeout(STEP, stub.finished())
+            .await
+            .expect("the opening six within the step")
+            .unwrap();
+        drop(control);
+        (stub, book)
+    };
+    let (stub, book) = drive(&mut session, script).await;
+    let signatures = lock(&book).login_signatures.clone();
+    // The journal holds the resyncs' reads and the login's answer, and no credential.
+    writer.close().unwrap();
+    let journaled = String::from_utf8_lossy(&journal_bytes(&journal)).into_owned();
+    assert!(
+        journaled.contains("jwt_token"),
+        "the login answer is journaled"
+    );
+    assert!(
+        journaled.contains("/v1/positions"),
+        "the reads are journaled"
+    );
+    secrets_absent(&journaled, &signatures, "the journal");
+
+    let g = glue.borrow();
+    assert!(problems(&g).is_empty(), "{:?}", problems(&g));
+    // Asked twice, each told with the watermark its snapshot or its failure carries.
+    let (asked, failed) = on_demand(&g);
+    let walls: Vec<(MonoNs, WallNs)> = asked
+        .iter()
+        .map(|r| match r {
+            OnDemandResync::Asked { at, wall } => (*at, *wall),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let [(_, first), (at, second)] = walls[..] else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(failed, [first]);
+    let applied: Vec<_> = g
+        .notes
+        .iter()
+        .filter_map(|n| match n {
+            Note::Resynced { report, snapshot } => Some((report, snapshot)),
+            _ => None,
+        })
+        .collect();
+    let [(own, _), (report, snapshot)] = applied[..] else {
+        panic!("{applied:?}")
+    };
+    assert!(!own.on_demand);
+    assert!(report.on_demand);
+    assert_eq!((snapshot.watermark, snapshot.requested_at), (second, at));
+    let agrees = PositionCheck::Agrees {
+        inst: INST,
+        position: SignedLots(0),
+    };
+    assert_eq!(report.checks, [agrees]);
+    // No connection ended, one login, the opening six alone on the socket.
+    assert!(!g.notes.iter().any(|n| matches!(n, Note::EpochEnd(_))));
+    assert_eq!(stub.connections().len(), 1);
+    assert_eq!(signatures.len(), 1);
+    opening(&stub.methods(0));
+    assert!(!stub.methods(0).iter().any(|m| m == "order.cancel_all"));
+    // Three resyncs, two reads each, every one with the session's token.
+    let reads = lock(&book).reads.clone();
+    let of = |path: &str| reads.iter().filter(|(p, _)| p == path).count();
+    assert_eq!((of("/v1/orders"), of("/v1/positions")), (3, 3));
+    let token = format!("Bearer {TOKEN}");
+    assert!(reads.iter().all(|(_, header)| *header == token));
+    let traced = trace_output();
+    assert!(
+        traced.contains(LIVE),
+        "the capture missed this thread's records"
+    );
+    secrets_absent(&traced, &signatures, "the TRACE output");
+}
+
 /// From a fresh start: no place or amend frame until Start; Start refused until the first
 /// resync has ended, which seeds the market (the snapshot source trustworthy, 0094); the
 /// arm accepted before the first order frame; an earlier run's order cancelled on the disarmed
@@ -702,6 +858,22 @@ async fn from_a_fresh_start_every_safety_rule_holds_against_the_stub() {
             cid: orphan_wire.as_str().to_owned(),
             side: "BUY",
             price: "59000".to_owned(),
+            size: "0.00005".to_owned(),
+            reduce_only: false,
+            open: true,
+        },
+    );
+
+    // An order of another engine on the account, sent too shortly before each resync's read for
+    // `GET /orders` to list it and shown by no frame: only an instrument cancel-all of the market
+    // would reach it (decision 0165).
+    lock(&book).unseen_not_ours.insert(
+        "1759500000000000951".to_owned(),
+        Order {
+            vid: "1759500000000000951".to_owned(),
+            cid: "another-engine-0001".to_owned(),
+            side: "SELL",
+            price: "61000".to_owned(),
             size: "0.00005".to_owned(),
             reduce_only: false,
             open: true,
@@ -754,6 +926,15 @@ async fn from_a_fresh_start_every_safety_rule_holds_against_the_stub() {
             assert_eq!(report.seeded, [(INST, SignedLots(0))], "{report:?}");
             assert!(g.reg.position_known(INST));
             assert!(!g.reg.entry(INST).armed());
+            // After the start, the resync was requested at the first authentication, the live
+            // report: on Paradex's 6 s lag bound it does not view the account's open orders,
+            // and only one requested 6 s after the report would (decision 0165 items 2 and 7).
+            let live = g.authenticated_at().unwrap();
+            assert_eq!(snapshot.requested_at, live);
+            assert_eq!(
+                g.reg.account_view(&caps),
+                AccountView::From(live + caps.snapshot_lag_bound)
+            );
             let (now, _) = g.now();
             let want = DesiredBook::new(INST).with(Side::Buy, 0, quote(599_900, 10, false));
             let plan = planner
@@ -986,18 +1167,32 @@ async fn from_a_fresh_start_every_safety_rule_holds_against_the_stub() {
                 .plan(&want, &mut g.reg, &one_by_one(&caps), ACCT, &mut mint, now)
                 .unwrap();
             assert!(plan.commands.is_empty(), "{plan:?}");
-            // A trustworthy resync showed the account's open orders and none is foreign: the
-            // instrument cancel-all (0005's I7), nothing unanswered beside it.
-            let CancelEverything::CancelAll {
-                command,
-                unanswered,
-            } = g.reg.cancel_everything(INST, &caps)
+            // The account's open orders are not viewed: the first connection's end, reported
+            // at its last envelope, cleared the live report; Paradex's snapshot may miss an
+            // order sent up to 6 s before it was requested, and the resync was requested at the
+            // second connection's authentication, its live report, so only one requested 6 s
+            // after it would view them (decision 0165 items 1 and 7). The cancel everything is
+            // our orders by venue id, C alone, and no instrument cancel-all.
+            assert_eq!(caps.snapshot_lag_bound, Duration::from_secs(6));
+            let live = g.authenticated_at().unwrap();
+            assert_eq!(
+                g.reg.account_view(&caps),
+                AccountView::From(live + caps.snapshot_lag_bound)
+            );
+            let CancelEverything::Explicit { plan, why } = g.reg.cancel_everything(INST, &caps)
             else {
-                panic!("an instrument cancel-all under a trustworthy snapshot (0005's I7)");
+                panic!("explicit cancels while the account is not viewed (decision 0165)");
             };
-            assert!(unanswered.commands.is_empty(), "{unanswered:?}");
-            let auth = g.reg.authorize(ACCT, command).unwrap();
-            g.submit(&orders, auth);
+            assert_eq!(why, CancelAllRefusal::NotViewed);
+            assert!(
+                plan.awaiting_ack.is_empty() && plan.refused.is_empty(),
+                "{plan:?}"
+            );
+            assert_eq!(plan.commands.len(), 1, "{plan:?}");
+            for command in plan.commands {
+                let auth = g.reg.authorize(ACCT, command).unwrap();
+                g.submit(&orders, auth);
+            }
         }
         until(&glue, "C cancelled", |g| is_terminal(g, c)).await;
         {
@@ -1016,10 +1211,11 @@ async fn from_a_fresh_start_every_safety_rule_holds_against_the_stub() {
                 .unwrap();
             assert!(plan.commands.is_empty(), "{plan:?}");
         }
-        // On the second connection: the opening six, then only the kill switch's cancel of C.
+        // On the second connection: the opening six, then only the kill switch's cancel of C, by
+        // venue id.
         let conn1 = stub.methods(1);
         opening(&conn1[..6]);
-        assert_eq!(order_methods(&conn1), ["order.cancel_all"], "{conn1:?}");
+        assert_eq!(order_methods(&conn1), ["order.cancel_batch"], "{conn1:?}");
         {
             let g = glue.borrow();
             assert!(problems(&g).is_empty(), "{:?}", problems(&g));
@@ -1041,6 +1237,17 @@ async fn from_a_fresh_start_every_safety_rule_holds_against_the_stub() {
     };
     let stub = drive(&mut session, script).await;
     stub.finished().await.unwrap();
+
+    // No `order.cancel_all` on either connection: the other engine's order no source showed is
+    // still open (decision 0165).
+    for conn in [0, 1] {
+        let methods = stub.methods(conn);
+        assert!(
+            !methods.iter().any(|m| m == "order.cancel_all"),
+            "{methods:?}"
+        );
+    }
+    assert!(lock(&kept).unseen_not_ours.values().all(|o| o.open));
 
     // No token, login signature or key in what the session's thread logged at TRACE, nor in the
     // frames it wrote (the session token goes in the auth frame, which the stub read; only

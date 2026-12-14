@@ -555,8 +555,13 @@ fn a_refusal_of_the_whole_request_answers_every_item_and_ends_it() {
 const WM: i64 = WALL + 5_000;
 
 fn resync_frames() -> Vec<String> {
+    resync_frames_at(WM)
+}
+
+/// The resync asked for at `wm`, answered in frames.
+fn resync_frames_at(wm: i64) -> Vec<String> {
     vec![
-        format!("rsbegin|wm={WM}"),
+        format!("rsbegin|wm={wm}"),
         format!("rsorder|{}", snapshot_fields(0, "V-1")),
         format!("rsorder|{}", snapshot_fields(1, "V-2")),
         "rspos|sym=TOYA-PERP|qty=-12|avg=65432.5".into(),
@@ -609,6 +614,109 @@ fn a_resync_asks_once_and_is_decoded_into_begin_orders_positions_and_end_pushed_
     // Delivered, the resync is over: its frames again are refused.
     s.refuses(&frames[0], "no resync asked for");
     s.refuses("rsend", "no resync begun");
+}
+
+/// What a whole resync asked for at `wm` pushes at its `rsend`.
+fn resynced_at(wm: i64) -> Vec<(VenueMeta, ExecEvent)> {
+    vec![
+        none(ExecEvent::ResyncBegin {
+            watermark: WallNs(wm),
+        }),
+        none(ExecEvent::ResyncOrder(snapshot(0, "V-1"))),
+        none(ExecEvent::ResyncOrder(snapshot(1, "V-2"))),
+        none(ExecEvent::ResyncPosition {
+            inst: INST_A,
+            qty: SignedLots(-12),
+            avg_entry: Some(PxExact::new(654_325, -1)),
+        }),
+        none(ExecEvent::ResyncPosition {
+            inst: INST_B,
+            qty: SignedLots(0),
+            avg_entry: None,
+        }),
+        none(ExecEvent::ResyncEnd),
+    ]
+}
+
+/// Feeds the resync asked for at `wm` in frames: held until its `rsend`, then pushed whole.
+fn answer_resync(s: &mut Session, wm: i64) {
+    let frames = resync_frames_at(wm);
+    let (last, body) = frames.split_last().unwrap();
+    for frame in body {
+        s.holds(frame);
+    }
+    s.pushes(last, resynced_at(wm));
+}
+
+/// Decision 0171 item 2 (a) and (c): a resync asked again after the epoch's own ended asks once,
+/// for its own instant, and its answer is pushed whole at its `rsend` under that watermark.
+#[test]
+fn a_resync_asked_after_the_first_ended_is_asked_and_pushed_whole_under_its_own_watermark() {
+    let mut s = Session::new();
+    s.resync(WM);
+    answer_resync(&mut s, WM);
+    let w2 = WM + 1_000;
+    let asked = s.resync(w2);
+    let [Effect::Send { stream, frame, .. }] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(*stream, EXEC_STREAM);
+    assert_eq!(frame.bytes(), format!("resync|ts={w2}").as_bytes());
+    answer_resync(&mut s, w2);
+}
+
+/// Decision 0171 item 2 (a): two resyncs asked with no answer between, the second replacing
+/// the first, which no frame answered: only the second's answer, under its watermark, is pushed.
+#[test]
+fn a_resync_asked_again_unanswered_replaces_the_first_and_only_its_answer_is_pushed() {
+    let mut s = Session::new();
+    s.resync(WM);
+    answer_resync(&mut s, WM);
+    let (w2, w3) = (WM + 1_000, WM + 2_000);
+    s.resync(w2);
+    let asked = s.resync(w3);
+    let [Effect::Send { frame, .. }] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(frame.bytes(), format!("resync|ts={w3}").as_bytes());
+    answer_resync(&mut s, w3);
+}
+
+/// Decision 0171 item 2 (a) and (c): the answer to an on-demand resync a later one replaced,
+/// arriving late, is taken for nothing and leaves the later one waiting: whole when no frame of
+/// it had come, or the rest of it when it had begun. Each later answer is then pushed whole
+/// under its own watermark; a new connection forgets the resyncs replaced.
+#[test]
+fn a_late_answer_to_a_replaced_on_demand_resync_is_skipped_and_the_later_one_still_answered() {
+    let mut s = Session::new();
+    s.resync(WM);
+    answer_resync(&mut s, WM);
+    // Replaced before any frame of its answer came: its whole answer is skipped.
+    let (w2, w3) = (WM + 1_000, WM + 2_000);
+    s.resync(w2);
+    s.resync(w3);
+    for frame in resync_frames_at(w2) {
+        s.holds(&frame);
+    }
+    answer_resync(&mut s, w3);
+    // Replaced once its answer had begun: the rest of it is skipped.
+    let (w4, w5) = (WM + 3_000, WM + 4_000);
+    s.resync(w4);
+    let begun = resync_frames_at(w4);
+    s.holds(&begun[0]);
+    s.holds(&begun[1]);
+    s.resync(w5);
+    for frame in &begun[2..] {
+        s.holds(frame);
+    }
+    answer_resync(&mut s, w5);
+    // A resync replaced on a connection that then ended is forgotten with it: its answer on the
+    // next connection is refused, as any answer to nothing asked.
+    let (w6, w7) = (WM + 5_000, WM + 6_000);
+    s.resync(w6);
+    s.resync(w7);
+    s.open();
+    s.refuses(&format!("rsbegin|wm={w6}"), "no resync asked for");
 }
 
 #[test]

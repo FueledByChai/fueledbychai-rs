@@ -57,8 +57,7 @@
 //!   [`QfexModel::auth_fails`], [`QfexModel::stuck_pages`], [`QfexModel::stuck_trades`],
 //!   [`QfexModel::trades_err`] and [`QfexModel::hold_trades`], and on every read socket's pages
 //!   [`QfexModel::page_order`], on a given page at a limit of 1
-//!   [`QfexModel::stray_on_pager_page`] ([`PagerStray`]; PR #284's review), after the first
-//!   `add_order` [`QfexModel::page_delay`] and,
+//!   [`QfexModel::stray_on_pager_page`] ([`PagerStray`]; PR #284's review), and,
 //!   once an armed connection ended, [`QfexModel::blank_cid_after_session`] and, on its
 //!   positions, [`QfexModel::stop_order_after_close`]; on one authentication,
 //!   [`QfexModel::silent_auth`] (FBC-77r8). With [`QfexModel::stray_order`] or
@@ -68,7 +67,7 @@
 //!   that connection's end is seen.
 //!   FBC-77r8's on a later place, arm or drop:
 //!   [`QfexModel::ack_delay_on`], [`QfexModel::fill_at_arm`], [`QfexModel::arm_err_on`],
-//!   [`QfexModel::on_ack`] ([`OnAck`]), [`QfexModel::crossed_on_place`],
+//!   [`QfexModel::on_ack`] ([`OnAck`]),
 //!   [`QfexModel::fill_on_drop`], [`QfexModel::trade_on_drop`],
 //!   [`QfexModel::historic_omits_last`],
 //!   [`QfexModel::historic_fails`] and
@@ -80,7 +79,12 @@
 //!   FBC-su9i's, on every place: [`QfexModel::ack_echo`]
 //!   ([`Echo`]), how each `ACK` writes the order's client id, [`QfexModel::alo_cross`]
 //!   ([`AloCross`]), how a post-only order priced through the touch is answered, `CANCELLED` by
-//!   default, [`QfexModel::cancel_misses`], every cancel answered `NO_SUCH_ORDER` (from a given
+//!   default, or filled as a taker, its `aggressor_side` its own side; FBC-erp4's
+//!   [`QfexModel::alo_rests_and_is_hit`], such an order acknowledged and then filled as a maker by
+//!   an order on the other side, and [`QfexModel::touch_before_place`], the touch moved as a
+//!   given place arrives, before it is judged, as a quote moved between the probe's read and the
+//!   order's arrival;
+//!   [`QfexModel::cancel_misses`], every cancel answered `NO_SUCH_ORDER` (from a given
 //!   one, [`QfexModel::cancel_misses_from`]),
 //!   [`QfexModel::cancel_lies`], every cancel answered `CANCELLED` with the order left open, and
 //!   [`QfexModel::silent_after_cross`], the primary account's authentications left unanswered
@@ -141,13 +145,53 @@
 //!   closes a connection whose pings go unanswered too long.
 //! - **A held read** ([`QfexModel::hold_page`], FBC-kllr): the next read socket's page held
 //!   until the test releases it, so a test can hold the run between two sessions.
+//! - **History as QFEX production keeps it** (FBC-qc6y, the owner's read-only check of
+//!   2026-11-30): `GET /user/historic-orders` lists only an account's latest 1000 ended orders,
+//!   answers a page at offset 1000 or beyond HTTP 400 with QFEX's problem body and honours
+//!   `start` (an RFC 3339 time; the orders at or after it alone), its `count` the rows on the
+//!   page; below offset 1000 it answers every row whole, whatever `limit` and `offset` say.
+//!   [`QfexModel::earlier_historic`] adds ended orders no run placed, older than the model, and
+//!   [`QfexModel::historic_problem`] refuses the first read with a problem naming ids.
+//!   [`QfexModel::historic_lag`] lists an ended order only after a set number of reads after the
+//!   model saw it end, as production's history lagged its cancels on FBC-9sk2's third
+//!   place-stage run (FBC-wwoo), counted in reads, not in time (FBC-ydat), and
+//!   [`Limited::HistoricAgainAfterDrop`] refuses the read after the drop's first read again.
+//!   [`QfexModel::historic_delay`] answers each read only a set time after it came, through
+//!   [`RestRelay`], the relay in front of the REST stub the probe reads through.
+//!   [`QfexModel::earlier_trades`] answers every `get_user_trades` page with trades of orders no
+//!   run placed, whatever its `start_ts` says, as production did on FBC-9sk2's first place-stage
+//!   run, their rows carrying no `timestamp` and no `client_order_id`
+//!   ([`QfexModel::earlier_unnumbered`]: the last with no `trade_id` either). A page asked from
+//!   `start_ts` 0 is the probe's read of an account's trades before a session: logged
+//!   `trades before`, answered with no other knob but [`QfexModel::before_trades`]
+//!   ([`BeforeTrades`]), and not counted among the run's pages.
+//! - **Trades by order** (FBC-cz6w; decision 0164 items 5 and 11): [`QfexModel::history`]'s
+//!   trades of orders no run placed, listed on every `get_user_trades` page, and a page asked by
+//!   `order_id` (logged `trades by order`) answered with that order's rows alone, from its
+//!   offset, at most its limit, as QFEX's get_user_trades page documents the `order_id`, `offset`
+//!   and `limit` filters, which QFEX production has never been asked: a venue honouring them.
+//!   An empty order id or trade id in it makes a row naming no order, or carrying no trade id.
+//!   The knobs [`QfexModel::by_order_ignores_id`], [`QfexModel::by_order_ignores_offset`] and
+//!   [`QfexModel::never_placed_rows`] answer as a venue ignoring `order_id`, ignoring the offset,
+//!   or listing rows for an id it never placed would; [`QfexModel::documented_envelope`] answers
+//!   in the documented `user_trades` envelope beside a whole `count`;
+//!   [`QfexModel::by_order_err`] and [`Limited::ByOrderPage`] answer one such page an
+//!   `InvalidParameter` err or a `RateLimited` err echoing it; [`QfexModel::hold_by_order`]
+//!   holds one such page for the test to release; [`QfexModel::by_order_omits_last`]
+//!   leaves each order's last row off its pages by order id; [`QfexModel::long_after_by_order`]
+//!   moves every account's position once a page is asked by order id;
+//!   [`QfexModel::auth_fails_from`] answers every authentication from a given one a failure; and
+//!   [`QfexModel::on_by_order`] runs a test's own step as the first such page is answered.
 //!
 //! Every symbol, key, id and value is made up.
 
 use super::*;
 
+use std::collections::VecDeque;
 use std::str::FromStr;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::SeqCst;
 
 use fbc_conformance::{ConnectionsView, HttpRequest, Pusher, Responded};
 use rust_decimal::Decimal;
@@ -164,6 +208,27 @@ pub const LONG: &str =
 
 /// No ended order: `GET /user/historic-orders`'s documented members, empty.
 pub const NO_HISTORIC: &str = r#"{"count":0,"data":[]}"#;
+
+/// QFEX production's answer to a `GET /user/historic-orders` page at offset 1000 or beyond, HTTP
+/// 400, as the owner's read-only check of 2026-11-30 read it (FBC-qc6y).
+pub const PAST_LATEST: &str = concat!(
+    r#"{"title":"Bad Request","status":400,"#,
+    r#""detail":"historic orders are limited to the latest 1000 rows"}"#
+);
+
+/// [`QfexModel::historic_problem`]'s answer, HTTP 400: QFEX's problem body, its detail naming a
+/// made-up order UUID and a made-up long hex id, which the probe prints blanked.
+pub const PROBLEM_WITH_IDS: &str = concat!(
+    r#"{"title":"Bad Request","status":400,"detail":"synthetic refusal of order "#,
+    r#"66666666-6666-4666-8666-666666666666 under 0x0123456789abcdef0123"}"#
+);
+
+/// The price every row of [`QfexModel::history`] names: made up, and found nowhere else, so a
+/// test can show no report holds it (FBC-cz6w).
+pub const HISTORY_PRICE: &str = "4321.87";
+
+/// The quantity every row of [`QfexModel::history`] names, as its JSON text.
+pub const HISTORY_SIZE: &str = "0.0731";
 
 /// The made-up `user_id` every private frame names, which `src/auth` spans.
 pub const USER_ID: &str = "5a5a5a5a-0000-4000-8000-0000000000a1";
@@ -224,8 +289,9 @@ pub struct Filled {
 /// The read [`QfexModel::endless`] answers without end (FBC-8o7a).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Endless {
-    /// Every `get_user_trades` page on a socket that never armed: rows of trades of orders the
-    /// model never had, each naming its made-up order by `order_id` and `client_order_id`.
+    /// Every `get_user_trades` page on a socket that never armed, but the probe's read of an
+    /// account's trades before a session ([`BeforeTrades`]): rows of trades of orders the model
+    /// never had, each naming its made-up order by `order_id` and `client_order_id`.
     Trades,
     /// Every `GET /user/historic-orders` page: rows of ended orders the model never had.
     Historic,
@@ -281,18 +347,24 @@ pub enum AloCross {
     /// An `order_response` whose status the adapter does not map, [`UNMAPPED`], naming its
     /// client id: it never rests.
     Unmapped,
+    /// An `order_response` `REJECTED`, one of the adapter's reject statuses (its enums-page
+    /// table, FBC-jdj7), naming its client id: it never rests.
+    Rejected,
     /// An `err` echoing its `add_order`: no order is made.
     Err,
     /// Its `ACK`, written as [`QfexModel::ack_echo`] says, then an `order_response` `CANCELLED`
     /// naming its client id: acknowledged, then ended before it could rest.
     AckedCancelled,
-    /// It fills whole as a taker, its `fill_response` and `FILLED` `order_response` naming its
-    /// client id.
+    /// It fills whole as a taker, its `fill_response` (its `aggressor_side` its own side) and
+    /// `FILLED` `order_response` naming its client id: QFEX lets a crossing post-only take.
     Fills,
 }
 
-/// The status [`AloCross::Unmapped`] answers: one the adapter does not map (FBC-jdj7).
-pub const UNMAPPED: &str = "REJECTED";
+/// The status [`AloCross::Unmapped`] answers: one the adapter does not map, since QFEX's trade
+/// AsyncAPI lists it and its enums page does not describe it. Each status that page describes as
+/// refusing a new order is a reject ([`AloCross::Rejected`]) but `RATE_LIMITED` and a crossing
+/// post-only's `CANCELLED` ([`AloCross::Cancelled`]).
+pub const UNMAPPED: &str = "EXPIRED";
 
 /// How the model answers a limit IOC ([`QfexModel::ioc`]; FBC-ou9g: every flatten IOC).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -436,6 +508,20 @@ pub enum Reach {
     Earlier,
 }
 
+/// How the model answers the probe's read of an account's trades before a session, its pages
+/// asked from `start_ts` 0 ([`QfexModel::before_trades`], FBC-qc6y).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BeforeTrades {
+    /// Its first page answered a `RateLimited` err echoing it: a provider rate refusal.
+    Limited,
+    /// Every page full, of rows made up from its offset and limit, without end, as
+    /// [`Endless::Trades`] answers.
+    Endless,
+    /// As [`BeforeTrades::Endless`], each page answered the given time after it was asked, so a
+    /// read is still paging when its patience runs out (FBC-cz6w).
+    Slow(Duration),
+}
+
 /// A provider rate refusal the model answers in place of one request ([`QfexModel::rate_limit`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Limited {
@@ -491,6 +577,10 @@ pub enum Limited {
     /// The first `GET /user/historic-orders` once an armed connection dropped, with no close,
     /// answered HTTP 429 (FBC-77r8's review).
     HistoricAfterDrop,
+    /// The second `GET /user/historic-orders` once an armed connection dropped, with no close,
+    /// answered HTTP 429: with [`QfexModel::historic_lag`], the first read again of the read after
+    /// the drop, which waits for X and Y to be listed (FBC-wwoo).
+    HistoricAgainAfterDrop,
     /// The first `get_user_orders` page on a read socket once the run's first limit IOC came,
     /// answered as [`Limited::ReadSocket`] answers one: the read of the comparison after a
     /// flatten IOC, counted from a frame the session sends only once it read the fill it
@@ -504,6 +594,9 @@ pub enum Limited {
     /// 0, answered a `RateLimited` err echoing it: stage three's pager's `n`th page, when the
     /// run's `--page-size` is not 1 (FBC-4plj).
     PagerPage(usize),
+    /// The `n`th `get_user_trades` page of the run asked by order id, from 0, answered a
+    /// `RateLimited` err echoing it (FBC-cz6w).
+    ByOrderPage(usize),
 }
 
 /// What [`QfexModel::stray_on_pager_page`] lists on its page in place of the account's orders
@@ -636,6 +729,8 @@ pub struct Event {
     /// For a trade socket's authentication: whether every trade socket before it had closed, no
     /// MDS connection had opened and no `/refdata` been read. `None` for every other event.
     pub alone: Option<bool>,
+    /// How many sessions' ends the probe had printed by then ([`QfexModel::ends_printed`]).
+    pub ends: usize,
 }
 
 /// QFEX, as the place stages' tests model it.
@@ -676,8 +771,8 @@ pub struct QfexModel {
     pub views: Option<(ConnectionsView, ConnectionsView)>,
     /// The trade stub's push handle, once it is up: the knobs that answer later or close.
     pub pusher: Option<Pusher>,
-    /// The MDS stub's push handle, once it is up ([`QfexModel::crossed_on_place`],
-    /// [`QfexModel::touch_moves`], [`QfexModel::touch_moves_at_arm`]).
+    /// The MDS stub's push handle, once it is up ([`QfexModel::touch_moves`],
+    /// [`QfexModel::touch_moves_at_arm`], [`QfexModel::touch_on_place`]).
     pub mds_pusher: Option<Pusher>,
     /// Each trade connection seen, by its number.
     pub conns: HashMap<usize, Conn>,
@@ -715,17 +810,37 @@ pub struct QfexModel {
     /// An armed connection's drop fills the open orders placed on it whole, as a maker, before
     /// its cancel-on-disconnect; no frame says so, since nothing is open to hear it.
     pub fill_on_drop: bool,
-    /// `GET /user/historic-orders` leaves out the run's last-placed order, ended or not.
+    /// `GET /user/historic-orders` leaves out the run's last-placed order, ended or not: the last
+    /// an `add_order` placed, whatever order the model made itself after it.
     pub historic_omits_last: bool,
     /// The run's first `GET /user/historic-orders` answered HTTP 500, as a read that fails with
     /// no provider rate refusal.
     pub historic_fails: bool,
+    /// With `Some(n)` (FBC-wwoo), `GET /user/historic-orders` leaves an ended order out of the
+    /// first `n` reads of its account the model answers after it saw it end, and lists it from
+    /// the next on, as QFEX's history lagged its cancels on FBC-9sk2's third place-stage run. The
+    /// lag is counted in reads, never in time, so which read lists an order does not rest on how
+    /// fast the run goes (FBC-ydat). The model sees an end at the first request or trade-socket
+    /// frame it answers after it ([`QfexModel::settle`]).
+    pub historic_lag: Option<usize>,
+    /// With `Some(delay)` (FBC-wwoo), every `GET /user/historic-orders` reaches the model only
+    /// `delay` after it came, on the clock the test runs on, as a slow history answers: the probe
+    /// reaches REST through [`RestRelay`], which holds each such request back for that long and
+    /// hands every other one on at once ([`Venue::rest_url`]).
+    pub historic_delay: Option<Duration>,
     /// How every place's `ACK` writes its client id (FBC-su9i).
     pub ack_echo: Echo,
     /// How a post-only order priced through the touch is answered, when set: `CANCELLED` by
     /// default, as [`QfexModel::cancel_place`] says QFEX ends a post-only order that would
     /// cross; with `None` it rests like any other (FBC-su9i).
     pub alo_cross: Option<AloCross>,
+    /// Set, a post-only order priced through the touch is answered, in place of
+    /// [`QfexModel::alo_cross`]'s answer, as one QFEX did not see cross on arrival: its `ACK`,
+    /// then it fills whole as a maker, hit by an order on the other side, its `fill_response`
+    /// (its `aggressor_side` the other side) and `FILLED` `order_response` naming its client id,
+    /// logged as `cross rests and is hit` (FBC-erp4: what FBC-9sk2's fourth place-stage run saw
+    /// of a post-only priced at the far touch).
+    pub alo_rests_and_is_hit: bool,
     /// Every `cancel_order` answered `NO_SUCH_ORDER`, the order it names left open, so it still
     /// rests after the session (FBC-su9i: an order left resting).
     pub cancel_misses: bool,
@@ -776,11 +891,23 @@ pub struct QfexModel {
     /// Whether, and where among the fill's frames, a `position_response` with the account's new
     /// position follows each fill the model makes (FBC-ou9g); none by default.
     pub position_push: Option<PositionPush>,
+    /// Whether a `position_response` with the account's position follows the `ACK` of each
+    /// order the model rests, as one followed each `ACK` the place stages captured on QFEX
+    /// production (`fixtures/qfex/exec-recorded/`): the frame the adapter gives a place's final
+    /// phase from (FBC-jdj7). On by default.
+    pub position_after_ack: bool,
     /// As the `n`th `add_order` of the run, from 0, arrives, the model's touch becomes the one
     /// given and the MDS pushes it on every MDS connection open; that `add_order`'s answer, its
-    /// knobs' frames with it, follows once the push is written, so the probe reads the new touch
-    /// no later than the answer (FBC-ou9g).
+    /// knobs' frames with it, and every later answer on its connection follow once the probe
+    /// read the push, so it reads the new touch no later than the answer (FBC-ou9g; held as
+    /// [`QfexModel::gate_on_mds`] holds them, FBC-ydat).
     pub touch_on_place: Option<(usize, Touch)>,
+    /// As the `n`th `add_order` of the run, from 0, arrives, the model's touch becomes the one
+    /// given before that order is judged against it, as a quote moved between the probe's read
+    /// of the touch and the order's arrival; the MDS then pushes it on every MDS connection open,
+    /// and that `add_order`'s answer follows once the probe read the push (FBC-erp4; held as
+    /// [`QfexModel::gate_on_mds`] holds it, FBC-ydat).
+    pub touch_before_place: Option<(usize, Touch)>,
     /// The sign of the fee in the `fill_response` of every limit IOC the model fills
     /// (FBC-ou9g): paid by default.
     pub fee_sign: FeeSign,
@@ -824,9 +951,6 @@ pub struct QfexModel {
     /// pages wait from then until that connection's client writes again or its end is seen
     /// ([`QfexModel::knob_frames_unread`]).
     pub on_ack: Option<(usize, OnAck)>,
-    /// As the `n`th `add_order` of the run, from 0, arrives, the MDS pushes a crossed touch on
-    /// every MDS connection open, so no later order is priced from it (FBC-77r8).
-    pub crossed_on_place: Option<usize>,
     /// After each change to an account's orders or position, its next `rest_lag` read-socket
     /// pages and REST positions each answer what it was before the change.
     pub rest_lag: usize,
@@ -874,6 +998,60 @@ pub struct QfexModel {
     /// up from the page's own offset and limit, so no two pages are alike and none is short, as
     /// a venue answering new rows for ever would.
     pub endless: Option<Endless>,
+    /// How many trades of orders no run placed, earlier than the run, every `get_user_trades`
+    /// page of every account lists after the account's own fills, whatever its `start_ts` says,
+    /// each with its own `trade_id` and, as QFEX production's rows on FBC-9sk2's first
+    /// place-stage run, no `timestamp` and no `client_order_id`; with any, every page leaves its
+    /// `start_ts` unread (FBC-qc6y).
+    pub earlier_trades: usize,
+    /// With [`QfexModel::earlier_trades`], the last of them carries no `trade_id`.
+    pub earlier_unnumbered: bool,
+    /// Trades of orders no run placed (FBC-cz6w; decision 0164 item 11), each order id with its
+    /// trade ids in the order the pages list them, on every account: listed on every
+    /// `get_user_trades` page after the account's own fills and [`QfexModel::earlier_trades`],
+    /// and answered by order id as QFEX's get_user_trades page documents its `order_id` filter
+    /// ([`QfexModel::trades_by_order`]). Each row names its order and trade, [`HISTORY_PRICE`]
+    /// and [`HISTORY_SIZE`], and, as QFEX production's rows, no `timestamp` and no
+    /// `client_order_id`.
+    pub history: Vec<(String, Vec<String>)>,
+    /// A page asked by order id answered with every row of [`QfexModel::history`], whatever
+    /// order it names, paged by its offset: a venue ignoring `order_id`.
+    pub by_order_ignores_id: bool,
+    /// A page asked by order id answered from offset 0, whatever offset it names: a venue
+    /// ignoring the offset.
+    pub by_order_ignores_offset: bool,
+    /// A page asked by an order id [`QfexModel::history`] does not hold answered with every row
+    /// of it, paged by its offset, in place of an empty page.
+    pub never_placed_rows: bool,
+    /// Each page asked by order id answered in the `user_trades` envelope beside a whole
+    /// `count`, as the get_user_trades page documents it, in place of the AsyncAPI's
+    /// `user_trades_response` with none.
+    pub documented_envelope: bool,
+    /// The `n`th page asked by order id of the run, from 0, answered an `InvalidParameter` err
+    /// (a code the errors page documents) echoing it.
+    pub by_order_err: Option<usize>,
+    /// The `n`th page asked by order id of the run, from 0, held unanswered until the test
+    /// releases it.
+    pub hold_by_order: Option<usize>,
+    /// Each page asked by order id answered without that order's last row, as a venue whose
+    /// filtered read misses a trade its whole history lists would.
+    pub by_order_omits_last: bool,
+    /// Once a page is asked by order id, every account's positions answer [`LONG`].
+    pub long_after_by_order: bool,
+    /// Every trade-socket authentication from the `n`th of the run on, from 0, answered a
+    /// failure.
+    pub auth_fails_from: Option<usize>,
+    /// Called once, as the first page asked by order id is answered: a test's own step taken
+    /// then, such as filling the run's shared limiter.
+    pub on_by_order: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// How many ended orders no run placed, a day older than the model, `GET /user/historic-orders`
+    /// lists on every account after the account's own (FBC-qc6y).
+    pub earlier_historic: usize,
+    /// The run's first `GET /user/historic-orders` answered HTTP 400, [`PROBLEM_WITH_IDS`].
+    pub historic_problem: bool,
+    /// How the probe's read of an account's trades before a session is answered, when not as
+    /// every other page is (FBC-qc6y).
+    pub before_trades: Option<BeforeTrades>,
     /// The first `cancel_order`'s answer is pushed this long after it, instead of at once.
     pub cancel_delay: Option<Duration>,
     /// Once an armed connection ended, its account's positions show a position on [`SYMBOL`]
@@ -984,7 +1162,8 @@ pub struct QfexModel {
     /// client id; the model's positions and pages show the fill at once (FBC-ou9g).
     pub fill_after: Option<Duration>,
     /// This long after the first `add_order`, the MDS pushes the model's touch again on every
-    /// MDS connection then open, stamped as it is pushed (FBC-ou9g).
+    /// MDS connection then open, stamped as it is pushed (FBC-ou9g), the paused clock held until
+    /// the probe read it ([`QfexModel::touch_later`], FBC-ydat).
     pub touch_after: Option<Duration>,
     /// With the first `add_order`, the server closes that connection this long after it.
     pub close_after: Option<Duration>,
@@ -997,7 +1176,8 @@ pub struct QfexModel {
     /// failed, the first being X's after drop session one).
     pub fill_on_trades_page: Option<usize>,
     /// With the first trade-socket authentication, the touch becomes this one, pushed on every
-    /// MDS connection: a touch that moved after the preflight read it.
+    /// MDS connection open, the authentication's answer held until the probe read the push
+    /// ([`QfexModel::gate_on_mds`], FBC-ydat): a touch that moved after the preflight read it.
     pub touch_moves: Option<Touch>,
     /// Once an armed connection ended, a read socket's page lists each order with an empty
     /// `client_order_id`, its `order_id` as before: a row naming X's venue id alone.
@@ -1013,10 +1193,6 @@ pub struct QfexModel {
     /// How many `get_user_orders` pages a read socket has asked for at a limit of 1, as
     /// [`Limited::PagerPage`] counts them.
     pub(super) pager_pages: usize,
-    /// Each read socket's `get_user_orders` page after the first `add_order` is answered this
-    /// long after it, through the pusher, instead of at once: an answer still on its way as a
-    /// comparison's wait ends.
-    pub page_delay: Option<Duration>,
     /// Whether a read socket's `get_user_trades` pages are each answered as if asked from offset
     /// 0, whatever offset they name, as a venue ignoring it would.
     pub stuck_trades: bool,
@@ -1025,8 +1201,9 @@ pub struct QfexModel {
     /// order would (FBC-77r8: an order resting after a drop session one that failed).
     pub stop_order_after_close: bool,
     /// At the `n`th arm of the run, from 0, the touch becomes this one, pushed on every MDS
-    /// connection before the arm is answered: a touch that moved before a later session's place
-    /// (FBC-77r8: Y's, at drop session two's arm, `n` 1).
+    /// connection open, the arm's answer and every later answer on its connection held until the
+    /// probe read the push ([`QfexModel::gate_on_mds`], FBC-ydat): a touch that moved before a
+    /// later session's place (FBC-77r8: Y's, at drop session two's arm, `n` 1).
     pub touch_moves_at_arm: Option<(usize, Touch)>,
     /// Once an armed connection closed gracefully, as the model settles that close and before
     /// any answer after it, that connection's account's first open order fills whole as a
@@ -1077,6 +1254,12 @@ pub struct QfexModel {
     pub(super) held_closes: Vec<usize>,
     /// The connection each order was placed on, by its id ([`Reach::Own`]).
     pub(super) placed_on: HashMap<String, usize>,
+    /// When each order was placed, in Unix seconds, by its id, which `start` reads
+    /// (FBC-qc6y): an order the model made itself, with none, is listed whatever `start` says.
+    pub(super) placed_at: HashMap<String, i64>,
+    /// When the model was made, in Unix seconds: [`QfexModel::earlier_historic`]'s orders are a
+    /// day older.
+    pub(super) started: i64,
     /// The connection the first `add_order` came on.
     pub(super) first_placed_on: Option<usize>,
     /// The connection [`OnAck::MakerFill`]'s fill came on, or [`QfexModel::maker_fill`]'s with
@@ -1111,11 +1294,25 @@ pub struct QfexModel {
     pub(super) historic_after_drop: bool,
     /// Whether a `GET /user/historic-orders` came ([`QfexModel::rest_fails_after_historic`]).
     pub(super) historic_asked: bool,
+    /// The `GET /user/historic-orders` reads once an armed connection dropped abruptly
+    /// ([`Limited::HistoricAgainAfterDrop`]).
+    pub(super) historic_reads_after_drop: usize,
+    /// Each order the model saw ended, by its id, with how many history reads have left it out
+    /// since ([`QfexModel::historic_lag`]).
+    pub(super) seen_ended: HashMap<String, usize>,
+    /// When each `GET /user/historic-orders` came to [`RestRelay`], before its delay, and
+    /// whether an armed connection's drop had been seen by then ([`QfexModel::historic_delay`]).
+    pub(super) historic_came: Vec<(tokio::time::Instant, bool)>,
     /// Trade-socket authentications answered since the first `add_order`, a session's included
     /// ([`Limited::ReadAuth`]).
     pub(super) auths_after: usize,
     /// The `get_user_trades` pages asked so far ([`QfexModel::fill_on_trades_page`]).
     pub(super) trades_asked: usize,
+    /// The `get_user_trades` pages asked by order id so far ([`QfexModel::by_order_err`],
+    /// [`Limited::ByOrderPage`]).
+    pub(super) by_order_asked: usize,
+    /// The trade-socket authentications of the run so far ([`QfexModel::auth_fails_from`]).
+    pub(super) auths_seen: usize,
     /// The post-only orders through the touch that arrived ([`QfexModel::silent_after_cross`]).
     pub(super) crossings: usize,
     /// The trade connections a post-only through the touch arrived on
@@ -1130,6 +1327,36 @@ pub struct QfexModel {
     /// The accounts [`QfexModel::stop_order_on`] gave a stop order.
     pub(super) stop_ordered: Vec<Option<String>>,
     pub(super) next_id: u64,
+    /// How the model orders what it pushes and holds (FBC-ydat): [`Venue::start`] sets it from
+    /// the process's variables ([`Ordering::from_env`]); a test never sets it.
+    pub(super) ordering: Ordering,
+    /// The answers held back on each trade connection a gate holds ([`Deferred`]), shared with
+    /// the task that releases them.
+    pub(super) deferred: Arc<Mutex<Deferred>>,
+    /// Each armed trade connection, by its number, with how many sessions' ends the probe had
+    /// printed as its arm was answered ([`QfexModel::ends_printed`]): the next end it prints is
+    /// that connection's session's (FBC-ydat, [`QfexModel::hold_for`]).
+    pub(super) armed_at: HashMap<usize, usize>,
+    /// How many of the model's timed pushes ([`QfexModel::later`] and
+    /// [`QfexModel::touch_later`] past a wait) are done: ordered, each counted once its client
+    /// read it, or once the stub's record shows the end of a connection it closed (FBC-ydat,
+    /// [`Venue::timed_read`]).
+    pub(super) timed_read: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of those timed pushes the model has set, each at its instant on the probe's
+    /// clock from the moment it set it (FBC-ydat, [`Venue::timed_set`]).
+    pub(super) timed_set: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many trade-socket data frames the model has computed an answer to (FBC-ydat,
+    /// [`Venue::answers_written`]).
+    pub(super) trade_frames: usize,
+    /// The frames the answer being computed sends after itself, behind a read gate
+    /// ([`QfexModel::gate_reads`], FBC-ydat): the knobs' frames after a place's `ACK`
+    /// ([`QfexModel::venue_cancel`], [`QfexModel::stray_fill`]) and [`PositionPush::After`]'s
+    /// `position_response` after a limit IOC's fill. [`QfexModel::maker_fill`]'s go with the
+    /// `ACK`: no read can agree before the session reads them, since the reads show X filled
+    /// from then on ([`QfexModel::knob_frames_unread`] holds them where [`QfexModel::rest_lag`]
+    /// hides the fill), and so a touch gated on the place ([`QfexModel::gate_on_mds`]) is read
+    /// before the fill the flatten prices from it on.
+    pub(super) trailing: Vec<Frame>,
 }
 
 impl Default for QfexModel {
@@ -1172,8 +1399,11 @@ impl Default for QfexModel {
             fill_on_drop: false,
             historic_omits_last: false,
             historic_fails: false,
+            historic_lag: None,
+            historic_delay: None,
             ack_echo: Echo::Exact,
             alo_cross: Some(AloCross::Cancelled),
+            alo_rests_and_is_hit: false,
             cancel_misses: false,
             cancel_misses_from: None,
             cancel_lies: false,
@@ -1187,7 +1417,9 @@ impl Default for QfexModel {
             fill_behind_cancel: None,
             fill_other_on_place: None,
             position_push: None,
+            position_after_ack: true,
             touch_on_place: None,
+            touch_before_place: None,
             fee_sign: FeeSign::Paid,
             ioc_frame_order: IocFrameOrder::FillFirst,
             ioc_order_after: None,
@@ -1202,7 +1434,6 @@ impl Default for QfexModel {
             arm_err: false,
             arm_err_on: None,
             on_ack: None,
-            crossed_on_place: None,
             rest_lag: 0,
             rest_lag_from: None,
             drop_lag: None,
@@ -1215,8 +1446,27 @@ impl Default for QfexModel {
             silent_sub_after_drop_reads: false,
             stop_order_after_drop_reads: false,
             endless: None,
+            earlier_trades: 0,
+            earlier_unnumbered: false,
+            history: Vec::new(),
+            by_order_ignores_id: false,
+            by_order_ignores_offset: false,
+            never_placed_rows: false,
+            documented_envelope: false,
+            by_order_err: None,
+            hold_by_order: None,
+            by_order_omits_last: false,
+            long_after_by_order: false,
+            auth_fails_from: None,
+            on_by_order: None,
+            earlier_historic: 0,
+            historic_problem: false,
+            before_trades: None,
             historic_after_drop: false,
             historic_asked: false,
+            historic_reads_after_drop: 0,
+            seen_ended: HashMap::new(),
+            historic_came: Vec::new(),
             cancel_delay: None,
             position_after_close: false,
             position_on_place: false,
@@ -1260,7 +1510,6 @@ impl Default for QfexModel {
             page_order: PageOrder::OldestFirst,
             stray_on_pager_page: None,
             pager_pages: 0,
-            page_delay: None,
             stuck_trades: false,
             stop_order_after_close: false,
             touch_moves_at_arm: None,
@@ -1277,6 +1526,8 @@ impl Default for QfexModel {
             held: Vec::new(),
             held_closes: Vec::new(),
             placed_on: HashMap::new(),
+            placed_at: HashMap::new(),
+            started: now_secs(),
             first_placed_on: None,
             fill_after_ack_on: None,
             held_pages: Vec::new(),
@@ -1292,22 +1543,34 @@ impl Default for QfexModel {
             rest_after: 0,
             auths_after: 0,
             trades_asked: 0,
+            by_order_asked: 0,
+            auths_seen: 0,
             crossings: 0,
             crossed_on: Vec::new(),
             first_ioc_on: None,
             next_id: 0,
+            ordering: Ordering::default(),
+            deferred: Arc::default(),
+            armed_at: HashMap::new(),
+            timed_read: Arc::default(),
+            timed_set: Arc::default(),
+            trade_frames: 0,
+            trailing: Vec::new(),
         }
     }
 }
 
 impl QfexModel {
-    /// Logs `what`, stamped with whether `CAPS` was printed by then.
+    /// Logs `what`, stamped with whether `CAPS` was printed by then and how many sessions' ends
+    /// were.
     fn event(&mut self, what: String, alone: Option<bool>) {
         let caps_printed = self.printed.text().contains("CAPS ");
+        let ends = self.ends_printed();
         self.log.push(Event {
             what,
             caps_printed,
             alone,
+            ends,
         });
     }
 
@@ -1321,6 +1584,7 @@ impl QfexModel {
         self.event(format!("GET {}{shown}", req.path), None);
         if req.path == "/user/historic-orders" && self.dropped() {
             self.historic_after_drop = true;
+            self.historic_reads_after_drop += 1;
         }
         self.historic_asked |= req.path == "/user/historic-orders";
         match req.path.as_str() {
@@ -1381,7 +1645,9 @@ impl QfexModel {
                 ok(&self.positions_of(account))
             }
             "/user/subaccounts" => listing_refused(),
+            _ if query_number(req, "offset").unwrap_or(0) >= 1000 => status(400, PAST_LATEST),
             _ if self.endless == Some(Endless::Historic) => ok(&endless_historic(req)),
+            _ if std::mem::take(&mut self.historic_problem) => status(400, PROBLEM_WITH_IDS),
             _ if std::mem::take(&mut self.historic_fails) => {
                 status(500, r#"{"error":"synthetic failure"}"#)
             }
@@ -1389,8 +1655,14 @@ impl QfexModel {
                 self.rate_limit = None;
                 status(429, r#"{"error":"Too Many Requests"}"#)
             }
+            _ if self.rate_limit == Some(Limited::HistoricAgainAfterDrop)
+                && self.historic_reads_after_drop == 2 =>
+            {
+                self.rate_limit = None;
+                status(429, r#"{"error":"Too Many Requests"}"#)
+            }
             _ => {
-                let body = self.historic(account.clone());
+                let body = self.historic(account.clone(), req);
                 let dropped = self.dropped();
                 if let Some(change) = self.after_drop_historic.take_if(|_| dropped) {
                     self.after_historic(account, change);
@@ -1436,12 +1708,41 @@ impl QfexModel {
         self.orders.extend(foreign);
     }
 
-    /// `account`'s ended orders, as `GET /user/historic-orders` lists them.
-    fn historic(&self, account: Option<String>) -> String {
-        let last = (self.orders.last()).filter(|_| self.historic_omits_last);
+    /// `account`'s ended orders, as `GET /user/historic-orders` lists them for `req`: those at or
+    /// after its `start`, then [`QfexModel::earlier_historic`]'s when it is no later than they
+    /// are, the latest 1000 alone, whole whatever its `limit` and `offset` say below offset 1000,
+    /// as a venue paging no further would answer (the history reads' repeated-page tests rest on
+    /// it).
+    fn historic(&mut self, account: Option<String>, req: &HttpRequest) -> String {
+        let start = query_value(req, "start").map_or(i64::MIN, start_secs);
+        // The last order an add_order placed, whatever order the model made itself after it, so
+        // a read again after such an order still leaves it out (FBC-wwoo).
+        let placed = |o: &&Order| self.placed_on.contains_key(&o.id);
+        let last = (self.orders.iter().rev().find(placed)).filter(|_| self.historic_omits_last);
         let shown = |o: &&Order| last.is_none_or(|last| last.id != o.id);
+        let since = |o: &&Order| self.placed_at.get(&o.id).is_none_or(|at| *at >= start);
+        // QFEX's history lagging its cancels (FBC-wwoo): an order fewer reads than the lag have
+        // left out since its end is left out of this one too, which counts it (FBC-ydat).
+        let lagged = |o: &&Order| match (self.historic_lag, self.seen_ended.get(&o.id)) {
+            (Some(lag), Some(left)) => *left < lag,
+            _ => false,
+        };
         let ended = (self.orders.iter()).filter(|o| o.account == account && o.state != State::Open);
-        let ended = ended.filter(shown);
+        let ended: Vec<&Order> = ended.filter(shown).filter(since).collect();
+        let left: Vec<String> = (ended.iter())
+            .filter(|o| lagged(o))
+            .map(|o| o.id.clone())
+            .collect();
+        let ended = ended.into_iter().filter(|o| !lagged(o));
+        let earlier = (self.started - 86_400 >= start).then_some(self.earlier_historic);
+        let earlier = (0..earlier.unwrap_or(0)).map(|n| {
+            serde_json::json!({
+                "order_id": format!("55555555-5555-4555-8555-{n:012x}"),
+                "client_order_id": format!("earlier-{n}"), "terminal_status": "CANCELLED",
+                "symbol": SYMBOL, "side": "BUY", "type": "LIMIT", "time_in_force": "GTC",
+                "quantity": 1, "price": "100.00", "filled_qty": 0
+            })
+        });
         let data: Vec<Value> = ended
             .map(|o| {
                 let terminal = match o.state {
@@ -1454,7 +1755,12 @@ impl QfexModel {
                     "quantity": number(o.quantity), "price": o.price, "filled_qty": number(o.filled)
                 })
             })
+            .chain(earlier)
+            .take(1000)
             .collect();
+        for id in left {
+            *self.seen_ended.entry(id).or_default() += 1;
+        }
         match data.is_empty() {
             true => NO_HISTORIC.to_owned(),
             false => serde_json::json!({"count": data.len(), "data": data}).to_string(),
@@ -1519,20 +1825,23 @@ impl QfexModel {
     /// its `order_response`, with a `position_response` showing the account's position after
     /// it before or after them, as [`QfexModel::position_push`] says.
     fn filled_frames(&self, account: &Option<String>, fill: Frame, order: Frame) -> Vec<Frame> {
-        let position = || {
-            let frame = serde_json::json!({"position_response": {
-                "id": "66666666-6666-4666-8666-666666666666", "symbol": SYMBOL,
-                "position": number(self.position(account)), "margin_alloc": 0.0,
-                "realised_pnl": 0.0, "unrealised_pnl": 0.0, "net_funding": 0.0,
-                "open_orders": self.open_of(account).len(), "average_price": 100.0
-            }});
-            Frame::text(frame.to_string())
-        };
+        let position = || self.position_frame(account);
         match self.position_push {
             None => vec![fill, order],
             Some(PositionPush::Before) => vec![position(), fill, order],
             Some(PositionPush::After) => vec![fill, order, position()],
         }
+    }
+
+    /// A `position_response` showing `account`'s position on the model's symbol as it stands.
+    fn position_frame(&self, account: &Option<String>) -> Frame {
+        let frame = serde_json::json!({"position_response": {
+            "id": "66666666-6666-4666-8666-666666666666", "symbol": SYMBOL,
+            "position": number(self.position(account)), "margin_alloc": 0.0,
+            "realised_pnl": 0.0, "unrealised_pnl": 0.0, "net_funding": 0.0,
+            "open_orders": self.open_of(account).len(), "average_price": 100.0
+        }});
+        Frame::text(frame.to_string())
     }
 
     /// `account`'s open orders, oldest first.
@@ -1572,14 +1881,82 @@ impl QfexModel {
         self.lagging.insert(account.clone(), stale);
     }
 
+    /// The answer to frame `frame` on trade socket `conn`, computed as it arrives
+    /// ([`QfexModel::answer_trade`]); while a gate holds `conn` ([`Deferred`], FBC-ydat), held
+    /// behind that connection's earlier answers and sent when the gate releases them, so the
+    /// stub sends nothing for it now.
+    ///
+    /// While a read gate is open ([`QfexModel::gate_reads`]), a connection that is not a
+    /// session's is held so too, its answers sent once the gate closes. With frames the answer
+    /// sends after itself ([`QfexModel::trailing`]) it opens a read gate, but in a model the test
+    /// drives by hand, with no stub, which answers with them at once.
+    pub fn trade(&mut self, conn: usize, frame: &Frame) -> Responded {
+        self.trade_frames += 1;
+        let mut answer = self.answer_trade(conn, frame)?;
+        let trailing = std::mem::take(&mut self.trailing);
+        if !trailing.is_empty() && self.pusher.is_some() {
+            return Ok(self.gate_reads(conn, answer, trailing));
+        }
+        answer.extend(trailing);
+        let session = self.conns.get(&conn).is_some_and(|c| c.session);
+        let mut deferred = self.deferred.lock().unwrap();
+        if !session {
+            deferred.gate_read(conn);
+        }
+        Ok(deferred.hold_back(conn, answer))
+    }
+
+    /// Answers on `conn` with `answer`, then `trailing` after it, as [`Ordering`] says (FBC-ydat).
+    /// Ordered, a read gate opens: until the client's pong to a barrier after `trailing` says
+    /// the session read them, every answer on a connection that is not a session's (a read
+    /// socket's: a comparison's, an account read's, a pager's) waits ([`Deferred::gate_read`]),
+    /// and so does every REST request ([`QfexModel::rest_held`]), the paused clock held meanwhile
+    /// ([`Inhibit`]); `answer` goes at once, through the gate's task, and `trailing` after the
+    /// lateness if one is set. So a read after `answer` shows what `trailing` did only once the
+    /// session has read it. Unordered, `trailing` goes after the lateness with nothing held, so a
+    /// read can show what it did first.
+    fn gate_reads(&mut self, conn: usize, answer: Vec<Frame>, trailing: Vec<Frame>) -> Vec<Frame> {
+        let trade = self.pusher.clone().expect("the stub is up");
+        let ordering = self.ordering;
+        if !ordering.ordered {
+            push_ordered(trade, ordering, vec![conn], trailing, false);
+            return self.deferred.lock().unwrap().hold_back(conn, answer);
+        }
+        let deferred = Arc::clone(&self.deferred);
+        {
+            let mut held = deferred.lock().unwrap();
+            held.hold(conn);
+            held.hold_back(conn, answer);
+            held.reads_gated += 1;
+        }
+        let release = Release::inhibiting();
+        tokio::spawn(async move {
+            let _release = release;
+            Deferred::release(&deferred, &trade, conn).await;
+            pushed(&trade, ordering, &[conn], trailing, false).await;
+            Deferred::open_reads(&deferred, &trade).await;
+        });
+        Vec::new()
+    }
+
     /// The answer to frame `frame` on trade socket `conn`: its authentication, a subscription,
     /// the arm, a place, a cancel and the two pages; anything else refused.
-    pub fn trade(&mut self, conn: usize, frame: &Frame) -> Responded {
+    fn answer_trade(&mut self, conn: usize, frame: &Frame) -> Responded {
         self.settle();
         let v = parsed(frame)?;
         let kind = kind_of(&v);
         let alone = (kind == "auth").then(|| self.alone(conn));
-        self.event(format!("trade {conn} {kind}"), alone);
+        // The probe's read of an account's trades before a session asks from start_ts 0
+        // (FBC-qc6y): logged apart, so no count of the run's pages counts it.
+        let before = kind == "get_user_trades" && v["params"]["start_ts"] == 0;
+        // A page asked by order id (decision 0164 item 5, FBC-cz6w) names no start_ts.
+        let by_order = kind == "get_user_trades" && v["params"].get("order_id").is_some();
+        let logged = match (before, by_order) {
+            (true, _) => "trades before",
+            (false, true) => "trades by order",
+            (false, false) => kind.as_str(),
+        };
+        self.event(format!("trade {conn} {logged}"), alone);
         let Frame::Text(text) = frame else {
             unreachable!("parsed")
         };
@@ -1587,6 +1964,10 @@ impl QfexModel {
             "auth" => {
                 let account = v["params"]["account_id"].as_str().map(str::to_owned);
                 self.conns.entry(conn).or_default().account = account;
+                self.auths_seen += 1;
+                if self.auth_fails_from.is_some_and(|n| self.auths_seen > n) {
+                    return Ok(vec![Frame::text(r#"{"type":"auth","result":"failure"}"#)]);
+                }
                 let n = self.auths_after;
                 self.auths_after += usize::from(self.places > 0);
                 if self.places > 0 && self.silent_auth == Some(n) {
@@ -1613,7 +1994,7 @@ impl QfexModel {
                     return Ok(vec![Frame::text(limited(text, 3))]);
                 }
                 if let Some(touch) = self.touch_moves.take() {
-                    self.move_touch(touch);
+                    self.move_touch(conn, touch);
                 }
                 match (self.reads_silent, self.auth_fails) {
                     (true, _) => Ok(Vec::new()),
@@ -1637,17 +2018,16 @@ impl QfexModel {
             }
             "cancel_on_disconnect" => {
                 self.conns.entry(conn).or_default().armed = true;
+                let ends = self.ends_printed();
+                self.armed_at.insert(conn, ends);
                 let mut frames = self.arm_cancels(conn);
                 frames.push(Frame::text(format!(
                     r#"{{"ack":{{"incoming_message":{text}}}}}"#
                 )));
                 let n = self.arms;
                 self.arms += 1;
-                if let Some((at, touch)) = self.touch_moves_at_arm.take() {
-                    match at == n {
-                        true => self.move_touch(touch),
-                        false => self.touch_moves_at_arm = Some((at, touch)),
-                    }
+                if let Some((_, touch)) = self.touch_moves_at_arm.take_if(|(at, _)| *at == n) {
+                    self.move_touch(conn, touch);
                 }
                 if self.fill_at_arm == Some(n) || self.fill_in_resync == Some(n) {
                     let open = self.open_of(&self.account_of(conn));
@@ -1709,14 +2089,17 @@ impl QfexModel {
                     self.held.push((conn, page));
                     return Ok(Vec::new());
                 }
-                match self.page_delay.filter(|_| !session && self.places > 0) {
-                    Some(after) => {
-                        self.later(conn, vec![page], after, false);
-                        Ok(Vec::new())
-                    }
-                    None => Ok(vec![page]),
-                }
+                Ok(vec![page])
             }
+            "get_user_trades" if before => {
+                let page = Frame::text(self.trades_before(conn, &v));
+                let Some(BeforeTrades::Slow(after)) = self.before_trades else {
+                    return Ok(vec![page]);
+                };
+                self.later(conn, vec![page], after, false);
+                Ok(Vec::new())
+            }
+            "get_user_trades" if by_order => Ok(self.trades_by_order(conn, &v, text)),
             "get_user_trades" if self.trades_err => Ok(vec![Frame::text(format!(
                 r#"{{"type":"Err","error_code":"InvalidRequest","message":"synthetic","incoming_message":{text}}}"#
             ))]),
@@ -1774,6 +2157,71 @@ impl QfexModel {
             }
             _ => Err(format!("the model answers no {kind}")),
         }
+    }
+
+    /// The connection whose recorded end trade connection `conn`'s first answer waits for, as
+    /// [`Responder::hold_first`] holds it, the model ordered (FBC-ydat): the session the probe
+    /// last printed the end of, when it armed on a connection before `conn` and the stub's
+    /// record does not show that end yet ([`QfexModel::unrecorded_end`]); the paused clock is
+    /// held until it does. The probe prints a session's end once it closed or dropped its
+    /// connection and before it reads anything after it, so every read after a session, and the
+    /// next session, is answered only once [`QfexModel::settle`] can see that end: each knob
+    /// keyed on a close or a drop has acted by then. A read made during a session is not held.
+    /// So, too, before the preflight, the connection before `conn` whose close the stub's record
+    /// does not show yet ([`QfexModel::unrecorded_close`]), so [`QfexModel::alone`] judges the
+    /// hold's authentication on the record of every close the probe made before it.
+    pub(super) fn hold_for(&mut self, conn: usize) -> Option<usize> {
+        let k = (self.unrecorded_end(conn)).or_else(|| self.unrecorded_close(conn))?;
+        let (trade, _) = self.views.clone().expect("the stubs are up");
+        Inhibit::until_ended(trade, k);
+        Some(k)
+    }
+
+    /// Whether [`RestRelay`] holds a REST request back now, before the model answers it
+    /// (FBC-ydat): ordered, while a session's end is printed and not yet in the stub's record,
+    /// as [`QfexModel::hold_for`] holds a trade socket's first answer, and while a read gate is
+    /// open ([`QfexModel::gate_reads`]).
+    pub(super) fn rest_held(&mut self) -> bool {
+        let gated = self.deferred.lock().unwrap().reads_gated > 0;
+        self.ordering.ordered && (gated || self.unrecorded_end(usize::MAX).is_some())
+    }
+
+    /// The latest armed trade connection before `conn` whose session's end the probe printed,
+    /// when the stub's record shows neither its client's close frame nor its end yet. Sessions
+    /// run one after another, and each one's first answer waited for the one before's end, so
+    /// every earlier session's end is in the record by then.
+    fn unrecorded_end(&self, conn: usize) -> Option<usize> {
+        let (trade, _) = self.views.as_ref()?;
+        let before = (self.armed_at.iter()).filter(|(k, _)| **k < conn);
+        let (k, ends) = before.max_by_key(|(k, _)| **k)?;
+        let records = trade.connections();
+        let open = records.get(*k).is_some_and(|r| r.open && !r.client_closed);
+        (open && *ends < self.ends_printed()).then_some(*k)
+    }
+
+    /// In a place run (its `CAPS` line printed) before its preflight (no MDS connection and no
+    /// `/refdata` read), the latest trade connection before `conn` that the stub's record shows
+    /// neither closed by its client nor ended (FBC-ydat). Until then such a run opens its trade
+    /// sockets one at a time, each once the one before it closed (the reads, then the hold), so
+    /// the first answer on `conn` waits for that close in the record, which a lateness
+    /// ([`TransitRelay`]) holds back. A test's own sockets, which may overlap, are not held.
+    fn unrecorded_close(&self, conn: usize) -> Option<usize> {
+        let (trade, mds) = self.views.as_ref()?;
+        let refdata = self.log.iter().any(|e| e.what == "GET /refdata");
+        let place_run = self.printed.text().contains("CAPS ");
+        if !place_run || refdata || !mds.connections().is_empty() {
+            return None;
+        }
+        let records = trade.connections();
+        let open = |k: &usize| records[*k].open && !records[*k].client_closed;
+        (0..conn.min(records.len())).rev().find(open)
+    }
+
+    /// How many sessions' ends the probe printed: its `SESSION` lines saying what ended each.
+    fn ends_printed(&self) -> usize {
+        let text = self.printed.text();
+        let end = |l: &&str| l.starts_with("SESSION ") && l.contains(", ended by ");
+        text.lines().filter(end).count()
     }
 
     /// Whether an armed connection's end was seen.
@@ -1922,6 +2370,10 @@ impl QfexModel {
             self.ended(n, graceful);
         }
         self.release_pages();
+        // Each order seen ended, for the history's lag (FBC-wwoo).
+        for order in self.orders.iter().filter(|o| o.state != State::Open) {
+            self.seen_ended.entry(order.id.clone()).or_insert(0);
+        }
     }
 
     /// Trade connection `n`'s end, gracefully (the client's close frame read) or by a drop: once
@@ -2048,40 +2500,25 @@ impl QfexModel {
     /// knobs' frames after its `ACK` on the run's first.
     fn add_order(&mut self, conn: usize, v: &Value, text: &str) -> Vec<Frame> {
         let n = self.places;
-        let frames = self.answer_order(conn, v, text);
-        match self.touch_on_place.take() {
-            Some((at, touch)) if at == n => {
-                self.touch = touch;
-                self.after_touch(conn, frames);
-                Vec::new()
-            }
-            other => {
-                self.touch_on_place = other;
-                frames
-            }
+        if let Some((_, touch)) = self.touch_before_place.take_if(|(at, _)| *at == n) {
+            self.touch = touch;
+            self.touch_pushed(conn);
         }
+        let frames = self.answer_order(conn, v, text);
+        if let Some((_, touch)) = self.touch_on_place.take_if(|(at, _)| *at == n) {
+            self.touch = touch;
+            self.touch_pushed(conn);
+        }
+        frames
     }
 
-    /// Pushes the model's touch on every MDS connection open, logged as `mds touch`, then, once
-    /// every push is written, `frames` on trade connection `conn`.
-    fn after_touch(&mut self, conn: usize, frames: Vec<Frame>) {
+    /// Pushes the model's touch on every MDS connection open, logged as `mds touch`, with trade
+    /// connection `conn`'s answers, this one's included, held behind it
+    /// ([`QfexModel::gate_on_mds`]): the probe reads the new touch no later than the answer.
+    fn touch_pushed(&mut self, conn: usize) {
         let frame = Frame::text(self.touch.frame(SYMBOL));
-        let mds = self.views.as_ref().map(|(_, mds)| mds.connections());
-        let open: Vec<usize> = (mds.unwrap_or_default().iter().enumerate())
-            .filter(|(_, c)| c.open)
-            .map(|(n, _)| n)
-            .collect();
-        let mds = self.mds_pusher.clone().expect("the MDS stub is up");
-        let trade = self.pusher.clone().expect("the stub is up");
         self.event("mds touch".to_owned(), None);
-        tokio::spawn(async move {
-            for n in open {
-                let _ = mds.push(n, frame.clone()).await;
-            }
-            for frame in frames {
-                let _ = trade.push(conn, frame).await;
-            }
-        });
+        self.gate_on_mds(conn, vec![frame]);
     }
 
     /// [`QfexModel::add_order`]'s answer.
@@ -2090,9 +2527,6 @@ impl QfexModel {
         let first = self.places == 1;
         if first {
             self.first_placed_on = Some(conn);
-        }
-        if self.crossed_on_place == Some(self.places - 1) {
-            self.push_crossed();
         }
         if let Some((limiter, held)) = self.hold_on_place.as_ref().filter(|_| first) {
             let now = tokio::time::Instant::now();
@@ -2117,6 +2551,7 @@ impl QfexModel {
         let quantity = Decimal::from_str(&params["quantity"].to_string()).unwrap_or_default();
         let id = self.mint_id();
         self.placed_on.insert(id.clone(), conn);
+        self.placed_at.insert(id.clone(), now_secs());
         let order = Order {
             id,
             account: account.clone(),
@@ -2146,6 +2581,9 @@ impl QfexModel {
             self.before_change(&account);
             self.stop_ordered.push(account.clone());
         }
+        if self.alo_rests_and_is_hit && self.crosses(&order) {
+            return self.rests_and_is_hit(order);
+        }
         if let Some(how) = self.alo_cross.filter(|_| self.crosses(&order)) {
             return self.cross(order, how, text);
         }
@@ -2174,6 +2612,9 @@ impl QfexModel {
         }
         let mut frames = std::mem::take(&mut self.late_cancels);
         frames.push(echoed(&order, "ACK", self.ack_echo));
+        if self.position_after_ack {
+            frames.push(self.position_frame(&account));
+        }
         match self.on_ack {
             Some((n, OnAck::VenueCancel)) if n + 1 == self.places => {
                 let at = self.orders.len() - 1;
@@ -2247,16 +2688,18 @@ impl QfexModel {
             self.later(conn, Vec::new(), after, true);
         }
         if first && self.close_on_place {
+            self.trailing.clear();
             self.later(conn, Vec::new(), Duration::ZERO, true);
             return Vec::new();
         }
         // A late answer, and a close, go through the pusher alone, so the close follows every
-        // frame of the answer.
+        // frame of the answer, the knobs' after the ACK included.
         let close = first && self.server_close;
         let delayed = self.places == self.ack_delay_on + 1;
         match (self.ack_delay.filter(|_| delayed), close) {
             (None, false) => frames,
             (after, _) => {
+                frames.extend(std::mem::take(&mut self.trailing));
                 self.later(conn, frames, after.unwrap_or_default(), close);
                 Vec::new()
             }
@@ -2292,6 +2735,10 @@ impl QfexModel {
                 self.orders.push(ended(State::Cancelled));
                 vec![order_response(&ended(State::Cancelled), UNMAPPED, true)]
             }
+            AloCross::Rejected => {
+                self.orders.push(ended(State::Cancelled));
+                vec![order_response(&ended(State::Cancelled), "REJECTED", true)]
+            }
             AloCross::AckedCancelled => {
                 self.orders.push(ended(State::Cancelled));
                 vec![
@@ -2317,6 +2764,19 @@ impl QfexModel {
                 self.filled_frames(&filled.account, fill, update)
             }
         }
+    }
+
+    /// The answer to `order`, a post-only order through the touch, under
+    /// [`QfexModel::alo_rests_and_is_hit`]: its `ACK`, then its fill as a maker's.
+    fn rests_and_is_hit(&mut self, order: Order) -> Vec<Frame> {
+        self.event("cross rests and is hit".to_owned(), None);
+        self.orders.push(order.clone());
+        let mut frames = vec![echoed(&order, "ACK", self.ack_echo)];
+        let filled = self.fill(&order.id);
+        let fill = fill_response(&filled, true);
+        let update = order_response(&filled.order, "FILLED", true);
+        frames.extend(self.filled_frames(&filled.account, fill, update));
+        frames
     }
 
     /// The touch level a limit IOC `order` crosses, when it crosses one: the ask for a buy at or
@@ -2467,6 +2927,12 @@ impl QfexModel {
                     IocFrameOrder::OrderFirst => self.filled_frames(&account, update, fill),
                     IocFrameOrder::Withheld => vec![update],
                 });
+                // [`PositionPush::After`]'s `position_response`, after the last frame the
+                // session waits on, goes behind a read gate ([`QfexModel::gate_reads`]).
+                let after = self.position_push == Some(PositionPush::After);
+                if after && self.ioc_frame_order != IocFrameOrder::Withheld {
+                    self.trailing.extend(frames.pop());
+                }
                 frames
             }
         }
@@ -2486,12 +2952,16 @@ impl QfexModel {
         if self.cid_absent_update {
             frames.push(order_response(order, "ACK", false));
         }
+        // The frames after the ACK that change what a read shows go behind a read gate
+        // ([`QfexModel::gate_reads`]), but a maker fill's, which go with it
+        // ([`QfexModel::trailing`]).
         if self.venue_cancel {
             let at = self.orders.iter().position(|o| o.id == order.id);
             let at = at.expect("the order");
             self.before_change(&order.account);
             self.orders[at].state = State::Cancelled;
-            frames.push(order_response(&self.orders[at], "CANCELLED", true));
+            let cancelled = order_response(&self.orders[at], "CANCELLED", true);
+            self.trailing.push(cancelled);
         }
         if self.stray_fill || self.maker_fill {
             let named = self.maker_fill;
@@ -2502,7 +2972,7 @@ impl QfexModel {
                     let update = order_response(&filled.order, "FILLED", true);
                     frames.extend(self.filled_frames(&filled.account, fill, update));
                 }
-                false => frames.push(fill),
+                false => self.trailing.push(fill),
             }
         }
         frames
@@ -2570,59 +3040,58 @@ impl QfexModel {
         filled
     }
 
-    /// Makes `touch` the touch, pushed at once on every MDS connection open
-    /// ([`QfexModel::touch_moves`]).
-    fn move_touch(&mut self, touch: Touch) {
+    /// Makes `touch` the touch, pushed on every MDS connection open with trade connection
+    /// `conn`'s answers, this one's included, held behind it ([`QfexModel::touch_moves`],
+    /// [`QfexModel::touch_moves_at_arm`]; [`QfexModel::gate_on_mds`]).
+    fn move_touch(&mut self, conn: usize, touch: Touch) {
         let frame = Frame::text(touch.frame(SYMBOL));
         self.touch = touch;
-        let pusher = self.mds_pusher.clone().expect("the MDS stub is up");
-        let conns = self
-            .views
-            .as_ref()
-            .map_or(0, |(_, mds)| mds.connections().len());
-        tokio::spawn(async move {
-            for conn in 0..conns {
-                let _ = pusher.push(conn, frame.clone()).await;
-            }
-        });
+        self.gate_on_mds(conn, vec![frame]);
     }
 
-    /// Pushes the model's touch again after `after` on every MDS connection then open, its frame
-    /// stamped as it is pushed ([`QfexModel::touch_after`]).
+    /// Pushes the model's touch again after `after` on the probe's clock on every MDS connection
+    /// then open, its frame stamped as it is pushed ([`QfexModel::touch_after`]), as
+    /// [`pushed`] pushes: ordered, the paused clock held until the client read it, and the push
+    /// then counted read ([`QfexModel::timed_read`]).
     fn touch_later(&mut self, after: Duration) {
         let touch = self.touch.clone();
         let pusher = self.mds_pusher.clone().expect("the MDS stub is up");
         let mds = self.views.as_ref().map(|(_, mds)| mds.clone());
         let mds = mds.expect("the stubs are up");
+        let (ordering, read) = (self.ordering, Arc::clone(&self.timed_read));
+        let at = self.timed_at(after);
         tokio::spawn(async move {
-            tokio::time::sleep(after).await;
+            tokio::time::sleep_until(at).await;
+            let _release = Release::of(ordering);
             let frame = Frame::text(touch.frame(SYMBOL));
-            for conn in 0..mds.connections().len() {
-                let _ = pusher.push(conn, frame.clone()).await;
-            }
+            pushed(&pusher, ordering, &open_on(&mds), vec![frame], false).await;
+            read.fetch_add(1, SeqCst);
         });
     }
 
-    /// Pushes a crossed touch of [`SYMBOL`] on every MDS connection open, logged as `mds
-    /// crossed`.
-    fn push_crossed(&mut self) {
-        let crossed = Touch {
-            bid: Some(("100.20", "1.00")),
-            ask: Some(("100.10", "2.00")),
-            age_secs: 0,
-        };
-        let frame = Frame::text(crossed.frame(SYMBOL));
-        let mds = self.views.as_ref().map(|(_, mds)| mds.connections());
-        let open: Vec<usize> = (mds.unwrap_or_default().iter().enumerate())
-            .filter(|(_, c)| c.open)
-            .map(|(n, _)| n)
-            .collect();
-        let pusher = self.mds_pusher.clone().expect("the MDS stub is up");
-        self.event("mds crossed".to_owned(), None);
+    /// Pushes `frames` on every MDS connection open as [`Ordering`] says (FBC-ydat). Ordered,
+    /// trade connection `conn`'s answers, the one being computed included, are held
+    /// ([`Deferred`]) while the frames go, after the lateness if one is set, and until the
+    /// client's pong to a barrier on each MDS connection says it read them, the paused clock held
+    /// meanwhile ([`Inhibit`]); then they are sent in order. Unordered, nothing is held and the
+    /// frames go after the lateness, so an answer can reach the probe before them.
+    fn gate_on_mds(&mut self, conn: usize, frames: Vec<Frame>) {
+        let mds = self.mds_pusher.clone().expect("the MDS stub is up");
+        let open = self.views.as_ref().map(|(_, mds)| open_on(mds));
+        let open = open.expect("the stubs are up");
+        let ordering = self.ordering;
+        if !ordering.ordered {
+            push_ordered(mds, ordering, open, frames, false);
+            return;
+        }
+        let trade = self.pusher.clone().expect("the stub is up");
+        let deferred = Arc::clone(&self.deferred);
+        deferred.lock().unwrap().hold(conn);
+        let release = Release::inhibiting();
         tokio::spawn(async move {
-            for n in open {
-                let _ = pusher.push(n, frame.clone()).await;
-            }
+            let _release = release;
+            pushed(&mds, ordering, &open, frames, false).await;
+            Deferred::release(&deferred, &trade, conn).await;
         });
     }
 
@@ -2657,18 +3126,43 @@ impl QfexModel {
         self.later(conn, frames, Duration::ZERO, false);
     }
 
-    /// Pushes `frames` on `conn` after `after`, then, with `close`, closes it.
+    /// Pushes `frames` on `conn` after `after` on the probe's clock, and once no gate holds
+    /// `conn` ([`Deferred::let_go`]), so they follow every answer held there; then, with `close`,
+    /// closes it, as [`pushed`] pushes (FBC-ydat): ordered, the paused clock held from then until
+    /// the client read them, or, with `close`, until the stub's record shows the connection's end.
+    /// One past a wait is then counted read ([`QfexModel::timed_read`]), so a test that moved the
+    /// clock past it can wait for its client to have read it before moving the clock again.
     fn later(&self, conn: usize, frames: Vec<Frame>, after: Duration, close: bool) {
         let pusher = self.pusher.clone().expect("the stub is up");
+        let (ordering, read) = (self.ordering, Arc::clone(&self.timed_read));
+        let view = self.views.as_ref().map(|(trade, _)| trade.clone());
+        let deferred = Arc::clone(&self.deferred);
+        let at = self.timed_at(after);
         tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            for frame in frames {
-                let _ = pusher.push(conn, frame).await;
+            tokio::time::sleep_until(at).await;
+            let _release = Release::of(ordering);
+            Deferred::let_go(&deferred, conn).await;
+            pushed(&pusher, ordering, &[conn], frames, close).await;
+            if let Some(view) = view.filter(|_| close && ordering.ordered) {
+                let ended = |c: &fbc_conformance::ConnRecord| c.client_closed || !c.open;
+                let shown = || view.connections().get(conn).is_none_or(ended);
+                super::until("a closed connection's end recorded", shown).await;
             }
-            if close {
-                let _ = pusher.close(conn).await;
+            if !after.is_zero() {
+                read.fetch_add(1, SeqCst);
             }
         });
+    }
+
+    /// The instant on the probe's clock `after` from now, at which a push set now goes, counted
+    /// set ([`QfexModel::timed_set`]) when it is past a wait: fixed as it is set, not when the
+    /// task that pushes it first runs, so a test that moves the clock once the push is set moves
+    /// it from the push's own start.
+    fn timed_at(&self, after: Duration) -> tokio::time::Instant {
+        if !after.is_zero() {
+            self.timed_set.fetch_add(1, SeqCst);
+        }
+        tokio::time::Instant::now() + after
     }
 
     /// Cancels the order `v` names, whose frame is `text`, when it is open on `conn`'s account.
@@ -2856,16 +3350,118 @@ impl QfexModel {
     fn trades_page(&self, conn: usize, v: &Value) -> String {
         let account = self.account_of(conn);
         let start = v["params"]["start_ts"].as_i64().unwrap_or(0);
-        let fills: Vec<&Filled> = (self.fills.iter())
-            .filter(|f| f.account == account && f.at >= start)
-            .collect();
+        // With earlier trades, start_ts is left unread, as QFEX production left it (FBC-qc6y).
+        let start = if self.earlier_trades > 0 {
+            i64::MIN
+        } else {
+            start
+        };
+        let fills = (self.fills.iter()).filter(|f| f.account == account && f.at >= start);
         let mut asked = v.clone();
         if self.stuck_trades {
             asked["params"]["offset"] = serde_json::json!(0);
         }
-        let row = |f: &&Filled| trade_row(f, self.unnamed.contains(&f.trade_id));
-        let rows: Vec<Value> = paged(&fills, &asked).iter().map(row).collect();
+        let row = |f: &Filled| trade_row(f, self.unnamed.contains(&f.trade_id));
+        let earlier = (0..self.earlier_trades).map(|n| {
+            let mut row = serde_json::json!({
+                "trade_id": format!("earlier-{n}"), "symbol": SYMBOL, "price": "100.00",
+                "quantity": 1, "side": "BUY", "aggressor_side": "BUY",
+                "order_id": format!("22222222-2222-4222-8222-{n:012x}"), "fee": 0.001,
+                "order_type": "LIMIT", "tif": "GTC"
+            });
+            if self.earlier_unnumbered && n + 1 == self.earlier_trades {
+                row.as_object_mut().expect("an object").remove("trade_id");
+            }
+            row
+        });
+        let history = self.history_rows();
+        let rows: Vec<Value> = fills.map(row).chain(earlier).chain(history).collect();
+        let rows = paged(&rows, &asked);
         serde_json::json!({"user_trades_response": rows}).to_string()
+    }
+
+    /// Every row of [`QfexModel::history`], in its order.
+    fn history_rows(&self) -> Vec<Value> {
+        let rows = self.history.iter().flat_map(|(order, trades)| {
+            trades.iter().map(move |trade| {
+                let mut row = serde_json::json!({
+                    "trade_id": trade, "symbol": SYMBOL, "price": HISTORY_PRICE,
+                    "quantity": Value::from_str(HISTORY_SIZE).expect("a number"), "side": "BUY",
+                    "aggressor_side": "SELL", "order_id": order, "fee": 0.000913,
+                    "order_type": "LIMIT", "tif": "GTC"
+                });
+                let members = row.as_object_mut().expect("an object");
+                for (member, value) in [("order_id", order), ("trade_id", trade)] {
+                    if value.is_empty() {
+                        members.remove(member);
+                    }
+                }
+                row
+            })
+        });
+        rows.collect()
+    }
+
+    /// The answer to a page asked by order id on `conn`, `v` as written, `text` as sent (decision
+    /// 0164 item 5, FBC-cz6w): the rows of [`QfexModel::history`] naming that order, from its
+    /// offset, at most its limit, as QFEX's get_user_trades page documents its `order_id`,
+    /// `offset` and `limit`, unless a knob says otherwise.
+    fn trades_by_order(&mut self, conn: usize, v: &Value, text: &str) -> Vec<Frame> {
+        let asked = self.by_order_asked;
+        self.by_order_asked += 1;
+        if let Some(hook) = self.on_by_order.take() {
+            hook();
+        }
+        if self.rate_limit == Some(Limited::ByOrderPage(asked)) {
+            self.rate_limit = None;
+            return vec![Frame::text(limited(text, 1))];
+        }
+        if self.by_order_err == Some(asked) {
+            let err = r#"{"type":"Err","error_code":"InvalidParameter","message":"synthetic""#;
+            return vec![Frame::text(format!(r#"{err},"incoming_message":{text}}}"#))];
+        }
+        let id = v["params"]["order_id"].as_str().unwrap_or_default();
+        let known = self.history.iter().any(|(order, _)| order == id);
+        let every = self.by_order_ignores_id || (!known && self.never_placed_rows);
+        if self.long_after_by_order {
+            self.positions
+                .values_mut()
+                .for_each(|body| *body = LONG.to_owned());
+        }
+        let rows = self.history_rows().into_iter();
+        let mut rows: Vec<Value> = rows.filter(|r| every || r["order_id"] == id).collect();
+        if self.by_order_omits_last {
+            rows.pop();
+        }
+        let mut at = v.clone();
+        if self.by_order_ignores_offset {
+            at["params"]["offset"] = serde_json::json!(0);
+        }
+        let rows = paged(&rows, &at);
+        let page = match self.documented_envelope {
+            true => serde_json::json!({"user_trades": rows, "count": rows.len()}),
+            false => serde_json::json!({"user_trades_response": rows}),
+        };
+        let frame = Frame::text(page.to_string());
+        if self.hold_by_order == Some(asked) {
+            self.held.push((conn, frame));
+            return Vec::new();
+        }
+        vec![frame]
+    }
+
+    /// The answer to a page of the probe's read of an account's trades before a session, asked
+    /// from `start_ts` 0 (FBC-qc6y): as [`QfexModel::before_trades`] says, or as every page is.
+    fn trades_before(&mut self, conn: usize, v: &Value) -> String {
+        match self.before_trades {
+            Some(BeforeTrades::Limited) => {
+                self.before_trades = None;
+                let echo = serde_json::json!({"type": "get_user_trades", "params": v["params"]});
+                limited(&echo.to_string(), 1)
+            }
+            Some(BeforeTrades::Endless | BeforeTrades::Slow(_)) => endless_trades(v),
+            None => self.trades_page(conn, v),
+        }
     }
 
     /// A made-up order UUID, unique in the run.
@@ -2948,16 +3544,9 @@ fn endless_trades(v: &Value) -> String {
 /// ([`Endless::Historic`]): one ended order for each place on the page, its ids made up from
 /// that place, so every page differs from every other.
 fn endless_historic(req: &HttpRequest) -> String {
-    let member = |name: &str| {
-        let query = req.query.as_deref().unwrap_or_default();
-        let found = query.split('&').find_map(|kv| kv.strip_prefix(name));
-        found
-            .and_then(|v| v.strip_prefix('='))
-            .and_then(|v| v.parse::<u64>().ok())
-    };
     let (offset, limit) = (
-        member("offset").unwrap_or(0),
-        member("limit").unwrap_or(1000),
+        query_number(req, "offset").unwrap_or(0),
+        query_number(req, "limit").unwrap_or(1000),
     );
     let data: Vec<Value> = (offset..offset + limit)
         .map(|n| {
@@ -2970,6 +3559,34 @@ fn endless_historic(req: &HttpRequest) -> String {
         })
         .collect();
     serde_json::json!({"count": data.len(), "data": data}).to_string()
+}
+
+/// The value of `req`'s query member `name`, as written.
+fn query_value<'r>(req: &'r HttpRequest, name: &str) -> Option<&'r str> {
+    let query = req.query.as_deref().unwrap_or_default();
+    let found = query.split('&').find_map(|kv| kv.strip_prefix(name));
+    found.and_then(|v| v.strip_prefix('='))
+}
+
+/// The whole number `req`'s query member `name` holds.
+fn query_number(req: &HttpRequest, name: &str) -> Option<u64> {
+    query_value(req, name).and_then(|v| v.parse::<u64>().ok())
+}
+
+/// A `GET /user/historic-orders` `start`, `YYYY-MM-DDTHH%3AMM%3ASSZ` as the probe writes it, in
+/// Unix seconds, read with integer civil-date arithmetic of the model's own (Howard Hinnant's
+/// `days_from_civil`), so the probe's writing of it is checked against another reading.
+pub fn start_secs(text: &str) -> i64 {
+    let text = text.replace("%3A", ":");
+    assert_eq!((text.len(), &text[19..]), (20, "Z"), "{text}");
+    let n = |at: usize, len: usize| text[at..at + len].parse::<i64>().expect("a start's digits");
+    let (month, day) = (n(5, 2), n(8, 2));
+    let year = n(0, 4) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    days * 86_400 + n(11, 2) * 3600 + n(14, 2) * 60 + n(17, 2)
 }
 
 /// The items of `all` the page `v` asks for: from its `offset`, at most its `limit`.
@@ -3041,13 +3658,15 @@ fn row(order: &Order) -> Value {
     order_members(order, "ACK", true)
 }
 
-/// `filled`'s `fill_response` as a taker's ([`AloCross::Fills`]), naming its client id.
+/// `filled`'s `fill_response` as a taker's ([`AloCross::Fills`]), naming its client id: its
+/// `aggressor_side` its own side.
 fn taker_fill(filled: &Filled) -> Frame {
     let Frame::Text(text) = fill_response(filled, true) else {
         unreachable!("a text frame")
     };
     let mut v: Value = serde_json::from_str(&text).expect("the model's own frame");
     v["fill_response"]["execution_type"] = Value::String("TAKER".to_owned());
+    v["fill_response"]["aggressor_side"] = Value::String(filled.order.side.clone());
     Frame::text(v.to_string())
 }
 
@@ -3099,6 +3718,317 @@ fn kind_of(v: &Value) -> String {
     v["type"].as_str().unwrap_or("none").to_owned()
 }
 
+// ----- FBC-ydat: how the model orders what it pushes and holds -----
+
+/// The variable that makes the model's ordered pushes, and the stub's record of each trade
+/// connection's close, late by its whole number of milliseconds (FBC-ydat).
+pub const LATE_VAR: &str = "FBC_PROBE_TEST_LATE_MS";
+
+/// The variable that, at 1, turns off every ordering FBC-ydat adds.
+pub const UNORDERED_VAR: &str = "FBC_PROBE_TEST_UNORDERED";
+
+/// The longest any wait an ordering makes holds the paused clock, in wall time: a wait that
+/// never ends then lets time move, so its test fails instead of hanging.
+const WATCHDOG: Duration = Duration::from_secs(60);
+
+/// How the model orders what it pushes and holds (FBC-ydat): the default orders every case;
+/// [`UNORDERED_VAR`] at 1 turns each ordering off, and [`LATE_VAR`] at `n` makes the model's
+/// ordered pushes, and the stub's record of each trade connection's close, `n` ms late. Both are
+/// read once a process, so a whole-binary run flips every case at once; a test cannot set them
+/// for itself. Unset, as CI and the check leave them, every test runs ordered with no lateness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ordering {
+    /// Whether the model orders: a push waits for the client's read of it, and a gate holds the
+    /// answers behind a push until then.
+    pub ordered: bool,
+    /// How late the model's ordered pushes, and the stub's record of each trade connection's
+    /// close, are.
+    pub late: Option<Duration>,
+}
+
+impl Default for Ordering {
+    fn default() -> Ordering {
+        Ordering {
+            ordered: true,
+            late: None,
+        }
+    }
+}
+
+impl Ordering {
+    /// The ordering the two variables' values give, `None` for one unset, or why a value is
+    /// refused, naming its variable and never the value.
+    pub fn parse(late: Option<&str>, unordered: Option<&str>) -> Result<Ordering, String> {
+        let late = match late.map(str::parse::<u64>) {
+            None => None,
+            Some(Ok(ms @ 1..)) => Some(Duration::from_millis(ms)),
+            Some(_) => {
+                let why = "takes a whole number of milliseconds above zero, or is unset";
+                return Err(format!("{LATE_VAR} {why}"));
+            }
+        };
+        let ordered = match unordered {
+            None => true,
+            Some("1") => false,
+            Some(_) => return Err(format!("{UNORDERED_VAR} takes 1, or is unset")),
+        };
+        Ok(Ordering { ordered, late })
+    }
+
+    /// The ordering this process's variables give, read once; panics on a value
+    /// [`Ordering::parse`] refuses.
+    pub fn from_env() -> Ordering {
+        static READ: std::sync::OnceLock<Ordering> = std::sync::OnceLock::new();
+        *READ.get_or_init(|| {
+            // A value that is not Unicode is read as one no rule takes.
+            let var = |name: &str| match std::env::var(name) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => Some(String::new()),
+            };
+            let (late, unordered) = (var(LATE_VAR), var(UNORDERED_VAR));
+            Ordering::parse(late.as_deref(), unordered.as_deref())
+                .unwrap_or_else(|why| panic!("{why}"))
+        })
+    }
+}
+
+/// A lateness: a wait of wall time on a thread of its own (FBC-ydat). It never holds the paused
+/// clock, so an unordered run's clock can run past it.
+pub(super) struct Late;
+
+impl Late {
+    /// Resolves once `late` of wall time has passed from this call.
+    pub(super) fn wait(late: Duration) -> impl Future<Output = ()> + Send + 'static {
+        let (done, waited) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(late);
+            let _ = done.send(());
+        });
+        async move {
+            let _ = waited.await;
+        }
+    }
+}
+
+/// Holds tokio's paused clock while an ordering waits (FBC-ydat): a blocking task, which keeps
+/// the clock from moving by itself, polling every millisecond what ends the wait, for
+/// [`WATCHDOG`] of wall time at most.
+pub(super) struct Inhibit;
+
+impl Inhibit {
+    /// Holds the clock until `flag` is set.
+    pub(super) fn until(flag: Arc<AtomicBool>) {
+        Inhibit::polling(move || flag.load(SeqCst));
+    }
+
+    /// Holds the clock until connection `k`'s record in `view` shows its client's close frame
+    /// or its end.
+    pub(super) fn until_ended(view: ConnectionsView, k: usize) {
+        Inhibit::polling(move || {
+            let record = view.connections().get(k).cloned();
+            record.is_some_and(|c| c.client_closed || !c.open)
+        });
+    }
+
+    fn polling(done: impl Fn() -> bool + Send + 'static) {
+        tokio::task::spawn_blocking(move || {
+            let began = std::time::Instant::now();
+            while !done() && began.elapsed() < WATCHDOG {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
+}
+
+/// Sets its flag when dropped, so the [`Inhibit`] on that flag ends however the task holding it
+/// ends, its drop at the runtime's shutdown included.
+pub(super) struct Release(Arc<AtomicBool>);
+
+impl Release {
+    /// A release whose flag an [`Inhibit`] holds the paused clock on until it drops.
+    pub(super) fn inhibiting() -> Release {
+        let flag = Arc::new(AtomicBool::new(false));
+        Inhibit::until(Arc::clone(&flag));
+        Release(flag)
+    }
+
+    /// [`Release::inhibiting`] when `ordering` orders, [`Release::free`] otherwise.
+    pub(super) fn of(ordering: Ordering) -> Release {
+        match ordering.ordered {
+            true => Release::inhibiting(),
+            false => Release::free(),
+        }
+    }
+
+    /// A release whose flag nothing waits on.
+    fn free() -> Release {
+        Release(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Its flag, set once it dropped.
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+/// The connections `view` shows open, in accept order.
+fn open_on(view: &ConnectionsView) -> Vec<usize> {
+    let records = view.connections().into_iter().enumerate();
+    records.filter(|(_, c)| c.open).map(|(n, _)| n).collect()
+}
+
+/// Starts pushing `frames`, then a close with `close`, on each of `conns` through `pusher`, as
+/// `ordering` says ([`pushed`]), in a task of its own; ordered, the paused clock is held from now
+/// until it is done. The flag returned is set once it is done.
+pub(super) fn push_ordered(
+    pusher: Pusher,
+    ordering: Ordering,
+    conns: Vec<usize>,
+    frames: Vec<Frame>,
+    close: bool,
+) -> Arc<AtomicBool> {
+    let release = Release::of(ordering);
+    let flag = release.flag();
+    tokio::spawn(async move {
+        let _release = release;
+        pushed(&pusher, ordering, &conns, frames, close).await;
+    });
+    flag
+}
+
+/// Pushes `frames`, then a close with `close`, on each of `conns` through `pusher`, after
+/// `ordering`'s lateness when one is set; ordered, it then asks a barrier on each and waits for
+/// it, from this task, after its pushes: the client's pong says it read them (FBC-4ptk). A push
+/// or a barrier refused, the connection closed, orders nothing more and fails nothing.
+async fn pushed(
+    pusher: &Pusher,
+    ordering: Ordering,
+    conns: &[usize],
+    frames: Vec<Frame>,
+    close: bool,
+) {
+    if let Some(late) = ordering.late {
+        Late::wait(late).await;
+    }
+    for &conn in conns {
+        for frame in &frames {
+            let _ = pusher.push(conn, frame.clone()).await;
+        }
+        if close {
+            let _ = pusher.close(conn).await;
+        }
+    }
+    if ordering.ordered {
+        for &conn in conns {
+            let _ = pusher.barrier(conn).await;
+        }
+    }
+}
+
+/// The answers the model holds back on its trade connections while a gate holds them
+/// (FBC-ydat): each such connection's count of gates holding it and its answers, in order.
+#[derive(Debug, Default)]
+pub(super) struct Deferred {
+    held: HashMap<usize, (usize, VecDeque<Frame>)>,
+    /// How many read gates are open ([`QfexModel::gate_reads`]).
+    pub(super) reads_gated: usize,
+    /// The connections those gates hold, each once, in the order first held.
+    reads_held: Vec<usize>,
+}
+
+impl Deferred {
+    /// Whether no gate holds any connection, nothing held back.
+    pub(super) fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    /// While a read gate is open, that gate holds `conn` too, once.
+    pub(super) fn gate_read(&mut self, conn: usize) {
+        if self.reads_gated > 0 && !self.reads_held.contains(&conn) {
+            self.hold(conn);
+            self.reads_held.push(conn);
+        }
+    }
+
+    /// One read gate closes: once none is open, each connection they held is let go
+    /// ([`Deferred::release`]), in the order first held.
+    pub(super) async fn open_reads(deferred: &Mutex<Deferred>, trade: &Pusher) {
+        let held = {
+            let mut gates = deferred.lock().unwrap();
+            gates.reads_gated -= 1;
+            if gates.reads_gated > 0 {
+                return;
+            }
+            std::mem::take(&mut gates.reads_held)
+        };
+        for conn in held {
+            Deferred::release(deferred, trade, conn).await;
+        }
+    }
+
+    /// Until no gate holds `conn`, every answer held there sent: a push on `conn` from then on
+    /// follows them.
+    pub(super) async fn let_go(deferred: &Mutex<Deferred>, conn: usize) {
+        let held = || deferred.lock().unwrap().held.contains_key(&conn);
+        if held() {
+            super::until("a held connection let go", || !held()).await;
+        }
+    }
+
+    /// One more gate holds `conn`.
+    pub(super) fn hold(&mut self, conn: usize) {
+        self.held.entry(conn).or_default().0 += 1;
+    }
+
+    /// `answer`, `conn`'s, to send now: all of it when nothing holds `conn`, and otherwise none,
+    /// held behind what `conn` holds already.
+    pub(super) fn hold_back(&mut self, conn: usize, answer: Vec<Frame>) -> Vec<Frame> {
+        match self.held.get_mut(&conn) {
+            Some((_, queue)) => {
+                queue.extend(answer);
+                Vec::new()
+            }
+            None => answer,
+        }
+    }
+
+    /// One gate on `conn` ends: once none holds it, what it held is sent through `trade` in
+    /// order, and the answers computed meanwhile behind it, before `conn` is let go, so an answer
+    /// sent at once afterwards follows every one held.
+    pub(super) async fn release(deferred: &Mutex<Deferred>, trade: &Pusher, conn: usize) {
+        let mut gate = true;
+        loop {
+            let sent: Vec<Frame> = {
+                let mut held = deferred.lock().unwrap();
+                let Some((gates, queue)) = held.held.get_mut(&conn) else {
+                    return;
+                };
+                if std::mem::take(&mut gate) {
+                    *gates -= 1;
+                }
+                if *gates > 0 {
+                    return;
+                }
+                if queue.is_empty() {
+                    held.held.remove(&conn);
+                    return;
+                }
+                queue.drain(..).collect()
+            };
+            for frame in sent {
+                let _ = trade.push(conn, frame).await;
+            }
+        }
+    }
+}
+
 /// What the probe printed, shared with the model, which stamps each event with it.
 #[derive(Clone, Default)]
 pub struct Printed(Arc<Mutex<Vec<u8>>>);
@@ -3122,22 +4052,32 @@ impl std::io::Write for Printed {
 }
 
 /// The model, running: its trade and REST stub and its MDS stub, each on a serving script, and,
-/// with [`QfexModel::mds_pings`], the relay the MDS is reached through.
+/// with [`QfexModel::mds_pings`], the relay the MDS is reached through; the REST relay
+/// ([`RestRelay`]) the probe reads REST through, and, with a lateness ([`Ordering::late`]), the
+/// relay the trade sockets are reached through ([`TransitRelay`]).
 pub struct Venue {
     pub trade: StubServer,
     pub mds: StubServer,
     pub relay: Option<super::mds_pings::Relay>,
+    pub rest: RestRelay,
+    pub transit: Option<TransitRelay>,
     pub model: Arc<Mutex<QfexModel>>,
 }
 
 impl Venue {
-    /// `model`, served.
-    pub async fn start(model: QfexModel) -> Venue {
+    /// `model`, served, ordered as this process's variables say ([`Ordering::from_env`]).
+    pub async fn start(mut model: QfexModel) -> Venue {
+        let ordering = Ordering::from_env();
+        model.ordering = ordering;
         let model = Arc::new(Mutex::new(model));
         let m = Arc::clone(&model);
         let (script, push) = WsScript::serving(move |conn| {
-            let m = Arc::clone(&m);
-            Responder::new(move |frame| m.lock().unwrap().trade(conn, frame))
+            let (m, held) = (Arc::clone(&m), Arc::clone(&m));
+            let answer = Responder::new(move |frame| m.lock().unwrap().trade(conn, frame));
+            match ordering.ordered {
+                true => answer.hold_first(move |_| held.lock().unwrap().hold_for(conn)),
+                false => answer,
+            }
         });
         model.lock().unwrap().pusher = Some(push);
         let mut router = HttpRouter::new();
@@ -3170,12 +4110,58 @@ impl Venue {
             }
             None => None,
         };
+        let rest = RestRelay::start(&trade, Arc::clone(&model)).await;
+        let transit = match ordering.late {
+            Some(late) => Some(TransitRelay::start(&trade, late, ordering).await),
+            None => None,
+        };
         Venue {
             trade,
             mds,
             relay,
+            rest,
+            transit,
             model,
         }
+    }
+
+    /// The trade origin the probe connects to: [`TransitRelay`]'s with a lateness, the trade
+    /// stub's otherwise.
+    pub fn trade_url(&self) -> String {
+        match &self.transit {
+            Some(transit) => transit.url(),
+            None => self.trade.ws_url(""),
+        }
+    }
+
+    /// Waits for trade connection `conn`'s client to read every frame the stub sent it so far:
+    /// true once its pong to a barrier came, false when the connection ended first; unordered,
+    /// true at once, waiting for nothing (FBC-ydat).
+    pub async fn barrier_trade(&self, conn: usize) -> bool {
+        let (ordered, pusher) = {
+            let model = self.model.lock().unwrap();
+            (model.ordering.ordered, model.pusher.clone())
+        };
+        !ordered || pusher.expect("the stub is up").barrier(conn).await
+    }
+
+    /// Waits until every trade and MDS connection's record shows its end: with a lateness, the
+    /// record of the last connection a run closed can come after the run (FBC-ydat).
+    pub async fn records_settled(&self) {
+        let ended = |records: Vec<fbc_conformance::ConnRecord>| records.iter().all(|c| !c.open);
+        let settled = || ended(self.trade.connections()) && ended(self.mds.connections());
+        super::until("every connection's end recorded", settled).await;
+    }
+
+    /// The REST origin the probe reads: [`RestRelay`]'s.
+    pub fn rest_url(&self) -> String {
+        format!("http://{}", self.rest.addr)
+    }
+
+    /// When each `GET /user/historic-orders` came, before [`QfexModel::historic_delay`]'s delay,
+    /// and whether an armed connection's drop had been seen by then; none without that delay.
+    pub fn historic_came(&self) -> Vec<(tokio::time::Instant, bool)> {
+        self.model.lock().unwrap().historic_came.clone()
     }
 
     /// The MDS origin the probe connects to: the relay's with [`QfexModel::mds_pings`], the MDS
@@ -3198,6 +4184,33 @@ impl Venue {
         !self.model.lock().unwrap().held.is_empty()
     }
 
+    /// How this model orders what it pushes and holds ([`Ordering::from_env`]).
+    pub fn ordering(&self) -> Ordering {
+        self.model.lock().unwrap().ordering
+    }
+
+    /// How many of the model's timed pushes are done ([`QfexModel::timed_read`]): ordered, read
+    /// by their client.
+    pub fn timed_read(&self) -> usize {
+        let read = Arc::clone(&self.model.lock().unwrap().timed_read);
+        read.load(SeqCst)
+    }
+
+    /// How many timed pushes the model has set ([`QfexModel::timed_set`]).
+    pub fn timed_set(&self) -> usize {
+        let set = Arc::clone(&self.model.lock().unwrap().timed_set);
+        set.load(SeqCst)
+    }
+
+    /// Whether the trade stub has written every answer the model computed so far, none held
+    /// back ([`Deferred`]): it counts a data frame played once every frame of its answer was
+    /// written (FBC-ydat).
+    pub fn answers_written(&self) -> bool {
+        let model = self.model.lock().unwrap();
+        let held = model.deferred.lock().unwrap().is_empty();
+        held && self.trade.played() >= model.trade_frames
+    }
+
     /// Every request and connection the model saw, in order.
     pub fn log(&self) -> Vec<Event> {
         self.model.lock().unwrap().log.clone()
@@ -3208,14 +4221,20 @@ impl Venue {
     /// in order, on its connection, then closes each connection whose close
     /// [`QfexModel::hold_cancel`] or [`QfexModel::hold_ioc_sell`] held.
     pub async fn release_held(&self) {
-        let (held, closes, pusher) = {
+        let (held, closes, pusher, deferred) = {
             let mut model = self.model.lock().unwrap();
             let held = std::mem::take(&mut model.held);
             let closes = std::mem::take(&mut model.held_closes);
-            (held, closes, model.pusher.clone())
+            (
+                held,
+                closes,
+                model.pusher.clone(),
+                Arc::clone(&model.deferred),
+            )
         };
         let pusher = pusher.expect("the stub is up");
         for (conn, frame) in held {
+            Deferred::let_go(&deferred, conn).await;
             let _ = pusher.push(conn, frame).await;
         }
         for conn in closes {
@@ -3237,5 +4256,352 @@ impl Venue {
             self.trade.failures()
         );
         assert!(self.mds.failures().is_empty(), "{:?}", self.mds.failures());
+    }
+}
+
+/// The relay the probe reads REST through, on a loopback port of its own in front of the trade
+/// stub's REST: it connects to the stub as it accepts each connection, one at a time, so the stub
+/// numbers the requests in the order the probe made them; reads each request's head; holds it
+/// while [`QfexModel::rest_held`] says, the paused clock held meanwhile (FBC-ydat); holds a `GET
+/// /user/historic-orders` back for [`QfexModel::historic_delay`], recording when it came
+/// (FBC-wwoo); and then hands the request and everything after it on to the stub byte for byte,
+/// and the stub's answer back. fbc-conformance's REST rules answer at once, and it stays as it
+/// is, so the holds are this relay's. It listens and connects on 127.0.0.1 alone.
+pub struct RestRelay {
+    addr: std::net::SocketAddr,
+    accepting: tokio::task::JoinHandle<()>,
+}
+
+impl RestRelay {
+    /// The relay in front of `trade`'s REST, holding requests as `model` says.
+    async fn start(trade: &StubServer, model: Arc<Mutex<QfexModel>>) -> Self {
+        let upstream = trade.http_url("");
+        let upstream = upstream.trim_start_matches("http://").trim_end_matches('/');
+        let upstream: std::net::SocketAddr = upstream.parse().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepting = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(stub) = tokio::net::TcpStream::connect(upstream).await else {
+                    continue;
+                };
+                let model = Arc::clone(&model);
+                tokio::spawn(RestRelay::relay(client, stub, model));
+            }
+        });
+        RestRelay { addr, accepting }
+    }
+
+    /// One connection: its head read, held as the model says, then relayed.
+    async fn relay(
+        mut client: tokio::net::TcpStream,
+        mut stub: tokio::net::TcpStream,
+        model: Arc<Mutex<QfexModel>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut head = Vec::new();
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut chunk = [0u8; 1024];
+            match client.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => head.extend_from_slice(&chunk[..n]),
+            }
+        }
+        RestRelay::unheld(&model).await;
+        let delay = model.lock().unwrap().historic_delay;
+        if let Some(delay) = delay.filter(|_| head.starts_with(b"GET /user/historic-orders")) {
+            {
+                let mut m = model.lock().unwrap();
+                let dropped = m.dropped();
+                m.historic_came.push((tokio::time::Instant::now(), dropped));
+            }
+            tokio::time::sleep(delay).await;
+        }
+        if stub.write_all(&head).await.is_ok() {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut stub).await;
+        }
+    }
+
+    /// Resolves once [`QfexModel::rest_held`] is false, the paused clock held meanwhile; panics
+    /// after [`WATCHDOG`] of wall time, so a hold that never ends fails its test.
+    async fn unheld(model: &Mutex<QfexModel>) {
+        if !model.lock().unwrap().rest_held() {
+            return;
+        }
+        let _release = Release::inhibiting();
+        let began = std::time::Instant::now();
+        while model.lock().unwrap().rest_held() {
+            assert!(
+                began.elapsed() < WATCHDOG,
+                "a REST read held past the watchdog"
+            );
+            // A millisecond of wall time on a blocking task, which holds the paused clock too.
+            let tick = || std::thread::sleep(Duration::from_millis(1));
+            let _ = tokio::task::spawn_blocking(tick).await;
+        }
+    }
+}
+
+impl Drop for RestRelay {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
+}
+
+/// The relay the probe reaches the trade stub's sockets through when a lateness is set
+/// ([`Ordering::late`], FBC-ydat), on a loopback port of its own: it accepts one client,
+/// connects to the stub and sets `TCP_NODELAY` on both sockets before it accepts the next, so the
+/// stub numbers its connections in the client's order, and hands every byte on both ways at
+/// once, but for the client's close frame and the end of what the client sends, each held back
+/// the lateness first: so the stub records each close of the client's that much late. Where the
+/// model orders, the hold is a blocking task, which holds the paused clock meanwhile, as
+/// [`pushed`]'s lateness does under [`Release::inhibiting`]; unordered, it is [`Late::wait`],
+/// which holds nothing, so a paused clock runs ahead whenever the runtime idles while the record
+/// is late, as it would with nothing ordering it. It listens and connects on 127.0.0.1 alone.
+///
+/// Built [`TransitRelay::ordered`], it also orders what the lateness would reorder: before it
+/// hands on a frame of a connection it is told to order, it reads, never waiting, what the
+/// client has sent on each earlier one, and waits until the stub's record shows the close of
+/// each that holds the client's close frame or its end, so the stub records every close the
+/// client sent before that frame before the frame itself, as the client sent them (a close the
+/// client sent first is in the relay's socket before the later frame, both on loopback).
+pub struct TransitRelay {
+    addr: std::net::SocketAddr,
+    accepting: tokio::task::JoinHandle<()>,
+}
+
+/// What an ordering relay keeps: the stub's record and each connection's way up, in accept
+/// order, which is the stub's.
+struct RelayOrder {
+    view: ConnectionsView,
+    ups: std::sync::Mutex<Vec<Arc<Upward>>>,
+    /// The connections whose frames it orders, from 0: those a stub's responder judges by the
+    /// closes it recorded, never one behind a connection the stub stopped reading.
+    judged: Vec<usize>,
+}
+
+/// One connection's bytes from the client, read by its own task and, never waiting, by a later
+/// connection's ([`Upward::closes`]).
+struct Upward {
+    rd: tokio::net::tcp::OwnedReadHalf,
+    read: std::sync::Mutex<Taken>,
+    woken: tokio::sync::Notify,
+}
+
+/// What a connection's client sent that its task has not handed on yet.
+#[derive(Default)]
+struct Taken {
+    bytes: Vec<u8>,
+    /// The client's end was read.
+    ended: bool,
+    /// The upgrade request was handed on, so `bytes` begins at a frame.
+    upgraded: bool,
+    /// A close frame or the end was taken to hand on.
+    closing: bool,
+}
+
+impl Upward {
+    /// Reads what the client has sent so far, never waiting.
+    fn drain(&self, taken: &mut Taken) {
+        let mut chunk = [0u8; 4096];
+        while !taken.ended {
+            match self.rd.try_read(&mut chunk) {
+                Ok(0) => taken.ended = true,
+                Ok(got) => taken.bytes.extend_from_slice(&chunk[..got]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => taken.ended = true,
+            }
+        }
+    }
+
+    /// Whether the client's close frame or its end is among what it has sent so far; its task
+    /// is woken to hand on what was read here.
+    fn closes(&self) -> bool {
+        use super::mds_pings::{CLOSE, head_end, parse};
+        let mut taken = self.read.lock().unwrap();
+        self.drain(&mut taken);
+        let mut at = match taken.upgraded {
+            true => Some(0),
+            false => head_end(&taken.bytes),
+        };
+        let mut closes = taken.closing || taken.ended;
+        while let Some(frame) = at.and_then(|a| parse(&taken.bytes[a..])) {
+            closes |= frame.opcode == CLOSE;
+            at = at.map(|a| a + frame.len);
+        }
+        drop(taken);
+        self.woken.notify_one();
+        closes
+    }
+}
+
+impl RelayOrder {
+    /// Until the stub's record shows the close of every connection before the `n`th that holds
+    /// the client's close frame or its end, on a blocking task, so the paused clock holds, for
+    /// [`WATCHDOG`] of wall time at most.
+    async fn earlier_closes_recorded(&self, n: usize) {
+        let ups: Vec<Arc<Upward>> = self.ups.lock().unwrap()[..n].to_vec();
+        let closing: Vec<usize> = (0..n).filter(|k| ups[*k].closes()).collect();
+        let recorded = move |view: &ConnectionsView| {
+            let conns = view.connections();
+            let shown = |k: &usize| conns.get(*k).is_some_and(|c| c.client_closed || !c.open);
+            closing.iter().all(shown)
+        };
+        if recorded(&self.view) {
+            return;
+        }
+        let view = self.view.clone();
+        let waited = tokio::task::spawn_blocking(move || {
+            let began = std::time::Instant::now();
+            while !recorded(&view) && began.elapsed() < WATCHDOG {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let _ = waited.await;
+    }
+}
+
+impl TransitRelay {
+    /// The relay in front of `trade`'s sockets, holding each close of the client's `late`, the
+    /// paused clock held meanwhile where `ordering` orders.
+    pub(super) async fn start(trade: &StubServer, late: Duration, ordering: Ordering) -> Self {
+        TransitRelay::with(trade, late, ordering.ordered, None).await
+    }
+
+    /// The relay in front of `trade`'s sockets, holding each close of the client's `late`, that
+    /// orders each frame of the `judged` connections behind the closes the client sent before
+    /// it, as the stub records them.
+    pub(super) async fn ordered(trade: &StubServer, late: Duration, judged: Vec<usize>) -> Self {
+        let order = RelayOrder {
+            view: trade.connections_view(),
+            ups: std::sync::Mutex::default(),
+            judged,
+        };
+        TransitRelay::with(trade, late, true, Some(Arc::new(order))).await
+    }
+
+    async fn with(
+        trade: &StubServer,
+        late: Duration,
+        hold_clock: bool,
+        order: Option<Arc<RelayOrder>>,
+    ) -> Self {
+        let upstream = trade.ws_url("");
+        let upstream = upstream.trim_start_matches("ws://").trim_end_matches('/');
+        let upstream: std::net::SocketAddr = upstream.parse().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepting = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(stub) = tokio::net::TcpStream::connect(upstream).await else {
+                    continue;
+                };
+                let _ = (client.set_nodelay(true), stub.set_nodelay(true));
+                let (rd, client_wr) = client.into_split();
+                let up = Arc::new(Upward {
+                    rd,
+                    read: std::sync::Mutex::default(),
+                    woken: tokio::sync::Notify::new(),
+                });
+                let at = match &order {
+                    Some(order) => {
+                        let mut ups = order.ups.lock().unwrap();
+                        ups.push(Arc::clone(&up));
+                        let n = ups.len() - 1;
+                        order.judged.contains(&n).then(|| (Arc::clone(order), n))
+                    }
+                    None => None,
+                };
+                let late = (late, hold_clock);
+                tokio::spawn(TransitRelay::relay(up, client_wr, stub, late, at));
+            }
+        });
+        TransitRelay { addr, accepting }
+    }
+
+    /// Its `ws://` origin.
+    pub fn url(&self) -> String {
+        format!("ws://{}", self.addr)
+    }
+
+    /// One connection, both ways, until both ends ended: the client's upgrade request handed
+    /// on as it came, then its frames, each whole, its close frame and its end held `late`'s
+    /// lateness (the paused clock held meanwhile when it says so), and, where the relay orders
+    /// (`at`, the order and this connection's place in it), each frame behind the earlier
+    /// connections' closes the client sent before it.
+    async fn relay(
+        up: Arc<Upward>,
+        mut client_wr: tokio::net::tcp::OwnedWriteHalf,
+        stub: tokio::net::TcpStream,
+        (late, hold_clock): (Duration, bool),
+        at: Option<(Arc<RelayOrder>, usize)>,
+    ) {
+        use super::mds_pings::{CLOSE, head_end, parse};
+        use tokio::io::AsyncWriteExt;
+        let (mut stub_rd, mut stub_wr) = stub.into_split();
+        let held = || async move {
+            match (late.is_zero(), hold_clock) {
+                (true, _) => {}
+                (false, true) => {
+                    let _ = tokio::task::spawn_blocking(move || std::thread::sleep(late)).await;
+                }
+                (false, false) => Late::wait(late).await,
+            }
+        };
+        let upward = async move {
+            loop {
+                // What can be handed on now, in order, each a frame (a close frame or not) or
+                // the upgrade request; then whether the client's end was read.
+                let mut out: Vec<(Vec<u8>, Option<bool>)> = Vec::new();
+                let ended = {
+                    let mut taken = up.read.lock().unwrap();
+                    up.drain(&mut taken);
+                    if !taken.upgraded
+                        && let Some(end) = head_end(&taken.bytes)
+                    {
+                        out.push((taken.bytes.drain(..end).collect(), None));
+                        taken.upgraded = true;
+                    }
+                    while let Some(frame) = parse(&taken.bytes).filter(|_| taken.upgraded) {
+                        let close = frame.opcode == CLOSE;
+                        taken.closing |= close;
+                        out.push((taken.bytes.drain(..frame.len).collect(), Some(close)));
+                    }
+                    taken.closing |= taken.ended;
+                    taken.ended
+                };
+                for (bytes, frame) in out {
+                    if let (Some((order, n)), Some(_)) = (&at, frame) {
+                        order.earlier_closes_recorded(*n).await;
+                    }
+                    if frame == Some(true) {
+                        held().await;
+                    }
+                    if stub_wr.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                if ended {
+                    held().await;
+                    let _ = stub_wr.shutdown().await;
+                    return;
+                }
+                tokio::select! {
+                    _ = up.rd.readable() => {}
+                    _ = up.woken.notified() => {}
+                }
+            }
+        };
+        let down = async move {
+            let _ = tokio::io::copy(&mut stub_rd, &mut client_wr).await;
+            let _ = client_wr.shutdown().await;
+        };
+        tokio::join!(upward, down);
+    }
+}
+
+impl Drop for TransitRelay {
+    fn drop(&mut self) {
+        self.accepting.abort();
     }
 }

@@ -231,47 +231,124 @@ holds two of them for one pull request. The rules after the three roles bind all
   `crates/fbc-oms` with its first slices (the order lattice, item outcomes and the registry by
   client id; the fill ledger, the two fill counters and the inventory; 0005, property-tested
   with proptest, 0037; the gateway traits and the authorization order entry needs, 0045;
-  the execution planner, 0065),
+  the execution planner, 0065; terminal-order retention, 0157),
   `crates/venues/fbc-venue-paradex` with its signer (`src/sign`), SBE market data (`src/md`: bbo,
   trades and the order book), its order-entry capabilities (`src/exec`, 0054) and its factory
   (`src/factory.rs`, market data and order entry, 0072),
   `crates/venues/fbc-venue-binance-usdm` with its market-data-only factory and codec,
-  `crates/venues/fbc-venue-qfex` with its read-only public MDS factory and codec (0117) and,
+  `crates/venues/fbc-venue-qfex` with its read-only public MDS factory and codec (0117), under
+  `qfex.exec.mode` `production_reconnecting` (0175) what `production_supervised` gives but every
+  connection epoch served, each a fresh start with no order open and the position the account
+  holds on the symbols the spec table holds (one on any other symbol ends the epoch); its item 6
+  is the consumer's and no code here checks it: at each epoch's end it starts its registry, fill
+  ledger and link over, reconnects after at least the 6 s lag bound, places on a market it held
+  only once a `position_response` equals the position stated and that position reconciles, then
+  repeats the owner's last press, and stops only as item 6 says; and under
+  `qfex.exec.mode` `production_supervised` (0166; no probe mode, read by `probe::exec_mode`)
+  QFEX order entry on production for owner-supervised sessions on one account
+  (`production_probe`'s guard; the probe's settings with `qfex.exec.rpc_timeout` at least the
+  1.5 s risk window; `qfex.exec.production_places` refused; the probe's caps with a trustworthy
+  resync and a 6 s lag bound, `exec::supervised_exec_caps`, at `Record`, no on-demand resync in this
+  mode or any other (`resync_on_demand` `Unsupported` in `probe_exec_caps`, 0171 item 2); the one
+  trade socket; and the codec with no probe mode under three fences, `QfexExec::supervised`: one
+  connection epoch per codec, an empty and flat start, a cancel's update filling nothing; held by
+  `tests/supervised.rs` and, against the conformance stub, `tests/supervised_session.rs`), and,
   under `qfex.exec.mode` `preprod_probe` or `production_probe` alone, a host-guarded probe's
   order entry (`src/probe.rs`: each mode names its `Environment` and admits exactly that
   environment's three origins, QFEX's pre-production ones under `preprod_probe` (0132 item 6)
   and its production ones under `production_probe` (0143 item 2), or all three loopback,
-  refusing the other environment's domain; its caps in `src/exec/caps.rs`, alike in both,
-  account-wide cancel-on-disconnect offering no disarm, which `caps_truthful` holds it to in
-  `tests/conformance.rs`, 0141; under `production_probe` alone its codec refusing every place,
-  batch place and amend unsent, `NotSent(Unsupported)` before the epoch is read (FBC-5d7x,
-  0145), unless `qfex.exec.production_places` is `probe_place_stages`, under which it encodes a
-  single place only as a post-only GTC or a limit IOC at exactly the instrument's `min_size`
-  (`exec::order::staged`) and refuses every other place, batch place and amend `Unsupported`
-  unsent, one below the minimum `Unencodable` as in every mode, the key under any other mode or
-  none a configuration error naming the key, never its value (FBC-qnv1, 0148 item 4); so
-  `caps_truthful` there breaches exactly the placement control and the post-only IOC conflict,
+  refusing the other environment's domain; its caps in `src/exec/caps.rs`, alike in both, each value
+  citing its page or a capture of `fixtures/qfex/exec-recorded/` (FBC-jdj7: client ids and order
+  flags echoed, a 1.5 s risk window sized from the measured `ACK` times), account-wide
+  cancel-on-disconnect offering no disarm, which `caps_truthful` holds it to, 0141; the named
+  conformance suite run on the QFEX factory under `preprod_probe` in `tests/conformance.rs`, its
+  setup `tests/conformance/setup.rs` and its fixtures `fixtures/qfex/conformance/`, every check
+  passing but those its caps leave nothing to check (FBC-jdj7); under `production_probe` alone its
+  codec refusing every place, batch place and amend unsent, `NotSent(Unsupported)` before the epoch
+  is read (FBC-5d7x, 0145), unless `qfex.exec.production_places` is `probe_place_stages`, under
+  which it encodes a single place only as a post-only GTC or a limit IOC at exactly the instrument's
+  `min_size` (`exec::order::staged`) and refuses every other place, batch place and amend
+  `Unsupported` unsent, one below the minimum `Unencodable` as in every mode, the key under any
+  other mode or none a configuration error naming the key, never its value (FBC-qnv1, 0148 item 4);
+  so `caps_truthful` there breaches exactly the placement control and the post-only IOC conflict,
   with the key or without (`tests/probe_mode.rs`, `tests/probe_resync.rs`,
-  `tests/conformance.rs`); in either mode (FBC-jxau,
-  0143 item 4) the arm answered by its own echo alone (`src/exec/echo.rs`, `arm_echo`: an ack
-  accepting it at Final, as FBC-291a's capture shows, an err rejecting it unless `RateLimited`,
-  which holds every frame budget for its kept hint and leaves the arm to its deadline, 0132 item
-  1, 0147), the private frames decoded into order updates, fills and positions with the epoch kept
-  open, a frame on a symbol the spec table does not hold counted and pushing nothing
-  (`src/exec/private.rs`, 0147 item 2), a cancel settled by the `order_response` naming its order,
-  `CANCELLED` accepting and `NO_SUCH_ORDER` rejecting `NotFound`, an err settling nothing and every
-  place ending `Unknown` (0132 item 8), and item 5's resync (`src/exec/resync.rs`): a signed
-  `GET /user/positions`, the `get_user_orders` pages deduplicated by order id until a short page,
-  a full page adding no new id or its own deadline reconnecting, `get_user_trades` from the start
-  time for the orders it placed as replayed fills, one bracket that seeds no position; FBC-zeb0's
-  rule that a private state frame ends the epoch holding only for the recording-only codec
-  (`tests/probe_settle.rs`, `tests/probe_resync.rs`, sharing `tests/probe_harness/`, with fbc-oms
-  a dev-dependency); its REST reads' headers
-  from `src/auth`, `TradeAuth::rest_headers`) and the probe's own account reads (`src/account_reads.rs`:
-  `GET /user/positions` and a `get_user_orders` page after that account's authentication, and
-  `GET /user/subaccounts`, which the probe no longer sends (0144), each built only under the guard
-  and signed by `src/auth`'s `ReadAuth` for an account and credentials the caller names, and
-  decoded exactly; 0132 item 7, FBC-h3z1; for item 4's drop test and the report, a
+  `tests/conformance.rs`); outside the probe modes, for a configuration with no mode, the same
+  codec without the probe's fences (`QfexExec::unprobed`, FBC-aecm), which the factory never
+  builds: the probe's settings keys read by its rules (`probe::settings`), its trade and REST
+  origins loopback addresses alone (`probe::unprobed`), refusing unsent only what `order.rs` refuses
+  in every mode, the instrument's listed shapes (0136) included, with no place-stage fence (0145,
+  0148 item 4), its resync reading missed fills by `order_id` as 0164 says (below), built by this
+  crate's tests while the factory keeps `exec: None` with no mode (`tests/unprobed.rs`, sharing
+  `tests/unprobed_venue/` with `tests/unprobed_resync.rs` and `tests/unprobed_crossing.rs`: a
+  test-only factory, guarded as the
+  constructor is, declaring the probe's caps, run against the conformance stub, the named suite
+  included, `caps_truthful` breaching nothing; 0163 item 4 reads those sessions as 0122 item 4's
+  offline synthetic proof, and its item 3 lets the codec with no mode arm and keep its epoch open,
+  items 3 and 4 excluding `production_supervised`, 0166 item 15); and, in
+  `tests/unprobed_crossing.rs` (FBC-xf9y, 0156 item 8), fbc-oms's unflagged crossing IOC planned by
+  `ExecutionPlanner` through such a session: a limit IOC at its cap with no `reduce_only`, its
+  remainder cancelled by venue id once a `FILLED` reports a part, or, with nothing filled, once the
+  risk-reject window has passed since its `ACK` and never before, the IOC ended by that cancel's
+  `CANCELLED` or by QFEX's own after the partial `FILLED` (0164 item 2) freeing the next attempt,
+  and an `IOC_PARTIALLY_FILLED` with a remainder alone, Open as 0132 item 8 reads an `IOC_*`
+  status, in every mode alike (0163 item 2), its cancel answered `NO_SUCH_ORDER`, still holding it
+  (0151 item 8 and 0156's Consequences expected FBC-jdj7 to end it; FBC-bd9y); in either probe
+  mode (FBC-jxau,
+  0143 item 4), with none (FBC-aecm, 0163) and under `production_supervised` (0166), the arm
+  answered by its own echo alone
+  (`src/exec/echo.rs`, `arm_echo`: an ack accepting it at Final, as FBC-291a's capture shows, an
+  err rejecting it unless `RateLimited`, which holds every frame budget for its kept hint and
+  leaves the arm to its deadline, 0132 item 1, 0147), the private frames decoded into order
+  updates, fills and positions with the epoch kept open, a frame on a symbol the spec table does
+  not hold counted and pushing nothing (`src/exec/private.rs`, 0147 item 2), a cancel settled by
+  the `order_response` naming its order,
+  `CANCELLED` accepting and `NO_SUCH_ORDER` rejecting `NotFound`, and a place by the first
+  `order_response` echoing its client id and symbol byte for byte (FBC-jdj7): `ACK` provisionally,
+  an executed status at Final, a status of `REJECTS` (each one QFEX's enums page describes as
+  refusing a new order but `RATE_LIMITED`, those for its price bands, size limits and
+  open-interest limits among them, FBC-e0mj; no capture shows one, and the modify statuses,
+  `NOT_FOUND`, `CANCELLED_STP` and the undescribed `EXPIRED` stay unmapped, settling nothing)
+  rejecting it; a place an `ACK` accepted gets its second phase from an executed status, a
+  `CANCELLED` (with nothing filled and no cancel of ours standing, an `AsyncReject`, a crossing
+  post-only's refusal), a reject status echoing it (an `AsyncReject`) or its instrument's next
+  `position_response`; an err settling nothing and a place nothing echoes ending `Unknown` (0132
+  item 8; every captured file under `fixtures/qfex/exec-recorded/` decoded to its events in
+  `tests/exec_recorded.rs`, the scrubbed ids and amounts put back and scrubbed again to the
+  committed bytes), and item 5's resync (`src/exec/resync.rs`): a signed `GET /user/positions`, the
+  `get_user_orders` pages deduplicated by order id until a short page, a full page adding no new id
+  or its own deadline reconnecting, `get_user_trades` from the start time for the orders it placed
+  as replayed fills (with no probe mode 0164's read instead: once those pages end, each order it
+  holds with a venue id, placed on an earlier opening, in the order sent, read one page at a time by
+  its `order_id` with no start time, `account_reads::user_trades_by_order_body`, every fill its rows
+  list replayed; a row of another order or of the order on another symbol, rows past its quantity, a
+  full page adding no new trade, a page past `floor(q / L) + 1` or a trade heard live on an earlier
+  opening that the read leaves out each ending the epoch, counted; and, at each `ResyncEnd`, every
+  order but those the pages listed open and an owing one not read since it became owing forgotten;
+  with both `qfex.exec.history_reread` and `qfex.exec.history_wait` set (0174: refused under every
+  mode by `probe::exec_mode`, read by `probe::unprobed`; `tests/unprobed.rs`), each order of ours it
+  holds with a venue id, not seen ended, that its epoch's own resync did not list open, watched at
+  that resync's `ResyncEnd` and read on the codec's own timer, at once, then `history_reread` after
+  each answer or failure once that read's trades reads ended, one read in flight: one signed
+  `GET /user/historic-orders?limit=1000&offset=0&start=T`, T the oldest watched send time in whole
+  seconds less 600 s, in RFC 3339 UTC with `%3A`, Normal traffic, built by the builder the probe's
+  `historic_orders` shares; a watched order that exactly one row of a whole read names, that row
+  written byte for byte as `add_order` wrote its client id and `CANCELLED`, its trades read again by
+  its `order_id`, Normal traffic, pushing no fill, then ended `Canceled(Venue)` with the larger
+  filled part; a page past its deadline holding that opening's reads until it comes; one still
+  watched at a firing the wait past its first read dropped; nothing of it ending the epoch, counted;
+  `tests/unprobed_resync.rs`), an order shown ended while its fills heard live fall short of the
+  filled part a `FILLED` or `IOC_PARTIALLY_FILLED` stated held, owing, in every mode that decodes
+  (0164 item 3; under either probe mode 0173: its send time bounding the start time, forgotten at
+  the first finished resync whose trades read began after it went owing, the other ended orders as
+  0147 item 3 says; `tests/probe_resync.rs`), one bracket that seeds no position; FBC-zeb0's rule
+  that a private state frame ends the epoch holding only for the recording-only codec
+  (`tests/probe_settle.rs`, `tests/probe_resync.rs`, sharing
+  `tests/probe_harness/`, with fbc-oms a dev-dependency); its REST
+  reads' headers from `src/auth`, `TradeAuth::rest_headers`) and the probe's own account reads
+  (`src/account_reads.rs`: `GET /user/positions` and a `get_user_orders` page after that account's
+  authentication, and `GET /user/subaccounts`, which the probe no longer sends (0144), each built
+  only under the guard and signed by `src/auth`'s `ReadAuth` for an account and credentials the
+  caller names, and decoded exactly; 0132 item 7, FBC-h3z1; for item 4's drop test and the report, a
   `get_user_trades` page on a socket that never arms, its frame and charge the resync's, read in
   either envelope the resync reads (`user_trades` beside a whole `count`, or
   `user_trades_response`, a whole `count` optional) and the envelope kept, each row's fields
@@ -280,7 +357,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   but its `count`, refused, as an err or an ack is, and a signed
   `GET /user/historic-orders` page, the requested account named only for a subaccount, its
   `client_order_id` and `terminal_status` decoded exactly, both only under the guard (0132 items
-  4 and 5, FBC-be57); and, for the probe's liveness hold, the three
+  4 and 5, FBC-be57), the page asked from a `start` written in RFC 3339 UTC when its caller sets
+  one and never reaching past the latest 1000 orders QFEX keeps, `BuildError::PastLatest`
+  (FBC-qc6y); and, for the probe's liveness hold, the three
   subscriptions a session sends, built and charged by the codec's own `exec::subscription` and
   only under the guard, a `{"subscribed":…}` confirmation read where the codec reads one
   (`exec::channel_reply`) and an err read as a page reads one, `SocketErr`, each from the bytes
@@ -303,9 +382,10 @@ holds two of them for one pull request. The rules after the three roles bind all
   `crates/venues/fbc-venue-hibachi` with its market-data-only factory, discovery, caps,
   `/ws/market` codec (0129) and status poll (0130) and its offline signer (`src/sign`, built
   from `Secrets` by `src/auth`), `crates/fbc-live` with its link, its classifier of cancels not
-  ours, its sizing and its sweep (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`,
-  `src/sweep.rs`, the samples' glue moved there, 0155), and `crates/fbc-examples` with the
-  owner-run samples; the rest are planned.
+  ours, its sizing, its sweep, its positions comparison and its stream check (`src/link.rs`,
+  `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`, `src/reconcile.rs`, the
+  samples' glue moved there, 0155) and its Exit path (`src/exit.rs`, 0172), and
+  `crates/fbc-examples` with the owner-run samples; the rest are planned.
   Members are the `crates/fbc-*` and `crates/venues/fbc-*` globs, and `fixtures/` is excluded
   from the workspace:
   - `crates/fbc-core`: the contract. Time, units, price grids and exact prices, sealed ids and
@@ -343,6 +423,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     `PxExact` price the venue states; 0120).
     `VenueCaps` keeps order and fill capabilities together in `exec: Option<ExecCaps>`,
     `None` for a market-data-only venue, which declares no fill source or fee sign (0015).
+    An `ExecCaps` also states `max_conn_lifetime`, the longest the venue keeps an order-entry
+    connection, `None` where it states none (0160).
+    An `OrderCaps` states `resync_on_demand`, `Native` where the venue's codec serves a resync
+    asked after its epoch's first `ResyncEnd` under `ExecCodec::resync`'s contract (0171 item 2);
+    such a codec pushes `ExecEvent::ResyncFailed { watermark }` once for one whose HTTP read
+    failed or was refused, answering no request (0171 item 6).
     Each `CancelOnDisconnect` variant that takes an arm (`PerConnection`,
     `AccountWide { offers_disarm }`, `DeadMan`) states `offers_disarm`, whether the venue
     offers a disarm, `ArmCancelOnDisconnect(false)`; `None` takes neither (0141).
@@ -413,7 +499,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     (sent where its frame is journaled next) and a consumer's command as the caller supplies it
     by request id, frames, HTTP results and request deadlines at their recorded stamps, each
     event handed on through the live session's own call, effects not executed, and a control the
-    replayed handler drops where it dropped its session's, after which it is handed nothing; a
+    replayed handler drops where it dropped its session's, after which it is handed nothing, its
+    `drain_then_stop` doing nothing (0169 item 8); a
     journal it replays holds one order-entry session's records, since a context names no
     connection (another's requests counted) (`tests/exec_replay.rs`); and its exact replay
     (FBC-qwq, 0006, 0142), when its configuration asks for it (`ExecReplayConfig::compare_outbound`;
@@ -440,15 +527,34 @@ holds two of them for one pull request. The rules after the three roles bind all
     the codec's frames and reconnects routed to the stream they name, 0115):
     one `ExecCodec` across its epochs, `on_open` given exactly the nonces it asks for from the
     consumer's `NonceSource`, frames decoded inside `dispatch`, events stamped and handed to the
-    consumer's `ExecHandler` inline, a stop ending the epoch at once, reconnects paced; the
+    consumer's `ExecHandler` inline, reconnects paced, a stop (the `ExecControl`'s drop) ending
+    the epoch at once, or `ExecControl::drain_then_stop(DrainBound)` ending the session once it
+    has handed on what each connection gives without waiting and each HTTP result come back, the
+    order connection first, each journaled in its open epoch before its `Closed`, nothing a codec
+    call asks for executed from the session's reading of the call but a command reported sent,
+    and no codec timer fired, request deadline handed on, silence judged or rotation taken from
+    then on, the commands waiting reported `NotSent(Disconnected)`, within the consumer's bound
+    (zero refused, no default), counted (`ExecCounters::drained`, `drains_cut`; FBC-s3p2, 0169;
+    `tests/exec_endpoints.rs`, `tests/shard_host.rs`), each yield of the drain waiting until the
+    runtime has polled its I/O driver (`src/driver_turn.rs`), so in any task a current-thread
+    runtime's scheduler polls it hands on what the kernel had delivered as it began; where no such
+    wait can be made, on a multi-thread runtime for one, each yield is one `yield_now`, which
+    promises no such poll; and beside a branch of the task that spends every poll's budget first
+    it reads nothing and its bound cuts it (FBC-0imh); the
     codec's HTTP requests and timers answered only to the epoch that asked, `on_timer` given
     exactly the nonces it asks for, and its keepalive its own timer (0056); its `ExecOrders`
     reads now on the session's shard clock as the session does (`ExecOrders::now`) and says
     whether another session stamps on the same clock (`ExecOrders::shares_clock`), 0155 item 3,
-    unit-tested in `src/exec_orders.rs`; commands reach its
+    unit-tested in `src/exec_orders.rs`, and from the session's end or its drain's beginning
+    refuses every command `Ended` and reads no place (`may_place`, `may_place_on`) and no order
+    held unprotected (0169 item 5), the session's end being its run's return, the drop of its run
+    once polled, off a shard host as on it, or its own drop, `ExecOrders::ended` saying so
+    (FBC-aaeu, 0172 item 2; `tests/exec_endpoints.rs`, `tests/exec_authorized.rs`,
+    `tests/exec_unprotected.rs`); commands reach its
     codec only through its `ExecOrders`, as an fbc-oms `Authorization` for its account or a
-    `ControlCommand` (an authorization taken over at its turn or as it is refused for want of
-    room, and dropped unspent, so released, when refused for another account or an ended session
+    `ControlCommand` (an authorization taken over at its turn (it has one while the order
+    connection waits to connect or reconnect too), as a drain begins or as it is refused for want
+    of room, and dropped unspent, so released, when refused for another account or an ended session
     or left waiting at the session's end; 0152, `tests/released_authorization.rs`), each encoded
     on its next turn with one reserved nonce per item and reported at most once to
     `ExecHandler::on_submitted` (sent, or `NotSent` with nothing written: no authenticated epoch,
@@ -485,6 +591,29 @@ holds two of them for one pull request. The rules after the three roles bind all
     reconnects through the pacing; its firing calls no codec, so the journal holds only the
     epoch's `Closed`, where decoder replay ends it (FBC-nwpr, 0013, 0053, 0058;
     `tests/exec_ready.rs`, `tests/exec_held.rs`, `tests/exec_replay.rs`);
+    on a venue declaring `resync_on_demand` `Native`, `ExecOrders::resync` asks a resync of the
+    current epoch once its arm and its own resync have settled, one at a time, else refused at once
+    with nothing written (`ResyncRefusal`: `Ended`, `Unsupported`, `NotReady`, `InFlight`, or
+    `RateBudget` while the buckets would refuse its reads), and the session asks the codec at the
+    end of the next turn the epoch places, never once rotating, stopped or draining: its reads
+    charged together as Normal traffic, the handler told `ExecHandler::on_resync`
+    (`OnDemandResync::Asked` with its context's `mono` and `wall`, or `Unwritten`, nothing of it
+    written), 0058's gate neither closed nor reopened, its `ResyncEnd` or `ResyncFailed` ending it,
+    the `ResyncDeadline` ending the epoch as a drop (`ExecCounters::on_demand_timeouts`), its
+    request lapsing with its epoch or a drain asked before it is asked (a drain brought as its reads
+    are built writing them whole, a stop then writing none and telling nothing), and decoder replay
+    telling its context by the record after it (0171, `tests/exec_on_demand_resync.rs`);
+    each connection it drives hears the consumer's `Liveness` (no default, zeros refused):
+    one that receives nothing, pings, pongs and close frames included, within the silence
+    window from its epoch's open or its last message ends that epoch as a drop, with no close
+    frame, before it arms, resyncs or sends a waiting command there, no codec timer firing on
+    it between writes meanwhile, counted (`ExecCounters::silences`), the commands waiting
+    `NotSent(Disconnected)`; where the venue declares `ExecCaps::max_conn_lifetime` each
+    connection rotates the margin before it: that turn holds every place and amend, sends the
+    cancels and control commands waiting and lets the socket go with no close frame, counted
+    (`ExecCounters::rotations`), the next epoch opening without the floor, within the budget;
+    neither firing calls a codec or has a record of its own, and an in-process stream has
+    neither (FBC-ai32, 0160; `tests/exec_liveness.rs`);
     an account-wide cancel-on-disconnect cap requires explicit authority for that account
     before a session plans or opens its endpoints; once armed, a disconnect cancels that
     account's orders across connections, including orders placed after the arm, and each new
@@ -506,17 +635,25 @@ holds two of them for one pull request. The rules after the three roles bind all
     (FBC-ak22, 0133, `tests/wall_nonces.rs`, `tests/exec_journal.rs`);
     `ShardHost` is the shard host (0100): one loop driving a shard's session runs as its
     `Member`s on one task, sharing one `IngestClock`, that drains every input they have ready
-    (yield to the runtime, poll every member, again while a round spent the task's coop
-    budget, until a round stamps nothing), journals a `Cycle`
+    (wait until the runtime has polled its I/O driver, poll every member, again while a round
+    spent the task's coop budget or a sibling in the host's task had spent it before, until a
+    round stamps nothing), journals a `Cycle`
     record under Normal with the instruments the consumer marked through `Changed`, runs the
     consumer's `Decide` pass, and submits the `Ladder` of authorizations and control commands it
-    decides one at a time, each once every order-entry session holds nothing, with a yield and
+    decides one at a time, each once every order-entry session holds nothing, with that wait and
     a poll of every member between two, so what a handler submits meanwhile goes first and every
     remaining command is re-checked at its encode; a submission made while a handler is handed
     an input's events is attributed to that input, on whichever session; a ladder command never
-    submitted, or withdrawn unencoded when the run or its session ends, is handed back
-    (`Decide::unsubmitted`); a member's error ends the run and every dropped member's orders
-    (`tests/shard_host.rs`);
+    submitted is handed back (`Decide::unsubmitted`); each one it submits is handed to the
+    consumer with its account, request id and command before any member runs again
+    (`Decide::submitted`, `LadderSubmission`), and one withdrawn unencoded when the run or its
+    session ends or its drain begins is handed back with its account and request id
+    (`Decide::withdrawn`, `LadderWithdrawal`, by default to `Decide::unsubmitted`; 0167,
+    `tests/ladder_ids.rs`); a member's error ends the run and every dropped member's orders
+    (`tests/shard_host.rs`); it runs in any task of a current-thread runtime, spawned or not, the
+    wait ended by the scheduler's own wake after its driver poll and by no other
+    (`src/driver_turn.rs`), and refuses, `ShardError::Undriven` with no member polled, a
+    multi-thread runtime or a thread that drives none (FBC-y0cj);
     `ConsumerInputs` carries the consumer's own inputs into the shard (0103): a bounded ring
     (`InputSender`, `Send` and `Sync`, from the consumer's capacity with no default) its other
     threads push opaque operator commands and reloads into, which refuses a push when full
@@ -549,7 +686,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     `apply_update` under an `OrderKey` (the venue's ordering key, ingest tiebreak), amends that
     issue new venue ids and the superseded ids they leave, `on_outcome` per command item, and
     the `Registry` by client id that routes each update by client id or any venue id the order
-    had; the `FillLedger` keyed by `FillEvent::key()` and bounded by an age and a count from
+    had, while it holds the order (0157); the `FillLedger` keyed by `FillEvent::key()` and
+    bounded by an age and a count from
     the consumer's configuration, whose replayed fills apply only when absent, newer than the
     session-start watermark and newer than its retention horizon, and the `AcceptedFill` it
     hands `Registry::apply_fill`, the one path that moves an order's `cum_fills` and the
@@ -562,7 +700,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     registry that built the command, for the one account that registry is for, a place, batch
     or amend judged against the caps again at issue and released when refused, and refused at
     submit (`StaleAuthorization::PositionMoved`) once a fill or a resync moved its market's
-    position since its issue (since its build, in Exit or under an orphan cooldown; 0066, 0108,
+    position since its issue (since its build, in Exit, under an orphan cooldown or under 0158's
+    refusal; 0066, 0108,
     0153; `tests/quoting_submit.rs`), a place built
     and not yet authorized held by its command: withdrawn with it, or released by the
     registry's next mutating call once it is dropped unspent, with no outcome of it by client
@@ -589,13 +728,34 @@ holds two of them for one pull request. The rules after the three roles bind all
     never placed or amended again; resyncs (0055; `src/resync.rs`, `tests/resync.rs`): the
     first seeds each market's position once and registers our open orders it shows, the
     position unknown until then, a fill straddling the snapshot counted once, later ones
-    compared and reported, never overwriting the inventory, and none seeding a market while its
-    snapshot shows an open order with no client id under a venue id no order of ours had, each
-    such order reported (`ResyncReport::without_cid`, 0154); market states and arming (0012;
+    compared and reported, never overwriting the inventory (a resync asked mid-epoch applied by
+    `Registry::resync_on_demand`, which views nothing and sets no price, total or ordering key of
+    an order it shows, its report's `on_demand` set, 0171 item 9), and none seeding a market while
+    its snapshot shows an open order with no client id under a venue id no order the registry holds
+    had, a forgotten order of ours included (0157), each such order reported
+    (`ResyncReport::without_cid`, 0154), and each order not ours that held a market and that it
+    shows gone named (`ResyncReport::not_ours_lifted`); while an order not ours (another
+    namespace's, non-canonical, or with no client id, under a venue id no order the registry holds
+    had or one of an order it holds as ended Lost or never sent) that an order event or a snapshot
+    row showed open rests on a market, a place, batch item or amend there refused
+    (`OmsError::NotOursResting`, `AmendRefusal::NotOursResting`; at authorization
+    `IssueRefusal::NotOursResting`) unless on the side that reduces the known, non-zero position and
+    within its size or carrying the venue's reduce-only flag, at build, at authorization and, once
+    authorized before the sighting, at submit (`StaleAuthorization::NotOursResting`), never a cancel
+    or an order Exit admits, lifted by its end, a trustworthy resync not listing it open, requested
+    at least the lag bound after the first order-entry epoch end or retention pass reported after it
+    was last shown, never earlier than the latest end already reported, or its venue id held as an
+    order of ours not ended Lost or never sent (0158;
+    `tests/not_ours_resting.rs`; named by `Registry::not_ours_shown` as a `NotOursShown`); market
+    states and arming (0012;
     `src/entry.rs`, `tests/states.rs`): each market armed or not and Killed, Cancel-only, Exit
     or Quoting, a fresh registry disarmed and Cancel-only, the state checked before the caps,
     Start, Flatten and Wind-down arming with the market lease (and the account lease where
-    nonces are per account) and refused while Killed or the position is unknown, and for a
+    nonces are per account), each market keeping the venue's reduce-only fact its lease names
+    stated when it was armed (`LeaseKeys::venue_reduce_only`, from the venue's `OrderCaps`)
+    until disarmed, names given again with another fact leaving it unleased and refusing Start,
+    Flatten and Wind-down `ArmRefusal::ReduceOnlyChanged` until it is disarmed and armed again
+    (0170, augmenting 0060), and refused while Killed or the position is unknown, and for a
     market seeded by hand (`SeededByHand`, 0067; `tests/hand_seed.rs`) unless the registry is
     a declared `TestnetRun` and no probe's, or the seed, as seeded, is flat on the one market a
     declared `CodProbeRun` names (`CodProbeRun::owner_supervised(market)`, given to
@@ -615,44 +775,91 @@ holds two of them for one pull request. The rules after the three roles bind all
     orders built and sent (0139, `tests/cancel_only_trip.rs`); cancels and fills in
     every state (0012;
     `src/sweep.rs`, `tests/sweep.rs`): the kill switch's cancel everything an instrument
-    cancel-all only under the held market lease after a trustworthy resync with no order not
-    ours in view, the resync requested after the latest order-entry epoch end the consumer
-    reports (`Registry::order_entry_epoch_ended`, at the `recv_mono` of the last envelope
-    before it, as fbc-live's link does; the orphan escalation alike; FBC-9svb),
-    otherwise our orders cancelled by explicit reference, named again on each
-    resync while Killed, never an account cancel-all, and own fills counted once in every state
+    cancel-all only under the held market lease with no order not ours in view and the
+    account's open orders viewed (0165, `tests/view_restore.rs` with its proptest oracle; the
+    orphan escalation alike): a trustworthy resync of an epoch's own (never an on-demand one, 0171
+    item 9) requested at least the venue's snapshot lag bound after the latest report that the
+    account's private stream is live (`Registry::order_entry_stream_live`), inclusive and never past
+    the clock's end, applied since the latest order-entry epoch end the consumer reports
+    (`Registry::order_entry_epoch_ended`, at the `recv_mono` of the last envelope before it, as
+    fbc-live's link does; FBC-9svb), which clears the view and the report, a report at or
+    before it changing nothing and none since a start viewing nothing, `Registry::account_view`
+    saying which (`AccountView`: `Viewed`, `NotLive`, `From` an instant, or `Never` for an
+    untrustworthy snapshot or a bound past the clock's end); otherwise our orders cancelled by
+    explicit reference (`CancelAllRefusal::NotViewed`), named again on each resync while
+    Killed, an instrument cancel-all built before an end reported since, or before a live report
+    later than the one the view was restored from, refused at submit
+    (`StaleAuthorization::EpochEnded`, 0161, `tests/authorization.rs`), never an account
+    cancel-all, and own fills counted once in every state
     while foreign ones are flagged; venue-initiated fills (0120; `tests/venue_fills.rs`): a
     `Venue`-origin fill counted once on the inventory through the `FillLedger` in every state
     (`FillRouted::Venue`), on no order, putting nothing in view and arming nothing, placed
     against the seed only by its arrival or time and counted after a snapshot seed unless
-    they place it there; Exit's admission (0012, 0063; `tests/exit.rs`): only reduce-only or
-    reducing-classified orders on the side that reduces the position, the position plus that
-    side's orders never crossing zero, every cap still applied, nothing once flat; the
+    they place it there; Exit's admission (0012, 0063, 0170; `tests/exit.rs`): only reduce-only
+    or reducing-classified orders, on a market armed under lease names declaring the reduce-only
+    flag only those carrying it (one classified reducing without it refused
+    `ExitRefusal::Unflagged`), on the side that reduces the position, the position plus that
+    side's orders never crossing zero, every cap still applied, nothing once flat, with
+    `Registry::exit_refused_on` listing each order of ours it refuses as it rests on a market in
+    Exit, and why, and `Registry::cancel_can_name` saying whether a cancel built now could name an
+    order, marking nothing (FBC-aaeu, 0172 item 2); the
     `ExecutionPlanner` (0005, 0065, 0068; `src/planner.rs`, `tests/planner.rs`): the
     consumer's `DesiredBook` diffed per side and level against the orders it placed for that
     account (each account's apart, planned through the one registry the account is bound to),
     under the consumer's `PlannerConfig` (basis-point and lot replace thresholds, a minimum
-    age), a change an amend where the venue's `OrderCaps` admit it and otherwise a cancel
-    then, once the old order is terminal, a place, a PendingNew, Unknown or in-flight order occupying its level, every
-    command built through the one pre-trade path and the permits and emitted as an
-    `Authorization`, cancels then reducing orders then amends then adds, in Exit every order
-    on a side that does not reduce the position cancelled, each level's opaque consumer tag
-    copied onto its places and amends and each side's optional removal reason onto the cancels
-    of its levels no longer wanted, both kept on the order and carried by the audit sink's
-    verdicts (0098; `tests/tags.rs`), each quote first fitted to the venue's `OrderCaps` by
-    generic fallbacks reported as `Planned::downgrades` (RPI to public, a synthetic IOC
-    cancelled at once, emulated or kept reduce-only per the quote's `ReduceFallback`), an
-    emulated reduce-only order kept within what is left to reduce and cancelled on overshoot
-    at each pass and by `ExecutionPlanner::on_fill` (0106; `tests/fallbacks.rs`), each side's
-    price-capped `CrossingIntent` planned as one reduce-only order at its cap (IOC where the
-    caps take it, else a synthetic IOC), sized so the position never crosses zero, through
-    every state and cap, once per consumer attempt (0110; `tests/crossing.rs`), and each pass
+    age), a change an amend where the venue's `OrderCaps` admit it, and otherwise, or where 0158's
+    refusal would refuse the order as it rests, a cancel
+    then, once the old order is terminal, a place, a PendingNew, Unknown or in-flight order
+    occupying its level, each slot pinning its order through a handle until the planner frees
+    the slot or is dropped (0157), `ExecutionPlanner::holds` saying whether a slot of a market holds
+    an order (0172 item 2), every command built through the one pre-trade path and the
+    permits and emitted as an
+    `Authorization`, cancels then reducing orders then amends then adds, in Exit every order it
+    holds that Exit's admission would refuse as it rests (on the side that adds, the position flat
+    or unknown, unmarked (on a market armed under lease names declaring the flag, placed without
+    it), or its side past the position) cancelled, wanted or not, never amended, at each pass and by
+    `ExecutionPlanner::on_fill` (0168, 0170; `tests/planner.rs`, `tests/crossing.rs`), each level's
+    opaque consumer tag copied onto its places and amends and each side's optional removal reason
+    onto the cancels of its levels no longer wanted, both kept on the order and carried by the audit
+    sink's verdicts (0098; `tests/tags.rs`), each quote first fitted to the venue's `OrderCaps` by
+    generic fallbacks reported as `Planned::downgrades` (RPI to public, a synthetic IOC cancelled at
+    once, emulated or kept reduce-only per the quote's `ReduceFallback`), an emulated reduce-only
+    order kept within what is left to reduce and cancelled on overshoot at each pass and by
+    `ExecutionPlanner::on_fill`, and, in Exit on a market armed under lease names declaring the
+    flag, refused `Unflagged` and cancelled as it rests (0106, 0170; `tests/fallbacks.rs`), each
+    side's price-capped `CrossingIntent` planned as one order at its cap (IOC where the caps take
+    it, else a synthetic IOC), sized so the position never crosses zero, through every state and
+    cap, once per consumer attempt: reduce-only with the venue's flag (0110), and without it
+    (0156) unflagged, classified reducing, reported `Downgrade::NoReduceOnly`, sized against
+    every other order of ours on its side at its exposure, emulated orders cancelled and waited
+    for, with no inventory-cap exemption, its venue IOC cancelled at each pass once a fill is
+    reported on it or the risk-reject window has passed since its acknowledgement
+    (`OrderRecord::acked_at`, from an accepted outcome or `Registry::apply_update_at`, else the
+    first pass that sees it acknowledged with nothing filled), either IOC built only where one
+    cancel names it by venue or client id (`tests/crossing.rs`), and each pass
     taking the consumer's `PlanVenue` (the caps, account and market venue modes, trading
     status, a `RateView` of each rate scope's room and floor, and a `Batching` choice): no
     place or amend a status or mode refuses, cancels in every mode, normal commands withheld at
     each scope's floor while cancels and reducing orders go out, and under
-    `Batching::Declared` places of one stage and cancels batched within the venue's declared
-    sizes and references (0111; `src/gates.rs`, `tests/gates.rs`); 0005, 0013), `crates/fbc-journal` (0006; it depends on
+    `Batching::Declared` places of one stage, never a crossing intent nor, under 0158's refusal, a
+    place carrying the venue's flag, and cancels batched within the venue's declared
+    sizes and references (0111; `src/gates.rs`, `tests/gates.rs`); terminal-order retention
+    (0157; `src/retain.rs`, `tests/retention.rs`, compile-fail cases in `tests/ui_retention/`):
+    `RetentionConfig`, with no `Default`, refusing zero for each of its count, age and resync
+    bound, and `Registry::retain_ended` at the consumer's `now`, the one call that forgets an
+    order: each terminal record stamped at the first pass that sees it, kept while a pin holds it
+    (ended Lost or by a tombstone, owing a fill or an answer, named by a command, an
+    authorization or a planner slot through its handle, on a market not seeded, inserted after a
+    resync's seed, or sharing a venue id with another order held), each counted by reason in
+    `Retained`, and while it settles, until the venue's snapshot lag bound plus the resync bound
+    after its stamp; of the others, each at least the age old forgotten, then the oldest while
+    more than the count remain, each removed in one step with every index entry naming it, its venue
+    ids, unless it ended never sent, kept as ended among the orders not ours for one more such floor
+    (0158); and
+    per namespace a built span and an answer span of what it forgot, a late fill under a client
+    id the first covers placed as its held record's would be, an outcome or a sent report under
+    one the second covers answered as a terminal record's, and a place or an insert under one
+    the first covers refused `DuplicateCid`; 0005, 0013), `crates/fbc-journal` (0006; it depends on
     `fbc-core`, and `hmac` and `sha2` for its keyed hashes and `zstd` for its closed segments, only: the records the runtime writes, length-prefixed in a hand-written
     little-endian format with a version, a writer of one subdirectory per UTC day with segments
     named `<shard>-<seq>.fbcj` and time from the caller, rolled at every UTC hour, each closed
@@ -686,7 +893,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     and answering after the consumer's `SimLatency`, fees from the consumer's `FeeBook`, all from
     a `SimConfig` with no `Default`, and a resync answered with the resting orders and the
     positions the fills imply, 0049, answers ordered by the stood-in venue's key with realized
-    P&L and funding on fills where it declares them and derived fills as order updates, 0050;
+    P&L and funding on fills where it declares them and derived fills as order updates, 0050, a
+    resync asked as it holds one unanswered replacing it, whose answer it ignores, 0171 item 2;
     a prune or a clear of one side moving no simulated order in its queue under any bracket, and
     an order to rest on a side the book shows no level of refused like unknown depth, 0124;
     crossing orders meeting SimVenue's own resting orders under the stood-in venue's
@@ -734,7 +942,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     through its code table and venue modes, decoded through `DecodeScope`; and its answers: order
     queries answered with the query's rpc, a request's items answered in separate frames held
     and pushed in one call (`on_rpc_timeout` pushing `Unknown` only for the unanswered ones), a
-    resync answered in frames and pushed whole at its end, and an authentication whose token
+    resync answered in frames and pushed whole at its end (an on-demand one served, the late answer
+    of one it replaced skipped and never an error, and a failed or refused read of its REST variant
+    pushing `ResyncFailed` and asking no retry, 0171 item 2), and an authentication whose token
     `redact_inbound` names; and its factory, `ToyFactory`; and its market data, `ToyMd`: two
     book channels on one connection kept apart, a snapshot frame decoded whole or not at all, a
     book id outside its declared channels refused with nothing sent, a `rest_anchor` channel
@@ -770,27 +980,93 @@ holds two of them for one pull request. The rules after the three roles bind all
     tests on the conformance toy, and its replay test on the runtime's toy venue by path), branching
     on no venue's name (0003), `publish = false`. So far `src/link.rs` (FBC-umqi), moved from
     fbc-examples whole with its behaviour: `Link`, the glue between one account's order-entry
-    session and its fbc-oms `Registry` (outcomes and order events routed by request and item, fills
-    through the `FillLedger`, each fill it refuses for its time kept in `Link::fill_refusals`,
-    resyncs applied at `ResyncEnd`, each epoch's end reported at its last `recv_mono`, FBC-9svb; the
-    one path commands take to the session, `Link::submit`; a Safety cancel for each unprotected
-    order the registry holds open, 0080; `Coverage` of the orders a cancel of ours covers, so an
-    order of ours a cancel not ours ends is noted, FBC-aoh5, and `Link::cancels_not_ours_seen` true
-    from the first one noted on, never false again, `Link::forget` keeping it, FBC-21g6;
+    session and its fbc-oms `Registry` (outcomes and order events routed by request and item,
+    each order event applied at its envelope's receive time (`Registry::apply_update_at`, so
+    fbc-oms records when a place's acknowledgement arrived, 0156, `tests/paths.rs`), fills
+    through the `FillLedger`, each fill it refuses for its time kept in `Link::fill_refusals`
+    until `Link::take_fill_refusals` hands it over, in order, one refused after a take held for
+    the next and every one kept by a link never taken, FBC-2dr2, `tests/fill_refusals.rs`;
+    `Link::markets_filled` and `Link::take_markets_filled`, the markets a fill moved since the last
+    take, each once in the order first moved (a fill the ledger admits that the registry routes as
+    ours, untracked, in the snapshot, unsettled or the venue's own, 0120; an order update raising
+    the venue-reported fill of the order of ours it routes to before its fill event; and an Unknown
+    ladder query's answer raising it on the order queried; a resync's rows naming none, a fill a
+    resync replays naming its market), for the consumer's `ExecutionPlanner::on_fill` on those
+    markets (FBC-l0y7, 0168 item 2, 0106 rule 6);
+    resyncs applied at `ResyncEnd`, the epoch's own requested at the order connection's
+    authentication (the lowest connection number it holds open, whichever input carries the
+    resync), an on-demand one at its ask's time (0171 item 10), the account's private stream
+    reported live at each `Conn { Authenticated }` before that epoch's resync is applied, 0165,
+    each epoch's end reported at its last `recv_mono`, FBC-9svb
+    (`tests/link_epoch_end.rs`, a lag bound of 250 ms and two connections among its cases); the one
+    path the commands the link sends take to the session, `Link::submit`, and the same record made
+    of a shard host's ladder command from `Decide::submitted` (`Link::host_submitted`, the
+    registry's account's order commands only, control commands and another account's left
+    unrecorded) and undone from `Decide::withdrawn` (`Link::host_withdrew`, which hands back whole a
+    withdrawal it left unrecorded, for the consumer to pass on), FBC-0vjl, 0155, 0167,
+    `tests/shard_ladder.rs`; each place's and batch place item's nonce its send receipt names for
+    its item recorded as its order's placement nonce (`Registry::placement_nonce_used`), none for a
+    place not sent, an amend or a cancel, a refusal a `Note::Problem` naming the order and its kind,
+    never the nonce, so on a venue whose caps name that reference (the conformance toy's batch
+    cancel and query) fbc-oms names an order by it before its acknowledgement, FBC-o0f0, 0057, 0155,
+    `tests/paths.rs` and `tests/sweep.rs`;
+    a Safety cancel for each unprotected order the registry holds open, 0080; `Coverage` of the
+    orders a cancel of ours covers, so an order of ours a cancel not ours ends is noted,
+    FBC-aoh5, and `Link::cancels_not_ours_seen` true from the first one noted on, never false
+    again, `Link::forget` keeping it, FBC-21g6;
     `Link::live_on`, the orders of ours on a market it holds live in the order it learnt them, and
-    `Link::is_cancel_on(rpc, inst)`, whether a request it holds is a cancel on that market (a
-    cancel or a cancel-many naming an order of ours on it, ended since or not, by the market
-    fbc-oms built the cancel from, or a cancel-all of it, which the link records at submit), its
-    Safety cancels included, false once released, FBC-132g; venue text shown
-    through `shown` and `described`, whose limits stay fixed, 0155 item 8), the session
-    handler's five entry points public methods of it, and `LinkHandler`, which hands each call on
-    and then calls the consumer's wake, a closure. It reads no clock but its session's shard clock
+    `Link::is_cancel_on(rpc, inst)`, whether a request it holds is a cancel on that market (a cancel
+    or a cancel-many naming an order of ours on it, ended since or not, by the market fbc-oms built
+    the cancel from, or a cancel-all of it, which the link records at submit or at
+    `Link::host_submitted`), its Safety cancels included, false once released or dropped, FBC-132g;
+    `Link::cancel_in_flight(cid, now)`, whether a cancel of ours may still end an order, from the
+    session each cancel went through, when that session reported it sent and what answered it:
+    pending until that report while the session has not ended, then, within the intent timeout of
+    it, accepted for the order, or unanswered while the link holds it and its session has not
+    ended, never once refused, nor while its last answer is `Unknown` (FBC-aaeu, 0172 item 2);
+    each request's items held until `Link::release` (or `Link::host_withdrew`, for a ladder command
+    the host took back), or dropped by `Link::forget` once every item is answered for good (accepted
+    at `Final`, refused or not sent) or answered once its order ended (a cancel-all by
+    any answer) and the `Coverage` waits on no answer to it (`Coverage::waits_on`: no order end
+    held on it and no live order it covers unaccepted; until then it is kept, so its later answer
+    still routes as ours), at the forget after the one that took the request's last note, so the
+    notes a forget hands over are read against the link as it was, a consumer that never forgets
+    its notes keeping them and the requests they name, FBC-mu68; `Link::retain_ended(cfg, now)`,
+    fbc-oms's retention pass under the link's caps, which the consumer runs on a journaled timer
+    after `Link::forget` and its reading of the notes that forget handed over, its resync bound
+    covering the time from the socket's authentication to the `ResyncEnd` applied, a late event
+    naming a forgotten order noted as one of an order never held (FBC-6pdo, 0157,
+    `tests/retention.rs`); `Link::ladder(orders, now)`,
+    one pass of fbc-oms's Unknown ladder on the consumer's timer under the `LadderConfig` given to
+    `Link::new`, each query it plans sent as a control command and recorded with `query_sent`,
+    each tombstone, by client id, authorized and sent as a cancel of ours and recorded with
+    `tombstone_sent` once reported sent, what it could not send kept in its `LadderPass` with why
+    and a resync it wants said there, none started; an unprotected order the registry holds ended
+    or not at all queried through the attached session by client id and venue id where the caps'
+    `query_refs` name one, after the notice's Safety cancels, its market held until the session's
+    gate reads an answer showing it ended; each answer routed to `on_query_answer` or
+    `on_query_outcome` for a ladder query; a query acknowledged and left unanswered forgotten at a
+    pass once fbc-oms no longer awaits it, or, an unprotected order's, the intent timeout after it
+    was sent; what was sent and what answered it noted as `LadderNote`s apart from `Link::notes`,
+    until `Link::take_ladder_notes`, so a consumer's match on every `Note` compiles, while each
+    request's report of being sent, a tombstone's answer and a problem recording a query stay
+    ordinary notes, FBC-2cv0; an on-demand resync asked through `Link::resync`, which records the
+    request, its state given by `Link::on_demand` (`OnDemand`: `Requested`, `Asked`, `Answered`,
+    `Failed`, `Unwritten` or `Lapsed`, the order connection's epoch end lapsing one not answered),
+    the first snapshot after the order connection's latest authentication the epoch's own and a
+    later one applied through `Registry::resync_on_demand` at the held ask's time when its watermark
+    is the ask's, otherwise noted as a problem and applied nowhere, 0171 item 10; venue text shown
+    through `shown` and `described`, whose limits stay fixed, 0155 item 8), the session handler's
+    six entry points public methods of it, the sixth `Link::on_resync`, which records the session's
+    report of an ask whoever requested it, and `LinkHandler`, which hands each call on and then
+    calls the consumer's wake, a closure. It reads no clock but its session's shard clock
     (FBC-y7lq, 0155 item 3): the link times each submission it sends on the `ExecOrders::now` of the
-    session it was last attached to or submitted through (`Link::now`, `None` before either), an
-    `ExecOrders` on another clock noted as a `Note::Problem` and read from then on, its submission
-    still going; its `clippy.toml` disallows the std `Instant` and `SystemTime` reads and
-    `fbc_runtime::SystemWallClock`. And `src/not_ours.rs` (FBC-21g6, 0155 item 2), FBC-aoh5's
-    classifier moved from `testnet_quote` with its behaviour: `CancelsNotOurs`, one per market,
+    session it was last attached to or submitted through, or the shard host submitted a ladder
+    command it recorded through (`Link::now`, `None` before any), an `ExecOrders` on another clock
+    noted as a `Note::Problem` and read from then on, its submission still going; its `clippy.toml`
+    disallows the std `Instant` and `SystemTime` reads and `fbc_runtime::SystemWallClock`. And
+    `src/not_ours.rs` (FBC-21g6, 0155 item 2), FBC-aoh5's classifier moved from `testnet_quote` with
+    its behaviour: `CancelsNotOurs`, one per market,
     under the consumer's `NotOursConfig::new(span, window)` (each refused zero, no `Default`), told
     each order of ours placed, each place that never rested and the orders not ended, and
     classifying each cancel not ours (`on_cancel`) as `NotOurs::SameEvent`, `First` or `Repeat`,
@@ -815,28 +1091,81 @@ holds two of them for one pull request. The rules after the three roles bind all
     again, at the `now` its caller passes; it keeps no timeout and reads no clock, and its module
     gives Stop's order, which the consumer runs. Its tests: `tests/link_epoch_end.rs`,
     `tests/coverage.rs` and `tests/shown.rs`,
-    moved from the samples' tests, `tests/handler.rs`, `tests/paths.rs` (the paths no sample walks,
-    through a toy `ExecSession`'s `ExecOrders` it never runs), a unit test of the kinds it names,
+    moved from the samples' tests, `tests/handler.rs`, `tests/on_demand_resync.rs` (an on-demand
+    resync through the link on a paused runtime against the conformance stub, a place sent while it
+    runs, its snapshot applied at its ask, a lagging venue left unviewed, a decoder replay noting
+    the same, and a session's answer read by `resync_reading` against the inventory and read again
+    at the watch's time, and on built envelopes a snapshot no ask explains, a failed read, an
+    unwritten one and a lapsed one; 0171 item 10), `tests/paths.rs` (the paths no sample walks,
+    through a toy `ExecSession`'s `ExecOrders` it never runs), unit tests of the kinds it names,
+    of the host's recording, which refuses a cancel or amend by a venue id the registry does
+    not map (PR #329's review), and of the `Coverage` keeping no request nothing names,
     `tests/manifest.rs`, which holds its normal dependencies to those three (0155 item 1),
     `tests/link_clock.rs` (sends timed on the session's stamps on a paused runtime against the
-    conformance stub, and a second clock noted), `tests/replay_clock.rs` (two closed-loop replays
-    through a `Link`, on SimVenue, with the same send times and notes; 0155 item 4),
+    conformance stub, and a second clock noted), `tests/shard_ladder.rs` (on a paused runtime
+    against the conformance stub's serving script, the toy's session the one member of a shard
+    host: a ladder place and cancel recorded by `Link::host_submitted`, their outcomes routed as
+    ours, the place's send time and placement nonce recorded and the place live, the cancel
+    covering its order, a protective cancel behind one command in progress against the two it
+    waits behind when the decide pass sends through `Link::submit`, a ladder place reported not
+    sent after a kill switch, a control command and another account's place left unrecorded,
+    that account's request id one the link holds, each handed back whole when taken back, and a
+    place taken back undone; FBC-0vjl, 0167; and the Exit path's cancels pushed on the ladder, each
+    in flight from `Link::host_submitted`, their orders left out of the next pass, one cancel an
+    order; FBC-aaeu, 0172), `tests/replay_clock.rs` (two closed-loop replays
+    through a `Link`, on SimVenue, with the same send times and notes, and the same orders
+    forgotten at the same passes of `Link::retain_ended` (0157); 0155 item 4),
+    `tests/retention.rs` (an ended order behind on its fills kept for the stream check, a
+    cancel-many's orders kept while its authorization lives and answered with no problem, a
+    straggler answer to a request the link still holds noted as ours with no problem after its
+    order is forgotten, for one built here and one a resync registered, and late events naming
+    a forgotten order noted as of an order never held; FBC-6pdo, 0157),
     `tests/clock_lint.rs` (the lint's five paths and reasons, and no std clock read in its source),
+    `tests/fill_refusals.rs` (`Link::take_fill_refusals` in order, a refusal after a take held
+    for the next, a link never taken keeping all; FBC-2dr2),
+    `tests/fill_markets.rs` (an order's, a venue-initiated, an untracked, an unsettled and an
+    in-snapshot fill each naming its market, as an order update, an amended one included, and a
+    ladder query's answer reporting a fill before its event name the order's, flagged, duplicate
+    and refused fills and an update or answer raising no fill naming none, each market once until
+    taken, and a consumer running `on_fill` in Exit on the markets handed getting 0168's one cancel
+    and none on the other market; FBC-l0y7),
+    `tests/ladder.rs` (on a paused runtime against the conformance stub's serving script, an
+    unprotected order a lagging resync shows after our cancel ended it, and one the registry never
+    held, queried by its venue id and its market released by an answer showing it ended, held on
+    one showing it open or on none, none sent where the caps declare no query reference, and a
+    notice's Safety cancel sent before its query; an Unknown order queried by its placement nonce
+    and resolved by the answer; a tombstone sent once by client id and ended by its acceptance;
+    on a session never run, each query or tombstone not sent noted with why, and an acknowledged
+    query never answered forgotten as said; and no text in its source naming FBC-m8vm;
+    FBC-2cv0),
     `tests/sweep.rs` (the sweep and `live_on` on a paused runtime against the conformance stub's
     serving script: each end, each refusal, one of a cancel not the sweep's failing nothing, a
     batch's and a whole request's answer, the cancel-all or explicit cancels in the order the link
     learnt the orders, which a later resync showing them in another order leaves, an order whose
     cancel came back Unknown cancelled again and one whose cancel awaits its acknowledgement left
-    to the cancels due, a round stopped short, the resend at the consumer's wait or a venue's
-    retry time, for a cancel of the consumer's whose order already ended while another rests, for
-    a Safety cancel and for a consumer's cancel-all of the market, never for a place or a cancel
-    or cancel-all on another market, the cancels due, another market's never sent and its cancel
-    unanswered holding no Stop, `Link::is_cancel_on`, and the rate hold) and
+    to the cancels due, a batch cancel naming an order the venue has not acknowledged by its
+    placement nonce in the first round (FBC-o0f0), a round stopped short, the resend at the
+    consumer's wait or a venue's retry time, for a cancel of the consumer's whose order already
+    ended while another rests, for a Safety cancel and for a consumer's cancel-all of the market,
+    never for a place or a cancel or cancel-all on another market, the cancels due, another
+    market's never sent and its cancel unanswered holding no Stop, `Link::is_cancel_on`, the
+    rate hold, and on a lag bound of 250 ms every sweep and Stop explicit, by name, with no
+    cancel-all written, 0165) and
     `tests/not_ours.rs` (the classifier's test moved from `testnet_quote`'s, on `MonoNs`, a
     venue time absent on either side, a requote that never rested, the consumer's span read on
     both of its measures, each bound held where it falls, and a zero span or window refused); in
     `tests/paths.rs` too, `cancels_not_ours_seen` set by a cancel not ours noted at once and by one
-    held until its covering cancel was refused, and kept through `Link::forget`. And
+    held until its covering cancel was refused, and kept through `Link::forget`; and, there too
+    (FBC-mu68), a single request, a batch answered item by item, a whole-request reject, a report
+    of a place not sent, a Safety cancel and a cancel-all each dropped once answered and
+    forgotten, held through the forget that took their last note, a batch with an item
+    unanswered kept, as is a place or an amend accepted provisionally until its final acceptance
+    routes as ours, a cancel gone Unknown until its order ends and a request answered only for an
+    item it does not have, a later answer to a dropped request the session's own, `sent_counts`
+    across the drops, `Link::release` still dropping at once, and a sweep reading a rate refusal a
+    forget handed over as a cancel on its market; and, there too (FBC-aaeu, 0172), what
+    `Link::cancel_in_flight` counts for an order through each answer, release and forget, its
+    session's end, the intent timeout and the order's own end. And
     `src/sizing.rs` (FBC-6r81, 0155 items 2, 6 and 8), mark-aware sizing moved from the samples
     with its results: `cap_lots` and `inventory_price` (`testnet.rs` re-exporting both),
     `at_market`, the operator's `UsdCaps::new(resting, inventory)` (each cap refused when not
@@ -847,7 +1176,61 @@ holds two of them for one pull request. The rules after the three roles bind all
     than the mark; the mark is the consumer's argument, and it reads no venue and no clock. Its
     test, `tests/sizing.rs`, holds the samples' two moved tests, each `LeftOut`, a side refused at
     the mark alone, `None` and zero minimums, `at_market` and `cap_lots`'s results as before it
-    converted with `i64::try_from`, on fbc-core's `Decimal`.
+    converted with `i64::try_from`, on fbc-core's `Decimal`. And `src/positions.rs` (FBC-rujq,
+    0155 items 2, 7 and 8), the samples' positions comparison and its re-read rule (FBC-hpg6,
+    0094's condition) moved with its behaviour: a `Reading` (when the consumer's read landed, as
+    `MonoNs`, the venue's size in lots or why it was unread, the registry's position and the fills
+    of ours applied) agreeing only when read and exactly the registry's, `shown(read)` its text
+    with the consumer's read named, and `PositionWatch::new(reread_after)` (zero refused,
+    `ZeroReread`, no `Default`), whose `judge` says `Next::Done` with a `Verdict` (`Agrees`, or
+    `Cleared` or `Persists` after the re-read, naming no reaction) or `Next::ReadAgainAt` the
+    first reading's time plus the wait for a mismatch or an unread answer; `fills_in`, `fill_seen`
+    and `resync_disagreements` (`testnet.rs` re-exporting it; an on-demand resync's `Desync` left
+    out for a `PositionWatch` to judge, 0171 item 10) over the link's notes, and `resync_reading`,
+    an applied resync's check of a market as a `Reading` at its `ResyncEnd`'s receive time. The read
+    is the consumer's: it reads no venue and no clock. Its test, `tests/positions.rs`, holds each
+    verdict, an unread answer first and on the re-read, the re-read's time, a zero wait refused,
+    `shown`, the notes' counts and `resync_disagreements` on each `PositionCheck`, an on-demand
+    one's `Desync` left out, `resync_reading` on each check and a watch a later one clears, and an
+    unsettled fill. And `src/reconcile.rs` (FBC-1awz, 0094's condition, 0155 items 2 and 3),
+    `testnet_quote`'s stream check moved with its behaviour: `unreconciled(registry, streamed,
+    inventory, watched, ended)` says `Unreconciled::Position` for a position the venue's stream
+    reported (`None` before any) other than the inventory's (Codex r4244080127 on PR #149), and
+    otherwise `Unreconciled::Fills` for the first order of ours in `watched`, then in `ended`,
+    whose cumulative fill on an order event is above the fills read (`fills_behind`, `cum_venue`
+    above `cum_fills`; Codex r4244145969), trimming `ended`, the consumer's list of orders that
+    ended so, to those the registry still holds behind once the positions agree, their order
+    kept; it keeps no clock and no timeout, and the consumer's hold, its text and its Stop stay
+    the consumer's. Its test, `tests/reconcile.rs`, holds a streamed position that differs, none
+    streamed yet, an order's fills behind until both fills are read, the watched orders before
+    the ended ones, each ended one dropped once not behind or not held, and the list left as it
+    is while the positions differ. And `src/exit.rs` (FBC-aaeu, 0172), the Exit path: on a market in
+    Exit it cancels each order of ours the `ExecutionPlanner` it is given does not hold that Exit's
+    admission refuses as it rests (`Registry::exit_refused_on`), and leaves one it admits,
+    `build_unheld` giving the authorized cancels for the shard host's ladder and `cancel_unheld`
+    submitting each through `Link::submit`, both judging alike under the consumer's `ExitCall` (its
+    account, market, `RateHold`, `now` and `skip`, the orders its other cancels of the turn name)
+    and both saying, in an `ExitBuild` or an `ExitRound`, which orders are to end and where each
+    one left out went: while the session does not place it builds nothing; a cancel of it in flight
+    (in the registry or `Link::cancel_in_flight`); in `skip`; its place not reported sent; no cancel
+    able to name it yet; or, while the hold holds, its cancel a resend. It builds explicit cancels
+    alone, through `Registry::cancel_many`, never a cancel-all, no cap, kill switch or lease asked,
+    and stops at the first not authorized or not submitted; it keeps no state and reads no clock.
+    The consumer runs it from its own turn, never inside a session's handler call or the wake, on
+    each market in Exit at Flatten or Wind-down, with each planner pass, after each `on_fill` and
+    after each resync applied, last in the turn: after the sweep, the cancels due and
+    `cancel_orphans` (0172 items 5 and 8). Its test, `tests/exit.rs`, on a paused runtime against
+    the conformance stub's serving script, its venue the toy with an arm covering the orders already
+    open but where the Safety cancels are tested, holds an order a resync registered and a
+    consumer's unmarked one cancelled and an admitted one left, the planner's level and a crossing
+    intent placed again once they ended, whichever ran first, each reason an order is left out
+    beside one the same call cancels, the first that fits it taken, a cancel-all no longer counted
+    past the intent timeout, once answered `Unknown` or once released unanswered, a cancel a dropped
+    run never took built again on the next session, nothing built before an epoch places, while
+    reconnecting or once draining, no path cancel beside a Safety cancel, no order not ours, no
+    other market's order and no cancel-all named, nothing named outside Exit, a call ended by its
+    first cancel not handed over, every refused order cancelled with no planner, and a venue's fill
+    and an on-demand orphan acted on at the next call.
   - `crates/fbc-examples`: sample programs the owner runs by hand, never CI (FBC-u4so). Its
     library target is empty and every dependency is a dev-dependency, so it is outside
     `crates/venues/` yet wires concrete venues without a normal dependency on one; each sample is
@@ -864,8 +1247,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     `ExecSession`, its events routed into the registry by `fbc_live::link` (the
     ExecHandler-to-Registry glue, 0155), one post-only order placed well away from the touch read
     from `GET /orderbook` (read again just before the place), its size, caps, side, distance and
-    client-id namespace all required flags, cancelled, then Stop (`tests/testnet_trade.rs`,
-    against a Paradex-shaped conformance stub). Its credentials come from environment variables
+    client-id namespace all required flags, cancelled, then Stop, the session drained and the
+    run audited after it (FBC-s3p2, 0169 item 9; `tests/testnet_trade.rs`, against a
+    Paradex-shaped conformance stub); a place never acknowledged is asked about by Stop through
+    `Link::ladder` before the session closes, its order cancelled when shown resting and, when
+    left in doubt, named possibly live for the owner to cancel by hand, never placed again
+    (FBC-gkdz, 0005). Its credentials come from environment variables
     through `src/auth.rs`, a review path included by path, not a module of the empty library
     target. And `examples/paradex_testnet_acceptance/` (FBC-xji8): FBC-8xr's owner-run
     acceptance run on Paradex TESTNET, reusing testnet_trade's flags and helpers and, by path, the
@@ -904,23 +1291,34 @@ holds two of them for one pull request. The rules after the three roles bind all
     `--ledger-max-age` longer than it and a `--ledger-max-entries` above the fill ceiling, every
     order a registry's sessions may place at its largest size in size steps, zero in stage one);
     before each session it reads the accounts its configuration names, the primary and the
-    subaccount `QFEX_SUBACCOUNT_ID` names, and sends no `GET /user/subaccounts`, the owner
-    confirming before each run that no other subaccount exists (0144): each one's REST positions
-    and one `get_user_orders` page on a socket that never arms (the adapter's `account_reads`),
-    starting a session only when each is flat with no open order on the page and none counted by
-    REST; one unchanged `ExecSession` per `--arm`, one after the other, with the
-    `AccountWideCodAuthority` (0121) and a registry of its own whose one fill ledger it keeps
-    (`ledger.rs`), its arm answered by the codec (Accepted on its ack, FBC-jxau) and its resync's
-    reads sent (one `GET /user/positions` and the `get_user_orders` pages; no `get_user_trades`,
-    since nothing places), stopped once its arm has its outcome and its resync has ended, at the
-    connection's end or at the span bound, its pacing allowing no second attempt; it writes a
-    report, evidence (each registry's ledger bounds, and its horizon and replay counts at each
-    session's end; the provider rate refusals each read socket and session met, at least, 0135 item
-    2, FBC-m9rj: the shared limiter's `counts().rejected`, the `RateLimited` errs and `RATE_LIMITED`
-    order responses among its frames as a journal keeps them, and its frames unread (kept whole by
-    0134 item 2, or not JSON), a read socket's read once more in memory for a refusal kept whole, a
-    count above zero named as evidence for FBC-s5ox; `refusals.rs`; and each full
-    `get_user_orders` page each session's resync read, by its page size and offset, none for a
+    subaccount `QFEX_SUBACCOUNT_ID` names, and sends no `GET /user/subaccounts` (0144) and never
+    reads, arms or places on a subaccount the configuration does not name, every run resting on the
+    owner's steps of 0159 items 2 to 5, which the probe cannot check and its report and evidence
+    state as conditions of the run (every client of every account of the user stopped, every account
+    cleared and checked in QFEX's app to hold no position and no open order, TWAP or stop order, and
+    a wait of at least 60 s after the app session of that check closed before the run; from that
+    stopping until the owner's look after the run, each such subaccount idle, and empty from the
+    check on, and no client but the probe connected to any account of the user; a run that arms
+    going through a SOCKS5 proxy whose connections to QFEX leave from a host the owner controls
+    other than the probe's; after the run, that proxy restarted there, then the hand actions on the
+    named accounts, the probe's read where 0159 item 5 asks for one, by a run that only holds once
+    their cancels are seen ended, and the look at each such subaccount's history since the check's
+    time, but after a run that armed with no such proxy no hand action and the window staying open
+    until a record decides): each one's REST positions and one `get_user_orders` page on a socket
+    that never arms (the adapter's `account_reads`), starting a session only when each is flat with
+    no open order on the page and none counted by REST; one unchanged `ExecSession` per `--arm`, one
+    after the other, with the `AccountWideCodAuthority` (0121) and a registry of its own whose one
+    fill ledger it keeps (`ledger.rs`), its arm answered by the codec (Accepted on its ack,
+    FBC-jxau) and its resync's reads sent (one `GET /user/positions` and the `get_user_orders`
+    pages; no `get_user_trades`, since nothing places), stopped once its arm has its outcome and its
+    resync has ended, at the connection's end or at the span bound, its pacing allowing no second
+    attempt; it writes a report, evidence (each registry's ledger bounds, and its horizon and replay
+    counts at each session's end; the provider rate refusals each read socket and session met, at
+    least, 0135 item 2, FBC-m9rj: the shared limiter's `counts().rejected`, the `RateLimited` errs
+    and `RATE_LIMITED` order responses among its frames as a journal keeps them, and its frames
+    unread (kept whole by 0134 item 2, or not JSON), a read socket's read once more in memory for a
+    refusal kept whole, a count above zero named as evidence for FBC-s5ox; `refusals.rs`; and each
+    full `get_user_orders` page each session's resync read, by its page size and offset, none for a
     session whose pages were all short, read from the session's journal, each request paired with
     the page answering it, since the codec's own count is not reachable outside an `ExecSession`,
     0132 item 5, FBC-4h1p, `pages.rs`), its journal and a scrubbed fixture slice for
@@ -946,11 +1344,37 @@ holds two of them for one pull request. The rules after the three roles bind all
     run, whose `interrupt::Presses` take it), a server close, the
     connection's end or a refusal, with no reconnection, then reads every named account again,
     whatever ended it; the report gives both reads, states the owner's two unchecked conditions
-    (no subaccount left out, 0144 item 2; nothing traded from the first read to the last) and
+    (0159 items 2 to 5; and, in place of 0146 item 3's assertion, nothing but the probe connected to
+    or traded on any account of the user from the first read to the last, 0159 item 8) and
     reports whether any ping came before authentication, the intervals after it, each server
     close and that a lifetime longer than the hold was not measured; a hold that fails, an order
     or fill frame on it, an account read after it that is not clean, or Ctrl-C on the hold in a
-    run that also arms stops the run, so no session starts. For FBC-9sk2's place stages
+    run that also arms stops the run, so no session starts. With `--trades-by-order <N>`
+    (FBC-cz6w, `by_order.rs`; decision 0164 item 11), under `--production` alone and as a run of
+    its own (refused beside `--arm`, `--place-stages` or `--hold-secs`, naming each, and given
+    twice; N from 1 to 100), the read-only capture of 0164 item 5's per-order read: after the named
+    accounts' reads, on each in turn one trade socket that sends its authentication and
+    `get_user_trades` pages alone, each frame charged to the shared limiter first, one in flight
+    (`stage.rs`'s `Run::by_order`): the account's whole trade history from `start_ts` 0 at
+    `--page-size`, cut as `Run::listed_trades` cuts it, each order it names kept in memory up to
+    N; each kept order's pages asked by its venue id, each body
+    `account_reads::user_trades_by_order_body`'s, at `--page-size` and at 1, to a short page, a full
+    page adding no trade id, or its bound (its rows and one page more); then one page for an id
+    made from the run's nonce source that no row of the whole read names, never placed; then the
+    named accounts read again. A provider rate refusal or Ctrl-C, one pressed while a step socket
+    closes included (but dropped unrecorded once the step halted), stops the step and the run; a
+    page the shared limiter has no room for, not sent, and any other answer that is no page each end
+    that read alone, and a page whose write did not finish (refused, or past `--read-wait-ms`, after
+    it may have been queued) or not answered ends the account's reads, no further request written on
+    its socket, only its close, which may carry the queued frame out, such a frame counted apart
+    from the frames written. Its report and evidence (`ticket` FBC-0hkx) give 0164 item 11's counts
+    alone, never an id, price, size or amount, and it writes no frame and no fixture; held in
+    `tests/qfex_preprod_probe/by_order_run.rs`, against the QFEX model's `history` of orders no run
+    placed, answered by `order_id` and offset as QFEX documents them, its knobs
+    `by_order_ignores_id`, `by_order_ignores_offset`, `never_placed_rows`, `documented_envelope`,
+    `by_order_err`, `hold_by_order`, `by_order_omits_last`, `long_after_by_order`,
+    `auth_fails_from`, `on_by_order`, `Limited::ByOrderPage` and `BeforeTrades::Slow`, and the test
+    hooks `uncertain_step_write` and `step_close_wait`. For FBC-9sk2's place stages
     `ledger.rs` also holds (FBC-oxjs; decision 0148 items 3 and 7, built to 0151 items 1, 9 and
     12) the place registries, each named account's drop test building its first: four per named
     account, one per `Step` (drop, cross, take, pages), each a `PlaceRegistry` built with its
@@ -972,10 +1396,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     every one loopback, any other refused before anything connects (FBC-4plj lifted the
     loopback-only gate once every stop had landed); every place-stage flag (`--symbol`, `--side`,
     `--sole-trader`, both caps, `--away-bps` 20 to 10000, `--flatten-cap-bps` below it,
-    `--flatten-attempts` 1 to 3, `--namespace`, `--lease-dir` never the testnet samples',
-    `--agree-wait-ms` and `--read-interval-ms` at most 10 reads per comparison,
+    `--cross-through-bps` 1 to `--flatten-cap-bps` (FBC-erp4), `--flatten-attempts` 1 to 3,
+    `--namespace`, `--lease-dir` never the testnet samples', `--agree-wait-ms` and
+    `--read-interval-ms` at most 10 reads per comparison,
     `--touch-max-age-ms`, the ledger flags, `--registry-span` at most an hour and above the drop
-    test's two sessions and the reads between them) refused naming the flag, never its value, and
+    test's two sessions and the reads between them, and `--history-wait-ms` 1 to 600000, by
+    default 300000) refused naming the flag, never its value, and
     refused given twice (`probe_args::Places`, `Parsed::Places`; `--lease-dir` refused with a `..`
     or as a symbolic link to the testnet samples' default); a
     `CAPS` line with the environment and both caps first, before any request, the caps on
@@ -990,11 +1416,17 @@ holds two of them for one pull request. The rules after the three roles bind all
     registry's ceiling, the MDS touch (`bbo` on an `MdVenue` of its own on the guarded MDS origin,
     a touch from before the connection's current epoch, one-sided, crossed or locked, or older
     than `--touch-max-age-ms` refused) and each cap at least three minimum sizes at the touch,
-    priced at the resting price; `market.rs` also holds the pure prices, tested, each moved and
-    snapped to its safe side in whole ticks (a resting order `--away-bps` behind the touch, the
-    crossing orders at the far touch, a flatten IOC at most `--flatten-cap-bps` through the touch
-    it crosses), of which the resting price is used for the caps, X and Y and the far touch for
-    the crossing post-only, the touch kept current by `Touch::driven`, which `stage.rs` runs the
+    priced at the highest of the resting price, the crossing post-only's and the touch;
+    `market.rs` also holds the pure prices, tested, each moved and snapped to its safe side in
+    whole ticks (a resting order `--away-bps` behind the touch, the crossing post-only
+    `--cross-through-bps` through the far touch and never further, `market::cross_price`,
+    refused at the preflight and as the order is placed where that moves it no whole tick through
+    (`market::NOT_THROUGH`), so a quote moved away before it arrives still leaves it crossing
+    (FBC-erp4: priced at the far touch on FBC-9sk2's fourth place-stage run, one rested and was
+    filled as a maker), the taker IOC at the far touch, a flatten IOC at most `--flatten-cap-bps`
+    through the touch it crosses), of which the resting and crossing prices are used for the caps,
+    the resting price for X and Y, the crossing price for the crossing post-only and the far touch
+    for the taker IOC, the touch kept current by `Touch::driven`, which `stage.rs` runs the
     reads that clear a marker and every place stage beside, from the preflight's first touch until
     they end, so each server ping on the MDS socket is answered between the sessions as well as
     during them, and a touch connection that ended is not opened again (FBC-kllr).
@@ -1073,7 +1505,20 @@ holds two of them for one pull request. The rules after the three roles bind all
     X and its trades (`account_reads`' trades and historic-orders reads, FBC-be57; a full page
     repeating the one before it, as a venue ignoring the offset answers, failing the read, and the
     whole read cut `AFTER_PATIENCE` after it began, its pages not all read (`stage::HISTORY_CUT`,
-    FBC-8o7a), and so in every such read after a session), waiting out a rate hold rather than
+    FBC-8o7a), and so in every such read after a session; FBC-qc6y: since QFEX production answers
+    an account's earlier trades whatever `start_ts` says, a trades row counted only when it names
+    one of the orders read or its trade id is not among those the account's read before drop
+    session one, and before the taker IOC session, listed on its socket (`Run::listed_trades`,
+    `stage::judged_rows`), a row with none counted, and that a read after a session also listed
+    rows that read had listed said in the report's answer on rows naming an order the codec did
+    not place, never counted (`answers::EARLIER_LISTED`); that read failing or cut at
+    `AFTER_PATIENCE` (`stage::TRADES_BEFORE_CUT`) failing the account's read before the session,
+    so no session starts, a provider refusal in it a stop as in any read before a session;
+    historic orders
+    read from `stage::CLOCK_SKEW` before the earliest send judged and never past the latest 1000,
+    a full page reaching them leaving the read not whole (`stage::HISTORIC_PAST_LATEST`), and a
+    refused page's problem title and detail printed, ids blanked, to standard output alone,
+    `places::problem`), waiting out a rate hold rather than
     skipping, a provider refusal (one kept whole included) or a Ctrl-C during them a stop, a trade
     naming X in them
     `NotFlat` (a fill seen with no session open, 0151 item 9), then X's own account not read for a
@@ -1118,6 +1563,13 @@ holds two of them for one pull request. The rules after the three roles bind all
     nothing more, its answer still read so a refusal in it is heard, and otherwise not judged,
     `verdict::Shown::Unfinished`), the trades since X's send and `GET /user/historic-orders` for
     both (`Run::read_orders`, the member names a trades row carries kept as names alone), the
+    historic orders read again, once the reads after the drop showed X and Y absent, the account
+    flat and no other order, whole, every `stage::HISTORY_REREAD` (5 s) until they list X and Y
+    or `--history-wait-ms` from the read's start runs out, since QFEX's history lags its cancels,
+    each re-read charged and refused as the first, a provider rate refusal in one a stop, a read not
+    whole ending the wait, the owner's presses taken and none ending it, and each order's lag kept
+    in whole seconds as a fence met (`Run::wait_listed`, `places::Traded::listed`,
+    `places::HistoryWait`; FBC-wwoo), the
     verdict (`verdict::DropVerdict`, per account, in memory, never
     carried to another account or run; a row since X's send naming another order or none fails
     it, and so does an order or a TWAP neither X nor Y on any read after the drop
@@ -1190,16 +1642,22 @@ holds two of them for one pull request. The rules after the three roles bind all
     trades since X's send read whole with no row at all and the position flat,
     `stage_two::ended_after_drop`, and each named account's read before the session listing none),
     else no crossing order and `LeftResting` or `ReadDisagrees`; the crossing post-only, one
-    post-only GTC at the minimum size at the far touch, an fbc-oms authorization spent from the
-    cross registry's list, sent only while both USD caps admit the registry's lot caps and the order
-    at the far touch it is priced at (`market::caps_admit`; otherwise `BeyondCaps`, nothing sent or
-    resized, 0113); its first answer, its ACK timed, then its end or its deadline, a place never
+    post-only GTC at the minimum size `--cross-through-bps` through the far touch
+    (`market::cross_price`, FBC-erp4), an fbc-oms authorization spent from the cross registry's
+    list, sent only while both USD caps admit the registry's lot caps and the order at the touch
+    it is priced from, judged at its own price (`market::caps_admit`; otherwise `BeyondCaps`,
+    nothing sent or resized, 0113); its first answer, its ACK timed, then its end or its deadline, a
+    place never
     answered ending `Unknown`, never resent (no Unknown ladder; 0005); `stage_two::Crossed`, read
     before any cancel of ours (`CANCELLED`, an unmapped status or another mapped one, each saying
     whether it named our client id byte for byte; an err echo of the `add_order`, whatever client id
     it names, `tee::EchoCid` telling ours exactly, ours in another case or escaped, not ours, or
-    none; a rate refusal; an err echoing no message after the `add_order`; a fill; an ACK then an
-    end; rested; `Unknown`); a comparison; then the session machinery (`stage::Policy::Stage`,
+    none; a rate refusal; an err echoing no message after the `add_order`; a fill, told by its
+    `fill_response`'s `aggressor_side` against the side the `add_order` carried
+    (`tee::Kept::aggressor_of`, `stage_two::FilledAs`): our side, a taker's, it crossed and traded;
+    the other, a maker's, it rested, not crossing on arrival; absent or unreadable, not known; each
+    still `UnexpectedFill` after its flatten (0151 item 9; FBC-erp4); an ACK then an end; rested;
+    `Unknown`); a comparison; then the session machinery (`stage::Policy::Stage`,
     `Run::end_session`): every order of ours cancelled by venue id before the session stops, at
     every stop, Ctrl-C and the span bound included, and on a session that ran its course too, then
     the streams compared with the reads again, that comparison's provider rate refusal or
@@ -1262,7 +1720,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     the taker IOC session). With no stop, the taker IOC's and its flatten IOCs' trades since its
     send and their historic orders are read as X's are after drop session one (`Run::take_trades`,
     `Run::read_orders`, a read socket `<account> (the taker IOC and its trades)` under
-    `AFTER_TAKE`), each row's `timestamp` kept as a kind by its magnitude (`places::time_kind`),
+    `AFTER_TAKE`; its historic orders read again until they list the taker IOC and its flatten
+    IOCs, as after the drop, FBC-wwoo), each row's `timestamp` kept as a kind by its magnitude
+    (`places::time_kind`),
     its `trade_id` matched with those the tee kept of our `fill_response`s in memory
     (`places::TradeIds`, `tee::Kept::heard_trade`), its side fields against ours
     (`places::Sides`), and a row naming no order of the run counted; a provider rate refusal or
@@ -1427,7 +1887,18 @@ holds two of them for one pull request. The rules after the three roles bind all
     `tests/qfex_preprod_probe/model.rs` on the conformance stub's serving scripts (0150), whose
     trade sockets learn each connection's account from its authentication, answer the arm,
     `add_order`, `cancel_order` and the two pages, cancel an armed account's orders on a graceful
-    close or a drop as their knobs say, and take the knobs `ack_delay`, `rate_limit`, `stray_order`,
+    close or a drop as their knobs say, and order what they push (FBC-ydat): a push a knob times
+    goes out on the probe's clock from when the model set it, the paused clock held until the
+    client read it, each counted set and read for a test to wait on; each session's first answer,
+    and in a place run before its preflight each trade socket's, waits in the stub's record for
+    the end of the one before it; a frame a knob sends after an answer that changes what a read
+    shows (`venue_cancel`'s, `stray_fill`'s, a `position_push` after a fill) holds every read
+    socket and REST until the session has read it; the liveness hold's tests reach
+    their step scripts through a relay that hands a judged connection's frames on only once the
+    stub's record shows each close the probe sent before them (`model::TransitRelay::ordered`);
+    `FBC_PROBE_TEST_UNORDERED` turns that order off and `FBC_PROBE_TEST_LATE_MS` makes the pushes
+    and the record of a client's close late, so a test shown to fail so is shown to rest on that
+    order; and take the knobs `ack_delay`, `rate_limit`, `stray_order`,
     `cid_absent_update`, `stray_fill`, `maker_fill`, `server_close`, `rest_lag`, `rest_fails`,
     `cancel_delay`, `close_on_place`, `arm_err`, `foreign_order`, `position_on_place`,
     `position_after_close`, `hold_on_place`, `cancel_place` (on a given place, `cancel_place_on`),
@@ -1447,26 +1918,35 @@ holds two of them for one pull request. The rules after the three roles bind all
     reported late, silent), the cod knobs `cod_on_close`, `cod_on_drop` and `cod_reach` (the
     account, its own connection, or the earlier ones), `foreign_after_close`, `ack_delay_on`,
     `fill_at_arm`, `arm_err_on`, `on_ack` (a venue cancel or a maker fill after one `ACK`),
-    `fill_on_drop` and `historic_omits_last` (and `on_ack`'s maker fill holding the read sockets'
+    `fill_on_drop` and `historic_omits_last` (the last order an `add_order` placed) (and `on_ack`'s
+    maker fill holding the read sockets'
     pages until the placing connection's client writes again or ends, as `stray_order` holds
     them), and (held in `place_stages.rs` alone) `silent_auth`, `trade_on_drop` (two trades of an
     order the model never had, one each way, as a connection drops),
-    `crossed_on_place` (a crossed touch pushed on the MDS), `touch_moves_at_arm` (the touch moved
+    `touch_moves_at_arm` (the touch moved
     at a later arm), `stop_order_after_close` (an open order REST counts and no page lists, once a
     session on an account the model placed nothing on ended), `fill_on_trades_page` (X filled as a
     later `get_user_trades` page is asked), `Limited::RestAfterDrop`, `Limited::TradesPage` (a
     later `get_user_trades` page refused), `Limited::HistoricAfterDrop` (the first historic-orders
-    read after a drop refused), `foreign_order_on` (an order no run placed beside a later place),
+    read after a drop refused), `Limited::HistoricAgainAfterDrop` (the second refused),
+    `historic_lag` (an ended order left out of a set number of historic-orders reads after the
+    model saw it end, counted in reads, never in time; FBC-wwoo, FBC-ydat), `foreign_order_on`
+    (an order no run placed beside a later place),
     `position_on_place_on` (a position moved with a later place), `foreign_on_drop` (one left as a
     connection drops), `twap_after_close` (a TWAP listed once a connection ended) and
     `after_drop_historic` (a position, an order not ours or a TWAP once the first historic-orders
     read after a drop is answered), and, for stage two
     (FBC-su9i, held in `place_stages.rs` and `tests/qfex_preprod_probe/crossing.rs`), `ack_echo`
     (exact, upper-cased, escaped, absent, null, empty), `alo_cross` (a post-only through the touch
-    answered `CANCELLED` by default, an unmapped status, an err, an ACK then a cancel, a taker fill,
-    or, unset, resting), `cancel_misses` (every cancel answered `NO_SUCH_ORDER`, the order left
-    open, or each from a given one, `cancel_misses_from`), `cancel_lies` (every cancel answered
-    `CANCELLED`, the order left open), `silent_after_cross` (the primary account's
+    answered `CANCELLED` by default, an unmapped status, an err, an ACK then a cancel, a taker fill
+    whose `aggressor_side` is its own side, or, unset, resting), `cancel_misses` (every cancel
+    answered `NO_SUCH_ORDER`, the order left open, or each from a given one, `cancel_misses_from`),
+    `cancel_lies` (every cancel answered
+    `CANCELLED`, the order left open), `alo_rests_and_is_hit` (a post-only through the touch
+    acknowledged, then filled as a maker by an order on the other side, its `aggressor_side` the
+    other side, in place of `alo_cross`'s answer; FBC-erp4) and `touch_before_place` (the touch
+    moved as a given place arrives, before it is judged, then pushed on the MDS; FBC-erp4),
+    `silent_after_cross` (the primary account's
     authentications left unanswered once a given crossing order arrived) and `hold_on_cancel` (the
     shared budget held as the run's first `cancel_order` is read, as a provider rate refusal
     echoing nothing would) and `after_cross_end`
@@ -1513,7 +1993,13 @@ holds two of them for one pull request. The rules after the three roles bind all
     a connection whose ping goes unanswered too long) and `hold_page` (the next read socket's page
     held for the test's release, set as the probe prints a line), and, for FBC-8o7a, `endless`
     (every read socket's `get_user_trades` page, or every historic-orders page, full of rows made
-    up from its own offset and limit, without end), all declared by path; eleven paths
+    up from its own offset and limit, without end), and, for FBC-qc6y, historic orders as QFEX
+    production keeps them (the latest 1000, a page at offset 1000 or beyond answered HTTP 400 with
+    QFEX's problem body, `start` honoured), `earlier_trades` (trades of orders no run placed on
+    every page whatever `start_ts` says, with no `timestamp`; `earlier_unnumbered`, the last with
+    no `trade_id`), `earlier_historic`, `historic_problem` and `before_trades` (the read of an
+    account's trades before a session, asked from `start_ts` 0 and logged apart, answered a
+    `RateLimited` err or without end), all declared by path; eleven paths
     no flag or answer reaches, X spent from its list, X not priced, Y not priced (FBC-gisx), a
     session failing after its order's answer,
     the journal past its soft limit, another order of ours held in a cross registry before a
@@ -1524,12 +2010,15 @@ holds two of them for one pull request. The rules after the three roles bind all
     alone. The probe's credentials come from the environment through `src/auth_qfex.rs`, a review
     path, which also hands each signed read to the connector; the probe reuses
     `paradex_testnet_acceptance`'s privacy patterns by path, and `src/testnet.rs` (the caps'
-    conversion to lots and the lease directory) by path. The samples that trade route their
-    sessions through fbc-live's link: the Paradex samples through `fbc_live::link`, the probe
-    through `src/link.rs`, a re-export shim it includes by path, with a `LinkHandler` of its own
-    on an `Rc<Notify>` wake, until FBC-bddu moves it onto the library and deletes the shim (0155
-    item 9). They share `src/testnet.rs` (guard and wiring), and the mainnet ones `src/mainnet.rs`
-    (the mainnet guard), included by path.
+    conversion to lots and the lease directory) by path. Every sample that trades, the probe
+    included, routes its sessions through `fbc_live::link` and its `LinkHandler`, whose wake is a
+    boxed closure; the re-export shim the probe included by path is gone (FBC-bddu, 0155 item 9).
+    They share `src/testnet.rs` (guard and wiring), `testnet_trade`, `testnet_quote` and
+    `mainnet_smoke` `src/positions.rs` (`PositionCheck`, their own `GET /positions` read over
+    `src/auth_rest.rs` after the first fill and at Stop, judged by fbc-live's `PositionWatch`, and
+    the other-markets refusal, `other_markets`; the `POSITION` lines, `HAND_CHECK` and the Stop
+    text, `failure`, stay theirs; FBC-rujq; `paradex_testnet_acceptance` includes it and runs none
+    of it), and the mainnet ones `src/mainnet.rs` (the mainnet guard), included by path.
   - `crates/venues/fbc-venues` (the registry, the only crate with a normal dependency on a
     concrete venue; `crates/fbc-examples` reaches them only as dev-dependencies),
     `crates/venues/fbc-venue-binance-usdm` (market data only:
@@ -1564,7 +2053,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     to the hand-built `rest-*.json` responses in `fixtures/paradex/exec/`); the read-only
     private-stream codec, an `ExecCodec` that logs in, authenticates its socket, subscribes the
     private channels once per connection, decodes them, resyncs over REST with the token in a
-    redacted header and refuses every command (`src/exec/read_only.rs`, 0061, 0071); its
+    redacted header (an on-demand one served: one that replaces a resync it asked on-demand and left
+    unanswered has that one's answers ignored, and a read of it that fails or is refused pushes
+    `ResyncFailed`, asks no reconnect and has its other read's answer ignored, 0171 item 2, held in
+    `tests/exec_codec.rs`) and refuses every command (`src/exec/read_only.rs`, 0061, 0071); its
     order-entry commands encoded as the socket's signed JSON-RPC frames (`order.create`,
     `order.create_batch`, `order.modify`, `order.cancel`, `order.cancel_batch`,
     `order.cancel_all`, `order.cancel_on_disconnect`) from the command and `EncodeCtx` only
@@ -1577,7 +2069,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     `auth::order_signer` so no credential is read outside `src/auth` (`src/factory.rs`, 0072);
     the offline rehearsal (`tests/rehearsal.rs`, FBC-8mv): fbc-oms, the order-entry session and
     this codec against the conformance stub, the market seeded by the trustworthy resync with
-    no hand seed (0094), every record the log facade emits read at TRACE; the named conformance suite
+    no hand seed (0094), every record the log facade emits read at TRACE, the account's open
+    orders not viewed on Paradex's own caps after the start or after the reconnect's end (its
+    glue reporting each end and each authentication as the stream live), the kill switch's
+    cancel everything explicit and no `order.cancel_all` written, an order not ours no snapshot
+    lists left open (0165), and an on-demand resync read with the session's token, a failed one
+    keeping the epoch (0171, `tests/exec_read_only.rs` too); the named conformance suite
     (`tests/conformance.rs`, FBC-6oj) on `ParadexFactory`, its fixtures in
     `fixtures/paradex/conformance/` and what they assume in `tests/conformance/setup.rs`; the
     SimVenue stand-in (`tests/sim_stand_in.rs`, FBC-2zxk, `fbc-sim` as a dev-dependency so
@@ -1692,7 +2189,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     first rule, in normal and build dependencies (not dev-dependencies, which venue tests use).
 - Tests: unit tests beside the code (`#[cfg(test)]`), integration and property tests in
   `crates/<crate>/tests/`, `trybuild` compile-fail tests for the seals in `fbc-core`'s tests, and for the
-  authorization, the permits and the probe declaration in `fbc-oms`'s.
+  authorization, the permits, the probe declaration and the retention configuration in
+  `fbc-oms`'s.
 - Fixtures in `fixtures/<venue>/`: recorded frames, journals and signing vectors. Synthetic
   key- or address-shaped values sit in a directory of their own carrying a `SYNTHETIC` file
   that says where they come from (0009); that marker exempts only its own directory from the
@@ -1722,9 +2220,10 @@ holds two of them for one pull request. The rules after the three roles bind all
   README saying how it was run and which buffers Hibachi's docs print.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
-  balance and a stop order) and answers to `GET /user/subaccounts` and `GET /user/positions` in
-  its REST reference's shapes, every id, `user_id` and value made up, its `SYNTHETIC` file
-  citing each shape.
+  balance, a stop order and the `get_order_response` that answers an order query, which no
+  capture shows and the codec reads and pushes nothing from, FBC-1ef2) and answers to
+  `GET /user/subaccounts` and `GET /user/positions` in its REST reference's shapes, every id,
+  `user_id` and value made up, its `SYNTHETIC` file citing each shape.
   `fixtures/qfex/exec-recorded/arm-production/` holds the frames QFEX production sent on the
   trade sockets of stage one's two sessions (FBC-291a), as the probe captured them: identifiers
   blanked to `2`s, every number of a frame that echoes no request zeroed, and each `symbol`
@@ -1737,6 +2236,22 @@ holds two of them for one pull request. The rules after the three roles bind all
   frame. Its README records the pings, the closes and what was not measured, and
   `tests/hold_production.rs` in `fbc-venue-qfex` holds that README to both runs' evidence. Being
   recorded, it carries no `SYNTHETIC` marker.
+  `fixtures/qfex/exec-recorded/drop-production/`, `places-production/` and `pages-production/`
+  hold the frames QFEX production sent on the trade sockets of the probe's place stages
+  (FBC-9sk2, 0148): both sessions of each named account's drop test, stage two's crossing and
+  taker IOC sessions, and stage three's sessions with the pages its pager read, as the probe
+  scrubbed them (identifiers blanked to `2`s, each `symbol` one placeholder, every number of a
+  frame that echoes no request zeroed but each fee's sign). Each holds its README, saying what the
+  run showed, and the run's `report.md` and `evidence.json`; the journal stays with the owner.
+  `tests/place_stages_production.rs` in `fbc-venue-qfex` holds each README's added sections to
+  that evidence and those frames, and every frame to a fixed list of the strings the scrub keeps.
+  Being recorded, none carries a `SYNTHETIC` marker.
+  `fixtures/qfex/exec-recorded/trades-by-order-production/` holds the report and evidence of the
+  probe's read-only trades-by-order capture on production (FBC-0hkx, decision 0164 item 11), every
+  size of the accounts' history `blanked` at the owner's choice, and a README saying what each of
+  item 11's counts showed; it holds no frame, and the journal stays with the owner.
+  `tests/trades_by_order_production.rs` in `fbc-venue-qfex` holds the README and the report to
+  that evidence. Being recorded, it carries no `SYNTHETIC` marker.
   `fixtures/licence-gate/` is a standalone two-crate workspace the licence gate's self-test
   runs against (0017); `fixtures/dep-direction/` a standalone workspace of empty crates in this
   layout, with three forbidden edges, that the dependency-direction check's self-test runs

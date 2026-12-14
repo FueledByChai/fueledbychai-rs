@@ -71,6 +71,10 @@
 //! out at the declared interval, its connection rotates to the next epoch the consumer's
 //! [`Liveness`] margin before the venue's `max_conn_lifetime`, and a stream that hears nothing
 //! within the consumer's silence window is reported stale and reconnected under a new epoch.
+//! Each connection of an order-entry session ends its epoch as a drop when it hears nothing
+//! within the consumer's silence window, and rotates before a lifetime the venue declares for
+//! order entry (`ExecCaps::max_conn_lifetime`), sending the cancels waiting first (FBC-ai32,
+//! decision 0160).
 //!
 //! A session's socket write waits on a peer that stopped reading for at most the consumer's
 //! [`WriteStall`] window, then ends the epoch as a drop and reconnects through the pacing; the
@@ -96,10 +100,11 @@
 //! what a `Degraded` span may explain ([`ExactReport`]).
 //!
 //! [`ShardHost`] is the shard host (FBC-ct0, decisions 0002, 0100): one loop over a shard's
-//! sessions, run as its [`Member`]s on one task, that drains every input they have ready, journals
-//! a `Cycle` record, runs the consumer's [`Decide`] pass and submits the [`Ladder`] it decides one
-//! command at a time, polling every session between two, so a command a handler submits
-//! meanwhile goes ahead of the ladder's remaining ones and waits for at most the one in progress.
+//! sessions, run as its [`Member`]s on one task of a current-thread runtime, that drains every
+//! input they have ready, journals a `Cycle` record, runs the consumer's [`Decide`] pass and
+//! submits the [`Ladder`] it decides one command at a time, polling every session between two, so
+//! a command a handler submits meanwhile goes ahead of the ladder's remaining ones and waits for
+//! at most the one in progress.
 //!
 //! [`ExecSession::in_process`] runs an order-entry session over an [`InProcessStream`] in place
 //! of the venue's planned WebSocket (FBC-6mf, decision 0104): no socket opens, and the stream's
@@ -125,6 +130,8 @@ mod auth;
 mod books;
 mod bounds;
 mod connector;
+mod drain_bound;
+mod driver_turn;
 mod epoch;
 mod error;
 mod exact;
@@ -178,14 +185,15 @@ const _: () = assert!(
 pub use books::{BookHandler, BookKeeper, MdBooks, TradingBookConflict, TradingBooks};
 pub use bounds::{BoundError, InFlight, ReservedBound};
 pub use connector::{Connector, ProxyConfig};
+pub use drain_bound::{DrainBound, DrainBoundError};
 pub use epoch::{Admit, EpochError, Epochs, Input};
 pub use error::{Cause, NetError, Step};
 pub use exact::{ExactReport, OutboundDiff};
-pub use exec_orders::{ExecOrders, RpcIds, SubmitRefusal};
+pub use exec_orders::{ExecOrders, ResyncRefusal, RpcIds, SubmitRefusal};
 pub use exec_replay::{ExecReplay, ExecReplayConfig, ExecReplayCounters};
 pub use exec_session::{
     AccountWideCodAuthority, ExecControl, ExecCounters, ExecHandler, ExecSession,
-    ExecSessionConfig, ExecSessionError,
+    ExecSessionConfig, ExecSessionError, OnDemandResync,
 };
 pub use in_process::{InProcessStream, OrderEntryPeer, PeerFeed};
 pub use inputs::{
@@ -213,7 +221,10 @@ pub use session::{
     MdControl, MdCounters, MdHandler, MdSession, MdSessionConfig, Outbox, SessionError,
 };
 pub use session_core::{IngestClock, TickToWire};
-pub use shard::{Changed, Decide, Ladder, Member, ShardError, ShardHost, Unsubmitted};
+pub use shard::{
+    Changed, Decide, Ladder, LadderSubmission, LadderWithdrawal, Member, ShardError, ShardHost,
+    Unsubmitted,
+};
 pub use stall::{WriteStall, WriteStallError};
 pub use tcp::Tcp;
 pub use transport::Transport;

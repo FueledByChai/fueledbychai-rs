@@ -41,10 +41,14 @@
 //! ([`Registry::cancel_many`]), a cancel in flight included. Above the consumer's level limit
 //! ([`OrphanConfig::level_limit`]) it escalates to an instrument cancel-all, only under the
 //! same guard as the kill switch's cancel everything (the venue has one, the registry holds the
-//! market's exclusive lease, a trustworthy resync requested after the latest order-entry epoch
-//! end the consumer reported has shown the account's open orders, FBC-9svb, and no order not
-//! ours is in view on the market, a snapshot's included); otherwise it says why and
-//! builds the explicit cancels. Each resync names the markets that still hold orphans
+//! market's exclusive lease, the account's open orders are viewed, so a trustworthy resync
+//! requested at least the venue's snapshot lag bound after the account's private stream was last
+//! reported live since the latest order-entry epoch end the consumer reported has shown them,
+//! decision 0165, and no order not ours is in view on the market, a snapshot's included);
+//! otherwise it says why and builds the explicit cancels. Its cancel-all built before an
+//! order-entry epoch end the consumer reports, or before a later live report that cleared the
+//! view, is refused at submit after it, as the kill switch's is (decisions 0161, 0165). Each
+//! resync names the markets that still hold orphans
 //! ([`ResyncReport::orphans`](crate::ResyncReport)), so the consumer builds them again: the
 //! explicit cancels repeat on each resync. An account cancel-all is never built.
 //!
@@ -56,7 +60,7 @@ use std::time::Duration;
 
 use fbc_core::{ClientOrderId, InstrumentId, MonoNs, OrderCaps, VenueOrderState};
 
-use crate::caps::Exposure;
+use crate::caps::{ExitMark, Exposure};
 use crate::permit::{CancelPlan, PermittedCommand};
 use crate::registry::Registry;
 use crate::sweep::CancelAllRefusal;
@@ -142,6 +146,9 @@ pub struct OrphanPlan {
 
 /// The cancels of a market's orphans.
 #[derive(Eq, PartialEq, Debug)]
+// The command is kept whole, as the consumer reads it, not boxed: a command's guard carries
+// an instrument cancel-all's I7 inputs, the order-entry epoch ends among them (decision 0161).
+#[allow(clippy::large_enum_variant)]
 pub enum OrphanCancels {
     /// The orphans by explicit reference, as [`Registry::cancel_many`] built them; with
     /// `escalation`, why no instrument cancel-all was built for orphans above the level limit
@@ -225,6 +232,17 @@ impl Orphans {
     pub(crate) fn cooldown(&self, market: InstrumentId) -> Option<Cooldown> {
         self.cooldowns.get(&market).copied()
     }
+
+    /// Removes the orders in `gone`, which a retention pass forgets, from every market's
+    /// orphans, dropping a market left with none (decision 0157 item 4). The cooldowns and the
+    /// live sightings are unchanged: a sighting names only a client id the registry did not
+    /// hold.
+    pub(crate) fn forget(&mut self, gone: &HashSet<ClientOrderId>) {
+        self.by_market.retain(|_, cids| {
+            cids.retain(|cid| !gone.contains(cid));
+            !cids.is_empty()
+        });
+    }
 }
 
 impl Registry {
@@ -285,7 +303,8 @@ impl Registry {
     /// the side that reduces the known, non-zero position and the side's total stays within
     /// the position's size.
     pub(crate) fn orphan_suppressed(&self, exposure: &Exposure, adds: fbc_core::Lots) -> bool {
-        self.orphans.cooldown(exposure.inst).is_some() && exposure.admit_exit(true, adds).is_err()
+        self.orphans.cooldown(exposure.inst).is_some()
+            && exposure.admit_exit(ExitMark::Exit, adds).is_err()
     }
 
     /// The cancels of `market`'s orphans on a venue whose order caps are `caps` (0005's I7),
@@ -293,10 +312,15 @@ impl Registry {
     /// clock: by explicit reference in a cancel-many, the orphans with a cancel in flight
     /// included; above `cfg`'s level limit an instrument cancel-all instead, only under the
     /// kill switch's guard (the venue has one, the registry holds the market's exclusive lease,
-    /// a trustworthy resync requested after the latest order-entry epoch end the consumer
-    /// reported ([`Registry::order_entry_epoch_ended`]) has shown the account's open orders, and
-    /// no order not ours is in view on the market), with the explicit cancels of our orders on
-    /// it the venue may not hold yet. Never an account cancel-all, and never an order not ours.
+    /// the account's open orders are viewed ([`Registry::account_view`]: a trustworthy resync
+    /// requested at least the venue's snapshot lag bound after the account's private stream was
+    /// last reported live, since the latest order-entry epoch end the consumer reported
+    /// ([`Registry::order_entry_epoch_ended`]), has shown them; decision 0165), and no order not
+    /// ours is in view on the market), with the explicit cancels of our orders on it the venue
+    /// may not hold yet. Never an account cancel-all, and never an order not ours. Its cancel-all
+    /// built before an order-entry epoch end the consumer reports, or before a later live report
+    /// that cleared the view, is refused at submit after it, as the kill switch's is (decisions
+    /// 0161, 0165 item 3).
     ///
     /// Starts the market's cooldown when it waits for this call, or holds orphans: until `now`
     /// plus `cfg`'s cooldown, or later if it already ran later.

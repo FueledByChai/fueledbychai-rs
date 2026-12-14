@@ -56,8 +56,9 @@
 //! accepted and the resync has ended, the loop cancels every other order of ours still open on
 //! the market and waits until all of them ended before it places ([`Driver::sweep`], through
 //! fbc-live's [`Sweep`]): an instrument cancel-all when fbc-oms builds one under 0005's I7 guard,
-//! which needs a trustworthy resync (Paradex's is, decision 0094), otherwise explicit cancels of
-//! each order of ours, never an account cancel-all.
+//! which needs the account's open orders viewed, otherwise explicit cancels of each order of
+//! ours, never an account cancel-all. On Paradex's 6 s snapshot lag bound no resync the session
+//! asks views them (decision 0165), so every sweep and Stop cancel our orders explicitly.
 //!
 //! **Stop** (kill switch on, every order of ours on the market cancelled, the session closed):
 //! on the interrupt (Ctrl-C), at `--duration` or `--cycles`, and on anything the loop does not
@@ -118,6 +119,7 @@ use fbc_core::{
     VenueFactory, VenueMode,
 };
 use fbc_live::not_ours::{CancelsNotOurs, NotOurs, NotOursConfig};
+use fbc_live::reconcile::{Unreconciled, fills_behind, unreconciled};
 use fbc_live::sizing::{
     LeftOut, Market, SideQuote, UsdCaps, admit_minimum, admit_side, at_market, caps_in_lots,
 };
@@ -137,7 +139,7 @@ use tokio::sync::Notify;
 use crate::args::{Options, confirmed, hosts, testnet_guard};
 use crate::link::{Link, LinkHandler, Note, async_reject, described};
 use crate::mainnet::{MAINNET_CHAIN, chain_refusal, decode_chain, mainnet_guard, trusted};
-use crate::positions::{PositionCheck, Verdict, fills_in};
+use crate::positions::{PositionCheck, Verdict, failure, fills_in};
 use crate::testnet::{
     ACCOUNT_LABEL, ACCT, HighWater, INST, Keeping, Lines, Out, TESTNET_CHAIN, VENUE, admit_reads,
     config, drive_with, inventory_price, px_or_none, rest_get, resync_disagreements,
@@ -1184,7 +1186,7 @@ impl Driver {
             self.fill_check_due = true;
             return false;
         };
-        if let Some(why) = verdict.failure(when) {
+        if let Some(why) = failure(&verdict, when) {
             self.trouble(why);
         }
         true
@@ -1234,7 +1236,7 @@ impl Driver {
         let mut check = self.positions.take()?;
         let verdict = check.check(when, &self.lines, self.registry_now()).await;
         self.positions = Some(check);
-        let failed = verdict.failure(when)?;
+        let failed = failure(&verdict, when)?;
         self.note(format_args!("{failed}"));
         Some(failed)
     }
@@ -1864,12 +1866,9 @@ impl Driver {
             match link.registry().get(cid) {
                 None => None,
                 Some(r) => match r.state() {
-                    OrdState::Terminal(kind) => Some((
-                        kind,
-                        r.filled(),
-                        r.placed().side,
-                        r.cum_venue() > r.cum_fills(),
-                    )),
+                    OrdState::Terminal(kind) => {
+                        Some((kind, r.filled(), r.placed().side, fills_behind(r)))
+                    }
                     _ => return,
                 },
             }
@@ -2552,32 +2551,35 @@ impl Driver {
     /// What the venue reported that the inventory does not hold yet, if anything: a position
     /// other than `position`, or fills of an order of ours that the fill stream has not
     /// brought (its cumulative fill on an order update above the fills read).
+    ///
+    /// The check is fbc-live's (`fbc_live::reconcile`), over [`Driver::owned`] and then
+    /// [`Driver::unfilled`], which it trims; the text and what follows it are the loop's.
     fn unreconciled(&mut self, position: SignedLots) -> Option<String> {
         let venue = self.venue_position.map(|(qty, _)| qty);
-        if let Some(venue) = venue.filter(|v| *v != position) {
-            return Some(format!(
-                "the venue's position ({} lots) and the inventory ({} lots)",
-                venue.0, position.0
-            ));
-        }
         let link = Rc::clone(&self.link);
         let link = link.borrow();
-        let reg = link.registry();
-        let behind =
-            |cid: &ClientOrderId| reg.get(*cid).is_some_and(|r| r.cum_venue() > r.cum_fills());
-        self.unfilled.retain(behind);
-        let cid = self
-            .owned
-            .iter()
-            .chain(&self.unfilled)
-            .find(|c| behind(c))?;
-        let r = reg.get(*cid)?;
-        Some(format!(
-            "the venue's fills of #{} ({} lots) and the fills read ({} lots)",
-            cid.seq(),
-            r.cum_venue().get(),
-            r.cum_fills().get()
-        ))
+        let what = unreconciled(
+            link.registry(),
+            venue,
+            position,
+            &self.owned,
+            &mut self.unfilled,
+        )?;
+        Some(match what {
+            Unreconciled::Position {
+                streamed,
+                inventory,
+            } => format!(
+                "the venue's position ({} lots) and the inventory ({} lots)",
+                streamed.0, inventory.0
+            ),
+            Unreconciled::Fills { cid, venue, read } => format!(
+                "the venue's fills of #{} ({} lots) and the fills read ({} lots)",
+                cid.seq(),
+                venue.get(),
+                read.get()
+            ),
+        })
     }
 
     /// Reads the notes and says whether a pass must not plan: `Err` for a reason to Stop, or

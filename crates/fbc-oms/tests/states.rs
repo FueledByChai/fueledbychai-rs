@@ -24,8 +24,11 @@ mod common;
 
 use std::time::Duration;
 
-use arm::{account_lease, lease_keys, leases, market_lease, named, scoped, seed, start, wire};
-use common::{cid, lease_dir, lots, order_caps, placement, symbol, vid};
+use arm::{
+    account_lease, lease_keys, leases, market_lease, named, named_without_flag, scoped, seed,
+    start, wire,
+};
+use common::{cid, lease_dir, lots, no_flag, order_caps, placement, symbol, vid};
 use fbc_core::{
     AckLevel, AmendAck, AmendCaps, AmendQty, CancelBatch, ClientOrderId, InstrumentId, ItemRef,
     MarketLease, MonoNs, NewOrder, NonceScope, OrderCaps, OrderKind, RefKind, Side, SignedLots,
@@ -163,7 +166,19 @@ fn venue(replace: bool) -> OrderCaps {
 
 /// A market armed and Quoting, long `LONG`, resting a buy of 5 at 100 and a sell of 5 at 101.
 fn quoting() -> (Registry, ClientOrderId, ClientOrderId) {
-    let mut reg = seeded();
+    quoting_on(true)
+}
+
+/// [`quoting`] on a venue declaring the reduce-only flag when `flagged`, as the scenario's
+/// venue does, and on one declaring none otherwise (decision 0170 item 1).
+fn quoting_on(flagged: bool) -> (Registry, ClientOrderId, ClientOrderId) {
+    let reg = Registry::with_caps(caps());
+    let mut reg = if flagged {
+        named(reg)
+    } else {
+        named_without_flag(reg)
+    };
+    seed(&mut reg, &[(INST, LONG), (OTHER, 0)]);
     start(&mut reg, INST);
     let bid = open(&mut reg, placement(cid(), 100, 5), "v-bid");
     let ask = open(&mut reg, sell(5, 101), "v-ask");
@@ -435,26 +450,42 @@ fn in_exit(name: &str) -> Option<ExitRefusal> {
 
 #[test]
 fn exit_amends_only_the_scenarios_reducing_exits() {
-    // The bid adds to the long position, whatever the amend's classification; the ask,
-    // amended as a reducing exit, is built.
-    for amend in amends() {
-        let (mut reg, bid, ask) = quoting();
-        reg.flatten(INST, Leases::none()).unwrap();
-        let (name, _, on_bid, ..) = amend;
-        let built = try_amend(&mut reg, (bid, ask), amend);
-        if on_bid {
-            assert_eq!(
-                built,
-                Err(AmendRefusal::State(StateRefusal::Exit(
-                    ExitRefusal::Increasing {
-                        inst: INST,
-                        side: Side::Buy,
-                    }
-                ))),
-                "{name}"
-            );
-        } else {
-            assert!(built.is_ok(), "{name}: {built:?}");
+    // The bid adds to the long position, whatever the amend's classification. The ask, placed
+    // without the venue's reduce-only flag and amended as a reducing exit, is built on a venue
+    // declaring no flag, and refused on the scenario's venue, which declares it: no amend adds
+    // the flag (decision 0170 item 2).
+    for flagged in [true, false] {
+        for amend in amends() {
+            let (mut reg, bid, ask) = quoting_on(flagged);
+            reg.flatten(INST, Leases::none()).unwrap();
+            let (name, replace, on_bid, px, qty, reducing) = amend;
+            let caps = if flagged {
+                venue(replace)
+            } else {
+                no_flag(venue(replace))
+            };
+            let c = if on_bid { bid } else { ask };
+            let built = reg
+                .live(c)
+                .unwrap()
+                .amend(&caps, px, lots(qty), reducing)
+                .map(|cmd| cmd.command().clone());
+            let exit = |why| Err(AmendRefusal::State(StateRefusal::Exit(why)));
+            if on_bid {
+                let increasing = ExitRefusal::Increasing {
+                    inst: INST,
+                    side: Side::Buy,
+                };
+                assert_eq!(built, exit(increasing), "{name}, flagged {flagged}");
+            } else if flagged {
+                let unflagged = ExitRefusal::Unflagged {
+                    inst: INST,
+                    side: Side::Sell,
+                };
+                assert_eq!(built, exit(unflagged), "{name}, flagged {flagged}");
+            } else {
+                assert!(built.is_ok(), "{name}, flagged {flagged}: {built:?}");
+            }
         }
     }
 }
@@ -1149,6 +1180,7 @@ fn every_refusal_says_what_refused_it() {
         Box::new(ArmRefusal::WrongMarketLease(INST)),
         Box::new(ArmRefusal::NoAccountLease(INST)),
         Box::new(ArmRefusal::WrongAccountLease(INST)),
+        Box::new(ArmRefusal::ReduceOnlyChanged(INST)),
         Box::new(StateRefusal::Killed(INST)),
         Box::new(StateRefusal::CancelOnly(INST)),
         Box::new(StateRefusal::Exit(ExitRefusal::Flat(INST))),

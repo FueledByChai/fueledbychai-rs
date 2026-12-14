@@ -14,9 +14,11 @@
 //!   codec's errs in every state. The limiter is user-scoped only (decision 0123,
 //!   `RateLimiter::for_user`), so its user count is every refusal it counted. Nothing else counts
 //!   on it meanwhile: the sessions and reads run one after the other, and the run's provider user
-//!   is its own. The one exception is a place stage's comparison, whose read socket runs beside
-//!   its session: its count is each refusal it held the budget for itself, and the session's is
-//!   the rise less those, so no refusal is counted twice (FBC-23ch);
+//!   is its own: no client but the probe connects to any account of the user through the run, by
+//!   decision 0159 item 2, which the probe cannot check. The one exception is a place stage's
+//!   comparison, whose read socket runs beside its session: its count is each refusal it held the
+//!   budget for itself, and the session's is the rise less those, so no refusal is counted twice
+//!   (FBC-23ch);
 //! - **the RateLimited errs**: frames in an `err` envelope whose `error_code` is `RateLimited`;
 //! - **the RATE_LIMITED order responses**: frames whose one member is an `order_response` with
 //!   `status` `RATE_LIMITED`, the state QFEX reports a rate-refused order in. A read socket
@@ -40,7 +42,10 @@
 //! 0134 item 3). Frames after the page are not read: the probe closes the socket. The hold's
 //! connection is counted as a read socket is, every data frame it received read the same way:
 //! the probe holds the shared budget for each `RateLimited` err among them, and its frames are not
-//! journaled either. It is reported beside the read sockets before it, under [`HOLD`].
+//! journaled either. It is reported beside the read sockets before it, under [`HOLD`]. Each
+//! socket of the trades-by-order step (FBC-cz6w) is counted as a read socket is, every data frame
+//! it read counted the same way, and is reported beside the read sockets before it, under
+//! [`BY_ORDER`]; the reads after it under [`AFTER_BY_ORDER`].
 //!
 //! What a session or read socket **met** ([`Refusals::met`]) is at least the larger of the
 //! limiter's count and the refusals its frames show. The two count the same refusals, but each
@@ -57,6 +62,7 @@ use fbc_core::{Inbound, InboundSpans, RawFrame};
 use fbc_journal::BLANK;
 use serde_json::{Map, Value, json};
 
+use crate::by_order::{AFTER_BY_ORDER, BY_ORDER};
 use crate::capture::{self, Evidence, SessionRun};
 use crate::hold::HoldRun;
 
@@ -97,9 +103,8 @@ pub const AFTER_PAGES: &str = "after the stage-three session";
 /// the stage-three session`, or before the session or the hold `before` names.
 pub fn read_when(before: &str) -> String {
     match before {
-        AFTER_HOLD | AFTER_DROP_ONE | AFTER_DROP_TWO | AFTER_CROSS | AFTER_TAKE | AFTER_PAGES => {
-            before.to_owned()
-        }
+        AFTER_HOLD | AFTER_DROP_ONE | AFTER_DROP_TWO | AFTER_CROSS | AFTER_TAKE | AFTER_PAGES
+        | AFTER_BY_ORDER => before.to_owned(),
         _ => format!("before {before}"),
     }
 }
@@ -277,6 +282,9 @@ pub fn by_session(
         let (own, went) = match *name {
             HOLD => (hold.map(|hold| hold.refusals.met()), hold.is_some()),
             AFTER_HOLD => (None, hold.is_some()),
+            // The trades-by-order step's sockets are read sockets, listed under its name with
+            // the reads before it, so a name of it listed ran (FBC-cz6w).
+            BY_ORDER | AFTER_BY_ORDER => (None, true),
             AFTER_DROP_ONE | AFTER_DROP_TWO | AFTER_CROSS | AFTER_TAKE | AFTER_PAGES => {
                 let session = match *name {
                     AFTER_DROP_ONE => crate::places::DROP_ONE,
@@ -395,6 +403,14 @@ pub fn markdown(s: &mut String, ev: &Evidence, sessions: &[SessionRun]) {
              with the read sockets before it.\n"
         );
     }
+    if ev.by_order_asked.is_some() {
+        let _ = writeln!(
+            s,
+            "Each socket of the trades-by-order step (decision 0164 item 11) is counted as a read \
+             socket is, every data frame it read counted the same way, and is listed under \
+             \"{BY_ORDER}\" with the read sockets before it.\n"
+        );
+    }
     let hold = ev.hold.as_ref();
     let hold_met = hold.map_or(0, |hold| hold.refusals.met());
     let read_met = sum(reads.iter().map(|r| r.refusals.met()));
@@ -407,7 +423,12 @@ pub fn markdown(s: &mut String, ev: &Evidence, sessions: &[SessionRun]) {
                  {RECORD_UNDER} records the first refusal a session met from that session's \
                  journal (`journal/`), replays it to the effect the codec gave, and judges whether \
                  the user's charged traffic in the declared window before it was within the \
-                 declared budget (decision 0135 item 2)."
+                 declared budget (decision 0135 item 2). The run's session journals are every \
+                 journal of the user's sessions only by decision 0159 item 2, under which no \
+                 client but the probe connects to any account of the user, which the probe cannot \
+                 check; and the probe's read sockets and its hold are journaled nowhere, so where \
+                 either charged traffic in that window the verdict decision 0135 item 2 asks for \
+                 is \"not determinable\" (decision 0159 item 8)."
             );
             if written(ev, sessions) {
                 said.push_str(

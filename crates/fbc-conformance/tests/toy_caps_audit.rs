@@ -112,6 +112,10 @@ const UNANSWERED: &str =
     "toy_answers::on_rpc_timeout_reports_unknown_only_for_the_items_still_unanswered";
 const RESYNC: &str = "toy_answers::\
      a_resync_asks_once_and_is_decoded_into_begin_orders_positions_and_end_pushed_at_its_end";
+const ON_DEMAND: &str = "toy_answers::\
+     a_resync_asked_after_the_first_ended_is_asked_and_pushed_whole_under_its_own_watermark";
+const ON_DEMAND_AGAIN: &str = "toy_answers::\
+     a_resync_asked_again_unanswered_replaces_the_first_and_only_its_answer_is_pushed";
 
 const TWO_BOOKS: &str = "toy_books::two_book_channels_on_one_connection_keep_their_levels_apart";
 const WHOLE_SNAPSHOT: &str = "toy_books::a_snapshot_frame_it_cannot_decode_whole_pushes_nothing";
@@ -148,6 +152,8 @@ const PINGED: &str =
     "toy_rest_resync::a_pinging_codec_arms_its_ping_on_open_and_again_on_each_firing";
 const FILL_FIELDS: &str =
     "toy_rest_resync::a_fill_frame_missing_any_field_its_fill_caps_declare_is_refused";
+const REST_ON_DEMAND: &str = "toy_rest_resync::\
+     an_on_demand_rest_resync_that_fails_pushes_resync_failed_and_retries_nothing";
 
 const URL_SPANS: &str = "toy_urls::configured_urls_keep_the_spans_their_configuration_marks";
 const URL_REFUSED: &str =
@@ -318,6 +324,11 @@ const CAPS: &[(&str, Entry)] = rows! {
     "exec.order.snapshot_source=Trustworthy" => Tested(&[STORM]);
     // One answer holds the open orders and the positions, in frames or one request.
     "exec.order.snapshot_reads=OneInstant" => Tested(&[RESYNC, REST_WHOLE]);
+    // A resync asked mid-epoch is asked and answered whole under its own watermark, one asked
+    // again replacing it, and over REST a failure pushes ResyncFailed and asks no retry
+    // (decision 0171 item 2).
+    "exec.order.resync_on_demand=Native" =>
+        Tested(&[ON_DEMAND, ON_DEMAND_AGAIN, REST_ON_DEMAND]);
     "exec.order.events_echo_flags" => Tested(&[ECHOED]);
     // Fills (FBC-7ce, FBC-ja3).
     "exec.fills.source=Native" => Tested(&[FILL_ID, DERIVED]);
@@ -1096,6 +1107,7 @@ fn a_capability_the_toy_comes_to_declare_has_no_entry_and_fails_the_audit() {
         };
         order.snapshot_lag_bound = Duration::from_millis(250);
         order.sign_cost_hint_us = 40;
+        exec.max_conn_lifetime = Some(Duration::from_secs(3_600));
         // A parameter that changes declares nothing new.
         order.batch_place.as_mut().unwrap().max_items = 7;
         caps.md.ts_precision = Duration::from_millis(1);
@@ -1122,6 +1134,7 @@ fn a_capability_the_toy_comes_to_declare_has_no_entry_and_fails_the_audit() {
         "exec.order.cancel_on_disconnect=AccountWide: declared, with no entry",
         "exec.order.snapshot_lag_bound: declared, with no entry",
         "exec.order.sign_cost_hint_us: declared, with no entry",
+        "exec.max_conn_lifetime: declared, with no entry",
         "matching.speed_bump: declared, with no entry",
         "matching.speed_bump.applies_to=TakersOnly: declared, with no entry",
         "md.status=Poll: declared, with no entry",
@@ -1372,6 +1385,7 @@ fn what_the_toy_declares_is_read_from_its_caps_by_kind_and_nothing_absent_is_rea
         "limits[0].units",
         "exec.order.client_id.max_len",
         "md.max_conn_lifetime",
+        "exec.max_conn_lifetime",
         "exec_limits",
     ] {
         let prefixed = declared.keys().find(|k| k.starts_with(absent));

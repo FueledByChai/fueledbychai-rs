@@ -1,9 +1,11 @@
-//! QFEX's order commands as trade-socket frames (FBC-blcw, BT-702), built from the command and
-//! the spec table alone, on the owner's v1 scope of 2026-10-29. The codec ([`super::QfexExec`])
-//! sends each as one frame naming its request. Only a probe's cancel is settled by a reply, the
-//! `order_response` naming its order (decision 0132 item 8); every other request ends `Unknown`
-//! at its deadline. QFEX signs no order frame: the HMAC signs only the authentication (`src/sign`),
-//! so nothing here touches a credential.
+//! QFEX's order commands as trade-socket frames (FBC-blcw, BT-702), built from the command and the
+//! spec table alone, on the owner's v1 scope of 2026-10-29. The codec ([`super::QfexExec`]) sends
+//! each as one frame naming its request. In a probe mode, or with none (FBC-aecm), a reply settles
+//! a place or a cancel (decision 0132 item 8): a place by the `order_response` echoing its client
+//! id and symbol exactly, which [`PlaceKey`] keeps as they were sent (FBC-jdj7), and a cancel by
+//! the one naming its order; every other request ends `Unknown` at its deadline. QFEX signs no
+//! order frame: the HMAC signs only the authentication (`src/sign`), so nothing here touches a
+//! credential.
 //!
 //! What is sent, each frame in its page's example member order:
 //!
@@ -23,7 +25,8 @@
 //!   `order_id`, which "cancels exactly one order"
 //!   ([cancel_order](https://docs.qfex.com/websocket/channels/trade/cancel_order)).
 //! - **A query**, `get_order` by the venue's order UUID, the only reference its page documents
-//!   ([get_order](https://docs.qfex.com/websocket/channels/trade/get_order)).
+//!   ([get_order](https://docs.qfex.com/websocket/channels/trade/get_order)). Its documented
+//!   answer, which no capture shows, settles nothing (`mod.rs`, FBC-1ef2).
 //!
 //! What is refused, with nothing written: what QFEX leaves undocumented or contradictory, rather
 //! than guessed.
@@ -39,8 +42,11 @@
 //!   quantity is the total or the remaining quantity and how a partly filled order is modified
 //!   (the enums page names `CANNOT_MODIFY_PARTIAL_FILL`); a cancel or query by client id, since
 //!   a cancel by client id "may cancel multiple orders" of the symbol; every batch, cancel-many
-//!   and cancel-all; the cancel-on-disconnect arm, on and off (FBC-mfey's, under decision 0132's
-//!   probe mode only); and a dead-man refresh and a fee query, which QFEX has no request for.
+//!   and cancel-all; the cancel-on-disconnect arm, on and off (the codec's own, FBC-mfey's, sent
+//!   under either probe mode, decision 0132's and, by 0143 item 4, 0143's, and by the codec with
+//!   no probe mode, FBC-aecm, which the factory never builds and which decision 0163 item 3 lets
+//!   arm, as the `exec` module's documentation says); and a dead-man refresh and a fee query,
+//!   which QFEX has no request for.
 //! - `Unencodable`: an instrument the spec table does not hold, a price off the grid or not
 //!   positive, a quantity of no lots or outside the spec's minimum and maximum, a venue order id
 //!   the one order-id rule refuses ([`super::is_venue_order_id`], which the private decoder reads
@@ -66,6 +72,7 @@ use fbc_core::{
 };
 use rust_decimal::Decimal;
 
+use super::Sent;
 use super::ids::{CLIENT_ID_FORMAT, is_venue_order_id};
 use NotSentReason::{FlagConflict, Unencodable, Unsupported};
 
@@ -74,12 +81,28 @@ const ONE_UNIT: NonZeroU32 = NonZeroU32::new(10).expect("ten is not zero");
 /// `get_order` weighs 2.0.
 const TWO_UNITS: NonZeroU32 = NonZeroU32::new(20).expect("twenty is not zero");
 
-/// One request: its frame, what QFEX charges for it, and the venue order it names, which a
-/// cancel and a query name and a place and the arm do not.
+/// One request: its frame, what QFEX charges for it, and what it is sent as, which says what a
+/// reply must name to answer it: the arm, a place by its [`PlaceKey`], or a cancel or a query by
+/// the venue's order id.
 pub(crate) struct Request {
     pub(crate) frame: Vec<u8>,
     pub(crate) charge: RateCharge,
-    pub(crate) target: Option<VenueOrderId>,
+    pub(crate) sent: Sent,
+}
+
+/// What a place is known by among QFEX's replies (decision 0132 item 8, FBC-jdj7): our client id
+/// and the symbol, each exactly as its `add_order` wrote them unescaped, which an
+/// `order_response` must echo byte for byte to answer it, and what the codec needs once one
+/// has: the order's instrument and whether it is post-only.
+#[derive(Clone, Debug)]
+pub(crate) struct PlaceKey {
+    pub(crate) cid: ClientOrderId,
+    /// `client_order_id` as written.
+    pub(crate) wire: String,
+    /// The spec's venue symbol, as `symbol` carries it.
+    pub(crate) symbol: String,
+    pub(crate) inst: InstrumentId,
+    pub(crate) post_only: bool,
 }
 
 /// The frame `cmd` is sent as, or why it is not sent.
@@ -151,7 +174,20 @@ fn place(o: &NewOrder, specs: &SpecTable) -> Result<Request, NotSentReason> {
         side(o.side),
         json_string(&cid),
     );
-    Ok(charged(body, OpKind::Place, o.inst, ONE_UNIT, None))
+    let key = PlaceKey {
+        cid: o.cid,
+        wire: cid,
+        symbol: spec.venue_symbol.as_wire().to_owned(),
+        inst: o.inst,
+        post_only: o.post_only,
+    };
+    Ok(charged(
+        body,
+        OpKind::Place,
+        o.inst,
+        ONE_UNIT,
+        Sent::Place(key),
+    ))
 }
 
 fn cancel_order(c: &CancelOrder, specs: &SpecTable) -> Result<Request, NotSentReason> {
@@ -167,7 +203,7 @@ fn cancel_order(c: &CancelOrder, specs: &SpecTable) -> Result<Request, NotSentRe
         OpKind::Cancel,
         c.inst,
         ONE_UNIT,
-        Some(order_id.clone()),
+        Sent::Cancel(order_id.clone()),
     ))
 }
 
@@ -184,7 +220,7 @@ fn get_order(q: &QueryOrder, specs: &SpecTable) -> Result<Request, NotSentReason
         OpKind::Query,
         q.inst,
         TWO_UNITS,
-        Some(order_id.clone()),
+        Sent::Query(order_id.clone()),
     ))
 }
 
@@ -205,7 +241,7 @@ fn charged(
     op: OpKind,
     inst: InstrumentId,
     weight: NonZeroU32,
-    target: Option<VenueOrderId>,
+    sent: Sent,
 ) -> Request {
     Request {
         frame: body.into_bytes(),
@@ -214,7 +250,7 @@ fn charged(
             inst: Some(inst),
             weight,
         },
-        target,
+        sent,
     }
 }
 
@@ -282,8 +318,10 @@ fn venue_order_id(target: &OrderRef) -> Result<&VenueOrderId, NotSentReason> {
     Ok(id)
 }
 
-/// `value` as a JSON string, escaped: a venue symbol comes from the venue.
-fn json_string(value: &str) -> String {
+/// `value` as a JSON string, escaped: a venue symbol comes from the venue. The resync's read of
+/// one order's trades writes the order's venue id with it, as `cancel_order` does (decision 0164
+/// item 5, `account_reads::user_trades_by_order_body`).
+pub(crate) fn json_string(value: &str) -> String {
     serde_json::to_string(value).expect("a string serializes")
 }
 

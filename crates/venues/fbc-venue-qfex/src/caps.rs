@@ -25,6 +25,18 @@ pub(crate) fn probe_caps() -> VenueCaps {
     }
 }
 
+/// Under `production_supervised` (decision 0166 item 5) and `production_reconnecting` (decision
+/// 0175 item 1): [`caps`] with those modes'
+/// [`ExecCaps`](fbc_core::ExecCaps) ([`crate::exec::supervised_exec_caps`]: the probe's, with the
+/// resync trustworthy and a 6 s lag bound), every other field unchanged, readiness `Record`
+/// included, as the owner chose (the record's choice (b)), which no crate here reads.
+pub(crate) fn supervised_caps() -> VenueCaps {
+    VenueCaps {
+        exec: Some(crate::exec::supervised_exec_caps()),
+        ..caps()
+    }
+}
+
 /// Market data only: `exec: None` (decisions 0117 and 0122).
 pub(crate) fn caps() -> VenueCaps {
     VenueCaps {

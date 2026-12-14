@@ -4,8 +4,11 @@
 //!
 //! - **What it sends.** [`Sweep::start`] sends fbc-oms's cancel everything of the market
 //!   ([`Registry::cancel_everything`](fbc_oms::Registry::cancel_everything), decision 0012): an
-//!   instrument cancel-all under 0005's I7 guard, which needs a trustworthy resync (decision
-//!   0094), with the explicit cancels beside it of our orders the venue may not hold yet. When
+//!   instrument cancel-all under 0005's I7 guard, which needs the account's open orders viewed: a
+//!   trustworthy resync (decision 0094) requested at least the venue's snapshot lag bound after
+//!   the stream was last reported live, which the link reports at each authentication (decision
+//!   0165), so on a venue whose bound is not zero no resync the session asks gives one; with it,
+//!   the explicit cancels of our orders the venue may not hold yet. When
 //!   fbc-oms builds none, or once the link noted a cancel not ours
 //!   ([`Link::cancels_not_ours_seen`]: another program may be on the account, and an instrument
 //!   cancel-all would cancel its orders too, FBC-aoh5), it sends explicit cancels instead, built
@@ -28,25 +31,30 @@
 //!   order of ours on it, or an instrument cancel-all of it. A place's refusal makes nothing due,
 //!   nor does a refusal of a cancel naming no order on the market. The sweep reads from the link
 //!   which requests are cancels on its market ([`Link::is_cancel_on`]), and the link forgets a
-//!   request once the consumer releases it ([`Link::release`]), so the consumer hands each note
-//!   to the sweep before it releases the note's request. The hold is the consumer's: it records
-//!   each refusal for its rate it reads, a place's too, which holds for the venue's retry time
-//!   or, when the venue states none, for the consumer's wait ([`RateHold::refused`]).
+//!   request once the consumer releases it ([`Link::release`]), or at the consumer's next
+//!   [`Link::forget`] after the one that took the last note of a request answered in full
+//!   (FBC-mu68), so the consumer hands each note to the sweep before it releases the note's
+//!   request and before it forgets notes again. The hold is the consumer's: it records each
+//!   refusal for its rate it reads, a place's too, which holds for the venue's retry time or,
+//!   when the venue states none, for the consumer's wait ([`RateHold::refused`]).
 //! - **How it ends** ([`SweepEnd`]). At Start and after a reconnect
 //!   ([`SweepEnd::BeforePlaces`]), once every order of ours the link holds live on the market has
-//!   ended and the session takes places there ([`ExecOrders::may_place_on`]). A cancel of the
+//!   ended and the session takes places there ([`ExecOrders::may_place_on`]). That end says
+//!   nothing of fbc-oms's own refusals: while an order not ours is shown resting on the market,
+//!   fbc-oms may still refuse a place there (decision 0158). A cancel of the
 //!   sweep's refused because its order already ended or is not known (`AlreadyTerminal`,
 //!   `NotFound`) waits for that end; one refused for any other reason but its rate fails the
 //!   sweep ([`SweepState::Failed`]). A refusal of a request not the sweep's fails nothing: the
 //!   consumer judges its own. An order fbc-oms puts on the Unknown ladder, as it does on
-//!   any `NotFound`, may never end here, since the sweep queries no order (FBC-2cv0). No resync
+//!   any `NotFound`, ends here only once the ladder resolves it: the sweep queries no order, and
+//!   the consumer runs the ladder on its timer ([`Link::ladder`], FBC-2cv0). No resync
 //!   holds it past the session's resync deadline, which ends the epoch (FBC-nwpr). At Stop
 //!   ([`SweepEnd::AtStop`]), once every such order has ended and every request the sweep sent is
 //!   answered, `may_place_on` unread: no refusal ends it early, and the consumer judges each
 //!   answer ([`Sweep::outcome`]).
 //! - **The consumer's part.** While a sweep runs it hands the sweep every note it reads from the
-//!   link, and the link with it, before it releases the note's request ([`Sweep::observe`]), and
-//!   polls it at each wake and once the hold has passed
+//!   link, and the link with it, before it releases the note's request or forgets notes again
+//!   ([`Sweep::observe`]), and polls it at each wake and once the hold has passed
 //!   ([`SweepState::Waiting`]). It places nothing on the market before a `BeforePlaces` sweep
 //!   ended. The sweep keeps no timeout and reads no clock: each poll takes `now` from its caller,
 //!   on the shard's monotonic clock ([`Link::now`], decision 0155 item 3), and the consumer bounds
@@ -145,7 +153,8 @@ fn nanos(d: Duration) -> u64 {
 pub enum SweepEnd {
     /// At Start and after a reconnect: once every order of ours on the market ended and the
     /// session takes places there, a refusal of one of its own cancels other than for its rate,
-    /// `AlreadyTerminal` or `NotFound` failing it.
+    /// `AlreadyTerminal` or `NotFound` failing it. fbc-oms may still refuse a place there while
+    /// an order not ours is shown resting on the market (decision 0158).
     BeforePlaces,
     /// At Stop: once every order of ours on the market ended and every request the sweep sent
     /// is answered, whatever the answers. Its requests are all on its market, so another
@@ -173,8 +182,8 @@ pub enum Why {
     Refused(CancelAllRefusal),
 }
 
-/// A request the sweep sent: its request id, and the orders it names, in its items' order (none
-/// for an instrument cancel-all).
+/// A request the sweep, or the Exit path ([`crate::exit`]), sent: its request id, and the orders
+/// it names, in its items' order (none for an instrument cancel-all).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sent {
     pub rpc: RpcId,
@@ -184,7 +193,7 @@ pub struct Sent {
 /// Why a cancel fbc-oms built was not handed to the session.
 #[derive(Debug)]
 pub enum SendError {
-    /// fbc-oms did not authorize it for the sweep's account.
+    /// fbc-oms did not authorize it for the caller's account.
     Unauthorized(IssueRefusal),
     /// The link did not submit it: the session refused it, or the link models no such command.
     Unsubmitted(String),
@@ -316,7 +325,8 @@ impl Sweep {
     /// and a place's, or a cancel's naming no order on the market, makes nothing due; and before
     /// places a refusal of one of the sweep's for another reason than that its order already
     /// ended or is not known fails it. The note's request must not be released yet
-    /// ([`Link::release`]): the link then no longer says it is a cancel.
+    /// ([`Link::release`]), nor the link's notes forgotten again since the [`Link::forget`] that
+    /// handed the note over: the link then no longer says it is a cancel.
     pub fn observe(&mut self, link: &Link, note: &Note) {
         match note {
             Note::Submitted {
@@ -497,26 +507,39 @@ impl Sweep {
         link.reg().cancel_many(&open, caps).commands
     }
 
-    /// Authorizes `cmd` for the sweep's account and submits it through the link: what was sent.
+    /// Sends `cmd` for the sweep's account ([`send_cancel`]) and waits on its answers: what was
+    /// sent.
     fn send(
         &mut self,
         link: &mut Link,
         orders: &ExecOrders,
         cmd: PermittedCommand,
     ) -> Result<Sent, SendError> {
-        let auth = link
-            .reg()
-            .authorize(self.acct, cmd)
-            .map_err(SendError::Unauthorized)?;
-        let rpc = link.submit(orders, auth).map_err(SendError::Unsubmitted)?;
-        let names = link.cids_of(rpc);
+        let sent = send_cancel(link, orders, self.acct, cmd)?;
         let answers = Answers {
-            items: names.len().max(1),
+            items: sent.names.len().max(1),
             whole: None,
             by_item: BTreeMap::new(),
         };
-        self.answers.insert(rpc, answers);
-        self.sent.push(rpc);
-        Ok(Sent { rpc, names })
+        self.answers.insert(sent.rpc, answers);
+        self.sent.push(sent.rpc);
+        Ok(sent)
     }
+}
+
+/// Authorizes `cmd`, a cancel fbc-oms built, for `acct` and submits it through the link to the
+/// session `orders` reaches: what was sent.
+pub(crate) fn send_cancel(
+    link: &mut Link,
+    orders: &ExecOrders,
+    acct: AccountKey,
+    cmd: PermittedCommand,
+) -> Result<Sent, SendError> {
+    let auth = link
+        .reg()
+        .authorize(acct, cmd)
+        .map_err(SendError::Unauthorized)?;
+    let rpc = link.submit(orders, auth).map_err(SendError::Unsubmitted)?;
+    let names = link.cids_of(rpc);
+    Ok(Sent { rpc, names })
 }

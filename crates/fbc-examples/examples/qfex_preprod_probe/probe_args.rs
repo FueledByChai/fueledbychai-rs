@@ -5,6 +5,10 @@
 //! [`Options`] every run takes ([`Parsed::Places`]): the place stages' flags, each refused before
 //! anything connects, naming the flag and never its value (decisions 0113 and 0148 item 7, and
 //! 0151 items 1 and 4).
+//!
+//! `--trades-by-order` (FBC-cz6w) parses into [`Parsed::ByOrder`]: the trades-by-order step, on
+//! production alone and refused beside `--arm`, `--place-stages` and `--hold-secs`, naming each
+//! (decision 0164 item 11).
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +24,7 @@ use fbc_venue_qfex::probe::{
 use rust_decimal::Decimal;
 
 use crate::auth_qfex::{Armed, PUBLIC_VAR, SECRET_VAR, SUB_ID_VAR, SUB_PUBLIC_VAR, SUB_SECRET_VAR};
+use crate::by_order::{self, ByOrder};
 use crate::ledger::{self, Bounds, MAX_AGE_S, MAX_ENTRIES, MAX_FLATTEN_ATTEMPTS, MAX_SPAN_S};
 use crate::testnet;
 
@@ -34,6 +39,7 @@ pub const RESYNC_TIMEOUT: Duration = Duration::from_secs(30);
 /// The help text `--help` prints.
 pub fn usage() -> String {
     let resync = RESYNC_TIMEOUT.as_secs();
+    let max_by_order = by_order::MAX_ORDERS;
     format!(
         "\
 qfex_preprod_probe: stage one of the QFEX probe (decision 0132 item 7, FBC-l931): on QFEX's
@@ -62,28 +68,34 @@ locked one, or one from before the MDS connection's current epoch;
 and refuses either cap below three of the instrument's minimum size at the touch.
 
 Each account's drop test starts only once the one before ended with no stop. Drop session one:
-every named account read clean, the account's drop registry built
-(CodProbeRun::owner_supervised_places on its one market, its CancelOnlyTrip given to the journal
-before any market arms, decision 0139) and seeded flat (decision 0148 item 3); one session that
-arms cancel-on-disconnect, its arm accepted and its resync applied; Start under the market lease;
-X, one post-only GTC at the instrument's minimum size --away-bps behind the touch, its client id
-minted under the run's namespace lease, as an fbc-oms authorization (until an ACK echoes our
-client id, a session places at most one post-only GTC far from the touch, decision 0132 item 7);
-X's ACK or its deadline; the streams compared with never-arming reads at --read-interval-ms, at
-most 10 within --agree-wait-ms, every frame charged to the shared limiter first; a graceful
-close; then the read of every named account and of X and its trades. Drop session two: every
-named account read again, X alone admitted, as one open order on its symbol (decision 0132 item
-7, 0144 item 4); a session on the same registry, seeded nothing, its arm accepted (a CANCELLED of
-X in the arm's window recorded); Y, placed as X was; Y's ACK or its deadline; one never-arming
-read before the drop; then the abrupt drop of its connection, with no WebSocket close. From the
-first arm to the last read nothing cancels X or Y, nothing reconnects and no later arm is sent.
-After the drop: reads of the account at --read-interval-ms until X and Y are absent or
---agree-wait-ms ends, then the trades since X's send and GET /user/historic-orders; the
-account's verdict, judged in this run and never carried to another, passes only when X and Y
-are absent, named by no trades row and listed by historic-orders (decision 0132 item 4, 0151
-item 13); then the read of every named account. A failed verdict, an arm-time cancel of X QFEX
-did not report, or a fill of X or Y the reads show (the position yours, 0151 item 9) stops the
-run, so nothing more is placed on that account or any other. With no stop, stage two follows.
+every named account read clean, the account's own read also reading its trades, whose trade ids the
+reads after the session leave out (QFEX answers an account's earlier trades whatever start_ts
+says), the account's drop registry built (CodProbeRun::owner_supervised_places on its one market,
+its CancelOnlyTrip given to the journal before any market arms, decision 0139) and seeded flat
+(decision 0148 item 3); one session that arms cancel-on-disconnect, its arm accepted and its resync
+applied; Start under the market lease; X, one post-only GTC at the instrument's minimum size
+--away-bps behind the touch, its client id minted under the run's namespace lease, as an fbc-oms
+authorization (until an ACK echoes our client id, a session places at most one post-only GTC far
+from the touch, decision 0132 item 7); X's ACK or its deadline; the streams compared with
+never-arming reads at --read-interval-ms, at most 10 within --agree-wait-ms, every frame charged to
+the shared limiter first; a graceful close; then the read of every named account and of X and its
+trades. Drop session two: every named account read again, X alone admitted, as one open order on
+its symbol (decision 0132 item 7, 0144 item 4); a session on the same registry, seeded nothing, its
+arm accepted (a CANCELLED of X in the arm's window recorded); Y, placed as X was; Y's ACK or its
+deadline; one never-arming read before the drop; then the abrupt drop of its connection, with no
+WebSocket close. From the first arm to the last read nothing cancels X or Y, nothing reconnects and
+no later arm is sent. After the drop: reads of the account at --read-interval-ms until X and Y are
+absent or --agree-wait-ms ends, then the trades since X's send (each row naming X or Y, or new
+since the read before drop session one) and GET /user/historic-orders from 600 s before X's send,
+never past the latest 1000 orders QFEX keeps (a refused page's title and detail printed, ids
+blanked), and, once those reads show X and Y absent, the account flat and no other order, read
+again every 5 s until it lists X and Y or --history-wait-ms from its start ends, since QFEX's
+history lags its cancels, each order's lag kept as a fence met; the account's verdict, judged in
+this run and never carried to another, passes only when X and Y are absent, named by no trades row
+and listed by historic-orders (decision 0132 item 4, 0151 item 13); then the read of every named
+account. A failed verdict, an arm-time cancel of X QFEX did not report, or a fill of X or Y the
+reads show (the position yours, 0151 item 9) stops the run, so nothing more is placed on that
+account or any other. With no stop, stage two follows.
 
 Stage two (FBC-su9i) is judged on this run alone, in memory: its exact-echo gate opens only once an
 order_response ACK in this run echoed one of our client ids byte for byte (decision 0148 item 2; an
@@ -95,14 +107,17 @@ named account whose drop test passed in this run in turn: every named account re
 registry built, tripped and seeded flat; one session armed, resynced and Started; then, only while
 no registry of the run holds another order of ours open, in flight or Unknown and no named account's
 read shows one (decision 0148 item 6, X and Y counted ended only on 0151 item 5's three reads after
-the drop), one post-only GTC at the instrument's minimum size at the far touch, through it, to show
-how QFEX refuses it (CANCELLED, a status the adapter does not map, or an err echo, each recorded);
-its end or its deadline (--rpc-timeout-ms), a place never answered, or refused by a status the
-adapter does not map or by an err echo, ending Unknown, never resent and counted resting (decision
-0005); the streams compared with the reads; then every order of ours cancelled by venue id before
-the session stops, and the read of every named account. A fill of it is flattened (below) and stops
-the run (UnexpectedFill); an order of ours still resting after the session, read or counted resting,
-an Unknown place included, stops it too (LeftResting), as does a named account that cannot be read
+the drop), one post-only GTC at the instrument's minimum size --cross-through-bps through the far
+touch (above the ask for a buy, below the bid for a sell), to show how QFEX refuses it (CANCELLED, a
+status the adapter does not map, or an err echo, each recorded); its end or its deadline
+(--rpc-timeout-ms), a place never answered, or refused by a status the adapter does not map or by an
+err echo, ending Unknown, never resent and counted resting (decision 0005); the streams compared
+with the reads; then every order of ours cancelled by venue id before the session stops, and the
+read of every named account. A fill of it is flattened (below) and stops the run (UnexpectedFill),
+the report telling it by the fill's aggressor_side: our side, it crossed and traded as a taker; the
+other side, it rested, not crossing on arrival, and filled as a maker; absent or unreadable, not
+known (FBC-erp4); an order of ours still resting after the session, read or counted resting, an
+Unknown place included, stops it too (LeftResting), as does a named account that cannot be read
 after it. With no stop the account's taker IOC session follows, before the next account's crossing
 session (FBC-ou9g): every named account read clean, its take registry built, tripped and seeded
 flat; one session armed, resynced and Started; then, only while no other order of ours is open, in
@@ -127,25 +142,27 @@ the pager stops the run (RateRefused(Pager)); a fill of a stage-three order is f
 stops it (UnexpectedFill). Then every order of ours cancelled by venue id before the session stops,
 and the read of every named account. After a taker IOC session that did not stop the run, the taker
 IOC's and its flatten IOCs' get_user_trades rows since its send and GET /user/historic-orders are
-read on a socket that never arms, for the trade items below. With no stop the run ends after the
-last account's stage three. The report answers decision 0132's list for each named account, each
-item in words or as fences met, from what the run showed, and not measured where it did not: what
-answers an arm, whether enabling cancels open orders and whether QFEX reports it, the drop test,
-whether a graceful close cancels, whether the other named accounts stayed clean, the client ids'
-full length, how long ACK takes for post-only and other places against the speed bump's hold, what
-historic-orders shows of each order of ours that ended, what kind of time a trade's timestamp is and
-whether its trade_id is the fills channel's, which side field a trades row carries, how the pages
-behave at their boundaries, what open_orders counts, the lag between the streams and the reads, each
-resync against REST's open_orders and its full pages, any trades row naming an order the codec did
-not place, the refusals by session and read socket, and the fill ledgers. It also gives the
-characters our client ids exercised (the rest not measured), whether QFEX accepted add_order as
-encoded, whether ACK, rejects and fills echo our client id exactly, which statuses are rejects and
-ends, how each crossing post-only was refused, and, of each taker IOC, how it came back, the taker
-fee's sign (paid, zero or received; no amount) and the order of its final order_response and its
-fill_response (FBC-tfxk); and what the run declares and leaves you: the key
-qfex.exec.production_places = probe_place_stages, the CodProbeRun declarations, the fences met
-(never their values), --sole-trader and your confirmations as unchecked, and every hand action (the
---reconciled declaration, and any hand cancel or hand close the run leaves).
+read on a socket that never arms, for the trade items below, the rows judged being those naming one
+of them or new since the account's read before the session, which reads its trades too. With no
+stop the run ends after the last account's stage three. The report answers decision 0132's list for
+each named account, each item in words or as fences met, from what the run showed, and not measured
+where it did not: what answers an arm, whether enabling cancels open orders and whether QFEX
+reports it, the drop test, whether a graceful close cancels, whether the other named accounts
+stayed clean, the client ids' full length, how long ACK takes for post-only and other places
+against the speed bump's hold, what historic-orders shows of each order of ours that ended, what
+kind of time a trade's timestamp is and whether its trade_id is the fills channel's, which side
+field a trades row carries, how the pages behave at their boundaries, what open_orders counts, the
+lag between the streams and the reads, each resync against REST's open_orders and its full pages,
+any trades row naming an order the codec did not place, the refusals by session and read socket,
+and the fill ledgers. It also gives the characters our client ids exercised (the rest not
+measured), whether QFEX accepted add_order as encoded, whether ACK, rejects and fills echo our
+client id exactly, which statuses are rejects and ends, how each crossing post-only was refused,
+and, of each taker IOC, how it came back, the taker fee's sign (paid, zero or received; no amount)
+and the order of its final order_response and its fill_response (FBC-tfxk); and what the run
+declares and leaves you: the key qfex.exec.production_places = probe_place_stages, the CodProbeRun
+declarations, the fences met (never their values), --sole-trader and your confirmations as
+unchecked, and every hand action (the --reconciled declaration, and any hand cancel or hand close
+the run leaves).
 
 Each stop decisions 0132 item 7 and 0148 item 8 name stops the run by name, with the read of every
 named account after it, the report and the stop marker: an order event or fill of ours without our
@@ -211,13 +228,45 @@ sessions and fills (decision 0132 item 5). Then, before each session, it reads t
 configuration names: the primary account, and the subaccount {SUB_ID_VAR} names when it is set
 (GET /user/positions, and get_user_orders on a trade socket that never arms). A session starts
 only when every one of them holds no open order (none on the page, none counted by REST) and a
-flat position. It sends no GET /user/subaccounts (decision 0144): before each run, confirm in
-QFEX's app that the user has no subaccount the configuration does not name, which the probe
-cannot check. {SUB_ID_VAR} must name a subaccount, never the primary account. Each session
-arms once and resyncs. Once the arm has its outcome (its answer, or Unknown at its deadline)
-and the resync has ended, or at the connection's end, --session-wait or its registry's span
-bound, the program stops it, through its stop control, with no second connection attempt. The
-sessions run one after the other, so no two arms are ever in flight across the user.
+flat position. It sends no GET /user/subaccounts (decision 0144), and never reads, arms or
+places on a subaccount the configuration does not name. Every run, whether or not such a
+subaccount exists, rests on the owner's steps of decision 0159 items 2 to 5, which the probe
+cannot check and the examples' README gives in full. Before the run the owner lets any deposit,
+withdrawal or transfer pending into or out of such a subaccount settle, then stops every client
+of every account of the user, a read-only one included, and anything that would start one; in
+QFEX's app cancels every open order, TWAP and stop order (take-profit and stop-loss included) on
+every account of the user, and only then closes every position; checks there that no account
+shows any of them and that nothing is pending into or out of such a subaccount, anything shown
+but a position the app will not close sending the owner back to the first step, and a position
+the app will not close keeping every run from starting until it is gone; then closes that
+session, noting when it closed (the check's time), and starts the run at least 60 s after the
+check's time. From that stopping until the owner's look after the run (the window) each such
+subaccount stays idle: no program or API client connects to it, a read-only one included, no
+transfer, deposit or withdrawal moves funds into or out of it, and no app session acts on it but
+that clearing; from the check on it also stays empty, holding no position and no open order,
+TWAP or stop order; and no client but the probe connects to any account of the user. A run that
+arms (stage one with --arm, or the place stages) goes through a SOCKS5 proxy (--socks5) whose
+connections to QFEX leave from a host the owner controls, other than the probe's; after the run,
+once that host can reach QFEX, the owner stops the proxy there (for an SSH tunnel, whose SOCKS
+port is on the probe's host, the tunnel's session on the far host, not only its client) and
+starts it again, before the hand actions. After a run that armed with no such proxy, no hand
+action follows, and the window stays open, each such subaccount empty and idle, until a decision
+record decides. The hand actions, on the named accounts alone, cancel every open order, TWAP or
+stop order they show, then close their positions; once those cancels are seen ended and at least
+60 s after the last app session since the run closed, where decision 0159 item 5 asks for it,
+the owner makes the probe's read, one run that only holds (--hold-secs 5, with neither --arm nor
+--place-stages) on the same configuration, for which the window's first step holds and the hand
+actions stand for its clearing and check, and which is no run for the hand actions or for what
+would show decision 0159 wrong; a position decision 0159 item 5 holds back for that read is
+closed only after it; last, the owner looks in QFEX's app at each such subaccount's history
+since the check's time. If that look shows an order, TWAP or stop order placed, triggered or
+cancelled, a trade, a position, or a transfer, deposit or withdrawal, no further run is made
+until a decision record decides. {SUB_ID_VAR} must name a subaccount, never the primary account.
+Each session arms once and resyncs. Once the arm has its outcome (its answer, or Unknown at its
+deadline) and the resync has ended, or at the connection's end, --session-wait or its registry's
+span bound, the program stops it, through its stop control, with no second connection attempt.
+The sessions run one after the other, so no two of the probe's arms are ever in flight at once,
+and no other connection of the user arms meanwhile, since none connects (decision 0159 item 2).
 
 The liveness hold (decision 0146), before any session and while no other connection of the
 probe is open, reads the named accounts as before a session, then opens one trade connection on
@@ -246,11 +295,43 @@ To hold on QFEX production (decision 0146 item 1), with no session:
   cargo run -p fbc-examples --example qfex_preprod_probe -- --production \\
       --evidence-dir /abs/new/dir --hold-secs <S> --socks5 <HOST:PORT>
 
-Two conditions of such a run, which the probe cannot check and its report states (decision
-0146 item 3): confirm in QFEX's app before the run that the user has no subaccount the
-configuration does not name, and let nothing trade on any account of the user from the first
-read to the last. Read report.md before committing it, beside a README of your own, under
-fixtures/qfex/exec-recorded/hold-production/ (hold/ for pre-production); no frame is committed.
+Two conditions of such a run, which the probe cannot check and its report states (decision 0146
+item 3, as decision 0159 item 8 reads it): the owner's steps of decision 0159 items 2 to 5
+above, and, in place of decision 0146 item 3's assertion, that nothing but the probe connects to
+or trades on any account of the user from the first read to the last. Read report.md before
+committing it, beside a README of your own, under fixtures/qfex/exec-recorded/hold-production/
+(hold/ for pre-production); no frame is committed. A run that only holds made as decision 0159
+item 5's read measures no liveness, and its report is not committed.
+
+With --trades-by-order (FBC-cz6w, decision 0164 item 11), on production alone (--production) and
+as a run of its own, beside no --arm, --place-stages or --hold-secs, so nothing in it arms or
+places, it makes the read-only capture decision 0164 item 11 asks for before FBC-cnyh's record
+may admit the codec's per-order trades read on production. After the reads of every named account
+as before a session, on each named account in turn, one trade socket sends its authentication and
+then get_user_trades pages alone (no arm, subscription, place or cancel): the account's whole
+trade history from start_ts 0 at --page-size, as the read before a session reads it (cut at 60 s,
+or at a full page repeating the page before it), each order it names kept in memory up to N; for
+each kept order, decision 0164 item 5's request,
+{{\"type\":\"get_user_trades\",\"params\":{{\"limit\":L,\"offset\":O,\"order_id\":\"V\"}}}},
+its body the adapter's user_trades_by_order_body, first at --page-size, then at a page size of 1,
+each paged by offset to a short page, a full page that gave no new row, or the order's rows and one
+page more; then one page asked for an id the run made and never placed. Every frame is charged to
+the shared limiter first, and one without room is not sent; a provider rate refusal or Ctrl-C
+stops the step and the run; any other answer that is no page ends that read alone, and a page not
+answered ends the account's reads. Then every named account is read again. Its report and
+evidence give counts alone, never an id, price, size or amount: the rows naming another order on
+a page asked by order_id, whether each order's trade ids equal those the whole read listed,
+whether each next offset at a page size of 1 gave a new row, whether the never-placed id gave an
+empty page, the envelope and the most rows one page gave beside its limit. It writes no frame and
+no fixture. Its two conditions are the hold's, its second read from the first read before the step
+to the last after it. Ctrl-C from the step's first socket until its last closed is the step's; at
+any other time it ends the program at once, writing no report.
+
+  cargo run -p fbc-examples --example qfex_preprod_probe -- --production \\
+      --evidence-dir /abs/new/dir --trades-by-order <N> --socks5 <HOST:PORT>
+
+Read report.md and evidence.json before committing them, beside a README of your own, under
+fixtures/qfex/exec-recorded/trades-by-order-production/ (FBC-0hkx).
 
 Usage: cargo run -p fbc-examples --example qfex_preprod_probe -- [OPTIONS]
 
@@ -282,9 +363,15 @@ Options:
                            none of it, --arm and --place-stages is refused
   --hold-account <ACCOUNT> the account the hold authenticates as: primary (the default with
                            --hold-secs), or subaccount (the one {SUB_ID_VAR} names)
+  --trades-by-order <N>    the read-only capture of decision 0164 item 11 (above): each named
+                           account's trades read by order_id for up to N orders of its whole
+                           history, 1 to {max_by_order}; no default; with --production alone, and
+                           refused with --arm, --place-stages or --hold-secs, or given twice
   --rpc-timeout-ms <MS>    the arm's deadline, its window of capture: 501 to 60000 (default
                            10000); it must exceed QFEX's 500 ms speed bump
-  --page-size <N>          the get_user_orders page each read asks for, 1 to 1000 (default 1000)
+  --page-size <N>          the get_user_orders page each read asks for, 1 to 1000 (default 1000);
+                           also each session's qfex.exec.page_size and the trades-by-order step's
+                           configured page size
   --read-wait-ms <MS>      how long each read waits for its answer, 1 to 120000 (default 10000)
   --connect-wait-ms <MS>   how long a connection may take to open, 1 to 120000 (default 10000)
   --session-wait <S>       the longest one session runs before the program stops it, up to 3600
@@ -321,8 +408,19 @@ Options:
                            fixture
   --side <SIDE>            required, buy or sell, no default: the side of every place but a
                            flatten's, which takes the other
-  --sole-trader            required: no other process, Java or Rust, trades any account of the
-                           user (decision 0148 item 7)
+  --sole-trader            required: the owner's declaration of any deposit, withdrawal or
+                           transfer pending into or out of a subaccount the configuration does
+                           not name let settle, then every client of every account of the user
+                           stopped, every account of the user cleared and checked in QFEX's app
+                           to hold no position and no open order, TWAP or stop order, with
+                           nothing pending into or out of such a subaccount at that check, the
+                           app session of that check closed, and the run started at least one
+                           declared rate window after it closed; and, from that stopping until
+                           the owner's look after the run, each such subaccount idle and, from
+                           that check on, empty, no client but the probe connected to any
+                           account of the user, named or not, and app sessions opened only for
+                           the owner's steps before and after the run, as decision 0159 item 6
+                           reads the flag (decision 0148 item 7)
   --resting-cap-usd <USD>  required, positive, no default: the resting cap (decision 0113)
   --inventory-cap-usd <USD>
                            required, positive, no default: the inventory cap; both caps are
@@ -331,6 +429,14 @@ Options:
   --away-bps <BPS>         required: how far behind the touch a resting order rests, 20 to 10000
   --flatten-cap-bps <BPS>  required: how far through the touch it crosses a flatten IOC may be
                            priced, at least 1 and below --away-bps
+  --cross-through-bps <BPS>
+                           required: how far through the far touch stage two's crossing
+                           post-only is priced (above the ask for a buy, below the bid for a
+                           sell), at least 1 and at most --flatten-cap-bps, snapped back toward
+                           the touch, so a quote moved away before it arrives still leaves it
+                           crossing (FBC-erp4), and refused at the preflight and as the order is
+                           placed where it moves it no whole tick through; the taker IOC stays
+                           at the far touch
   --flatten-attempts <N>   required: the flatten IOCs an account may place in a run, 1 to 3
   --namespace <N>          required: the client-id namespace, 1 to 65535
   --lease-dir <DIR>        the place stages' lease directory, an absolute path (default
@@ -349,10 +455,18 @@ Options:
                            at most {MAX_READS} in all (0151 item 4)
   --touch-max-age-ms <MS>  required, 1 to 60000: a touch older than this is not priced from,
                            in the preflight and when X and Y are priced
+  --history-wait-ms <MS>   1 to 600000 (default {HISTORY_WAIT_MS}): how long the read after the
+                           drop, once the reads after it show X and Y absent, the account flat
+                           and no other order, and the taker IOC's read GET /user/historic-orders
+                           again, every 5 s, until it lists every order they are read for, since
+                           QFEX's history lags its cancels; an order not listed by then fails the
+                           drop test as before (FBC-wwoo)
   --trade-url <URL>        default {PREPROD_TRADE}, or {PRODUCTION_TRADE} with --production
   --rest-url <URL>         default {PREPROD_REST}, or {PRODUCTION_REST} with --production
   --mds-url <URL>          default {PREPROD_MDS}, or {PRODUCTION_MDS} with --production
-  --socks5 <HOST:PORT>     connect through this SOCKS5 proxy (default: directly)
+  --socks5 <HOST:PORT>     connect through this SOCKS5 proxy (default: directly); a run that
+                           arms goes through one whose connections to QFEX leave from a host the
+                           owner controls, other than the probe's (decision 0159 item 5)
   --help                   print this help, and run nothing
 
 Credentials, from the environment only:
@@ -443,6 +557,11 @@ pub const MAX_READS: u64 = 10;
 /// The longest `--registry-span` a place-stage run takes: an hour (decision 0148 item 7).
 pub const MAX_PLACE_SPAN_S: u64 = 3600;
 
+/// `--history-wait-ms`'s default: five minutes (FBC-wwoo). On FBC-9sk2's third place-stage run
+/// QFEX production's history listed neither of the drop test's orders on the read after the drop,
+/// and listed both within about 160 s of that read's start; the true lag is not known.
+pub const HISTORY_WAIT_MS: u64 = 300_000;
+
 /// The longest venue symbol `--symbol` takes.
 pub const MAX_SYMBOL: usize = 32;
 
@@ -465,6 +584,10 @@ pub struct Places {
     /// `--flatten-cap-bps`: how far through the touch it crosses a flatten IOC may be priced, at
     /// least 1 and below `away_bps`.
     pub flatten_cap_bps: u32,
+    /// `--cross-through-bps`: how far through the far touch stage two's crossing post-only is
+    /// priced, at least 1 and at most `flatten_cap_bps` (FBC-erp4); one that moves it no whole
+    /// tick through the far touch is refused (`market::NOT_THROUGH`).
+    pub cross_through_bps: u32,
     /// `--flatten-attempts`: the flatten IOCs an account may place in a run, 1 to 3.
     pub flatten_attempts: u64,
     /// `--namespace`: the client-id namespace, which the run mints under its lease in
@@ -487,6 +610,10 @@ pub struct Places {
     pub read_interval: Duration,
     /// `--touch-max-age-ms`: a touch older than this is not priced from.
     pub touch_max_age: Duration,
+    /// `--history-wait-ms`, or [`HISTORY_WAIT_MS`]: how long the reads that judge or report the
+    /// ends of orders of ours on `GET /user/historic-orders` wait for it to list them, from each
+    /// read's start (FBC-wwoo). The report names it only as the bound the owner set.
+    pub history_wait: Duration,
     /// What a test asks of the run beyond its flags ([`TestHooks`]): never in the program.
     #[cfg(test)]
     pub test: TestHooks,
@@ -540,6 +667,46 @@ pub struct TestHooks {
     /// item 11's local cause, which no answer of the QFEX model reaches, since a cancel is
     /// refused locally only for an order whose venue id is not known.
     pub refuse_stop_cancels: bool,
+    /// The start the run's mint takes its floor from ([`crate::places::RunLeases::open`]) in
+    /// place of now on the wall clock (FBC-uply): the digits of the client ids it mints follow
+    /// from that floor, so a test asserting which characters an `ACK` echoed fixes it.
+    pub mint_start: Option<fbc_core::WallNs>,
+}
+
+/// What a trades-by-order test asks of the step beyond its command line ([`ByOrder::test`]), as
+/// [`TestHooks`] does of a place-stage run, to reach a path no flag and no answer of the QFEX
+/// model reaches: compiled into the test binary alone, so the program has none, and every parsed
+/// run has each off. `Copy`, as [`ByOrder`] is.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepHooks {
+    /// The step's `n`th frame written on a step socket, from 0 across the run, each socket's
+    /// authentication included, queued on the socket and not flushed, and then its write ended
+    /// as [`Uncertain`] says (FBC-cz6w, Codex's review of PR #319): a write whose frame may yet go
+    /// out with the socket's next write, which no answer of the QFEX model reaches, since on
+    /// loopback every write finishes at once.
+    pub uncertain_step_write: Option<(usize, Uncertain)>,
+    /// The step's `n`th step socket, from 0 across the run, held as it closes, its close frame
+    /// written (or, the shared limiter having no room for it, the socket dropped), for the time
+    /// given before its close returns (FBC-cz6w, Codex's review of PR #319): a close still under
+    /// way, as one over a slow network is, during which a test presses Ctrl-C; on loopback every
+    /// close finishes at once.
+    pub step_close_wait: Option<(usize, Duration)>,
+    /// On each account, the step's first drawn never-placed id the first order the whole read
+    /// kept, in place of one from the run's nonce source (FBC-beva): a draw the redraw must pass
+    /// over, which no run meets in practice, since a random version-4 UUID's colliding with an
+    /// order id is not expected.
+    pub never_listed: bool,
+}
+
+/// How [`StepHooks::uncertain_step_write`] ends the write it queued.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Uncertain {
+    /// It never finishes, so `--read-wait-ms` ends it, as a peer that stopped reading would.
+    Hangs,
+    /// It fails as the socket's refusal of a frame would.
+    Fails,
 }
 
 /// Where [`TestHooks::kill_in_flatten`] Kills the flatten's market.
@@ -595,6 +762,9 @@ pub enum Parsed {
     Run(Box<Options>),
     /// A place-stage run (`--place-stages`): its options, and what the place stages ask for.
     Places(Box<Options>, Box<Places>),
+    /// A trades-by-order run (`--trades-by-order`, FBC-cz6w): its options, and the most orders
+    /// it reads by order id.
+    ByOrder(Box<Options>, ByOrder),
 }
 
 /// The place stages' flags as typed, each checked as it is read, before they are put together
@@ -613,6 +783,7 @@ struct PlaceArgs {
     inventory_cap_usd: Option<Decimal>,
     away_bps: Option<u32>,
     flatten_cap_bps: Option<u32>,
+    cross_through_bps: Option<u32>,
     flatten_attempts: Option<u64>,
     namespace: Option<u16>,
     lease_dir: Option<PathBuf>,
@@ -620,6 +791,7 @@ struct PlaceArgs {
     agree_wait: Option<Duration>,
     read_interval: Option<Duration>,
     touch_max_age: Option<Duration>,
+    history_wait: Option<Duration>,
 }
 
 impl PlaceArgs {
@@ -667,6 +839,10 @@ impl PlaceArgs {
                 self.flatten_cap_bps = Some(number(flag, &value()?, 1, 9_999)? as u32);
                 "--flatten-cap-bps"
             }
+            "--cross-through-bps" => {
+                self.cross_through_bps = Some(number(flag, &value()?, 1, 9_999)? as u32);
+                "--cross-through-bps"
+            }
             "--flatten-attempts" => {
                 let attempts = number(flag, &value()?, 1, MAX_FLATTEN_ATTEMPTS)?;
                 self.flatten_attempts = Some(attempts);
@@ -698,6 +874,11 @@ impl PlaceArgs {
                 let ms = number(flag, &value()?, 1, 60_000)?;
                 self.touch_max_age = Some(Duration::from_millis(ms));
                 "--touch-max-age-ms"
+            }
+            "--history-wait-ms" => {
+                let ms = number(flag, &value()?, 1, 600_000)?;
+                self.history_wait = Some(Duration::from_millis(ms));
+                "--history-wait-ms"
             }
             _ => return Ok(false),
         };
@@ -735,8 +916,16 @@ fn places(
     let need = |flag: &str| format!("{flag} is required with --place-stages: it has no default");
     if !args.sole_trader {
         return Err(format!(
-            "{}: no other process, Java or Rust, may trade any account of the user while the place \
-             stages run (decision 0148 item 7)",
+            "{}: it is the owner's declaration of any deposit, withdrawal or transfer pending into \
+             or out of a subaccount the configuration does not name let settle, then every client \
+             of every account of the user stopped, every account of the user cleared and checked \
+             in QFEX's app to hold no position and no open order, TWAP or stop order, with nothing \
+             pending into or out of such a subaccount at that check, the app session of that check \
+             closed, and the run started at least one declared rate window after it closed; and, \
+             from that stopping until the owner's look after the run, each such subaccount idle \
+             and, from that check on, empty, no client but the probe connected to any account of \
+             the user, named or not, and app sessions opened only for the owner's steps before and \
+             after the run, as decision 0159 item 6 reads the flag (decision 0148 item 7)",
             need("--sole-trader")
         ));
     }
@@ -748,6 +937,16 @@ fn places(
         return Err(
             "--flatten-cap-bps must be below --away-bps (decision 0148 item 7; the values \
                     are not shown)"
+                .to_owned(),
+        );
+    }
+    let cross_through_bps = args
+        .cross_through_bps
+        .ok_or_else(|| need("--cross-through-bps"))?;
+    if cross_through_bps > flatten_cap_bps {
+        return Err(
+            "--cross-through-bps must be at most --flatten-cap-bps (FBC-erp4; the values are not \
+             shown)"
                 .to_owned(),
         );
     }
@@ -794,6 +993,7 @@ fn places(
             .ok_or_else(|| need("--inventory-cap-usd"))?,
         away_bps,
         flatten_cap_bps,
+        cross_through_bps,
         flatten_attempts: args
             .flatten_attempts
             .ok_or_else(|| need("--flatten-attempts"))?,
@@ -806,6 +1006,7 @@ fn places(
         touch_max_age: args
             .touch_max_age
             .ok_or_else(|| need("--touch-max-age-ms"))?,
+        history_wait: (args.history_wait).unwrap_or(Duration::from_millis(HISTORY_WAIT_MS)),
         #[cfg(test)]
         test: TestHooks::default(),
     })
@@ -908,6 +1109,8 @@ pub fn parse_with_home(
     let (mut hold_secs, mut hold_account) = (None, None);
     // The place stages' flags (FBC-c6kw): none unless --place-stages asks for them.
     let mut place = PlaceArgs::default();
+    // The trades-by-order step (FBC-cz6w): none unless --trades-by-order asks for it.
+    let mut by_order: Option<u16> = None;
     let mut argv = argv.into_iter();
     while let Some(arg) = argv.next() {
         let mut value = || {
@@ -927,6 +1130,17 @@ pub fn parse_with_home(
             "--arm" => arms.push(armed(&value()?, &arms)?),
             "--hold-secs" => hold_secs = Some(secs(&arg, &value()?, MAX_HOLD_S)?),
             "--hold-account" => hold_account = Some(held(&value()?)?),
+            "--trades-by-order" if by_order.is_some() => {
+                return Err(
+                    "--trades-by-order is given twice: it is given once (the values are \
+                            not shown)"
+                        .to_owned(),
+                );
+            }
+            "--trades-by-order" => {
+                let max = number(&arg, &value()?, 1, u64::from(by_order::MAX_ORDERS))?;
+                by_order = Some(max as u16);
+            }
             "--rpc-timeout-ms" => rpc_timeout_ms = number(&arg, &value()?, 501, 60_000)?,
             "--page-size" => page_size = number(&arg, &value()?, 1, 1000)? as u16,
             "--read-wait-ms" => read_wait = millis(&arg, &value()?)?,
@@ -955,12 +1169,15 @@ pub fn parse_with_home(
         }
         (None, None) => None,
     };
+    if by_order.is_some() {
+        refuse_beside_by_order(&arms, hold.is_some(), place.asked, production)?;
+    }
     if let (false, Some(flag)) = (place.asked, place.seen.first()) {
         return Err(format!(
             "{flag} is a place stage's flag: give --place-stages too"
         ));
     }
-    if arms.is_empty() && hold.is_none() && !place.asked {
+    if arms.is_empty() && hold.is_none() && !place.asked && by_order.is_none() {
         return Err(
             "--arm or --hold-secs is required, or --place-stages: arm on primary, subaccount or \
              both, hold a connection, run the place stages' preflight, or hold first"
@@ -1012,10 +1229,53 @@ pub fn parse_with_home(
         ledger,
         rate_user: USER,
     });
-    Ok(match places {
-        Some(places) => Parsed::Places(opts, Box::new(places)),
-        None => Parsed::Run(opts),
+    Ok(match (places, by_order) {
+        (Some(places), _) => Parsed::Places(opts, Box::new(places)),
+        (None, Some(max_orders)) => Parsed::ByOrder(
+            opts,
+            ByOrder {
+                max_orders,
+                #[cfg(test)]
+                test: StepHooks::default(),
+            },
+        ),
+        (None, None) => Parsed::Run(opts),
     })
+}
+
+/// Refuses `--trades-by-order` beside `--arm` (`arms`), `--hold-secs` (`held`) or
+/// `--place-stages` (`places`), naming each, since the step is a run of its own that nothing in
+/// arms or places, and without `--production` (decision 0164 item 11 asks its capture of
+/// production).
+fn refuse_beside_by_order(
+    arms: &[Armed],
+    held: bool,
+    places: bool,
+    production: bool,
+) -> Result<(), String> {
+    let modes = [
+        ("--arm", !arms.is_empty()),
+        ("--hold-secs", held),
+        ("--place-stages", places),
+    ];
+    let beside: Vec<&str> = (modes.iter().filter(|(_, on)| *on))
+        .map(|(f, _)| *f)
+        .collect();
+    if !beside.is_empty() {
+        return Err(format!(
+            "--trades-by-order and {}: the trades-by-order step is a run of its own, read-only, \
+             so nothing in it arms or places (decision 0164 item 11); give one or the other",
+            beside.join(" and ")
+        ));
+    }
+    match production {
+        true => Ok(()),
+        false => Err(
+            "--trades-by-order runs on QFEX production alone: give --production \
+                      (decision 0164 item 11 asks for a capture of production)"
+                .to_owned(),
+        ),
+    }
 }
 
 /// The ledger's bounds of a run that arms, from its three flags, each required, and the waits

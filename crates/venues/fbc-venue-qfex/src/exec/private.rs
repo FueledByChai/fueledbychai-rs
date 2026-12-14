@@ -4,18 +4,31 @@
 //! `position_response` (`PositionPayload`). Every number is read from its own text, exactly,
 //! never through `f64` (FBC-zeb0 (c)).
 //!
-//! The recording-only codec only inspects them ([`inspect`], [`PrivateState`]), and each still
-//! ends its epoch there (FBC-zeb0). Under either probe mode (decision 0143 item 4) the codec
-//! decodes them ([`decode`], FBC-jxau, decision 0132 items 5 and 8): an `order_response` into
-//! an order update, a `fill_response` into a fill, a `position_response` into the account's
-//! position, each with no venue time (`VenueMeta::NONE`: what kind of time QFEX's timestamps
-//! are is unknown, 0132 item 5, and the probe caps declare no ordering key). A frame on a
-//! symbol the consumer's spec table does not hold pushes nothing and is counted, and one on a
-//! held symbol whose price is off the grid or whose size is off the step is refused, never
-//! rounded (decision 0147 item 2, decision 0120 item 2). An order frame never makes a fill
-//! (decision 0005): only a `fill_response` does. The resync (`resync.rs`) reads the rows of the
-//! pages it asked for here too: an open order's as an `order_response`'s ([`snapshot`]), and a
-//! trade's ([`trade`]).
+//! The recording-only codec only inspects them ([`inspect`], [`PrivateState`]), and each still ends
+//! its epoch there (FBC-zeb0). Under either probe mode (decision 0143 item 4), and with none
+//! (FBC-aecm, decision 0163 item 3), the codec decodes them ([`decode`], FBC-jxau, decision 0132
+//! items 5 and 8): an `order_response` into an order update with what may answer a place
+//! ([`Echo`], FBC-jdj7), or, of a status [`REJECTS`] lists, into a refusal; a `fill_response` into a fill, a `position_response`
+//! into the account's position, each with no venue time (`VenueMeta::NONE`: what kind of time
+//! QFEX's timestamps are is unknown, 0132 item 5, the place stages' captures zero every one and no
+//! trades row they read carried one, and the probe caps declare no ordering key). A frame on a
+//! symbol the consumer's spec table does not hold pushes nothing and is counted, and one on a held
+//! symbol whose price is off the grid or whose size is off the step is refused, never rounded
+//! (decision 0147 item 2, decision 0120 item 2). An order frame never makes a fill (decision 0005):
+//! only a `fill_response` does. The resync (`resync.rs`) reads the rows of the pages it asked for
+//! here too: an open order's as an `order_response`'s ([`snapshot`]), and a trade's ([`trade`]).
+//!
+//! A `get_order_response` ([`ORDER_ANSWER`], FBC-1ef2), which QFEX's pages give as the answer to a
+//! `get_order` query and no capture shows, is held to an `order_response`'s shape and decodes to
+//! nothing ([`answer`], [`Decoded::Answer`]): the modes that decode count it. The recording-only
+//! codec does not recognise it.
+//!
+//! An order update's filled part is the frame's `quantity` less its `quantity_remaining`, a
+//! `CANCELLED`'s and an `IOC_CANCELLED`'s included, but under `production_supervised` and
+//! `production_reconnecting` (decision 0175 item 5), where
+//! decision 0166's fence (c) sets a cancel's to zero in `mod.rs` once decision 0162 item 2 has
+//! read it there: the committed captures zero every number, so what a live `CANCELLED`'s
+//! `quantity_remaining` states is unmeasured.
 //!
 //! The members the trade socket's authentication redacts (`user_id`, `id` and the rest,
 //! `src/auth`) are never read, so a frame reads the same in replay as live.
@@ -24,8 +37,8 @@ use std::collections::HashSet;
 
 use fbc_core::{
     CancelReason, CidMatch, DecodeScope, Fee, FillEvent, FillId, FillIdent, FillOrigin,
-    InstrumentId, InstrumentSpec, Liquidity3, Lots, OrderUpdate, PxExact, Side, SignedLots,
-    SpecTable, Ticks, VenueOrderId, VenueOrderSnapshot, VenueOrderState,
+    InstrumentId, InstrumentSpec, Liquidity3, Lots, OrderUpdate, PxExact, RejectKind, Side,
+    SignedLots, SpecTable, Ticks, VenueMode, VenueOrderId, VenueOrderSnapshot, VenueOrderState,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -33,14 +46,22 @@ use rust_decimal::prelude::ToPrimitive;
 use super::ids;
 use super::json::{self, Kind, Member, Node};
 
-/// The private-state envelopes the codec recognises, each the frame's only top-level member.
-pub(crate) const ENVELOPES: [&str; 6] = [
+/// The envelope of the answer to a `get_order` query, as QFEX's pages give it, read 2026-12-11:
+/// the [get_order page](https://docs.qfex.com/websocket/channels/trade/get_order)'s example, and
+/// the trade AsyncAPI's `GetOrderResponse`, whose one member holds an `order_response`'s schema.
+/// No capture shows one (FBC-1ef2).
+pub(crate) const ORDER_ANSWER: &str = "get_order_response";
+
+/// The private-state envelopes the codec recognises, each the frame's only top-level member:
+/// [`ORDER_ANSWER`] in the modes that decode alone.
+pub(crate) const ENVELOPES: [&str; 7] = [
     "order_response",
     "fill_response",
     "all_orders_response",
     "user_trades",
     "user_trades_response",
     "position_response",
+    ORDER_ANSWER,
 ];
 
 /// An order status the codec has seen QFEX send and reads; no other is read until private
@@ -81,16 +102,18 @@ pub enum PrivateState {
     Position { position: Decimal },
 }
 
-/// Inspects `top`, a frame's top-level members: `None` when it names none of [`ENVELOPES`], an
-/// error when it names more than one, or when the one it names is not as documented. The error
-/// names what was wrong, never a value.
+/// Inspects `top`, a frame's top-level members, for the recording-only codec, which does not
+/// recognise an [`ORDER_ANSWER`]: `None` when it names none of the other [`ENVELOPES`], an error
+/// when it names more than one, or when the one it names is not as documented. The error names
+/// what was wrong, never a value. That codec ends its epoch on every one of them (FBC-zeb0), so
+/// an answer it recognised would end it too.
 pub(crate) fn inspect(
     top: &[Member<'_>],
     scope: &DecodeScope<'_>,
 ) -> Option<Result<PrivateState, &'static str>> {
     let mut found = top
         .iter()
-        .filter(|(name, _)| ENVELOPES.contains(&name.as_ref()));
+        .filter(|(name, _)| name != ORDER_ANSWER && ENVELOPES.contains(&name.as_ref()));
     let (name, body) = found.next()?;
     if found.next().is_some() {
         return Some(Err("ambiguous private envelope"));
@@ -210,16 +233,143 @@ pub(super) fn trade_rows<'n, 'a>(
     Ok(rows)
 }
 
-// ----- Decoding, under either probe mode (FBC-jxau) -----
+// ----- Decoding, under either probe mode (FBC-jxau) or with none (FBC-aecm) -----
 
-/// An `order_response` status the probe maps, from the
+/// The `order_response` statuses that refuse a new order, each with the kind it maps to: those
+/// QFEX's [enums page](https://docs.qfex.com/api-reference/enums) (its OrderStatus table,
+/// "returned on any order response", read 2026-12-10) describes as refusing an order, as
+/// decision 0132 item 8 asks, in the page's order, each to the closest fbc-core kind (FBC-jdj7,
+/// FBC-e0mj). No capture shows any of them: the place stages' run met no reject
+/// (`fixtures/qfex/exec-recorded/places-production/README.md`), so the list is the page's alone:
+///
+/// - `InvalidPrice`: `INVALID_PRICE`, a price below the symbol's minimum
+///   (`PRICE_LESS_THAN_MIN_PRICE`) or above its maximum (`PRICE_GREATER_THAN_MAX_PRICE`), off
+///   its tick (`INVALID_TICK_SIZE_PRECISION_PRICE`), or outside the permitted price band
+///   (`REJECTED_GREATER_THAN_MAX_PRICE_BAND`, `REJECTED_LESS_THAN_MIN_PRICE_BAND`), where QFEX's
+///   [risk limits](https://docs.qfex.com/qfex/risk-limits) say an order can be rejected before
+///   matching;
+/// - `InvalidQty`: `INVALID_QUANTITY`, a quantity off the symbol's lot size
+///   (`INVALID_TICK_SIZE_PRECISION_QUANTITY`), below its minimum
+///   (`QUANTITY_LESS_THAN_MIN_QUANTITY`) or above its maximum
+///   (`QUANTITY_GREATER_THAN_MAX_QUANTITY`);
+/// - `REJECTED_LESS_THAN_MIN_NOTIONAL` (notional below the minimum), `MinNotional`, and
+///   `FAILED_MARGIN_CHECK`, `Margin`;
+/// - `INVALID_ORDER_TYPE` and `INVALID_TIME_IN_FORCE` (one invalid "for this order type"),
+///   `Unsupported`;
+/// - `REJECTED_MARKET_CLOSED`, the symbol "not accepting orders", `VenueMode(Halted)`;
+/// - every other refusal the page describes, `Other`: `REJECTED` ("order rejected"),
+///   `USER_NOT_FOUND`, `PERMISSION_DENIED`, `BAD_SYMBOL` (an invalid symbol),
+///   `REJECTED_FAILED_TO_PROCESS` (failed to process the order), `INVALID_CLIENT_ORDER_ID`, and
+///   those a nearer kind would say something untrue of:
+///   - `REJECTED_WOULD_BREACH_MAX_POSITION` and `REJECTED_WOULD_BREACH_MAX_NOTIONAL`, limits on
+///     the account's size that no kind names: the quantity is a valid one, and `MinNotional` is
+///     the other end of the notional;
+///   - `REJECTED_OPEN_INTEREST_LIMIT` and `REJECTED_TOTAL_OPEN_INTEREST_LIMIT`, limits on open
+///     interest: neither is a lack of margin, and `VenueMode(ReduceOnly)` would say that a
+///     reducing order still passes, which the page does not;
+///   - `REJECTED_TOO_MANY_OPEN_ORDERS`, a count of open orders: `RateLimited` would say that
+///     waiting clears it, and waiting alone does not;
+///   - `USER_IN_LIQUIDATION`: the page states the account's condition, "currently being
+///     liquidated", and no refusal. It is read as one of the place whose first answer it is, and
+///     later ends no order, as below. The page does not say which orders QFEX still takes, so it
+///     is no `VenueMode`, nor that this order lacked margin;
+///   - `INVALID_TAKE_PROFIT_PRICE` and `INVALID_STOP_LOSS_PRICE`, the price of an attached stop:
+///     the codec sends neither, so the order's own price is not what was refused.
+///
+/// One rejects a place, and so ends its order in fbc-oms, only as the place's first answer. After
+/// the place's `ACK`, while it awaits its second phase, one is an `AsyncReject`; once a position
+/// has made the place final (decision 0162 item 3), or where it echoes no place in flight or
+/// awaiting that phase exactly, it is an `UncorrelatedError` with the same kind and code, counted
+/// (`rejects_unmatched`) and told once the stream is authenticated, but on a symbol the spec table
+/// does not hold, where it is counted alone (decision 0147 item 2). fbc-oms ends no order on
+/// either, so an order refused so keeps counting as resting. Neither is a decode error, which
+/// decision 0166 item 10 (c) has the consumer stop on: each is the consumer's to judge, and
+/// fbc-live's link notes the second as a problem (FBC-valg).
+///
+/// QFEX may refuse a place by an err instead: its
+/// [errors page](https://docs.qfex.com/websocket/errors) shows one for a price outside the price
+/// bands, answering a modify. An err settles no place, which then ends `Unknown` at its deadline
+/// (decision 0132 item 8). No capture shows either refusal of a place.
+///
+/// Not here, each an unmapped status, a decode error that settles nothing, so a place nothing
+/// else answers ends `Unknown` at its deadline and keeps counting as resting (decision 0132
+/// item 8):
+///
+/// - `MODIFIED`, which refuses nothing: the codec sends no modify, but QFEX also sends it unasked
+///   for a resting order it converts to reduce-only in soft liquidation
+///   ([order responses](https://docs.qfex.com/websocket/channels/trade/order)). That order lives
+///   on, and the decode error is the consumer's sign of it and, by decision 0166 item 10 (c), its
+///   stop;
+/// - the statuses that refuse a modify (the `CANNOT_MODIFY_*` ones,
+///   `REJECTED_MUST_CHANGE_VALUE_MODIFY`, `NO_CHANGE_NO_UPDATE`), since the codec sends none;
+/// - `NOT_FOUND`, "requested order was not found", which answers a request naming an order and
+///   refuses no new one (decision 0132 item 8 maps no status that refuses only a request about
+///   an existing order);
+/// - `CANCELLED_STP`, a self-trade prevention cancel, which ends an order rather than refusing
+///   it, and which item 8's order-update rule does not map either until a capture shows it;
+/// - and `EXPIRED`, which QFEX's
+///   [trade AsyncAPI document](https://docs.qfex.com/websocket/trade.yaml) lists and the enums
+///   page does not describe, until a capture shows it.
+///
+/// Nor the statuses the codec decodes as order updates ([`Status`]), `NO_SUCH_ORDER`
+/// ([`Decoded::NoSuchOrder`]) and `RATE_LIMITED` (read before decoding).
+pub const REJECTS: [(&str, RejectKind); 29] = [
+    ("INVALID_PRICE", RejectKind::InvalidPrice),
+    ("INVALID_QUANTITY", RejectKind::InvalidQty),
+    ("USER_NOT_FOUND", RejectKind::Other),
+    ("PERMISSION_DENIED", RejectKind::Other),
+    ("REJECTED", RejectKind::Other),
+    ("INVALID_ORDER_TYPE", RejectKind::Unsupported),
+    ("BAD_SYMBOL", RejectKind::Other),
+    ("PRICE_LESS_THAN_MIN_PRICE", RejectKind::InvalidPrice),
+    ("PRICE_GREATER_THAN_MAX_PRICE", RejectKind::InvalidPrice),
+    ("FAILED_MARGIN_CHECK", RejectKind::Margin),
+    (
+        "INVALID_TICK_SIZE_PRECISION_PRICE",
+        RejectKind::InvalidPrice,
+    ),
+    (
+        "INVALID_TICK_SIZE_PRECISION_QUANTITY",
+        RejectKind::InvalidQty,
+    ),
+    ("QUANTITY_LESS_THAN_MIN_QUANTITY", RejectKind::InvalidQty),
+    ("QUANTITY_GREATER_THAN_MAX_QUANTITY", RejectKind::InvalidQty),
+    (
+        "REJECTED_GREATER_THAN_MAX_PRICE_BAND",
+        RejectKind::InvalidPrice,
+    ),
+    (
+        "REJECTED_LESS_THAN_MIN_PRICE_BAND",
+        RejectKind::InvalidPrice,
+    ),
+    ("INVALID_TIME_IN_FORCE", RejectKind::Unsupported),
+    ("REJECTED_WOULD_BREACH_MAX_POSITION", RejectKind::Other),
+    ("REJECTED_WOULD_BREACH_MAX_NOTIONAL", RejectKind::Other),
+    (
+        "REJECTED_MARKET_CLOSED",
+        RejectKind::VenueMode(VenueMode::Halted),
+    ),
+    ("USER_IN_LIQUIDATION", RejectKind::Other),
+    ("REJECTED_FAILED_TO_PROCESS", RejectKind::Other),
+    ("INVALID_TAKE_PROFIT_PRICE", RejectKind::Other),
+    ("INVALID_STOP_LOSS_PRICE", RejectKind::Other),
+    ("INVALID_CLIENT_ORDER_ID", RejectKind::Other),
+    ("REJECTED_TOO_MANY_OPEN_ORDERS", RejectKind::Other),
+    ("REJECTED_OPEN_INTEREST_LIMIT", RejectKind::Other),
+    ("REJECTED_TOTAL_OPEN_INTEREST_LIMIT", RejectKind::Other),
+    ("REJECTED_LESS_THAN_MIN_NOTIONAL", RejectKind::MinNotional),
+];
+
+/// An `order_response` status the probe decodes as an order update, from the
 /// [enums page](https://docs.qfex.com/api-reference/enums)'s OrderStatus: `ACK` "Order
 /// accepted.", `FILLED` "Order filled, this could be partially filled.", `IOC_PARTIALLY_FILLED`
 /// "partially filled and the remainder cancelled", `IOC_CANCELLED` "The unfilled portion of an
 /// immediate-or-cancel order was cancelled." and `CANCELLED` "Order successfully cancelled."
-/// `NO_SUCH_ORDER` ("Cancel rejected, no such order exists.") is [`Decoded::NoSuchOrder`], and
-/// `RATE_LIMITED` the codec reads before decoding. Every other status is unmapped until
-/// captures show what it means (FBC-jdj7; decision 0132 item 8).
+/// `NO_SUCH_ORDER` ("Cancel rejected, no such order exists.") is [`Decoded::NoSuchOrder`], each
+/// status of [`REJECTS`] is [`Decoded::Refused`], and `RATE_LIMITED` the codec reads before
+/// decoding. Every other status is unmapped (decision 0132 item 8). The place stages' captures
+/// show `ACK`, `CANCELLED` and `FILLED` only, every order's `ACK` before anything else of it
+/// (`fixtures/qfex/exec-recorded/`, FBC-jdj7).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum Status {
     Ack,
@@ -229,16 +379,31 @@ pub(crate) enum Status {
     Cancelled,
 }
 
-/// What one private state frame decodes to under a probe mode.
+/// What one private state frame decodes to under a probe mode or with none.
 #[derive(Clone, Debug)]
 pub(crate) enum Decoded {
     /// An `order_response`, as an order update, with the status it was read from. Its state:
     /// `ACK` `Open`; `FILLED` and `IOC_PARTIALLY_FILLED` `Filled` when `quantity_remaining` is
     /// zero and otherwise `Open`, a partial fill (decision 0132 item 8; FBC-jdj7 refines
-    /// `IOC_PARTIALLY_FILLED` with something left from captures); `IOC_CANCELLED`
-    /// `Canceled(Unfilled)`; `CANCELLED` `Canceled(Venue)`, since a cancel accepted does not
-    /// show it was ours that ended the order.
-    Order { update: OrderUpdate, status: Status },
+    /// `IOC_PARTIALLY_FILLED` with something left from captures, and none showed one);
+    /// `IOC_CANCELLED` `Canceled(Unfilled)`; `CANCELLED` `Canceled(Venue)`, since a cancel
+    /// accepted does not show it was ours that ended the order. Its `echo` is what may answer a
+    /// place (decision 0132 item 8).
+    Order {
+        update: OrderUpdate,
+        status: Status,
+        echo: Echo,
+    },
+    /// An `order_response` whose status is one of [`REJECTS`], read for its `client_order_id`
+    /// and `symbol` alone, since no page or capture shows a refused order's other members: no
+    /// order update, as the order never rested. `unheld` when its symbol is one the spec table
+    /// does not hold (decision 0147 item 2), and not when it names none.
+    Refused {
+        status: &'static str,
+        kind: RejectKind,
+        echo: Echo,
+        unheld: bool,
+    },
     /// A `NO_SUCH_ORDER` `order_response`, read for its `order_id` alone: no page shows its
     /// shape, so the other members are not read, and it is no order update. It ends nothing
     /// (decision 0132 item 8).
@@ -255,6 +420,13 @@ pub(crate) enum Decoded {
     /// An `all_orders_response` or a trade history page no read of the resync in flight asked
     /// for, inspected as the recording-only codec inspects it.
     Page,
+    /// A `get_order_response` ([`ORDER_ANSWER`]), read and carrying nothing, whatever order it
+    /// names and whether a query of it is in flight or not (decision 0156's Consequences: it
+    /// "pushes nothing"). It is never an order update. No record says which query it answers,
+    /// what its `status` and its `quantity_remaining` state of the order by the time it comes,
+    /// or how QFEX answers for an order that has ended, so nothing here may end, revive or
+    /// shrink an order on it (FBC-39up).
+    Answer,
     /// An order, fill or position frame on a symbol the spec table does not hold (decision
     /// 0147 item 2).
     Unheld,
@@ -274,9 +446,9 @@ impl From<&'static str> for Misread {
     }
 }
 
-/// Decodes `top`, a frame's top-level members, under a probe mode: `None` when it names none
-/// of [`ENVELOPES`], an error when it names more than one, or when the one it names is not as
-/// documented.
+/// Decodes `top`, a frame's top-level members, under a probe mode or with none: `None` when it
+/// names none of [`ENVELOPES`], an error when it names more than one, or when the one it names
+/// is not as documented.
 pub(crate) fn decode(
     top: &[Member<'_>],
     scope: &DecodeScope<'_>,
@@ -293,10 +465,32 @@ pub(crate) fn decode(
         "order_response" => order(body, scope, specs),
         "fill_response" => fill(body, scope, specs).map_err(Misread::from),
         "position_response" => position(body, specs).map_err(Misread::from),
+        ORDER_ANSWER => answer(body, scope).map_err(Misread::from),
         _ => one(name, body, top, scope)
             .map(|_| Decoded::Page)
             .map_err(Misread::from),
     })
+}
+
+/// What an `order_response` echoes of the place it may answer: its `client_order_id` and its
+/// `symbol`, each only when it is a string written with no escape, so a place is matched on the
+/// echo's own bytes, byte for byte (decision 0132 item 8).
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
+pub(crate) struct Echo {
+    pub(crate) cid: Option<String>,
+    pub(crate) symbol: Option<String>,
+}
+
+fn echo(row: &[Member<'_>]) -> Echo {
+    let plain = |key| {
+        json::get(row, key)
+            .and_then(Node::plain_str)
+            .map(str::to_owned)
+    };
+    Echo {
+        cid: plain("client_order_id"),
+        symbol: plain("symbol"),
+    }
 }
 
 fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<Decoded, Misread> {
@@ -311,15 +505,21 @@ fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<
         "IOC_PARTIALLY_FILLED" => Status::IocPartiallyFilled,
         "IOC_CANCELLED" => Status::IocCancelled,
         "CANCELLED" => Status::Cancelled,
-        _ => return Err(Misread::Status),
+        other => {
+            let (status, kind) = REJECTS
+                .iter()
+                .find(|(code, _)| *code == other)
+                .ok_or(Misread::Status)?;
+            return Ok(Decoded::Refused {
+                status,
+                kind: *kind,
+                echo: echo(row),
+                unheld: matches!(held(row, specs), Ok(None)),
+            });
+        }
     };
     let read = read_row(row, scope)?;
-    // FILLED names its trade (the changelog of 12 Nov 2025); it is never read further.
-    if json::get(row, "trade_id").is_some_and(|id| {
-        !matches!(id.kind, Kind::Literal("null")) && !id.str().is_some_and(ids::uuid_form)
-    }) {
-        return Err(Misread::Shape);
-    }
+    trade_named(row)?;
     let Some(spec) = held(row, specs)? else {
         return Ok(Decoded::Unheld);
     };
@@ -342,15 +542,62 @@ fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<
         cum_filled,
         px: Some(px),
         qty: Some(qty),
-        post_only: None,
-        reduce_only: None,
+        post_only: read.post_only,
+        reduce_only: read.reduce_only,
     };
-    Ok(Decoded::Order { update, status })
+    Ok(Decoded::Order {
+        update,
+        status,
+        echo: echo(row),
+    })
+}
+
+/// Reads a `get_order_response` ([`ORDER_ANSWER`]), held to the shape of an `order_response`: a
+/// symbol, what [`read_row`] reads and its `trade_id`. It is read more loosely in three ways,
+/// since nothing of it is pushed:
+///
+/// - its `status` need not be there, as the get_order page's example, an excerpt, names none,
+///   and no status is unmapped;
+/// - a status that says the order was not found, or that refuses the query, is not held to the
+///   order's members, since no page shows what such an answer carries: `NOT_FOUND` ("requested
+///   order was not found" on the enums page) and `NO_SUCH_ORDER` are read for the `order_id`
+///   alone, as [`Decoded::NoSuchOrder`] is, and one of [`REJECTS`] for nothing more, since an
+///   `order_response` with one is not held to them either;
+/// - its numbers are not read on the symbol's grid, and the symbol may be one the spec table does
+///   not hold, as in a page no read asked for.
+fn answer(body: &Node<'_>, scope: &DecodeScope<'_>) -> Result<Decoded, &'static str> {
+    let row = object(body)?;
+    let status = match json::get(row, "status") {
+        Some(status) => Some(status.str().ok_or("status")?),
+        None => None,
+    };
+    match status {
+        Some("NOT_FOUND" | "NO_SUCH_ORDER") => {
+            order_id(row, scope)?;
+        }
+        Some(refusal) if REJECTS.iter().any(|(code, _)| *code == refusal) => {}
+        _ => {
+            symbol(row)?;
+            read_row(row, scope)?;
+            trade_named(row)?;
+        }
+    }
+    Ok(Decoded::Answer)
+}
+
+/// `FILLED` names its trade (the changelog of 12 Nov 2025), so a row's `trade_id` is absent, null
+/// or a UUID; it is never read further.
+fn trade_named(row: &[Member<'_>]) -> Result<(), &'static str> {
+    let named = json::get(row, "trade_id").filter(|id| !matches!(id.kind, Kind::Literal("null")));
+    match named {
+        Some(id) if !id.str().is_some_and(ids::uuid_form) => Err("trade_id"),
+        _ => Ok(()),
+    }
 }
 
 /// What an `order_response` and a page's order row both name: the order, its side, its price
-/// and quantity, each positive, what is left of it, from zero to its quantity, and its client
-/// id.
+/// and quantity, each positive, what is left of it, from zero to its quantity, its client id,
+/// and the flags it echoes ([`flags`]).
 struct Row {
     vid: VenueOrderId,
     side: Side,
@@ -358,6 +605,27 @@ struct Row {
     quantity: Decimal,
     remaining: Decimal,
     cid: Option<CidMatch>,
+    post_only: Option<bool>,
+    reduce_only: Option<bool>,
+}
+
+/// The flags an order row echoes, each `None` where the row does not state it (FBC-jdj7): its
+/// `type`, `ALO` post-only and `LIMIT` or `MARKET` not (the enums page's OrderType), and its
+/// `reduce_only` boolean. Every `order_response` and page row the place stages captured
+/// carries both, `ALO` or `LIMIT` and `false` (`fixtures/qfex/exec-recorded/`); any other
+/// value, a number among them, is read as not stated.
+fn flags(row: &[Member<'_>]) -> (Option<bool>, Option<bool>) {
+    let post_only = match json::get(row, "type").and_then(Node::str) {
+        Some("ALO") => Some(true),
+        Some("LIMIT" | "MARKET") => Some(false),
+        _ => None,
+    };
+    let reduce_only = match json::get(row, "reduce_only").map(|node| &node.kind) {
+        Some(Kind::Literal("true")) => Some(true),
+        Some(Kind::Literal("false")) => Some(false),
+        _ => None,
+    };
+    (post_only, reduce_only)
 }
 
 fn read_row(row: &[Member<'_>], scope: &DecodeScope<'_>) -> Result<Row, &'static str> {
@@ -369,6 +637,7 @@ fn read_row(row: &[Member<'_>], scope: &DecodeScope<'_>) -> Result<Row, &'static
     if remaining > quantity {
         return Err("quantity_remaining");
     }
+    let (post_only, reduce_only) = flags(row);
     Ok(Row {
         vid,
         side,
@@ -376,12 +645,16 @@ fn read_row(row: &[Member<'_>], scope: &DecodeScope<'_>) -> Result<Row, &'static
         quantity,
         remaining,
         cid: cid(row, scope)?,
+        post_only,
+        reduce_only,
     })
 }
 
 impl Row {
     /// Its price on `spec`'s grid, its quantity and its filled part in `spec`'s lots, each
-    /// exactly or refused.
+    /// exactly or refused: the filled part `quantity` less `quantity_remaining`, which `mod.rs`
+    /// sets to zero for a cancel under either production mode (decision 0166's fence (c),
+    /// decision 0175 item 5).
     fn on(&self, spec: &InstrumentSpec) -> Result<(Ticks, Lots, Lots), &'static str> {
         Ok((
             ticks(spec, self.price)?,
@@ -414,8 +687,8 @@ pub(super) fn snapshot(
         px: Some(px),
         qty,
         cum_filled,
-        post_only: None,
-        reduce_only: None,
+        post_only: read.post_only,
+        reduce_only: read.reduce_only,
     }))
 }
 
@@ -423,10 +696,13 @@ pub(super) fn snapshot(
 /// [get_user_trades page](https://docs.qfex.com/websocket/channels/trade/get_user_trades) and
 /// the AsyncAPI's `TradePayload` show it: its `trade_id`, `order_id`, positive `price` and
 /// `quantity` and `fee`, and, where the row names them, its `client_order_id` and its
-/// `timestamp` (the page's, in seconds; the AsyncAPI's row has neither). Its side is not read:
-/// a replayed fill takes our side from the order the codec placed. On a symbol the spec table
-/// does not hold, only its two ids are read, `cid` and `at` are `None`, and the row is evidence
-/// alone (decision 0147 item 2).
+/// `timestamp` (the page's, in seconds; the AsyncAPI's row has neither). The rows the place
+/// stages read on QFEX production carried `aggressor_side`, `fee`, `order_id`, `order_type`,
+/// `price`, `quantity`, `side`, `symbol`, `tif` and `trade_id`, and neither of those two
+/// (`fixtures/qfex/exec-recorded/drop-production/README.md`, FBC-jdj7), so such a row is matched
+/// by the venue id its order's `ACK` bound. Its side is not read: a replayed fill takes our side
+/// from the order the codec placed. On a symbol the spec table does not hold, only its two ids
+/// are read, `cid` and `at` are `None`, and the row is evidence alone (decision 0147 item 2).
 pub(super) struct Trade {
     pub(super) fill: FillId,
     pub(super) vid: VenueOrderId,
@@ -477,10 +753,14 @@ pub(super) fn trade(
 }
 
 /// A `fill_response`, keyed by its `trade_id` (decision 0132 item 5), as an execution of the
-/// order it names whatever its `execution_type`, which is not read (FBC-jdj7 reads
-/// `LIQUIDATION` from captures; decision 0120 item 1): its side as the account's, its fee
-/// through the scope as QFEX writes it, a cost when positive (decision 0004), exact to the
-/// nano or refused.
+/// order it names whatever its `execution_type`, which is not read (decision 0120 item 1): its
+/// side as the account's, its fee through the scope as QFEX writes it, a cost when positive
+/// (decision 0004), exact to the nano or refused. The place stages' captures settle the key and
+/// the sign (FBC-jdj7, `fixtures/qfex/exec-recorded/places-production/`): each
+/// `get_user_trades` row naming an order of ours carried a `trade_id` one of our
+/// `fill_response`s carried, exactly, so a fill read live and the same trade replayed share
+/// `FillKey::Venue`; each taker fill's `fee` kept its sign, `1`, a fee paid. Every captured fill
+/// was `execution_type` `NEW`; no liquidation was captured, so none is read as one.
 fn fill(
     body: &Node<'_>,
     scope: &DecodeScope<'_>,
@@ -720,4 +1000,65 @@ fn positive(row: &[Member<'_>], key: &'static str) -> Result<Decimal, &'static s
 
 fn nonnegative(row: &[Member<'_>], key: &'static str) -> Result<Decimal, &'static str> {
     number(row, key).and_then(|n| (n >= Decimal::ZERO).then_some(n).ok_or(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn members(text: &str) -> (Option<bool>, Option<bool>, Echo) {
+        let node = json::parse(text).unwrap();
+        let row = node.members().unwrap();
+        let (post_only, reduce_only) = flags(row);
+        (post_only, reduce_only, echo(row))
+    }
+
+    /// FBC-jdj7: the flags an order row echoes, each read only where the row states it as the
+    /// captures show it, and the echo a place is matched on, only as written with no escape.
+    #[test]
+    fn flags_and_the_echo_are_read_only_where_the_row_states_them_plainly() {
+        for (text, post_only, reduce_only) in [
+            (
+                r#"{"type":"ALO","reduce_only":false}"#,
+                Some(true),
+                Some(false),
+            ),
+            (
+                r#"{"type":"LIMIT","reduce_only":true}"#,
+                Some(false),
+                Some(true),
+            ),
+            (r#"{"type":"MARKET"}"#, Some(false), None),
+            (r#"{"type":"TAKE_PROFIT","reduce_only":0}"#, None, None),
+            (r#"{"reduce_only":"false"}"#, None, None),
+        ] {
+            let (p, r, _) = members(text);
+            assert_eq!((p, r), (post_only, reduce_only), "{text}");
+        }
+        let (.., plain) = members(r#"{"client_order_id":"abc-1","symbol":"XMPL-USD"}"#);
+        assert_eq!(plain.cid.as_deref(), Some("abc-1"));
+        assert_eq!(plain.symbol.as_deref(), Some("XMPL-USD"));
+        let (.., escaped) = members(r#"{"client_order_id":"\u0061bc-1","symbol":5}"#);
+        assert_eq!(escaped, Echo::default());
+    }
+
+    /// Every reject status is one of the enums page's, once, and none is a status the codec
+    /// reads otherwise.
+    #[test]
+    fn each_reject_status_is_listed_once_and_none_is_read_as_an_update() {
+        let mut seen = HashSet::new();
+        for (status, _) in REJECTS {
+            assert!(seen.insert(status), "{status}");
+            let read = [
+                "ACK",
+                "FILLED",
+                "IOC_PARTIALLY_FILLED",
+                "IOC_CANCELLED",
+                "CANCELLED",
+                "NO_SUCH_ORDER",
+                "RATE_LIMITED",
+            ];
+            assert!(!read.contains(&status), "{status}");
+        }
+    }
 }

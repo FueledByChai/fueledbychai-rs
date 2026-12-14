@@ -155,6 +155,7 @@ fn decode_caps() -> VenueCaps {
                 fill_id: true,
                 replays_fills_on_reconnect: true,
             },
+            max_conn_lifetime: None,
         }),
         matching: MatchingCaps {
             speed_bump: None,
@@ -222,8 +223,17 @@ pub fn order_caps() -> OrderCaps {
         snapshot_reads: SnapshotReads::OneInstant,
         // A synthetic snapshot, answered from the stub's own state: it never lags.
         snapshot_lag_bound: Duration::ZERO,
+        resync_on_demand: Support::Unsupported,
         events_echo_flags: false,
         sign_cost_hint_us: 0,
+    }
+}
+
+/// `caps` on a venue that declares no reduce-only flag (decision 0170 item 1).
+pub fn no_flag(caps: OrderCaps) -> OrderCaps {
+    OrderCaps {
+        reduce_only: false,
+        ..caps
     }
 }
 

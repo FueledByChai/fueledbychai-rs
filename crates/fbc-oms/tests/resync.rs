@@ -11,16 +11,17 @@ use std::time::Duration;
 
 use common::{cid, fill, fill_id, lots, order_caps, placement, update, vid};
 use fbc_core::{
-    CidMatch, ClientOrderId, ExchNs, ExchTsKind, FillEvent, FillIdent, InstrumentId, ItemRef,
-    MonoNs, Namespace, NewOrder, OrderCaps, Reject, RejectKind, RpcId, Side, SignedLots,
-    SnapshotReads, SnapshotSource, SubmitOutcome, Ticks, VenueOrderSnapshot, VenueOrderState,
-    WallNs,
+    AmendAck, AmendCaps, AmendQty, CancelReason, CidMatch, ClientOrderId, ExchNs, ExchTsKind,
+    FillEvent, FillIdent, InstrumentId, ItemRef, MonoNs, Namespace, NewOrder, OrderCaps,
+    OrderUpdate, RefKind, Reject, RejectKind, RpcId, Side, SignedLots, SnapshotReads,
+    SnapshotSource, SubmitOutcome, TagSet, Ticks, VenueCommand, VenueOrderSnapshot,
+    VenueOrderState, WallNs,
 };
 use fbc_oms::{
-    Admission, ArmRefusal, CapRefusal, EntryState, FillLedger, FillRouted, FillTime, LadderConfig,
-    LedgerConfig, MarketCapsConfig, OmsError, OrdState, OrderKey, OrderOp, PermitRefusal,
-    PositionCheck, PreTradeCaps, Registry, ResyncError, ResyncReport, ResyncSnapshot, StateRefusal,
-    TerminalKind,
+    AccountView, Admission, Applied, ArmRefusal, CapRefusal, EntryState, FillLedger, FillRouted,
+    FillTime, Intent, LadderConfig, LedgerConfig, MarketCapsConfig, OmsError, OrdState, OrderKey,
+    OrderOp, PermitRefusal, PositionCheck, PreTradeCaps, Registry, ResyncError, ResyncReport,
+    ResyncSnapshot, Routed, StateRefusal, TerminalKind,
 };
 
 const INST: InstrumentId = InstrumentId::new(1);
@@ -264,6 +265,14 @@ fn the_first_resync_seeds_the_positions_and_registers_our_open_orders() {
     // An earlier run's order is cancelled, never amended: its placement is not fully known.
     assert_eq!(reg.live(a).err(), Some(PermitRefusal::FromSnapshot(a)));
     assert!(reg.cancellable(a).is_ok());
+    // Another namespace's open order holds the market's adding side (decision 0158) until an
+    // order event ends it under its venue id.
+    assert!(reg.not_ours_resting(INST));
+    let mut gone_foreign = update(None, common::canceled(), 0);
+    gone_foreign.cid = Some(CidMatch::Foreign(Namespace::new(9)));
+    gone_foreign.vid = Some(vid("f"));
+    reg.apply_update(&gone_foreign, key(2));
+    assert!(!reg.not_ours_resting(INST));
     // The inventory cap counts its 25 unfilled lots once beside the seeded 25 (not its 25
     // filled ones again): a bid of one more lot is refused at 51, not 76.
     assert_eq!(place(&mut reg, placement(cid(), 100, 1)), Err(capped(51)));
@@ -1099,7 +1108,10 @@ fn a_resync_seeds_no_market_on_which_it_shows_an_open_order_without_a_client_id(
     assert!(report.seeded.is_empty());
     assert_eq!(report.without_cid.len(), 2);
     assert_eq!(reg.position(INST), None);
-    // A resync not showing it seeds the market, and orders are built on it.
+    // An order-entry epoch end stamps the two shown resting (decision 0158 item 5).
+    reg.order_entry_epoch_ended(MonoNs(2_000));
+    // A resync not showing it, requested at least the lag bound after that stamp, seeds the
+    // market and shows both gone, and orders are built on it.
     let report = resync(
         &mut reg,
         &snapshot_at(3_000, 3_000, vec![shown(a, "a", 3, 0)], &pos),
@@ -1107,6 +1119,10 @@ fn a_resync_seeds_no_market_on_which_it_shows_an_open_order_without_a_client_id(
     assert!(report.without_cid.is_empty());
     assert_eq!(report.seeded, vec![(INST, SignedLots(0))]);
     assert_eq!(reg.position(INST), Some(SignedLots(0)));
+    assert_eq!(
+        report.not_ours_lifted,
+        vec![(INST, Some(vid("t"))), (INST, Some(vid("u")))]
+    );
     place(&mut reg, placement(cid(), 100, CAP - 3)).unwrap();
 }
 
@@ -1149,12 +1165,14 @@ fn a_fill_naming_an_order_shown_without_a_client_id_is_placed_by_the_seed_that_d
     assert_eq!(reg.position(INST), Some(SignedLots(10)));
 }
 
-/// Decision 0154's residual: on a market seeded before, a resync showing such an order reports
-/// it and does nothing else. The caps still do not count it: with the position flat and a bare
-/// bid of `L0` resting, a bid of the whole inventory cap is admitted, a worst case past the cap
-/// by the bare bid's size (Reviewer B's scratch test on PR #80).
+/// Decision 0154's residual, closed by decision 0158: on a market seeded before, a resync
+/// showing such an order reports it. The caps still do not count it, but while it is shown
+/// resting, with the position flat and a bare bid of `L0` resting, a bid of the whole inventory
+/// cap is refused rather than admitted at a worst case past the cap by the bare bid's size
+/// (Reviewer B's scratch test on PR #80). A later trustworthy resync not showing it, requested
+/// after an epoch end stamped it, shows it gone, and the bid is admitted.
 #[test]
-fn on_a_seeded_market_an_open_order_without_a_client_id_is_reported_and_not_counted() {
+fn on_a_seeded_market_an_open_order_without_a_client_id_is_reported_and_holds_places() {
     let mut reg = registry();
     resync(&mut reg, &snapshot(vec![], &[(INST, 0)]));
     let report = resync(
@@ -1172,6 +1190,18 @@ fn on_a_seeded_market_an_open_order_without_a_client_id_is_reported_and_not_coun
     );
     assert_eq!(reg.position(INST), Some(SignedLots(0)));
     assert_eq!(reg.resting_on(INST, Side::Buy), Some(lots(0)));
+    assert!(reg.not_ours_resting(INST));
+    assert_eq!(
+        place(&mut reg, placement(cid(), 100, CAP)),
+        Err(OmsError::NotOursResting {
+            inst: INST,
+            side: Side::Buy
+        })
+    );
+    reg.order_entry_epoch_ended(MonoNs(2_000));
+    let report = resync(&mut reg, &snapshot_at(3_000, 3_000, vec![], &[(INST, 0)]));
+    assert_eq!(report.not_ours_lifted, vec![(INST, Some(vid("u")))]);
+    assert!(!reg.not_ours_resting(INST));
     place(&mut reg, placement(cid(), 100, CAP)).unwrap();
 }
 
@@ -1610,4 +1640,429 @@ fn a_snapshot_of_two_reads_still_places_a_fill_by_its_arrival_or_time() {
         let report = resync_reads(&mut reg, two, &snap);
         assert_eq!(report.seeded, vec![(INST, SignedLots(10))], "shows {shows}");
     }
+}
+
+// Decision 0171 item 9: a resync the consumer asks mid-epoch, applied through
+// `Registry::resync_on_demand`.
+
+fn resync_on_demand(reg: &mut Registry, snap: &ResyncSnapshot) -> ResyncReport {
+    reg.resync_on_demand(&cfg(), &caps(SnapshotSource::Trustworthy), snap, key(1))
+        .unwrap()
+}
+
+/// A venue whose amend keeps the venue id, stating the order's new total (Paradex's shape).
+fn amends_in_place() -> OrderCaps {
+    OrderCaps {
+        amend: Some(AmendCaps {
+            refs: TagSet::of(&[RefKind::Venue]),
+            price: true,
+            qty: true,
+            flags: false,
+            when_partially_filled: true,
+            reject_keeps_original: true,
+            keeps_venue_id: true,
+            ack: AmendAck::ReplacedEvent,
+            qty_semantics: AmendQty::TotalIncludingFilled,
+            keeps_priority: None,
+        }),
+        ..order_caps()
+    }
+}
+
+/// Our order `c`'s venue update in `state` under `v`, filled `cum`, stating `px` and `qty`.
+fn stated(
+    c: ClientOrderId,
+    v: &str,
+    state: VenueOrderState,
+    cum: i64,
+    px: Option<i64>,
+    qty: Option<i64>,
+) -> OrderUpdate {
+    let mut u = update(Some(c), state, cum);
+    u.vid = Some(vid(v));
+    u.px = px.map(Ticks);
+    u.qty = qty.map(lots);
+    u
+}
+
+/// An update under the venue's ordering key `seq`, ingested `n`th.
+fn keyed(seq: u64, n: u64) -> OrderKey {
+    OrderKey {
+        venue: Some(seq),
+        ingest: n,
+    }
+}
+
+/// A seeded, armed registry holding our buy of 10 at 100, acknowledged open under `a` by an
+/// update under the venue key 5.
+fn open_in_place() -> (Registry, ClientOrderId) {
+    let mut reg = registry();
+    resync(&mut reg, &snapshot(vec![], &[(INST, 0)]));
+    let a = cid();
+    place(&mut reg, placement(a, 100, 10)).unwrap();
+    let ack = stated(a, "a", VenueOrderState::Open, 0, Some(100), Some(10));
+    reg.apply_update(&ack, keyed(5, 2));
+    assert_eq!(reg.get(a).unwrap().state(), OrdState::Open);
+    (reg, a)
+}
+
+/// Applies `row` as an on-demand resync or the epoch's own, under its `ResyncEnd`'s key, ingested
+/// after every update the tests below apply before it.
+fn apply_row(reg: &mut Registry, row: &ResyncSnapshot, on_demand: bool) {
+    let caps = caps(SnapshotSource::Trustworthy);
+    if on_demand {
+        reg.resync_on_demand(&cfg(), &caps, row, key(ROW)).unwrap();
+    } else {
+        reg.resync(&cfg(), &caps, row, key(ROW)).unwrap();
+    }
+}
+
+/// The ingest order of the `ResyncEnd` `apply_row` applies a row under.
+const ROW: u64 = 10;
+
+/// Builds the amend of `a` to `px` and the total `qty` on `amends_in_place`, and reports it
+/// sent under `rpc`.
+fn amend_in_place(reg: &mut Registry, a: ClientOrderId, px: i64, qty: i64, rpc: u64) {
+    let built = reg
+        .live(a)
+        .unwrap()
+        .amend(&amends_in_place(), Ticks(px), lots(qty), false)
+        .unwrap();
+    assert!(matches!(built.command(), VenueCommand::Amend(_)));
+    assert!(
+        reg.amend_sent(a, Ticks(px), lots(qty), RpcId(rpc), MonoNs(2))
+            .unwrap()
+    );
+}
+
+#[test]
+fn an_on_demand_resync_compares_at_its_watermark_as_a_later_resync_does() {
+    let a = cid();
+    let steps = || {
+        let mut reg = registry();
+        let mut l = ledger();
+        resync(&mut reg, &snapshot(vec![], &[(INST, 0)]));
+        place(&mut reg, placement(a, 100, 20)).unwrap();
+        // Before the ask at 3 000: 5 lots, folded by its arrival. After it: 3 executed at or
+        // before its watermark, counted by their time, and 2 executed after it.
+        apply(
+            &mut reg,
+            &mut l,
+            &order_fill(a, "a", "f1", 5, None),
+            None,
+            2_000,
+        );
+        apply(
+            &mut reg,
+            &mut l,
+            &order_fill(a, "a", "f2", 3, None),
+            exec(2_900),
+            3_100,
+        );
+        apply(
+            &mut reg,
+            &mut l,
+            &order_fill(a, "a", "f3", 2, None),
+            exec(3_200),
+            3_200,
+        );
+        (reg, l)
+    };
+    let (mut reg, mut l) = steps();
+    let (mut twin, _) = steps();
+    assert_eq!(reg.inventory(INST), SignedLots(10));
+    // The venue's position holds the first two: it agrees as of the watermark.
+    let asked = snapshot_at(3_000, 3_000, vec![], &[(INST, 8)]);
+    let report = resync_on_demand(&mut reg, &asked);
+    assert!(report.on_demand);
+    assert_eq!(
+        report.checks,
+        vec![PositionCheck::Agrees {
+            inst: INST,
+            position: SignedLots(8)
+        }]
+    );
+    // Applied as the epoch's own resync would apply it, but for saying it was asked.
+    let theirs = resync(&mut twin, &asked);
+    assert!(!theirs.on_demand);
+    assert_eq!(
+        ResyncReport {
+            on_demand: false,
+            ..report
+        },
+        theirs
+    );
+    // All three: the one executed after the watermark is a desync, the inventory unchanged.
+    let report = resync_on_demand(&mut reg, &snapshot_at(3_000, 3_000, vec![], &[(INST, 10)]));
+    assert_eq!(
+        report.checks,
+        vec![PositionCheck::Desync {
+            inst: INST,
+            venue: SignedLots(10),
+            ledger: Some(SignedLots(8))
+        }]
+    );
+    assert_eq!(reg.inventory(INST), SignedLots(10));
+    // The next ask, after the third arrived, agrees.
+    let report = resync_on_demand(&mut reg, &snapshot_at(4_000, 4_000, vec![], &[(INST, 10)]));
+    assert_eq!(
+        report.checks,
+        vec![PositionCheck::Agrees {
+            inst: INST,
+            position: SignedLots(10)
+        }]
+    );
+    // A fill after it, untimed, is past its watermark.
+    apply(
+        &mut reg,
+        &mut l,
+        &order_fill(a, "a", "f4", 1, None),
+        None,
+        4_100,
+    );
+    assert_eq!(reg.inventory(INST), SignedLots(11));
+}
+
+#[test]
+fn an_on_demand_resync_never_views_the_account() {
+    const LIVE: u64 = 10_000_000_000;
+    const BOUND: u64 = 6_000_000_000;
+    for bound in [Duration::ZERO, Duration::from_nanos(BOUND)] {
+        let caps = OrderCaps {
+            snapshot_lag_bound: bound,
+            ..caps(SnapshotSource::Trustworthy)
+        };
+        let at = LIVE + u64::try_from(bound.as_nanos()).unwrap();
+        let snap = || ResyncSnapshot {
+            watermark: WallNs(i64::try_from(at).unwrap()),
+            requested_at: MonoNs(at),
+            orders: vec![],
+            positions: vec![(INST, SignedLots(0))],
+        };
+        // Requested the bound after the live report: the epoch's own resync views the account.
+        let mut reg = registry();
+        reg.order_entry_stream_live(MonoNs(LIVE));
+        reg.resync(&cfg(), &caps, &snap(), key(1)).unwrap();
+        assert_eq!(reg.account_view(&caps), AccountView::Viewed);
+        // An on-demand one requested at the same instant leaves it as it was.
+        let mut asked = registry();
+        asked.order_entry_stream_live(MonoNs(LIVE));
+        let report = asked
+            .resync_on_demand(&cfg(), &caps, &snap(), key(1))
+            .unwrap();
+        assert!(report.on_demand);
+        assert_eq!(asked.account_view(&caps), AccountView::From(MonoNs(at)));
+        // Nor does it clear a view an earlier resync restored.
+        reg.resync_on_demand(&cfg(), &caps, &snap(), key(2))
+            .unwrap();
+        assert_eq!(reg.account_view(&caps), AccountView::Viewed);
+    }
+}
+
+#[test]
+fn an_on_demand_row_never_sets_back_a_held_orders_price_or_total() {
+    for on_demand in [true, false] {
+        let (mut reg, a) = open_in_place();
+        // Amended to 15 at 101, confirmed by the venue's keyed update.
+        amend_in_place(&mut reg, a, 101, 15, 7);
+        let done = stated(
+            a,
+            "a",
+            VenueOrderState::Amended { new_vid: None },
+            0,
+            Some(101),
+            Some(15),
+        );
+        reg.apply_update(&done, keyed(6, 3));
+        let rec = reg.get(a).unwrap();
+        assert_eq!((rec.px(), rec.qty()), (Some(Ticks(101)), lots(15)));
+        // A row read before the amend took effect, at the old price and total, filled 2.
+        let row = snapshot_at(3_000, 3_000, vec![shown(a, "a", 10, 2)], &[(INST, 0)]);
+        apply_row(&mut reg, &row, on_demand);
+        let rec = reg.get(a).unwrap();
+        assert_eq!(rec.cum_venue(), lots(2));
+        assert_eq!(rec.state(), OrdState::PartiallyFilled);
+        if on_demand {
+            // The amended price and total stand, and the last key is the venue's.
+            assert_eq!((rec.px(), rec.qty()), (Some(Ticks(101)), lots(15)));
+            assert_eq!(rec.last_key(), Some(keyed(6, 3)));
+        } else {
+            // The epoch's own resync applies the row as an order update: set back.
+            assert_eq!((rec.px(), rec.qty()), (Some(Ticks(100)), lots(10)));
+            assert_eq!(rec.last_key(), Some(key(ROW)));
+        }
+    }
+}
+
+#[test]
+fn an_amend_confirmed_after_an_on_demand_row_is_tied_to_it() {
+    for on_demand in [true, false] {
+        let (mut reg, a) = open_in_place();
+        // An amend lowering the total to 8, in flight while the read runs.
+        amend_in_place(&mut reg, a, 100, 8, 7);
+        let row = snapshot_at(3_000, 3_000, vec![shown(a, "a", 10, 0)], &[(INST, 0)]);
+        apply_row(&mut reg, &row, on_demand);
+        assert!(matches!(
+            reg.get(a).unwrap().intent(),
+            Intent::PendingAmend { .. }
+        ));
+        // The stream's confirmation under a later venue key.
+        let done = stated(
+            a,
+            "a",
+            VenueOrderState::Amended { new_vid: None },
+            0,
+            Some(100),
+            Some(8),
+        );
+        reg.apply_update(&done, keyed(6, ROW + 1));
+        let rec = reg.get(a).unwrap();
+        if on_demand {
+            assert_eq!(rec.intent(), Intent::None);
+            assert_eq!(rec.qty(), lots(8));
+        } else {
+            // After the epoch's own path the last key carries no venue key, so the
+            // confirmation is not tied to the amend: it stays in flight, the total held at 10.
+            assert!(matches!(rec.intent(), Intent::PendingAmend { .. }));
+            assert_eq!(rec.qty(), lots(10));
+        }
+    }
+}
+
+#[test]
+fn a_delayed_older_update_after_an_on_demand_row_is_still_stale() {
+    for on_demand in [true, false] {
+        let (mut reg, a) = open_in_place();
+        let row = snapshot_at(3_000, 3_000, vec![shown(a, "a", 10, 1)], &[(INST, 0)]);
+        apply_row(&mut reg, &row, on_demand);
+        // An update the venue keyed 3, before the acknowledgement's 5, delivered late.
+        let late = stated(a, "a", VenueOrderState::Open, 0, Some(99), Some(10));
+        let routed = reg.apply_update(&late, keyed(3, ROW + 1));
+        if on_demand {
+            assert_eq!(routed, Routed::Ours(a, Applied::IgnoredStale));
+            assert_eq!(reg.get(a).unwrap().px(), Some(Ticks(100)));
+        } else {
+            // After the epoch's own path the venue-less key orders by ingest alone.
+            assert_eq!(routed, Routed::Ours(a, Applied::Advanced));
+            assert_eq!(reg.get(a).unwrap().px(), Some(Ticks(99)));
+        }
+    }
+}
+
+#[test]
+fn an_on_demand_row_opens_a_pending_order_and_a_terminal_row_ends_one() {
+    let mut reg = registry();
+    resync(&mut reg, &snapshot(vec![], &[(INST, 0)]));
+    let (open, part, gone, amended, moved) = (cid(), cid(), cid(), cid(), cid());
+    for c in [open, part, gone, amended, moved] {
+        place(&mut reg, placement(c, 100, 10)).unwrap();
+        assert_eq!(reg.get(c).unwrap().state(), OrdState::PendingNew);
+    }
+    // `moved` was acknowledged under m1, then amended to m2 (an amend giving a new venue id).
+    let ack = stated(moved, "m1", VenueOrderState::Open, 0, None, None);
+    reg.apply_update(&ack, keyed(1, 2));
+    let replaced = stated(
+        moved,
+        "m1",
+        VenueOrderState::Amended {
+            new_vid: Some(vid("m2")),
+        },
+        0,
+        None,
+        None,
+    );
+    reg.apply_update(&replaced, keyed(2, 3));
+    assert!(reg.get(moved).unwrap().is_superseded(&vid("m1")));
+    let mut ended = shown(gone, "g", 10, 0);
+    ended.state = common::canceled();
+    let mut amended_row = shown(amended, "d", 10, 4);
+    amended_row.state = VenueOrderState::Amended { new_vid: None };
+    let rows = vec![
+        shown(open, "o", 10, 0),
+        shown(part, "p", 10, 3),
+        ended,
+        amended_row,
+        shown(moved, "m1", 10, 6),
+    ];
+    let report = resync_on_demand(&mut reg, &snapshot_at(3_000, 3_000, rows, &[(INST, 0)]));
+    assert!(report.on_demand && report.untracked.is_empty());
+    // Shown resting: Open, or PartiallyFilled with a fill, under the venue id it shows.
+    let rec = reg.get(open).unwrap();
+    assert_eq!((rec.state(), rec.vid()), (OrdState::Open, Some(&vid("o"))));
+    let rec = reg.get(part).unwrap();
+    assert_eq!(rec.state(), OrdState::PartiallyFilled);
+    assert_eq!((rec.vid(), rec.cum_venue()), (Some(&vid("p")), lots(3)));
+    // Shown ended: ended.
+    assert_eq!(
+        reg.get(gone).unwrap().state(),
+        OrdState::Terminal(TerminalKind::Canceled(CancelReason::Requested))
+    );
+    // Shown amended: its venue id and fill, its state unmoved.
+    let rec = reg.get(amended).unwrap();
+    assert_eq!(rec.state(), OrdState::PendingNew);
+    assert_eq!((rec.vid(), rec.cum_venue()), (Some(&vid("d")), lots(4)));
+    // Shown under a venue id an amend replaced: ignored.
+    let rec = reg.get(moved).unwrap();
+    assert_eq!((rec.vid(), rec.cum_venue()), (Some(&vid("m2")), lots(0)));
+    // A terminal record ignores a row, and the venue's own ending under its id is noted.
+    let mut again = shown(gone, "g", 10, 5);
+    again.state = VenueOrderState::Filled;
+    resync_on_demand(
+        &mut reg,
+        &snapshot_at(4_000, 4_000, vec![again], &[(INST, 0)]),
+    );
+    let rec = reg.get(gone).unwrap();
+    assert_eq!(
+        rec.state(),
+        OrdState::Terminal(TerminalKind::Canceled(CancelReason::Requested))
+    );
+    assert_eq!(rec.cum_venue(), lots(0));
+}
+
+#[test]
+fn an_on_demand_resync_seeds_a_market_left_unseeded() {
+    let mut reg = registry();
+    let report = resync(&mut reg, &snapshot(vec![without_cid("u", 5)], &[(INST, 0)]));
+    assert_eq!(report.without_cid, vec![(INST, vid("u"))]);
+    assert_eq!(reg.position(INST), None);
+    reg.order_entry_epoch_ended(MonoNs(2_000));
+    // An on-demand resync that no longer shows it seeds the market (decision 0154).
+    let report = resync_on_demand(&mut reg, &snapshot_at(3_000, 3_000, vec![], &[(INST, 2)]));
+    assert!(report.on_demand);
+    assert_eq!(report.seeded, vec![(INST, SignedLots(2))]);
+    assert_eq!(report.not_ours_lifted, vec![(INST, Some(vid("u")))]);
+    assert_eq!(reg.position(INST), Some(SignedLots(2)));
+}
+
+#[test]
+fn an_on_demand_resync_registers_orphans_and_lifts_sightings_as_resync_does() {
+    let (orphan, theirs) = (cid(), cid());
+    let mut foreign = shown(theirs, "f", 5, 0);
+    foreign.cid = Some(CidMatch::Foreign(Namespace::new(9)));
+    let steps = || {
+        let mut reg = registry();
+        resync(&mut reg, &snapshot(vec![foreign.clone()], &[(INST, 0)]));
+        assert!(reg.not_ours_resting(INST));
+        reg.order_entry_epoch_ended(MonoNs(2_000));
+        reg
+    };
+    // Requested after the seed's request: an open order of ours the registry does not hold is
+    // an orphan, and the order not ours it no longer lists is shown gone.
+    let later = snapshot_at(3_000, 3_000, vec![shown(orphan, "o", 5, 0)], &[(INST, 0)]);
+    let mut reg = steps();
+    let report = resync_on_demand(&mut reg, &later);
+    assert_eq!(report.untracked, vec![(orphan, vid("o"))]);
+    assert_eq!(report.orphans, vec![INST]);
+    assert_eq!(report.not_ours_lifted, vec![(INST, Some(vid("f")))]);
+    assert!(reg.get(orphan).is_some_and(|rec| rec.from_snapshot()));
+    assert!(!reg.not_ours_resting(INST));
+    let mut twin = steps();
+    let theirs = resync(&mut twin, &later);
+    assert_eq!(
+        ResyncReport {
+            on_demand: false,
+            ..report
+        },
+        theirs
+    );
 }

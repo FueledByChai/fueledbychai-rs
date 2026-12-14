@@ -1,10 +1,14 @@
 //! The glue between the order-entry session and fbc-oms, as a consumer writes it: an
 //! [`ExecHandler`] that routes every event into the account's [`Registry`] (order updates under
 //! the venue's sequence, fills through the [`FillLedger`], the `Resync*` events collected into
-//! one [`ResyncSnapshot`] applied at `ResyncEnd`), and the one path commands take to the
-//! session, so the registry knows which request each answer names. What the session reported is
-//! kept in order in [`Glue::notes`], which the tests read, with each change of whether the
-//! session takes places ([`ExecOrders::may_place`]) as it is handed the event that made it.
+//! one [`ResyncSnapshot`] applied at `ResyncEnd`, the account's private stream reported live at
+//! each authentication and each epoch's end at its last envelope, decisions 0161 and 0165; a
+//! snapshot whose watermark is an on-demand resync's asked `wall` applied through
+//! `Registry::resync_on_demand` at its asked `at`, decision 0171 items 9 and 10), and the one
+//! path commands take to the session, so the registry knows which request each answer names.
+//! What the session reported is kept in order in [`Glue::notes`], which the tests read, with each
+//! change of whether the session takes places ([`ExecOrders::may_place`]) as it is handed the
+//! event that made it.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -19,7 +23,7 @@ use fbc_oms::{
     Admission, Authorization, FillLedger, FillRouted, FillTime, LadderConfig, OrderKey, OrderOp,
     Registry, ResyncReport, ResyncSnapshot, Routed,
 };
-use fbc_runtime::{ExecHandler, ExecOrders};
+use fbc_runtime::{ExecHandler, ExecOrders, OnDemandResync};
 use tokio::sync::Notify;
 
 /// Something the session reported, as the glue saw it. Every field shows in a failing test's
@@ -49,6 +53,10 @@ pub enum Note {
         report: ResyncReport,
         snapshot: ResyncSnapshot,
     },
+    /// What became of an on-demand resync the session was asked for (decision 0171 item 3).
+    OnDemand(OnDemandResync),
+    /// An on-demand resync's read failed: nothing applied, the epoch kept (decision 0171 item 6).
+    ResyncFailed(WallNs),
     /// Something the glue could not apply, or a refusal no outcome carries.
     Problem(String),
     /// A connection epoch ended.
@@ -76,7 +84,15 @@ pub struct Glue {
     /// order pushed, not yet reported submitted.
     planned: VecDeque<Vec<Item>>,
     collecting: Option<ResyncSnapshot>,
+    /// Whether the snapshot being collected is the on-demand resync's asked last.
+    collecting_on_demand: bool,
+    /// The on-demand resync asked last on the open epoch, not yet answered: its context's
+    /// `mono` and `wall` (decision 0171 item 10).
+    asked: Option<(MonoNs, WallNs)>,
     authenticated_at: Option<MonoNs>,
+    /// The receive time of the last envelope the session handed the glue: where each epoch's
+    /// end is reported to the registry (decision 0161).
+    last_recv: Option<MonoNs>,
     origin: Instant,
     /// The session's orders, watched for [`Note::Placing`] once [`Glue::watch`] hands them over.
     orders: Option<ExecOrders>,
@@ -97,7 +113,10 @@ impl Glue {
             sent: HashMap::new(),
             planned: VecDeque::new(),
             collecting: None,
+            collecting_on_demand: false,
+            asked: None,
             authenticated_at: None,
+            last_recv: None,
             origin: Instant::now(),
             orders: None,
             placing: false,
@@ -121,6 +140,12 @@ impl Glue {
             self.placing = placing;
             self.notes.push(Note::Placing(placing));
         }
+    }
+
+    /// When the session last reported its socket authenticated: the stream's live report, and
+    /// the request time of the resync the session asks next.
+    pub fn authenticated_at(&self) -> Option<MonoNs> {
+        self.authenticated_at
     }
 
     /// Now, on the monotonic clock from the glue's origin and on the wall clock.
@@ -273,6 +298,7 @@ impl Glue {
 
     fn on_event(&mut self, env: Envelope<ExecEvent>) {
         let now = env.stamp.recv_mono;
+        self.last_recv = Some(now);
         let key = OrderKey {
             venue: env.venue_seq,
             ingest: env.stamp.ingest_seq,
@@ -315,9 +341,16 @@ impl Glue {
                 self.notes.push(note);
             }
             ExecEvent::ResyncBegin { watermark } => {
+                // An on-demand resync's snapshot is requested at its ask (decision 0171 item 10).
+                let asked = self.asked.filter(|(_, wall)| *wall == watermark);
+                self.collecting_on_demand = asked.is_some();
+                let requested_at = match asked {
+                    Some((at, _)) => at,
+                    None => self.authenticated_at.unwrap_or(now),
+                };
                 self.collecting = Some(ResyncSnapshot {
                     watermark,
-                    requested_at: self.authenticated_at.unwrap_or(now),
+                    requested_at,
                     orders: Vec::new(),
                     positions: Vec::new(),
                 });
@@ -338,14 +371,30 @@ impl Glue {
                     venue: env.venue_seq,
                     ingest: env.stamp.ingest_seq,
                 };
-                match self.reg.resync(&self.ladder, &self.caps, &snapshot, key) {
+                let (ladder, caps) = (&self.ladder, &self.caps);
+                let applied = if std::mem::take(&mut self.collecting_on_demand) {
+                    self.asked = None;
+                    self.reg.resync_on_demand(ladder, caps, &snapshot, key)
+                } else {
+                    self.reg.resync(ladder, caps, &snapshot, key)
+                };
+                match applied {
                     Ok(report) => self.notes.push(Note::Resynced { report, snapshot }),
                     Err(e) => self.problem(format!("resync refused: {e:?}")),
                 }
             }
+            ExecEvent::ResyncFailed { watermark } => {
+                if self.asked.is_some_and(|(_, wall)| wall == watermark) {
+                    self.asked = None;
+                }
+                self.notes.push(Note::ResyncFailed(watermark));
+            }
             ExecEvent::Conn { state, .. } => {
                 if state == ConnState::Authenticated {
                     self.authenticated_at = Some(now);
+                    // The stream is live from the codec's report, before the epoch's resync is
+                    // applied (decision 0165 items 3 and 7).
+                    self.reg.order_entry_stream_live(now);
                 }
                 self.notes.push(Note::Conn(state));
             }
@@ -397,6 +446,13 @@ impl ExecHandler for GlueHandler {
 
     fn on_epoch_end(&mut self, key: ConnKey) {
         let mut glue = self.0.borrow_mut();
+        // The end, at the last envelope's receive time, as fbc-live's link reports it: the view
+        // of the account's open orders and the live report are cleared until the next
+        // authentication and a resync requested the lag bound after it (decisions 0161, 0165).
+        let at = glue.last_recv.unwrap_or(MonoNs(0));
+        glue.reg.order_entry_epoch_ended(at);
+        // An on-demand resync not answered lapses with its epoch (decision 0171 item 7).
+        glue.asked = None;
         glue.notes.push(Note::EpochEnd(key));
         glue.note_placing();
         glue.changed.notify_waiters();
@@ -405,6 +461,15 @@ impl ExecHandler for GlueHandler {
     fn on_submitted(&mut self, handle: SubmitHandle) {
         let mut glue = self.0.borrow_mut();
         glue.on_submitted(handle);
+        glue.changed.notify_waiters();
+    }
+
+    fn on_resync(&mut self, report: OnDemandResync) {
+        let mut glue = self.0.borrow_mut();
+        if let OnDemandResync::Asked { at, wall } = report {
+            glue.asked = Some((at, wall));
+        }
+        glue.notes.push(Note::OnDemand(report));
         glue.changed.notify_waiters();
     }
 }

@@ -23,6 +23,11 @@
 //! It also holds each such request's place in the consumer's [`InFlight`] table, taken when a
 //! submitted command is admitted at its encode and given back when the request is settled, not
 //! written, or the session ends (decision 0105).
+//!
+//! [`ExecOrders::resync`] asks the session for a resync mid-epoch on a venue that declares it
+//! (decision 0171): not a command, so it takes no request id, outcome, deadline in the request
+//! table, place in the outbound bound or place in the in-flight table, and it is refused at
+//! once, nothing kept, as a [`ResyncRefusal`].
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
@@ -51,7 +56,8 @@ use crate::session_core::IngestClock;
 pub enum SubmitRefusal {
     /// The authorization is for another account than the session's.
     OtherAccount,
-    /// The session has run, or was dropped: it takes no more commands.
+    /// The session has run, its run included dropped once polled, or was dropped, or its drain has
+    /// begun ([`ExecOrders::ended`]; decisions 0169, 0172 item 2): it takes no more commands.
     Ended,
     /// Not sent, `NotSent(Backpressure)`: the commands already waiting for the connection fill
     /// the bound its class may use (design §5.4, decision 0105). Nothing of it reached the
@@ -81,21 +87,69 @@ impl fmt::Display for SubmitRefusal {
 
 impl std::error::Error for SubmitRefusal {}
 
+/// Why [`ExecOrders::resync`] took no request (decision 0171 item 1), checked in this order.
+/// Nothing of it was kept.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ResyncRefusal {
+    /// The session has run, its run included dropped once polled, or was dropped, or its drain has
+    /// begun ([`ExecOrders::ended`]; decisions 0169 item 5, 0172 item 2).
+    Ended,
+    /// The venue's caps declare no on-demand resync (`OrderCaps::resync_on_demand`).
+    Unsupported,
+    /// The current epoch does not place ([`ExecOrders::may_place`] is false): not
+    /// authenticated, its arm not accepted, its own resync not ended, or its rotation due
+    /// (decisions 0058, 0160).
+    NotReady,
+    /// A request taken on this epoch has not ended: one resync in flight at a time (item 5).
+    InFlight,
+    /// The buckets refused the last on-demand resync's reads, and would not admit them yet, or
+    /// could never admit them as Normal traffic (item 3).
+    RateBudget,
+}
+
+impl fmt::Display for ResyncRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ResyncRefusal::Ended => "the order-entry session has ended",
+            ResyncRefusal::Unsupported => "the venue declares no on-demand resync",
+            ResyncRefusal::NotReady => "the order-entry epoch does not place",
+            ResyncRefusal::InFlight => "an on-demand resync has not ended",
+            ResyncRefusal::RateBudget => "the buckets refused the last on-demand resync's reads",
+        })
+    }
+}
+
+impl std::error::Error for ResyncRefusal {}
+
+/// How long [`ExecOrders::resync`] is refused [`ResyncRefusal::RateBudget`] after the buckets
+/// refused an on-demand resync's reads (decision 0171 item 3).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum OnDemandHold {
+    /// Not refused.
+    None,
+    /// Until the buckets would admit the refused reads.
+    Until(Instant),
+    /// For the rest of the session: they could never admit them as Normal traffic.
+    Never,
+}
+
 /// What was submitted: the authorization fbc-oms issued for an order-affecting command, kept
 /// until the command is encoded so fbc-oms's submit-time re-check (decision 0060) runs then, in
 /// `ExecSession::send` just before the encode, not at queue time (decisions 0057, 0062; PR #87
 /// Reviewer B B7), or a command that affects no order. Until the session takes it over, at its
-/// turn or as it reports it refused for want of room, a dropped authorization releases its
-/// orders (decision 0152): one refused for another account or an ended session, and one still
-/// waiting when the session ends.
+/// turn (it has one while the order connection waits to connect or reconnect too), as a drain
+/// begins, or as it is refused for want of room, a dropped authorization releases its orders
+/// (decision 0152): one refused for another account or an ended session, and one still waiting
+/// when the session ends.
 pub(crate) enum Submitted {
     Authorized(Authorization),
     Control(VenueCommand),
 }
 
-/// A submitted command the session took at its turn: an authorization taken over
+/// A submitted command the session took ([`Submitted::take`]): an authorization taken over
 /// ([`Authorization::hand_over`]), whose drop releases nothing, as everything the session does
-/// with it from then on is reported to the handler (decision 0152), or a control command.
+/// with it from then on is reported, to the handler or, refused for want of room, by the refusal
+/// (decision 0152), or a control command.
 pub(crate) enum Taken {
     Handed(Handed),
     Control(VenueCommand),
@@ -130,8 +184,8 @@ impl Taken {
 }
 
 impl Submitted {
-    /// Taken at the session's turn: an authorization taken over, before anything checks,
-    /// encodes or reports it (decision 0152).
+    /// Taken by the session: an authorization taken over, before anything checks, encodes or
+    /// reports it (decision 0152).
     pub(crate) fn take(self) -> Taken {
         match self {
             Submitted::Authorized(auth) => Taken::Handed(auth.hand_over()),
@@ -241,6 +295,10 @@ pub(crate) struct Shared {
     sending: Cell<bool>,
     /// The shard clock, whose input being handled a submission is attributed to.
     clock: IngestClock,
+    /// The venue's caps declare an on-demand resync (decision 0171 item 2).
+    on_demand: Cell<bool>,
+    /// How long an on-demand resync is refused for the buckets (decision 0171 item 3).
+    on_demand_hold: Cell<OnDemandHold>,
 }
 
 impl Shared {
@@ -274,7 +332,21 @@ impl Shared {
             ended: Cell::new(false),
             sending: Cell::new(false),
             clock,
+            on_demand: Cell::new(false),
+            on_demand_hold: Cell::new(OnDemandHold::None),
         })
+    }
+
+    /// The venue's caps declare an on-demand resync, which [`ExecOrders::resync`] then takes
+    /// (decision 0171 item 2).
+    pub(crate) fn serve_on_demand(&self) {
+        self.on_demand.set(true);
+    }
+
+    /// The buckets refused an on-demand resync's reads: [`ExecOrders::resync`] is refused
+    /// [`ResyncRefusal::RateBudget`] until `hold` passes (decision 0171 item 3).
+    pub(crate) fn hold_on_demand(&self, hold: OnDemandHold) {
+        self.on_demand_hold.set(hold);
     }
 
     /// What a decoder replay of a session hands its events through (FBC-tgt): the readiness and
@@ -439,18 +511,32 @@ impl Shared {
         self.ready.set(epoch);
     }
 
+    /// The session's drain has begun (decision 0169 item 5), or it has run or dropped: it takes
+    /// no more commands, none still waiting is sent, and none is in progress. Of those waiting,
+    /// the request [kept](Shared::keep) is left for [`Shared::withdraw`], and the others are
+    /// handed back in the order submitted. The epoch's readiness is kept: a drain's events still
+    /// move it (0058), though nothing is placed.
+    pub(crate) fn stop_taking(&self) -> Vec<Queued> {
+        self.ended.set(true);
+        self.sending.set(false);
+        let waiting = std::mem::take(&mut *self.queue.borrow_mut());
+        let kept = self.kept.get();
+        let (left, back): (Vec<Queued>, Vec<Queued>) = waiting
+            .into_iter()
+            .partition(|queued| Some(queued.rpc) == kept);
+        for queued in left {
+            self.unsent(queued);
+        }
+        back
+    }
+
     /// The session has run or dropped, or its run was dropped: no more commands, none still
     /// waiting is sent, and none is in progress; of those waiting only the request
     /// [kept](Shared::keep) is kept, for [`Shared::withdraw`]. The others are dropped
     /// unreported, an authorization unspent, so its orders are released (decision 0152).
     pub(crate) fn end(&self) {
-        self.ended.set(true);
         self.ready.set(None);
-        self.sending.set(false);
-        let unsent = std::mem::take(&mut *self.queue.borrow_mut());
-        for queued in unsent {
-            self.unsent(queued);
-        }
+        drop(self.stop_taking());
     }
 }
 
@@ -504,8 +590,12 @@ impl ExecOrders {
         self.shared.idle()
     }
 
-    /// Whether the session has run or dropped, taking no more commands.
-    pub(crate) fn ended(&self) -> bool {
+    /// Whether the session has ended, so it takes no more commands (decision 0172 item 2): its
+    /// run returned or was dropped, the session dropped, or its drain began (decision 0169 item
+    /// 5). Never false again. A run's future dropped before its first poll started no run, so it
+    /// stays false until the session runs and ends, or drops; under a shard host the same holds
+    /// of the host's run.
+    pub fn ended(&self) -> bool {
         self.shared.ended.get()
     }
 
@@ -526,11 +616,15 @@ impl ExecOrders {
 
     /// Submits the order-affecting command fbc-oms authorized, spending the authorization: its
     /// request id, or why nothing was submitted (an authorization for another account, or a
-    /// session that has ended, either dropped unspent, so its orders are released at its
-    /// registry's next mutating call, decision 0152). The session keeps the authorization until
-    /// its turn takes it over, just before fbc-oms's submit-time re-check: one the check refuses
-    /// is reported `NotSent(StaleAuthorization)`, nothing reserved or written (decisions 0057,
-    /// 0060, 0062); one still waiting when the session ends is dropped unspent and released.
+    /// session that has ended or begun its drain, either dropped unspent, so its orders are
+    /// released at its registry's next mutating call, decisions 0152 and 0169 item 5). The
+    /// session keeps the authorization until its turn takes it over, before fbc-oms's
+    /// submit-time re-check: one the check refuses is reported `NotSent(StaleAuthorization)`,
+    /// nothing reserved or written (decisions 0057, 0060, 0062). One whose turn comes while the
+    /// order connection waits to connect or reconnect, or still waiting when its drain begins, is
+    /// taken over and reported `NotSent(Disconnected)`, not re-checked, which the consumer settles
+    /// (decisions 0152, 0169 item 5); one still waiting when the session ends is dropped unspent
+    /// and released.
     pub fn submit(&self, auth: Authorization) -> Result<RpcId, SubmitRefusal> {
         if auth.account() != self.shared.acct {
             return Err(SubmitRefusal::OtherAccount);
@@ -550,10 +644,56 @@ impl ExecOrders {
     /// pushed its `ResyncEnd` to the handler. It is true already while the handler is handed the
     /// last of those two, and a place submitted then goes out once the handler returns. Until then a place, a batch of places or an amend is
     /// `NotSent(Disconnected)`, with no nonce reserved and nothing written; a cancel, a
-    /// cancel-many, an instrument cancel-all and a control command are not held.
+    /// cancel-many, an instrument cancel-all and a control command are not held. False once the
+    /// session has ended or its drain has begun (decision 0169 item 5). An on-demand resync
+    /// ([`ExecOrders::resync`]) changes nothing of it (decision 0171 item 4).
     pub fn may_place(&self) -> bool {
         let gate = self.shared.gate.borrow();
-        self.shared.ready().is_some_and(|epoch| gate.placing(epoch))
+        let ready = self.shared.ready().is_some_and(|epoch| gate.placing(epoch));
+        ready && !self.shared.ended.get()
+    }
+
+    /// Asks the session for a resync on its current epoch (decision 0171): `Ok` once the request
+    /// is taken. The first turn that finds it requested before taking the commands waiting asks
+    /// the codec's resync at its end on the order connection, if the epoch still places then and
+    /// the session is not stopped or draining: the turn under way when a handler takes it with
+    /// that turn's input, the next turn when it is taken between turns, or, for a request taken
+    /// while a turn takes its commands (from `on_submitted`, say), the turn after, so a cancel
+    /// submitted with it goes first. The handler is told
+    /// ([`ExecHandler::on_resync`](crate::ExecHandler::on_resync)) `Asked` as its first read is
+    /// journaled, before that read is written, or `Unwritten` once none of it was written, unless
+    /// the session stopped first. Its answer is handed on as
+    /// `ResyncBegin`, its rows and `ResyncEnd`, or as `ResyncFailed`. It holds no place or amend
+    /// while it runs. It is not a command: no request id, outcome or deadline in the request
+    /// table, and no place in the outbound bound or the in-flight table. It is refused at once,
+    /// nothing kept, in this order: the session ended or began its drain, the venue declares
+    /// none, the epoch does not place, one taken on this epoch has not ended, or the buckets
+    /// refused the last one's reads ([`ResyncRefusal`]).
+    pub fn resync(&self) -> Result<(), ResyncRefusal> {
+        let shared = &self.shared;
+        if shared.ended.get() {
+            return Err(ResyncRefusal::Ended);
+        }
+        if !shared.on_demand.get() {
+            return Err(ResyncRefusal::Unsupported);
+        }
+        let mut gate = shared.gate.borrow_mut();
+        let Some(epoch) = shared.ready().filter(|&epoch| gate.placing(epoch)) else {
+            return Err(ResyncRefusal::NotReady);
+        };
+        if gate.on_demand_held(epoch) {
+            return Err(ResyncRefusal::InFlight);
+        }
+        match shared.on_demand_hold.get() {
+            OnDemandHold::Never => return Err(ResyncRefusal::RateBudget),
+            OnDemandHold::Until(at) if Instant::now() < at => {
+                return Err(ResyncRefusal::RateBudget);
+            }
+            OnDemandHold::Until(_) | OnDemandHold::None => {}
+        }
+        gate.request_on_demand(epoch);
+        shared.wake.notify_one();
+        Ok(())
     }
 
     /// Whether the session's current epoch takes places and amends on `inst`: it
@@ -570,12 +710,11 @@ impl ExecOrders {
     /// cover them, on a venue that does not declare that it does (`covers_open_orders`). Each
     /// holds its market until an order event or an order query's answer shows it ended; the
     /// consumer cancels them through fbc-oms ([`ExecHandler::on_unprotected`]
-    /// (crate::ExecHandler::on_unprotected)). Empty before the resync has ended.
+    /// (crate::ExecHandler::on_unprotected)). Empty before the resync has ended, and once the
+    /// session has ended or its drain has begun (decision 0169 item 5).
     pub fn unprotected(&self) -> Vec<VenueOrderSnapshot> {
-        let gate = self.shared.gate.borrow();
-        let ready = self.shared.ready().is_some_and(|epoch| gate.placing(epoch));
-        if ready {
-            gate.unprotected()
+        if self.may_place() {
+            self.shared.gate.borrow().unprotected()
         } else {
             Vec::new()
         }
@@ -621,6 +760,17 @@ pub(crate) struct GiveBack(Rc<Places>);
 impl Drop for GiveBack {
     fn drop(&mut self) {
         self.0.give_back_all();
+    }
+}
+
+/// Held by a session's run, in its future: dropped, as the run ends or its future is dropped
+/// once polled, it ends the session's orders ([`Shared::end`]), since the session runs once and
+/// never sends what waits (decisions 0053, 0172 item 2).
+pub(crate) struct EndOnDrop(pub(crate) Rc<Shared>);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end();
     }
 }
 
@@ -1235,5 +1385,133 @@ mod tests {
             orders.submit_control(ControlCommand::FeeQuery),
             Err(SubmitRefusal::Ended)
         );
+    }
+
+    /// Decision 0169 item 5: the drain's beginning hands back every command waiting but the
+    /// shard host's kept one, which it leaves for the host to withdraw, in the order submitted;
+    /// from then on the session takes no command, and reads as placing nothing whatever its
+    /// gate says, while its epoch stays authenticated.
+    #[test]
+    fn a_draining_session_hands_back_what_waits_keeps_the_hosts_command_and_takes_no_more() {
+        use crate::exec_gate::Settled;
+        let shared = Shared::new(
+            AccountKey::new(2),
+            RpcIds::default(),
+            true,
+            false,
+            true,
+            IngestClock::new(),
+            roomy(),
+        );
+        let orders = ExecOrders {
+            shared: Rc::clone(&shared),
+        };
+        // Epoch 3 authenticated, armed and resynced: it places.
+        shared.set_ready(Some(3));
+        {
+            let mut gate = shared.gate.borrow_mut();
+            gate.authenticated(3);
+            gate.settle(3, Settled::Arm { accepted: true });
+            gate.settle(3, Settled::Resync);
+        }
+        let inst = InstrumentId::new(1);
+        assert!(orders.may_place() && orders.may_place_on(inst));
+        let fee = || orders.submit_control(ControlCommand::FeeQuery).unwrap();
+        let (first, kept, third) = (fee(), fee(), fee());
+        shared.keep(kept);
+        let handed: Vec<RpcId> = shared.stop_taking().iter().map(|q| q.rpc).collect();
+        assert_eq!(handed, [first, third]);
+        assert!(shared.withdraw(kept).is_some());
+        assert!(orders.ended() && orders.idle());
+        assert_eq!(shared.ready(), Some(3));
+        assert_eq!(
+            orders.submit_control(ControlCommand::FeeQuery),
+            Err(SubmitRefusal::Ended)
+        );
+        assert!(!orders.may_place());
+        assert!(!orders.may_place_on(inst));
+        assert!(orders.unprotected().is_empty());
+    }
+
+    /// Decision 0171 items 1, 3 and 5: an on-demand resync is refused at once, in the record's
+    /// order: the session ended, the venue declares none, the epoch does not place, one taken
+    /// has not ended, or the buckets refused the last one's reads, until they would admit them or,
+    /// where they never could, for the rest of the session. One taken wakes the session.
+    #[test]
+    fn an_on_demand_resync_is_refused_in_the_records_order_and_one_taken_wakes_the_session() {
+        use crate::exec_gate::Settled;
+        use futures_util::FutureExt;
+        let shared = Shared::new(
+            AccountKey::new(2),
+            RpcIds::default(),
+            true,
+            false,
+            true,
+            IngestClock::new(),
+            roomy(),
+        );
+        let orders = ExecOrders {
+            shared: Rc::clone(&shared),
+        };
+        // The venue declares none: refused so before the epoch is looked at.
+        assert_eq!(orders.resync(), Err(ResyncRefusal::Unsupported));
+        shared.serve_on_demand();
+        assert_eq!(orders.resync(), Err(ResyncRefusal::NotReady));
+        // Epoch 3 authenticated takes none until armed and resynced.
+        shared.set_ready(Some(3));
+        shared.gate.borrow_mut().authenticated(3);
+        assert_eq!(orders.resync(), Err(ResyncRefusal::NotReady));
+        shared
+            .gate
+            .borrow_mut()
+            .settle(3, Settled::Arm { accepted: true });
+        assert_eq!(orders.resync(), Err(ResyncRefusal::NotReady));
+        shared.gate.borrow_mut().settle(3, Settled::Resync);
+        // Taken: the session is woken, and none other is taken until it ends.
+        assert_eq!(shared.wake.notified().now_or_never(), None);
+        assert_eq!(orders.resync(), Ok(()));
+        assert_eq!(shared.wake.notified().now_or_never(), Some(()));
+        assert_eq!(orders.resync(), Err(ResyncRefusal::InFlight));
+        assert!(shared.gate.borrow().take_requested(3));
+        shared.gate.borrow_mut().on_demand_asked(3);
+        assert_eq!(orders.resync(), Err(ResyncRefusal::InFlight));
+        shared.gate.borrow_mut().settle(3, Settled::OnDemand);
+        // The buckets refused the last one's reads: refused until they would admit them.
+        let now = Instant::now();
+        shared.hold_on_demand(OnDemandHold::Until(now + Duration::from_secs(1)));
+        assert_eq!(orders.resync(), Err(ResyncRefusal::RateBudget));
+        shared.hold_on_demand(OnDemandHold::Until(now));
+        assert_eq!(orders.resync(), Ok(()));
+        shared.gate.borrow_mut().on_demand_unwritten(3);
+        // Never, where they never could.
+        shared.hold_on_demand(OnDemandHold::Never);
+        assert_eq!(orders.resync(), Err(ResyncRefusal::RateBudget));
+        // The session ended: refused so first.
+        shared.end();
+        assert_eq!(orders.resync(), Err(ResyncRefusal::Ended));
+    }
+
+    #[test]
+    fn each_resync_refusal_says_why() {
+        let said = [
+            (ResyncRefusal::Ended, "the order-entry session has ended"),
+            (
+                ResyncRefusal::Unsupported,
+                "the venue declares no on-demand resync",
+            ),
+            (
+                ResyncRefusal::NotReady,
+                "the order-entry epoch does not place",
+            ),
+            (ResyncRefusal::InFlight, "an on-demand resync has not ended"),
+            (
+                ResyncRefusal::RateBudget,
+                "the buckets refused the last on-demand resync's reads",
+            ),
+        ];
+        for (refusal, text) in said {
+            assert_eq!(refusal.to_string(), text);
+            assert!(std::error::Error::source(&refusal).is_none());
+        }
     }
 }

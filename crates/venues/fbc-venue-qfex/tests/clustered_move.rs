@@ -189,8 +189,8 @@ fn order_caps() -> OrderCaps {
 
 /// The pre-production probe on the stub's trade socket and REST route and the reference
 /// server's MDS: every origin loopback, which the probe's guard admits. No request's deadline
-/// falls within the run: nothing settles a place, which ends `Unknown` only at its deadline
-/// (decision 0132 item 8).
+/// falls within the run: the stub's `ACK` echoing a place's client id and symbol accepts it
+/// provisionally (decision 0132 item 8, FBC-jdj7), and nothing waits on a deadline.
 fn config(stub: &Stub, reference: &Reference) -> VenueConfig {
     let cfg = probe_harness::on("primary", &stub.ws_url(), &stub.rest_url(), reference.url());
     probe_harness::with(cfg, KEY_RPC_TIMEOUT, "3600s")
@@ -282,6 +282,7 @@ fn exec_config(cfg: &VenueConfig, clock: &IngestClock) -> ExecSessionConfig {
         limiter: RateLimiter::for_user(RateUserKey::new(0xd8c4_0001), &limits, reserve).unwrap(),
         write_stall: WriteStall::new(Duration::from_secs(10)).unwrap(),
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1 << 20,
         outbound: bound,
         in_flight: InFlight::new(bound),

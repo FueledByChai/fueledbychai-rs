@@ -1,0 +1,1 @@
+{"type":"add_order","params":{"symbol":"XMPL-USD","side":"BUY","order_type":"LIMIT","order_time_in_force":"IOC","quantity":0.01,"price":199.99,"client_order_id":"01000100-199a-8469-9e80-000d15341ec7"}}

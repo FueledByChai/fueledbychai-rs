@@ -62,7 +62,9 @@ use fbc_core::{
 };
 use fbc_journal::{JournalReader, JournalWriter, Record, RedactionKey};
 use fbc_venue_qfex::auth::{self, TradeAuth};
-use fbc_venue_qfex::exec::{ARM, CHANNELS, ErrCode, QfexExec, TRADE, probe_exec_caps};
+use fbc_venue_qfex::exec::{
+    ARM, CHANNELS, ErrCode, QfexExec, RISK_REJECT_WINDOW, TRADE, probe_exec_caps,
+};
 use fbc_venue_qfex::probe::{
     self, Environment, KEY_EXEC_MODE, KEY_PAGE_SIZE, KEY_PRODUCTION_PLACES, KEY_RESYNC_TIMEOUT,
     KEY_RPC_TIMEOUT, Origins, PREPROD_MDS, PREPROD_PROBE, PREPROD_REST, PREPROD_TRADE,
@@ -774,7 +776,8 @@ fn the_guard_refuses_each_other_configuration_before_anything_is_planned() {
     ] {
         let want = invalid(
             KEY_EXEC_MODE,
-            "expected preprod_probe, production_probe, or no value",
+            "expected preprod_probe, production_probe, production_supervised, \
+             production_reconnecting, or no value",
         );
         case(with(preprod(SUB), KEY_EXEC_MODE, mode), want, mode);
     }
@@ -1223,7 +1226,8 @@ fn production_places_is_admitted_only_under_production_probe_and_names_the_key_o
     let cfg = with(staged(production(SUB)), KEY_EXEC_MODE, "bogus");
     let bad_mode = ConfigError::Invalid {
         key: KEY_EXEC_MODE,
-        reason: "expected preprod_probe, production_probe, or no value",
+        reason: "expected preprod_probe, production_probe, production_supervised, \
+             production_reconnecting, or no value",
     };
     refused_everywhere(&cfg, bad_mode, "unknown mode");
     let text = probe::mode(&cfg).unwrap_err().to_string();
@@ -1357,6 +1361,8 @@ fn under_the_mode_the_factory_declares_item_6s_exec_caps_and_one_order_entry_end
         let caps = Qfex.caps(&cfg).unwrap();
         let exec = caps.exec.clone().expect("the probe declares order entry");
         assert_eq!(exec, probe_exec_caps());
+        // No order-entry lifetime is stated or measured: no rotation (decision 0160).
+        assert_eq!(exec.max_conn_lifetime, None);
         // Everything else is market data's, readiness `Record` included.
         let mut md = VenueConfig::new();
         md.insert(KEY_MDS_URL, "wss://mds.qfex.com");
@@ -1391,15 +1397,22 @@ fn under_the_mode_the_factory_declares_item_6s_exec_caps_and_one_order_entry_end
         assert_eq!(o.channels, TagSet::of(&[Channel::Public]));
         assert!(o.post_only && !o.reduce_only);
         assert_eq!(o.flag_conflicts, vec![(Feature::PostOnly, Feature::Ioc)]);
-        assert!(!o.cid_echoed_on_events);
+        // FBC-jdj7: the place stages' captures show every ACK, end and fill echoing our client
+        // id byte for byte, and every order_response echoing its type and reduce_only.
+        assert!(o.cid_echoed_on_events);
         assert_eq!(o.client_id, fbc_venue_qfex::exec::CLIENT_ID_FORMAT);
         let AckModel::TwoPhase { risk_reject_window } = o.ack else {
             panic!("{:?}", o.ack);
         };
+        // The 500 ms hold plus a 1 s margin, sized from the measured ACK times (FBC-jdj7).
+        assert_eq!(risk_reject_window, RISK_REJECT_WINDOW);
+        assert_eq!(RISK_REJECT_WINDOW, Duration::from_millis(1_500));
         assert!(risk_reject_window > SPEED_BUMP, "{risk_reject_window:?}");
+        // The order flags, echoed on every captured order_response and page row (FBC-jdj7).
+        assert!(o.events_echo_flags);
         // And what the pages leave silent, declared conservatively (0054).
         assert_eq!(o.ordering_key, OrderingKey::None);
-        assert!(!o.cancel_before_ack && !o.events_echo_flags && !o.cancel_is_signed);
+        assert!(!o.cancel_before_ack && !o.cancel_is_signed);
         let f = &exec.fills;
         assert!(f.fill_id && !f.replays_fills_on_reconnect);
         assert!(!f.liquidity_flag && !f.realized_pnl && !f.realized_funding);
@@ -1451,8 +1464,8 @@ fn under_the_mode_the_factory_declares_item_6s_exec_caps_and_one_order_entry_end
             );
         }
     }
-    // OrderCaps' 26 fields and FillCaps' 8.
-    assert_eq!(fields, 34);
+    // OrderCaps' 27 fields and FillCaps' 8.
+    assert_eq!(fields, 35);
 }
 
 /// Decision 0003's `caps_truthful` rule on the probe: every command the caps leave out is

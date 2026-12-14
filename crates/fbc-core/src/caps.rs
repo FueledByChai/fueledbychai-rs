@@ -6,11 +6,12 @@
 //! Each declared value cites a venue document or a recorded fixture (design §6, step 2).
 //!
 //! Nothing outside the venue crates and the registry branches on a venue name; behaviour that
-//! differs by venue is read from here. The runtime reads market data, rate limits, nonce scope
-//! and cancel-on-disconnect; [`DecodeScope`](crate::DecodeScope) the fee sign and client-id
-//! format; the OMS's planner and permits the order and fill capabilities; the consumer reads
-//! them as numbers and flags. A behaviour these types cannot express grows them with a new
-//! mandatory field and a decision record.
+//! differs by venue is read from here. The runtime reads market data, rate limits, nonce scope,
+//! cancel-on-disconnect and how long an order-entry connection lives;
+//! [`DecodeScope`](crate::DecodeScope) the fee sign and client-id format; the OMS's planner and
+//! permits the order and fill capabilities; the consumer reads them as numbers and flags. A
+//! behaviour these types cannot express grows them with a new mandatory field and a decision
+//! record.
 //!
 //! Order and fill capabilities come together in one [`ExecCaps`] block, `None` for a
 //! market-data-only venue (decision 0015, amending design §4.5's separate `order` and `fills`):
@@ -59,6 +60,10 @@ pub struct ExecCaps {
     pub order: OrderCaps,
     /// What the venue reports about fills.
     pub fills: FillCaps,
+    /// The longest the venue keeps an order-entry connection open before it closes it, the same
+    /// for every connection `plan_exec` plans, so the runtime rotates each first; `None` where
+    /// the venue states no limit (decision 0160).
+    pub max_conn_lifetime: Option<Duration>,
 }
 
 /// What order entry a venue offers.
@@ -117,10 +122,22 @@ pub struct OrderCaps {
     /// order sent less than this before a snapshot's watermark may be missing from it though
     /// the venue holds it. The Unknown ladder counts no absence of an order from a snapshot
     /// within this bound of the order's send, whatever the consumer's settle time, so no
-    /// resting order is ended Lost early and its resting exposure freed. Read only from a
-    /// trustworthy source, the only one whose absences count; a venue cites its measured lag,
-    /// with margin. Zero for a snapshot answered from the venue's own state at once.
+    /// resting order is ended Lost early and its resting exposure freed. It also bounds how
+    /// long a trustworthy snapshot may still show open an order its stream ended (decision 0157
+    /// item 10), so a venue's declaration covers both directions. The Unknown ladder reads it
+    /// only from a trustworthy source, the only one whose absences count; the retention pass
+    /// adds it, under any source, to the age at which an ended record may be forgotten (decision
+    /// 0157 item 3). A venue cites its measured lag, with margin. Zero for a snapshot answered
+    /// from the venue's own state at once.
     pub snapshot_lag_bound: Duration,
+    /// Whether the session may ask the venue's codec for a resync mid-epoch, after the
+    /// connection's first `ResyncEnd` (decision 0171 item 2). `Native` means the codec meets
+    /// [`ExecCodec::resync`](crate::ExecCodec::resync)'s contract for such a call: it replaces
+    /// a resync it holds unanswered, reads once, pushes its answer whole under that call's
+    /// watermark or one `ExecEvent::ResyncFailed`, asks no reconnect for it and forgets none of
+    /// its orders. `Unsupported` means the session refuses `ExecOrders::resync` before any codec
+    /// call.
+    pub resync_on_demand: Support,
     /// Order events carry the order's flags (post-only, reduce-only) back.
     pub events_echo_flags: bool,
     /// The expected cost of signing one order, in microseconds.
@@ -1012,6 +1029,7 @@ pub(crate) mod testing {
                     snapshot_source: SnapshotSource::None,
                     snapshot_reads: SnapshotReads::OneInstant,
                     snapshot_lag_bound: Duration::ZERO,
+                    resync_on_demand: Support::Unsupported,
                     events_echo_flags: false,
                     sign_cost_hint_us: 0,
                 },
@@ -1025,6 +1043,7 @@ pub(crate) mod testing {
                     fill_id: true,
                     replays_fills_on_reconnect: false,
                 },
+                max_conn_lifetime: None,
             }),
             matching: MatchingCaps {
                 speed_bump: None,

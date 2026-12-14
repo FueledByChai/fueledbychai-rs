@@ -72,6 +72,9 @@ const HTTP: &str = "exec.http";
 /// Milliseconds: the recorded codec keeps its stream alive with a `ping` frame this often, a
 /// timer it arms on open and again on each firing.
 const KEEPALIVE: &str = "exec.keepalive";
+/// Milliseconds: the venue declares that it closes an order-entry connection this long after it
+/// opened (decision 0160).
+const LIFETIME_MS: &str = "exec.lifetime_ms";
 
 /// The tag of the recorded codec's keepalive timer.
 const PING: TimerTag = TimerTag(99);
@@ -145,6 +148,8 @@ impl VenueFactory for ExecToy {
             }),
             None => {
                 let mut caps = exec_toy::caps();
+                let lifetime = cfg.get(LIFETIME_MS).map(|n| ms(n.parse().unwrap()));
+                caps.exec.as_mut().unwrap().max_conn_lifetime = lifetime;
                 if cfg.get(CONN_LIMIT).is_some() {
                     caps.limits.push(RateLimit {
                         scope: LimitScope::Connection,
@@ -594,6 +599,7 @@ fn setup(
         limiter: limiter(),
         write_stall: WriteStall::new(Duration::from_secs(3_600)).unwrap(),
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 4096,
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),
@@ -1102,6 +1108,210 @@ async fn a_nonce_source_that_reserves_another_count_for_a_timer_ends_the_session
     assert!(venue.timers().is_empty());
     assert_eq!(heard_conns(&log), [(false, key(0))]);
     assert_eq!(session.current(), key(1));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The silence window between writes (FBC-ai32, decision 0160).
+// ---------------------------------------------------------------------------------------------
+
+/// A 5 s silence window, its margin never reached.
+fn five_seconds() -> fbc_runtime::Liveness {
+    fbc_runtime::Liveness::new(ms(5_000), ms(1)).unwrap()
+}
+
+/// A frame that arrived while a write held the session past the window is heard once the write
+/// is done: the epoch stays open, and no silence is counted (decision 0160 item 2).
+#[tokio::test(start_paused = true)]
+async fn a_frame_that_waited_behind_a_held_write_is_heard_not_silence() {
+    let (noise, silences, current, ended) = replayed(play_a_frame_behind_a_held_write).await;
+    assert_eq!(noise, 1);
+    assert_eq!(silences, 0);
+    assert_eq!(current, key(0));
+    assert!(!ended, "an epoch ended before the stop");
+}
+
+/// One play of the test above: the `noise` frames decoded, the silences counted, the current
+/// epoch and whether an epoch ended before the stop; and whether the kernel refused the write
+/// ([`replayed`]).
+async fn play_a_frame_behind_a_held_write() -> ((usize, u64, ConnKey, bool), bool) {
+    let frozen = freeze();
+    let mut server = ScriptedWs::start().await;
+    let venue = ExecToy::leak();
+    let (mut config, _) = setup(venue, &server.url(), quick());
+    config.liveness = five_seconds();
+    let log = Log::default();
+    let ended = ended(Rc::clone(&log));
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let script = async move {
+        let mut peer = server.accept().await;
+        let _ = (peer.recv().await, peer.recv().await);
+        // A 64 MiB frame the peer holds back, and a frame that arrives behind it while the
+        // session's write waits; the window runs out meanwhile.
+        peer.send("big|kb=65536");
+        peer.send("noise");
+        let release = peer.hold();
+        churn().await;
+        advance(ms(6_000)).await;
+        churn().await;
+        release.send(()).unwrap();
+        let big = peer.next().await;
+        if big.is_some() {
+            assert_eq!(big.map(|text| text.len()), Some(BIG));
+            settle(|| venue.noise() == 1 || ended()).await;
+            churn().await;
+        }
+        let early = ended();
+        drop(control);
+        early
+    };
+    let (run, early) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(frozen);
+    let counters = session.counters();
+    let refused = early && counters.silences == 0 && counters.write_stalls == 0;
+    let seen = (venue.noise(), counters.silences, session.current(), early);
+    (seen, refused)
+}
+
+/// An authentication read as the rotation falls due arms and resyncs nothing on the rotating
+/// connection (decision 0160 item 6): the venue's acknowledgement waits behind a held write
+/// while the window runs out and the rotation falls due, and is then read as heard on the
+/// turn that finds the rotation due, which ends the epoch with nothing more written. A silence
+/// found before an arm is not reached by a test: an epoch arms on the turn whose input
+/// authenticated it, here a frame heard on its connection, which starts its window again.
+#[tokio::test(start_paused = true)]
+async fn an_authentication_read_as_the_rotation_falls_due_arms_and_resyncs_nothing() {
+    let (after, rotations, silences) =
+        replayed(play_an_authentication_behind_a_held_write_as_the_rotation_falls_due).await;
+    assert_eq!(after, None);
+    assert_eq!((rotations, silences), (1, 0));
+}
+
+/// One play of the test above: what the venue read after the held write, the rotations and the
+/// silences counted; and whether the kernel refused the write ([`replayed`]).
+async fn play_an_authentication_behind_a_held_write_as_the_rotation_falls_due()
+-> ((Option<String>, u64, u64), bool) {
+    let frozen = freeze();
+    let mut server = ScriptedWs::start().await;
+    let venue = ExecToy::leak();
+    let (mut config, _) = setup(venue, &server.url(), quick());
+    // The window runs out 5 s after the open, and the rotation falls due 6 s after it.
+    config.cfg.insert(LIFETIME_MS, "7000");
+    config.liveness = fbc_runtime::Liveness::new(ms(5_000), ms(1_000)).unwrap();
+    let log = Log::default();
+    let ended = ended(Rc::clone(&log));
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let script = async move {
+        let mut peer = server.accept().await;
+        let _ = (peer.recv().await, peer.recv().await);
+        // A 64 MiB frame the peer holds back, and the authentication's acknowledgement behind
+        // it; the window runs out and the rotation falls due meanwhile.
+        peer.send("big|kb=65536");
+        peer.send(&format!("auth|ok=1|token={TOY_TOKEN}"));
+        let release = peer.hold();
+        churn().await;
+        advance(ms(6_000)).await;
+        churn().await;
+        release.send(()).unwrap();
+        let big = peer.next().await;
+        let mut after = None;
+        if big.is_some() {
+            assert_eq!(big.map(|text| text.len()), Some(BIG));
+            after = peer.next().await;
+            settle(&ended).await;
+        }
+        drop(control);
+        after
+    };
+    let (run, after) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(frozen);
+    let counters = session.counters();
+    let refused = counters.rotations == 0 && counters.silences == 0 && counters.write_stalls == 0;
+    ((after, counters.rotations, counters.silences), refused)
+}
+
+/// A codec timer due as the window runs out does not fire on the silent connection: on each of
+/// twelve epochs, which the turn's polling order starts at different wakes, the epoch ends at
+/// the window with no `ping` written, and the timer fires into nothing once it has ended
+/// (decision 0160 item 3, 0056).
+#[tokio::test(start_paused = true)]
+async fn a_codec_timer_due_as_the_window_runs_out_fires_into_nothing() {
+    const EPOCHS: u32 = 12;
+    let frozen = freeze();
+    let mut server = ScriptedWs::start().await;
+    let venue = ExecToy::leak();
+    let (mut config, _) = setup(venue, &server.url(), quick());
+    config.cfg.insert(KEEPALIVE, "5000");
+    config.liveness = five_seconds();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut peer = server.accept().await;
+        for epoch in 0..EPOCHS {
+            assert!(peer.recv().await.starts_with("auth|ts="));
+            assert!(peer.recv().await.starts_with("resync|ts="));
+            advance(ms(5_000)).await;
+            let ends = epoch as usize + 1;
+            settle(|| heard_conns(&watch).len() == ends).await;
+            // Let go with no ping written first.
+            assert_eq!(peer.next().await, None);
+            advance(ms(10)).await;
+            peer = server.accept().await;
+        }
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(frozen);
+    assert!(venue.timers().is_empty());
+    assert_eq!(session.stale(Input::Timer), u64::from(EPOCHS));
+    assert_eq!(session.counters().silences, u64::from(EPOCHS));
+}
+
+/// Neither a codec timer firing nor an HTTP result starts the window again, though each writes
+/// a frame: the epoch ends 5 s after the last frame it heard.
+#[tokio::test(start_paused = true)]
+async fn a_codec_timer_and_an_http_result_do_not_start_the_window_again() {
+    let frozen = freeze();
+    let (mut server, mut http) = (ScriptedWs::start().await, ScriptedHttp::start().await);
+    let venue = ExecToy::leak();
+    let (mut config, _) = setup(venue, &server.url(), quick());
+    config.cfg.insert(HTTP, &http.url(""));
+    config.liveness = five_seconds();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let watch = Rc::clone(&log);
+    let script = async move {
+        let mut peer = server.accept().await;
+        let _ = (peer.recv().await, peer.recv().await);
+        peer.send("arm|tag=7|ms=2000");
+        peer.send("ask|tag=1|path=/p");
+        let asked = http.request().await;
+        assert_eq!(asked.line, "GET /p");
+        // Both frames are heard now, with the clock still.
+        let heard = Instant::now();
+        advance(ms(2_000)).await;
+        assert_eq!(peer.recv().await, "rang|tag=7");
+        advance(ms(1_000)).await;
+        asked.answer("HTTP/1.1 200 OK", "p").await;
+        assert_eq!(peer.recv().await, "got|tag=1");
+        advance(heard + ms(5_000) - ms(1) - Instant::now()).await;
+        churn().await;
+        assert!(heard_conns(&watch).iter().all(|(event, _)| *event));
+        advance(ms(1)).await;
+        settle(|| heard_conns(&watch).contains(&(false, key(0)))).await;
+        assert_eq!(peer.next().await, None);
+        advance(ms(10)).await;
+        let _next = server.accept().await;
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(frozen);
+    assert_eq!(venue.answers(), ["1:200:p"]);
+    assert_eq!(session.counters().silences, 1);
 }
 
 /// How many times [`replayed`] plays a stalled-write scenario while the kernel refuses its

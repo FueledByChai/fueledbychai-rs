@@ -7,9 +7,10 @@
 //! admit no place or amend on it. Only a resync from a trustworthy snapshot source seeds; one
 //! that can be stale or incomplete, or none, seeds nothing ([`ResyncReport::untrustworthy`]).
 //! Nor does one seed a market on which its snapshot shows an open order with no client id under
-//! a venue id no order of ours had (an earlier run's the venue lists by venue id alone, or one
-//! placed in the venue's UI): nothing counts it on the caps, so the market waits for a resync
-//! that does not show one, and each is reported ([`ResyncReport::without_cid`], decision 0154).
+//! a venue id no order the registry holds had (an earlier run's the venue lists by venue id
+//! alone, one placed in the venue's UI, or one of ours a retention pass forgot, decision 0157
+//! item 9): nothing counts it on the caps, so the market waits for a resync that does not show
+//! one, and each is reported ([`ResyncReport::without_cid`], decision 0154).
 //! Every resync registers our namespace's open orders the snapshot shows on a market not
 //! seeded yet that the registry does not hold (an earlier run's; never amended, only
 //! cancelled: their placement is not known), whether or not it seeds the market, so a cancel
@@ -78,7 +79,12 @@
 //! difference is reported ([`PositionCheck::Desync`]). Every resync reconciles the orders the
 //! registry holds as order updates (the snapshot's cumulative fill raises `cum_venue` only),
 //! the Unknown ladder's included ([`Registry::on_resync`]), and acts on the orphans it finds on a
-//! seeded market (0005's I7, decision 0108; `src/orphans.rs`).
+//! seeded market (0005's I7, decision 0108; `src/orphans.rs`). A later resync may come
+//! mid-epoch, asked by the consumer ([`Registry::resync_on_demand`], decision 0171 item 9): it
+//! views nothing, and its rows of the orders the registry holds off the Unknown ladder set no
+//! price, total or ordering key unless they end the order or register it again as an orphan
+//! (one ended Lost that a row shows open, decision 0108) (`OrderRecord::apply_shown`), since a
+//! row read before an amend the stream has since confirmed would set the order back.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -108,6 +114,13 @@ pub struct ResyncSnapshot {
     pub watermark: WallNs,
     /// The request's `EncodeCtx.mono`, on the shard's monotonic clock the fill ledger's `now`
     /// is on: every fill applied at or before it reached us before the resync was asked.
+    ///
+    /// For the account's view (decision 0165) and the lift of an order not ours shown resting
+    /// (decision 0158), a value earlier than the request's `EncodeCtx.mono` only fails closed;
+    /// its other uses keep decisions 0055 and 0157 item 8 (decision 0165 item 6). fbc-live's
+    /// link takes the receive time of the order connection's authentication that preceded the
+    /// request (decision 0165 item 5), and for a resync the consumer asked mid-epoch the ask's
+    /// own `EncodeCtx.mono` (decision 0171 item 10).
     pub requested_at: MonoNs,
     /// The open orders (`ResyncOrder`).
     pub orders: Vec<VenueOrderSnapshot>,
@@ -205,8 +218,14 @@ pub struct ResyncReport {
     /// Nothing counts one on the caps, so the resync seeds no market not seeded before it on
     /// which it shows one; a later resync not showing one there seeds it. On a market seeded
     /// before, one is reported and, as before, put in the view of orders not ours, and the caps
-    /// still do not count it.
+    /// still do not count it; it holds the market's places and amends that could add to its
+    /// position while it is shown resting (decision 0158; [`Registry::not_ours_resting`]).
     pub without_cid: Vec<(InstrumentId, VenueOrderId)>,
+    /// The orders not ours shown resting that this resync showed gone, by instrument then venue
+    /// id, one shown with no venue id first as `None` (decision 0158 items 4 and 8): from a
+    /// trustworthy snapshot source, requested at or after each one's stamp plus the venue's
+    /// snapshot lag bound, not listing its venue id open.
+    pub not_ours_lifted: Vec<(InstrumentId, Option<VenueOrderId>)>,
     /// The venue's snapshot source is not trustworthy (it can be stale or incomplete, or the
     /// venue offers none): the resync seeded no market, so their positions stay unknown and
     /// nothing is built on them (decision 0055).
@@ -214,6 +233,11 @@ pub struct ResyncReport {
     /// The markets in Killed, in id order: the kill switch's cancel everything goes out again
     /// for each ([`Registry::cancel_everything`]), repeated on each resync (decision 0012).
     pub cancel_everything: Vec<InstrumentId>,
+    /// It was a resync the consumer asked mid-epoch, applied by [`Registry::resync_on_demand`]
+    /// (decision 0171 item 9): it viewed nothing, and its rows of the orders the registry held
+    /// off the Unknown ladder set no price, total or ordering key unless they ended the order or
+    /// registered it again as an orphan (one ended Lost that a row showed open, decision 0108).
+    pub on_demand: bool,
 }
 
 /// A market's position, as the registry knows it.
@@ -365,7 +389,7 @@ struct SeedRef {
     shown: HashMap<ClientOrderId, Lots>,
     /// Every order it showed, by venue id, with its cumulative fill: an order shown without
     /// our client id (under a non-canonical or another namespace's one, or ended with none) is
-    /// still shown. None is open with no client id under a venue id no order of ours had: a
+    /// still shown. None is open with no client id under a venue id no order held had: a
     /// snapshot showing one seeds nothing there (decision 0154), so a fill of ours is never
     /// placed against what it showed of such an order.
     shown_vids: HashMap<VenueOrderId, Lots>,
@@ -493,8 +517,30 @@ impl Registry {
         )
     }
 
+    /// Whether `inst` is seeded (by a resync or by hand) or unsettled: a retention pass forgets
+    /// no record on a market not yet seeded, whose seed's sets read every record there
+    /// (decision 0157 item 3f).
+    pub(crate) fn market_seeded(&self, inst: InstrumentId) -> bool {
+        matches!(
+            self.markets.get(&inst),
+            Some(MarketState::Seeded(_) | MarketState::Unsettled)
+        )
+    }
+
+    /// Whether `inst` is seeded by a resync whose seed holds `cid` neither as an order held when
+    /// it seeded the market nor as an orphan a later resync registered there: an order an
+    /// insert registered after the seed, whose fills count after the seed only while its record
+    /// is held (decision 0157 item 3g).
+    pub(crate) fn seed_lacks(&self, inst: InstrumentId, cid: ClientOrderId) -> bool {
+        matches!(
+            self.markets.get(&inst),
+            Some(MarketState::Seeded(Seed { reference: Some(r), .. }))
+                if !r.known.contains(&cid) && !r.later.contains(&cid)
+        )
+    }
+
     /// Where a fill of `inst` the ledger accepted stands, `registered` when its order is one
-    /// the registry holds.
+    /// the registry holds, or one it built and forgot (decision 0157 item 6).
     pub(crate) fn placement(&self, inst: InstrumentId, registered: bool, f: &Placed) -> Placement {
         match self.markets.get(&inst) {
             Some(MarketState::Seeded(Seed {
@@ -648,16 +694,74 @@ impl Registry {
     /// moved is then seeded, unless a fill it holds is unsettled (on a venue whose resync is
     /// separate reads, `caps.snapshot_reads`, every fill not placed by its arrival or time); from any other, none is
     /// ([`ResyncReport::untrustworthy`]). None is seeded on which the snapshot shows an open
-    /// order with no client id under a venue id no order of ours had
-    /// ([`ResyncReport::without_cid`], decision 0154). Each market seeded before is compared.
-    /// Refused whole, nothing applied, when the snapshot lists a position or one of our orders
-    /// twice, or a seed overflows.
+    /// order with no client id under a venue id no order the registry holds had, one of ours a
+    /// retention pass forgot included ([`ResyncReport::without_cid`], decisions 0154, 0157).
+    /// Each market seeded before is compared. Refused whole, nothing applied, when the snapshot
+    /// lists a position or one of our orders twice, or a seed overflows.
+    ///
+    /// From a trustworthy source, every order not ours shown resting, stamped at least the
+    /// venue's snapshot lag bound (`caps.snapshot_lag_bound`) before the request, whose venue id
+    /// the snapshot does not list open, is shown gone ([`ResyncReport::not_ours_lifted`]); then,
+    /// from any source, each open row under another namespace's, a non-canonical or no client id,
+    /// under a venue id no order of ours not ended Lost or never sent holds, shows its order
+    /// resting, unless its venue id is kept as ended and the row is not from a trustworthy
+    /// snapshot requested at least the lag bound after the end's stamp (decision 0158).
+    ///
+    /// From a trustworthy source requested at least the venue's lag bound after the latest
+    /// report that the account's private stream is live ([`Registry::order_entry_stream_live`])
+    /// since the latest order-entry epoch end, it views the account's open orders; from any
+    /// other, or with no such report, it does not ([`Registry::account_view`], decision 0165).
     pub fn resync(
         &mut self,
         cfg: &LadderConfig,
         caps: &OrderCaps,
         snap: &ResyncSnapshot,
         key: OrderKey,
+    ) -> Result<ResyncReport, ResyncError> {
+        self.apply_resync(cfg, caps, snap, key, false)
+    }
+
+    /// Applies the snapshot of a resync the consumer asked mid-epoch, delivered under `key`
+    /// (decision 0171 item 9), as [`Registry::resync`] applies one: 0055's compare at its
+    /// watermark, the Unknown ladder, the orphans, the sightings of orders not ours, the seed of
+    /// a market not seeded yet, and the report. It differs in three ways:
+    /// - it never views the account's open orders (decision 0165): its `requested_at` may lie
+    ///   the lag bound after a live report the venue does not yet back (0165 item 4), so a view
+    ///   comes only from an epoch's own resync;
+    /// - a row of an order the registry holds that is not on the Unknown ladder, unless it is an
+    ///   orphan's on a market the snapshot is no evidence of orphans on (it may have been read
+    ///   before that market's seed or a resync it was compared with), is applied by
+    ///   `OrderRecord::apply_shown`: one of an order already ended, or naming a venue id the
+    ///   order's amends superseded, is ignored, as an order update would be; otherwise one showing
+    ///   the order ended ends it, as an order update would whatever its key; any other sets the
+    ///   order's venue id where it has none, raises its venue cumulative fill and, showing it open
+    ///   (an amended row moves no state), moves it to Open, or PartiallyFilled once something is
+    ///   filled, as an update showing it open would, but moves nothing else: no price, total,
+    ///   ordering key or command in flight. A row read before an amend the stream has since
+    ///   confirmed would set the order back, and a venue-less key would untie its later updates.
+    ///   The Unknown ladder's rows, such an orphan's rows (which count only the fill they report)
+    ///   and the rows that register an order are applied as [`Registry::resync`] applies them;
+    /// - its report says it was one ([`ResyncReport::on_demand`]).
+    ///
+    /// fbc-live applies it with `requested_at` the ask's own time (decision 0171 item 10).
+    pub fn resync_on_demand(
+        &mut self,
+        cfg: &LadderConfig,
+        caps: &OrderCaps,
+        snap: &ResyncSnapshot,
+        key: OrderKey,
+    ) -> Result<ResyncReport, ResyncError> {
+        self.apply_resync(cfg, caps, snap, key, true)
+    }
+
+    /// [`Registry::resync`], or [`Registry::resync_on_demand`] when `on_demand`.
+    fn apply_resync(
+        &mut self,
+        cfg: &LadderConfig,
+        caps: &OrderCaps,
+        snap: &ResyncSnapshot,
+        key: OrderKey,
+        on_demand: bool,
     ) -> Result<ResyncReport, ResyncError> {
         self.reap_dropped();
         let mut positions = HashMap::new();
@@ -678,6 +782,7 @@ impl Registry {
             without_cid: self.without_cid(snap),
             untrustworthy: caps.snapshot_source != SnapshotSource::Trustworthy,
             cancel_everything: self.entries.killed(),
+            on_demand,
             ..ResyncReport::default()
         };
         let seeds = if report.untrustworthy {
@@ -705,8 +810,12 @@ impl Registry {
                     self.with_record(cid, |rec| rec.count_venue_fill(o.cum_filled));
                     continue;
                 }
-                let u = update_of(o);
-                self.with_record(cid, |rec| rec.apply_update(&u, key));
+                if on_demand {
+                    self.with_record(cid, |rec| rec.apply_shown(o, key));
+                } else {
+                    let u = update_of(o);
+                    self.with_record(cid, |rec| rec.apply_update(&u, key));
+                }
             }
         }
 
@@ -738,15 +847,19 @@ impl Registry {
         }
 
         // The orders not ours it shows open come into view, from any source; only a
-        // trustworthy one shows the account's open orders (FBC-gzm), and only when requested
-        // after the latest order-entry epoch end (FBC-9svb).
+        // trustworthy one shows the account's open orders (FBC-gzm), and only when requested at
+        // least the venue's lag bound after the latest live report since the latest order-entry
+        // epoch end (decision 0165), and never one the consumer asked mid-epoch (decision 0171
+        // item 9).
         for o in &snap.orders {
             if o.state == VenueOrderState::Open && self.not_ours(o) {
                 self.foreign.open(o.inst, Some(&o.vid));
             }
         }
-        if !report.untrustworthy {
-            self.foreign.viewed(snap.requested_at);
+        self.shown_by_snapshot(caps, snap, &mut report);
+        if !report.untrustworthy && !on_demand {
+            self.foreign
+                .viewed(snap.requested_at, caps.snapshot_lag_bound);
         }
 
         self.register_shown(snap, key, &mut report);
@@ -755,6 +868,45 @@ impl Registry {
         }
         report.registered.sort();
         Ok(report)
+    }
+
+    /// What `snap` shows of the orders not ours resting (decision 0158 items 1, 4 and 6): from a
+    /// trustworthy source, every sighting stamped at least the venue's lag bound before its
+    /// request whose venue id it does not list open, under any client id or none, is lifted and
+    /// reported; then every open row under another namespace's, a non-canonical or no client id,
+    /// under a venue id no order of ours not ended Lost or never sent holds, is shown resting.
+    fn shown_by_snapshot(
+        &mut self,
+        caps: &OrderCaps,
+        snap: &ResyncSnapshot,
+        report: &mut ResyncReport,
+    ) {
+        let trustworthy = !report.untrustworthy;
+        if trustworthy {
+            let listed: HashSet<(InstrumentId, VenueOrderId)> = snap
+                .orders
+                .iter()
+                .filter(|o| o.state == VenueOrderState::Open)
+                .map(|o| (o.inst, o.vid.clone()))
+                .collect();
+            report.not_ours_lifted =
+                self.foreign
+                    .lift(snap.requested_at, caps.snapshot_lag_bound, &listed);
+        }
+        for o in &snap.orders {
+            if o.state == VenueOrderState::Open
+                && !matches!(o.cid, Some(CidMatch::Ours(_)))
+                && !self.held_live(&o.vid)
+            {
+                self.foreign.shown_row(
+                    o.inst,
+                    &o.vid,
+                    snap.requested_at,
+                    trustworthy,
+                    caps.snapshot_lag_bound,
+                );
+            }
+        }
     }
 
     /// The seeded markets `snap` is no evidence of orphans on (Codex's r4310661297 on PR #171):
@@ -882,8 +1034,9 @@ impl Registry {
         }
     }
 
-    /// The open orders `snap` shows with no client id under a venue id no order of ours had, by
-    /// instrument then venue id, each once ([`ResyncReport::without_cid`], decision 0154).
+    /// The open orders `snap` shows with no client id under a venue id no order the registry
+    /// holds had, one of ours a retention pass forgot included, by instrument then venue id,
+    /// each once ([`ResyncReport::without_cid`], decisions 0154, 0157 item 9).
     fn without_cid(&self, snap: &ResyncSnapshot) -> Vec<(InstrumentId, VenueOrderId)> {
         let mut found: Vec<(InstrumentId, VenueOrderId)> = snap
             .orders
@@ -899,7 +1052,7 @@ impl Registry {
     }
 
     /// Whether a snapshot order is not ours: another namespace's or a non-canonical client id,
-    /// or none and a venue id no order of ours had.
+    /// or none and a venue id no order the registry holds had.
     fn not_ours(&self, o: &VenueOrderSnapshot) -> bool {
         match o.cid {
             Some(CidMatch::Foreign(_) | CidMatch::Unparseable) => true,

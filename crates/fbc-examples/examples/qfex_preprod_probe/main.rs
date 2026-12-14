@@ -5,17 +5,19 @@
 //! answers the arm, in a report, a machine-readable evidence file and a scrubbed slice of its
 //! journal. It places nothing and sends no command but each session's arm, its resync's reads
 //! (decision 0132 item 5) and its own reads, which cover the accounts its configuration names and
-//! never ask QFEX for a list of them (decision 0144): confirm in QFEX's app before each run that
-//! the user has no other subaccount. With `--hold-secs` it first holds one trade connection that
-//! never arms and records each ping, pong and close QFEX sends on it (the liveness hold, decision
-//! 0146), and a run may hold without arming. Ctrl-C from the hold's connection's opening until its
-//! close is over is the hold's ([`interrupt`]): one before the hold ended ends it as its duration
-//! does, its close, the reads after it and the report following, and one while it closes is read
-//! as it drops the interrupt; either stops a run that also arms, so no session starts. Ctrl-C at
-//! any other time ends the program at once, writing no report, as it always has, except in a
-//! place-stage run, which it stops with its report ([`interrupt::Presses`]). An owner-run
-//! program: CI builds it, and its wiring is tested against the conformance stub
-//! (`tests/qfex_preprod_probe.rs`), but nothing runs it against a venue.
+//! never ask QFEX for a list of them (decision 0144). It never reads, arms or places on a
+//! subaccount the configuration does not name: a run admits such a subaccount only while that
+//! subaccount is empty and idle from before the run until the owner's look after it, by the owner's
+//! steps of decision 0159 items 2 to 5, which the probe cannot check. With `--hold-secs` it first
+//! holds one trade connection that never arms and records each ping, pong and close QFEX sends on
+//! it (the liveness hold, decision 0146), and a run may hold without arming. Ctrl-C from the hold's
+//! connection's opening until its close is over is the hold's ([`interrupt`]): one before the hold
+//! ended ends it as its duration does, its close, the reads after it and the report following, and
+//! one while it closes is read as it drops the interrupt; either stops a run that also arms, so no
+//! session starts. Ctrl-C at any other time ends the program at once, writing no report, as it
+//! always has, except in a place-stage run, which it stops with its report
+//! ([`interrupt::Presses`]). An owner-run program: CI builds it, and its wiring is tested against
+//! the conformance stub (`tests/qfex_preprod_probe.rs`), but nothing runs it against a venue.
 //!
 //! With `--place-stages` (FBC-c6kw, FBC-23ch, FBC-77r8, FBC-su9i, FBC-ou9g and FBC-4plj, slices of
 //! FBC-9sk2; decisions 0148 and 0151) it runs the place stages on production (`--production`), on
@@ -33,40 +35,52 @@
 //! two places Y and its connection drops abruptly; the reads after the drop give the account's
 //! verdict ([`verdict`]). Then stage two ([`stage_two`]): with the run's exact-echo gate open (an
 //! ACK in this run echoed one of our client ids byte for byte), each named account in turn places
-//! one crossing post-only, a post-only GTC at the minimum size at the far touch, only while no
-//! other order of ours rests on any named account, and cancels every order of ours by venue id
-//! before its session stops; then, in a session of its own, its taker IOC ([`taker`]), one limit
-//! IOC at the minimum size at the far touch, whose fill is flattened through Exit before that
-//! session stops, reporting the taker fee's sign and the order of its frames; with the gate shut
-//! the run ends NoEcho, not a fault. Then, on each account after its taker IOC, stage three
-//! ([`pager`]): P1 and P2, each one post-only GTC at the minimum size behind the touch, P3, then
-//! their cancels by venue id, while a pager that never arms asks for `get_user_orders` at a page
-//! size of 1 between them. The run ends after the last account's stage three, and its report
-//! answers decision 0132's list for each named account ([`answers`]); a fill of ours other than
-//! the taker IOC's and a
-//! flatten IOC's is flattened while its session is open ([`flatten`]: the owner's Flatten into
-//! Exit, then reducing limit IOCs within `--flatten-cap-bps` under the account's one budget of
-//! `--flatten-attempts`), and the run then stops, as a taker IOC left open with a fill does, not
-//! flat; every stop of the place stages (Ctrl-C among them) ends it sooner, an order still resting
-//! reported for the owner's hand cancel, and writes the report and the stop marker. Ctrl-C from the
-//! hold's first read to its last is the hold's: it stops the run before its preflight, with its
-//! report and no stop marker.
+//! one crossing post-only, a post-only GTC at the minimum size `--cross-through-bps` through the
+//! far touch (FBC-erp4), only while no other order of ours rests on any named account, and cancels
+//! every order of ours by venue id before its session stops; then, in a session of its own, its
+//! taker IOC ([`taker`]), one limit IOC at the minimum size at the far touch, whose fill is
+//! flattened through Exit before that session stops, reporting the taker fee's sign and the order
+//! of its frames; with the gate shut the run ends NoEcho, not a fault. Then, on each account after
+//! its taker IOC, stage three ([`pager`]): P1 and P2, each one post-only GTC at the minimum size
+//! behind the touch, P3, then their cancels by venue id, while a pager that never arms asks for
+//! `get_user_orders` at a page size of 1 between them. The run ends after the last account's stage
+//! three, and its report answers decision 0132's list for each named account ([`answers`]); a fill
+//! of ours other than the taker IOC's and a flatten IOC's is flattened while its session is open
+//! ([`flatten`]: the owner's Flatten into Exit, then reducing limit IOCs within `--flatten-cap-bps`
+//! under the account's one budget of `--flatten-attempts`), and the run then stops, as a taker IOC
+//! left open with a fill does, not flat; every stop of the place stages (Ctrl-C among them) ends it
+//! sooner, an order still resting reported for the owner's hand cancel, and writes the report and
+//! the stop marker. Ctrl-C from the hold's first read to its last is the hold's: it stops the run
+//! before its preflight, with its report and no stop marker.
+//!
+//! With `--trades-by-order <N>` (FBC-cz6w; decision 0164 item 11) it makes, on production alone
+//! and as a run of its own, beside no `--arm`, `--place-stages` or `--hold-secs`, the read-only
+//! capture of decision 0164 item 5's per-order `get_user_trades` read ([`by_order`]): after the
+//! reads of every named account, on each in turn one trade socket that never arms or places reads
+//! the account's whole trade history, then each of up to N orders it names by `order_id` at the
+//! configured page size and at 1, then an id never placed, and every named account is read again;
+//! its report and evidence give counts alone, and it writes no frame and no fixture. Ctrl-C from
+//! its first socket's opening until its last one closed is the step's, as the hold's connection's
+//! is: it stops the run, the reads after it and the report following.
 //!
 //! ```text
 //! export QFEX_PUBLIC_KEY=...       # the primary account's credential, for the environment run on
 //! export QFEX_SECRET_KEY=...
 //! export QFEX_SUBACCOUNT_ID=...    # the subaccount to read, and to arm on
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- [--production] \
-//!     --evidence-dir /abs/new/dir --arm primary --arm subaccount \
+//!     --evidence-dir /abs/new/dir --arm primary --arm subaccount --socks5 <HOST:PORT> \
 //!     --registry-span <S> --ledger-max-age <S> --ledger-max-entries <N>
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- --production \
 //!     --evidence-dir /abs/new/dir --hold-secs <S> --socks5 <HOST:PORT>
+//! cargo run -p fbc-examples --example qfex_preprod_probe -- --production \
+//!     --evidence-dir /abs/new/dir --trades-by-order <N>
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- --production --place-stages \
 //!     --evidence-dir /abs/new/dir --symbol <SYMBOL> --side <buy|sell> --sole-trader \
 //!     --resting-cap-usd <USD> --inventory-cap-usd <USD> --away-bps <BPS> \
-//!     --flatten-cap-bps <BPS> --flatten-attempts <N> --namespace <N> --agree-wait-ms <MS> \
+//!     --flatten-cap-bps <BPS> --cross-through-bps <BPS> --flatten-attempts <N> \
+//!     --namespace <N> --agree-wait-ms <MS> \
 //!     --read-interval-ms <MS> --touch-max-age-ms <MS> --registry-span <S> \
-//!     --ledger-max-age <S> --ledger-max-entries <N>
+//!     --ledger-max-age <S> --ledger-max-entries <N> --socks5 <HOST:PORT>
 //! cargo run -p fbc-examples --example qfex_preprod_probe -- --help
 //! ```
 
@@ -74,6 +88,8 @@
 mod answers;
 #[path = "../../src/auth_qfex.rs"]
 mod auth_qfex;
+// The trades-by-order step (FBC-cz6w; decision 0164 item 11): its counts and its report.
+mod by_order;
 mod capture;
 // The place stages' comparisons of the streams with the reads (FBC-23ch), which the drop sessions
 // take after each step.
@@ -89,9 +105,8 @@ mod ledger;
 mod evidence;
 mod hold;
 mod interrupt;
-#[allow(dead_code)]
-#[path = "../../src/link.rs"]
-mod link;
+// The ExecHandler-to-Registry glue, in fbc-live (decision 0155).
+use fbc_live::link;
 mod market;
 mod pages;
 // Stage three (FBC-4plj): its interleaving of places, pages and cancels, its pager's records,
@@ -132,9 +147,10 @@ fn ctrl_c() -> impl futures_util::Stream<Item = ()> + Send + 'static {
 }
 
 fn main() -> ExitCode {
-    let (opts, places) = match probe_args::parse(std::env::args().skip(1)) {
-        Ok(Parsed::Run(opts)) => (*opts, None),
-        Ok(Parsed::Places(opts, places)) => (*opts, Some(*places)),
+    let (opts, places, by) = match probe_args::parse(std::env::args().skip(1)) {
+        Ok(Parsed::Run(opts)) => (*opts, None, None),
+        Ok(Parsed::Places(opts, places)) => (*opts, Some(*places), None),
+        Ok(Parsed::ByOrder(opts, by)) => (*opts, None, Some(by)),
         Ok(Parsed::Help) => {
             print!("{}", probe_args::usage());
             return ExitCode::SUCCESS;
@@ -161,31 +177,35 @@ fn main() -> ExitCode {
     // The runtime has one thread, which `stage.rs` relies on to give the hold's connection every
     // press from its opening (`Run::hold`). A stage-one
     // run that holds takes the owner's Ctrl-C during the hold's connection as the hold's
-    // ([`interrupt`]); any other stage-one run, and any interrupt outside that connection, ends
-    // the program at once with status 130, writing no report, as it always has.
-    let (interrupt, presses): (stage::Interrupt, _) = match (&places, opts.hold) {
-        (Some(_), _) => {
+    // ([`interrupt`]), and a trades-by-order run takes it during the step's sockets as the
+    // step's; any other stage-one run, and any interrupt outside that connection or those
+    // sockets, ends the program at once with status 130, writing no report, as it always has.
+    let (interrupt, presses): (stage::Interrupt, _) = match (&places, opts.hold, by) {
+        (Some(_), ..) => {
             let (outside, presses) = interrupt::Presses::channel();
             let (task, interrupt) = interrupt::wire(ctrl_c(), outside);
             runtime.spawn(task);
             (interrupt, presses)
         }
-        (None, Some(_)) => {
+        (None, Some(_), _) | (None, _, Some(_)) => {
             let (task, interrupt) = interrupt::wire(ctrl_c(), || {
                 eprintln!(
-                    "qfex_preprod_probe: interrupted outside the hold's connection: the program \
-                     ends now and writes no report"
+                    "qfex_preprod_probe: interrupted outside the hold's connection or the \
+                     trades-by-order step's sockets: the program ends now and writes no report"
                 );
                 std::process::exit(130);
             });
             runtime.spawn(task);
             (interrupt, interrupt::Presses::none())
         }
-        (None, None) => (Box::pin(std::future::pending()), interrupt::Presses::none()),
+        (None, None, None) => (Box::pin(std::future::pending()), interrupt::Presses::none()),
     };
-    let ran = match &places {
-        None => runtime.block_on(stage::run_until(&opts, &lookup, out, interrupt)),
-        Some(places) => runtime.block_on(stage::run_places_until(
+    let ran = match (&places, by) {
+        (None, None) => runtime.block_on(stage::run_until(&opts, &lookup, out, interrupt)),
+        (None, Some(by)) => runtime.block_on(stage::run_by_order_until(
+            &opts, by, &lookup, out, interrupt,
+        )),
+        (Some(places), _) => runtime.block_on(stage::run_places_until(
             &opts, places, &lookup, out, interrupt, presses,
         )),
     };

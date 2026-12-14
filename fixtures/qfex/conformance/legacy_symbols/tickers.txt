@@ -1,0 +1,6 @@
+# Tickers in the common BASE/QUOTE form (design section 4.4), which the factory's
+# parse_fbc_common_symbol reads as perpetuals, in either case. No Java-era QFEX ticker is kept
+# here: these are made up.
+XMPL/USD
+xmpl/usd
+ABCD/USDT

@@ -26,8 +26,10 @@
 //!     its `client_order_id` is absent (or null), empty, exactly one we sent (the raw bytes
 //!     between its quotes: a JSON escape never matches), one we sent written otherwise (another
 //!     case or an escape), or none of ours ([`Cid`]), and whether it names an order of ours;
-//!   - from each inbound `fill_response`, the same, whether it names its `trade_id`, and its fee's
-//!     sign ([`Sign`]), never its amount; and, of one naming an order of ours, its `trade_id` in
+//!   - from each inbound `fill_response`, the same, whether it names its `trade_id`, its fee's
+//!     sign ([`Sign`]), never its amount, and its `aggressor_side` ([`Kept::aggressor_of`],
+//!     FBC-erp4), which tells a fill as a taker from one as a maker against the order's side;
+//!     and, of one naming an order of ours, its `trade_id` in
 //!     memory alone, so a `get_user_trades` row's can be matched with it ([`Kept::heard_trade`],
 //!     decision 0132's Consequences), never written anywhere;
 //!   - from each `ack` or `err` echo of an `add_order`, its envelope and its echoed client id
@@ -68,7 +70,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
 
-use fbc_core::{InboundSpans, MonoNs, RawFrame, TrafficClass, WallNs};
+use fbc_core::{InboundSpans, MonoNs, RawFrame, Side, TrafficClass, WallNs};
 use fbc_journal::{BLANK, JournalSink, Opcode, Record, RecordRef, Recorded};
 use serde_json::{Map, Value};
 use tokio::sync::Notify;
@@ -229,6 +231,8 @@ pub struct Sent {
     /// Kept in memory only, to compare with what QFEX sends back: never written anywhere.
     cid: String,
     pub at: MonoNs,
+    /// Its `side`, `BUY` or `SELL` as the codec writes it; `None` for any other text.
+    pub side: Option<Side>,
     /// Whether it was post-only: its `order_type` `ALO`, as the codec writes one.
     pub post_only: bool,
     pub take_profit: bool,
@@ -284,6 +288,9 @@ pub struct Kept {
     /// The `trade_id` of each `fill_response` naming an order of ours, kept in memory only, to
     /// match with a `get_user_trades` row's: never written anywhere.
     trades: Vec<String>,
+    /// Each `fill_response` heard, by its place in [`Kept::heard`], with its `aggressor_side`,
+    /// `BUY` or `SELL`, or `None` when absent or any other value (FBC-erp4).
+    aggressors: Vec<(usize, Option<Side>)>,
 }
 
 impl Kept {
@@ -326,6 +333,14 @@ impl Kept {
         self.sent.iter().map(|s| s.cid.chars().count()).collect()
     }
 
+    /// The `aggressor_side` of the `fill_response` at `heard`, its place in [`Kept::heard`]: the
+    /// side that took, `None` when it is absent or unreadable, or no `fill_response` is there
+    /// (FBC-erp4).
+    pub fn aggressor_of(&self, heard: usize) -> Option<Side> {
+        let at = |(n, _): &&(usize, Option<Side>)| *n == heard;
+        self.aggressors.iter().find(at).and_then(|(_, side)| *side)
+    }
+
     /// Whether a `fill_response` naming an order of ours carried the `trade_id` `id`, exactly:
     /// whether a `get_user_trades` row's `trade_id` is the one the fills channel gave (decision
     /// 0132's Consequences). Neither id is kept beyond the run.
@@ -338,19 +353,29 @@ impl Kept {
     /// the `ACK` came, on the journal's clock, in send order (decision 0132's Consequences: how
     /// long `ACK` takes, for post-only and for other places).
     pub fn ack_latencies(&self) -> Vec<(bool, std::time::Duration)> {
-        let first = |n: usize, sent: &Sent| {
-            self.heard.iter().find_map(|h| match h {
-                Heard::Order {
-                    at, status, cid, ..
-                } if status == "ACK" && cid.sent() == Some(n) && *at >= sent.at => {
-                    Some(*at - sent.at)
-                }
-                _ => None,
-            })
-        };
         let each = self.sent.iter().enumerate();
-        each.filter_map(|(n, sent)| first(n, sent).map(|after| (sent.post_only, after)))
+        each.filter_map(|(n, sent)| self.first_ack(n, sent).map(|after| (sent.post_only, after)))
             .collect()
+    }
+
+    /// [`Kept::ack_latencies`]' time for the `add_order` that carried `cid`, that order's own
+    /// alone: how long after its send its first `ACK` at or after it came, on the journal's
+    /// clock, so it lies within the run-level range decision 0132's answer gives (FBC-zqae: the
+    /// taker IOC's, which the session's own wait does not time). `None` with no such `ACK`.
+    pub fn ack_after_of(&self, cid: &str) -> Option<std::time::Duration> {
+        let n = self.index_of(cid)?;
+        self.first_ack(n, self.sent.get(n)?)
+    }
+
+    /// The time from `sent`, the run's `n`th `add_order`, to the first `ACK` naming it heard at
+    /// or after it.
+    fn first_ack(&self, n: usize, sent: &Sent) -> Option<std::time::Duration> {
+        self.heard.iter().find_map(|h| match h {
+            Heard::Order {
+                at, status, cid, ..
+            } if status == "ACK" && cid.sent() == Some(n) && *at >= sent.at => Some(*at - sent.at),
+            _ => None,
+        })
     }
 
     /// [`Kept::exact_ack`] among the frames heard from the `from`th on: one session's.
@@ -565,9 +590,11 @@ impl Tap {
                     _ => return,
                 };
                 let post_only = params.get("order_type") == Some(&json_str("ALO"));
+                let side = params.get("side").and_then(side_of);
                 self.kept.borrow_mut().sent.push(Sent {
                     cid,
                     at,
+                    side,
                     post_only,
                     take_profit: params.contains_key("take_profit"),
                     stop_loss: params.contains_key("stop_loss"),
@@ -764,7 +791,10 @@ impl Tap {
             trade_id,
             fee: fill.get("fee").and_then(sign),
         };
+        let aggressor = fill.get("aggressor_side").and_then(side_of);
         let mut kept = self.kept.borrow_mut();
+        let place = kept.heard.len();
+        kept.aggressors.push((place, aggressor));
         kept.heard.push(heard);
         kept.fill_of_ours |= ours;
         if let Some(named) = named.filter(|_| ours) {
@@ -856,6 +886,15 @@ fn cid_of(kept: &str, frame: &Map<String, Value>, sent: &[Sent]) -> Cid {
     sent.iter()
         .position(same)
         .map_or(Cid::Foreign, Cid::Differs)
+}
+
+/// A side as QFEX writes one, `BUY` or `SELL`; `None` for any other value.
+fn side_of(side: &Value) -> Option<Side> {
+    match side.as_str() {
+        Some("BUY") => Some(Side::Buy),
+        Some("SELL") => Some(Side::Sell),
+        _ => None,
+    }
 }
 
 /// A fee's sign: a JSON number, or a string holding a decimal number.

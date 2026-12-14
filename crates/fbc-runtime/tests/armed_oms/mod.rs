@@ -17,8 +17,9 @@ use fbc_core::{
     Channel, CidMatch, CidMint, ClientOrderId, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint,
     FieldSpec, HttpPlan, InstrumentSpecDraft, ItemRef, Lots, MarketLease, MdCodec, MonoNs,
     NamespaceLease, NewOrder, NonceBlock, NonceSource, OrderCaps, OrderKind, RateLimit, Secrets,
-    Side, SignedLots, SpecTable, SubmitOutcome, Subscription, SymbolError, Ticks, Tif, VenueCaps,
-    VenueConfig, VenueError, VenueFactory, VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl,
+    Side, SignedLots, SpecTable, SubmitOutcome, Subscription, Support, SymbolError, Ticks, Tif,
+    VenueCaps, VenueConfig, VenueError, VenueFactory, VenueOrderSnapshot, VenueOrderState, WallNs,
+    WireUrl,
 };
 use fbc_oms::{
     Authorization, CancelChoice, CancelEverything, LadderConfig, LeaseKeys, Leases,
@@ -33,17 +34,24 @@ use crate::common::{Peer, ScriptedWs};
 use crate::exec_toy::{self, INST_A, OWN_NS, ToyExec, ToySigner};
 
 const URL: &str = "held.url";
+/// The base a session of [`Held`] resyncs over REST under, when its configuration names one
+/// (`ToyExec::rest_resync`); otherwise it resyncs in frames.
+pub const REST: &str = "held.rest";
 pub const ACCT: AccountKey = AccountKey::new(4);
 /// The registry's caps on the toy's market, in lots: wide enough for every order here.
 const CAP: i64 = 1_000;
 
 /// The conformance toy's order entry at the configured URL, declaring the toy's own rate limits
-/// or, built [`Held::with_limits`], others, and, built [`Held::covering`], an arm that covers
-/// the orders already open (FBC-nvxn).
+/// or, built [`Held::with_limits`], others, built [`Held::covering`], an arm that covers the
+/// orders already open (FBC-nvxn), built [`Held::living`], an order-entry connection
+/// lifetime (decision 0160), and, built [`Held::without_on_demand`], no on-demand resync
+/// (decision 0171). It resyncs over REST under the configured [`REST`] base when there is one.
 pub struct Held {
     limits: Option<Vec<RateLimit>>,
     exec_limits: Option<Vec<RateLimit>>,
     covers_open_orders: bool,
+    lifetime: Option<Duration>,
+    on_demand: Support,
 }
 
 /// The toy as it declares itself.
@@ -51,6 +59,8 @@ pub static HELD: Held = Held {
     limits: None,
     exec_limits: None,
     covers_open_orders: false,
+    lifetime: None,
+    on_demand: Support::Native,
 };
 
 /// The toy declaring that an accepted cancel-on-disconnect arm covers the orders already open.
@@ -58,6 +68,8 @@ pub static COVERING: Held = Held {
     limits: None,
     exec_limits: None,
     covers_open_orders: true,
+    lifetime: None,
+    on_demand: Support::Native,
 };
 
 impl Held {
@@ -67,6 +79,8 @@ impl Held {
             limits: Some(limits),
             exec_limits: None,
             covers_open_orders: false,
+            lifetime: None,
+            on_demand: Support::Native,
         }))
     }
 
@@ -76,6 +90,31 @@ impl Held {
             limits: Some(public),
             exec_limits: Some(private),
             covers_open_orders: false,
+            lifetime: None,
+            on_demand: Support::Native,
+        }))
+    }
+
+    /// A venue of the test's own: the toy declaring that it closes an order-entry connection
+    /// `lifetime` after it opened (decision 0160).
+    pub fn living(lifetime: Duration) -> &'static Held {
+        Box::leak(Box::new(Held {
+            limits: None,
+            exec_limits: None,
+            covers_open_orders: false,
+            lifetime: Some(lifetime),
+            on_demand: Support::Native,
+        }))
+    }
+
+    /// A venue of the test's own: the toy declaring no on-demand resync (decision 0171 item 2).
+    pub fn without_on_demand() -> &'static Held {
+        Box::leak(Box::new(Held {
+            limits: None,
+            exec_limits: None,
+            covers_open_orders: false,
+            lifetime: None,
+            on_demand: Support::Unsupported,
         }))
     }
 }
@@ -95,6 +134,8 @@ impl VenueFactory for Held {
             caps.limits.clone_from(limits);
         }
         caps.exec_limits.clone_from(&self.exec_limits);
+        caps.exec.as_mut().unwrap().max_conn_lifetime = self.lifetime;
+        caps.exec.as_mut().unwrap().order.resync_on_demand = self.on_demand;
         if self.covers_open_orders {
             let order = &mut caps.exec.as_mut().unwrap().order;
             order.cancel_on_disconnect = CancelOnDisconnect::PerConnection {
@@ -138,10 +179,15 @@ impl VenueFactory for Held {
 
     fn exec_codec(
         &self,
-        _: &VenueConfig,
+        cfg: &VenueConfig,
         _: Secrets,
     ) -> Option<Result<Box<dyn ExecCodec>, VenueError>> {
-        Some(Ok(Box::new(ToyExec::new(Box::new(ToySigner)))))
+        let codec = ToyExec::new(Box::new(ToySigner));
+        let codec = match cfg.get(REST) {
+            Some(base) => codec.rest_resync(WireUrl::plain(base)),
+            None => codec,
+        };
+        Some(Ok(Box::new(codec)))
     }
 
     fn test_connection(
@@ -202,8 +248,9 @@ pub struct Oms {
 
 impl Oms {
     /// A registry under lease names of an account of its own, its caps configuring the toy's
-    /// market, after a trustworthy resync that showed the market flat with one resting buy of
-    /// ours, `V-1`, and the owner's Start on it: armed, Quoting. It then places a buy of its own
+    /// market, after the account's private stream was reported live and a trustworthy resync
+    /// requested then showed the market flat with one resting buy of ours, `V-1`, and the
+    /// owner's Start on it: armed, Quoting. It then places a buy of its own
     /// that the venue acknowledged as `V-2` (an order a resync showed is never amended): the
     /// registry is told the acknowledgement directly, as no session here wrote that order.
     pub fn armed() -> Oms {
@@ -261,6 +308,9 @@ impl Oms {
             venue: None,
             ingest: 1,
         };
+        // The account's private stream reported live at the resync's request, which views the
+        // account's open orders on the toy's zero lag bound (decision 0165).
+        reg.order_entry_stream_live(MonoNs(1_000));
         reg.resync(&ladder, &caps, &snap, key).unwrap();
         let dir = lease_dir();
         let market = MarketLease::acquire(&dir, "toy", &account, &symbol).unwrap();
@@ -339,10 +389,20 @@ impl Oms {
         self.reg.authorize(ACCT, cmd).unwrap()
     }
 
+    /// A cancel of the resting `V-2`, built and authorized.
+    pub fn cancel_amendable(&mut self) -> Authorization {
+        let permit = self.reg.cancellable(self.amendable).unwrap();
+        let CancelChoice::Send(cmd) = permit.cancel(&order_caps()) else {
+            panic!("a cancel of an acknowledged order is sent");
+        };
+        self.reg.authorize(ACCT, cmd).unwrap()
+    }
+
     /// The kill switch's instrument cancel-all of the toy's market, built and authorized: the
-    /// toy has one, the registry holds the market's exclusive lease, a resync showed the
-    /// account's open orders and no order not ours is in view (0005's I7), and every order of
-    /// ours on it is acknowledged, so no explicit cancel comes with it.
+    /// toy has one, the registry holds the market's exclusive lease, a trustworthy resync
+    /// requested at the stream's live report showed the account's open orders (the toy's lag
+    /// bound is zero; decision 0165) and no order not ours is in view (0005's I7), and every
+    /// order of ours on it is acknowledged, so no explicit cancel comes with it.
     pub fn cancel_all(&mut self) -> Authorization {
         let CancelEverything::CancelAll {
             command,
@@ -446,6 +506,7 @@ pub fn session_config_for(
         limiter: RateLimiter::new(&limits, reserve).unwrap(),
         write_stall: WriteStall::new(Duration::from_secs(3_600)).unwrap(),
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
+        liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 4096,
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),
