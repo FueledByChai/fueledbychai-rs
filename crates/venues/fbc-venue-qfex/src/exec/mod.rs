@@ -2,12 +2,13 @@
 //! subscribes to the account's private channels, feeds every rate refusal back to the shared
 //! provider-user budgets, reads the private state QFEX sends, and encodes the v1 order
 //! commands (FBC-blcw, `order.rs`). Recording-only it normalizes nothing and settles no
-//! command; in a probe mode, under `production_supervised`, or with no mode, it decodes the
+//! command; in a probe mode, under `production_supervised` or `production_reconnecting`, or with
+//! no mode, it decodes the
 //! private state into events, and settles the arm by its own echo, a cancel by the
 //! `order_response` naming its order (FBC-jxau), and a place by the `order_response` echoing its
 //! client id and symbol exactly (FBC-jdj7).
 //!
-//! It runs in one of four modes:
+//! It runs in one of five modes:
 //!
 //! - **Recording-only** ([`QfexExec::new`]), what a test builds: it refuses the
 //!   cancel-on-disconnect arm, and ends its epoch on every private state frame and on a resync.
@@ -57,8 +58,9 @@
 //!   the factory builds no order-entry codec (decisions 0117 and 0122 item 4, 0143 item 2). Its
 //!   constructor is public, and this crate's tests build it, through a factory of their own that
 //!   declares the probe's caps and plans a loopback stub alone (`tests/unprobed.rs`). Decision
-//!   0166 wires the same codec into the factory under `production_supervised` alone, through a
-//!   constructor of its own and under three fences (below), and leaves this one's loopback rule
+//!   0166 wires the same codec into the factory under `production_supervised`, through a
+//!   constructor of its own and under three fences (below), as decision 0175 does under
+//!   `production_reconnecting`, and leaves this one's loopback rule
 //!   standing (its item 2). Decision 0163 decides both:
 //!   - its item 3 keeps FBC-blcw's refusal of the arm and FBC-zeb0's rule that a private state
 //!     frame ends the epoch for the recording-only codec alone, amending decision 0132's Order
@@ -105,6 +107,16 @@
 //!   ends nothing and is counted, and the timer fires again `history_reread` after the reads
 //!   end. Nothing is cancelled or placed. A new opening clears the read in flight, its trades
 //!   reads and the pending timer, keeping the watch; with neither key, none of this runs.
+//! - **`production_reconnecting`** ([`QfexExec::supervised`], decision 0175): the codec under
+//!   `production_supervised` below, whatever is said of that mode holding for it, but that fence
+//!   (a) is lifted and fence (b) asks for no flatness. Every opening authenticates, arms and
+//!   resyncs, having forgotten every order an earlier one placed, so its resync sends no trades
+//!   read; a page listing a row, or a positions row counting an open order, still ends the epoch;
+//!   each non-zero position on a held symbol is a `ResyncPosition`, and one on a symbol not held
+//!   ends the epoch. What the consumer keeps is item 6, which nothing here checks: at each
+//!   epoch's end it starts its registry, fill ledger and link over, and it reconnects after at
+//!   least the lag bound and places on a market it held only once a `position_response` equals
+//!   the position stated.
 //! - **`production_supervised`** ([`QfexExec::supervised`], decision 0166), which the factory
 //!   builds under that mode alone, its caps [`supervised_exec_caps`]: the probe's, with the
 //!   resync's snapshot trustworthy and a 6 s lag bound. It is the codec with no probe mode, every
@@ -477,14 +489,18 @@ pub struct QfexExecCounts {
     /// 0164 item 3; under either probe mode decision 0173 item 3).
     pub orders_owing: u64,
     /// Under `production_supervised`, openings after the first: each wrote nothing and ended its
-    /// epoch (decision 0166's fence (a)).
+    /// epoch (decision 0166's fence (a)). Zero under `production_reconnecting`, which serves every
+    /// opening (decision 0175 item 2).
     pub openings_refused: u64,
-    /// Under `production_supervised`, resyncs whose `get_user_orders` page listed a row: each
-    /// ended its epoch before `ResyncEnd` (decision 0166's fence (b)).
+    /// Under `production_supervised` or `production_reconnecting`, resyncs whose
+    /// `get_user_orders` page listed a row: each ended its epoch before `ResyncEnd` (decision
+    /// 0166's fence (b), decision 0175 item 3). Under the second an order still open after a drop
+    /// counts here on every attempt to start.
     pub start_listed: u64,
     /// Under `production_supervised`, resyncs whose `GET /user/positions` counted an open order
-    /// or stated a position on any symbol: each ended its epoch before `ResyncEnd` (decision
-    /// 0166's fence (b)).
+    /// or stated a position on any symbol, and under `production_reconnecting` those that counted
+    /// an open order or stated a position on a symbol the spec table does not hold: each ended its
+    /// epoch before `ResyncEnd` (decision 0166's fence (b), decision 0175 item 3).
     pub start_not_flat: u64,
     /// With no mode and both history keys, `GET /user/historic-orders` reads written (decision
     /// 0174 item 7).
@@ -589,7 +605,7 @@ impl Awaiting {
     }
 }
 
-/// Which of its four modes the codec runs in: what it decodes, answers and lets through.
+/// Which of its five modes the codec runs in: what it decodes, answers and lets through.
 #[derive(Copy, Clone, Debug)]
 enum Mode {
     /// Recording-only ([`QfexExec::new`]).
@@ -601,6 +617,10 @@ enum Mode {
     /// `production_supervised` ([`QfexExec::supervised`], decision 0166): the codec with no
     /// probe mode under three fences, with its settings.
     Supervised(Settings),
+    /// `production_reconnecting` ([`QfexExec::supervised`], decision 0175): every epoch served,
+    /// each one the first of a codec that placed nothing, started with no order open and
+    /// whatever position the account holds.
+    Reconnecting(Settings),
 }
 
 impl Mode {
@@ -610,16 +630,25 @@ impl Mode {
         match self {
             Mode::Recording => None,
             Mode::Probe(probe) => Some(probe.settings()),
-            Mode::Unprobed(settings) | Mode::Supervised(settings) => Some(settings),
+            Mode::Unprobed(settings)
+            | Mode::Supervised(settings)
+            | Mode::Reconnecting(settings) => Some(settings),
         }
+    }
+
+    /// Whether it trades on production: `production_supervised` or `production_reconnecting`,
+    /// whose start lists no order and whose cancels state no filled part (decision 0166's
+    /// fences (b) and (c), decision 0175 items 3 and 5).
+    fn production(self) -> bool {
+        matches!(self, Mode::Supervised(_) | Mode::Reconnecting(_))
     }
 }
 
 /// How the codec's mode lets places through (decisions 0145 and 0148 item 4). It derives
 /// nothing: it is only matched by value.
 enum Placing {
-    /// Recording-only, `preprod_probe`, no probe mode and `production_supervised` (decision 0166
-    /// item 2): every place `order.rs` sends.
+    /// Recording-only, `preprod_probe`, no probe mode, `production_supervised` (decision 0166
+    /// item 2) and `production_reconnecting` (decision 0175): every place `order.rs` sends.
     Sent,
     /// `production_probe` without `qfex.exec.production_places`: none (decision 0145).
     Refused,
@@ -630,8 +659,8 @@ enum Placing {
 /// The order-entry codec for one QFEX account's trade WebSocket. It sends no client keepalive:
 /// QFEX's server pings keep an authenticated connection alive, as its authenticate page says and
 /// an hour-long hold measured on production only (the module's liveness paragraph, FBC-sbbl). It
-/// runs recording-only, in a probe mode, under `production_supervised` (decision 0166), or with
-/// none.
+/// runs recording-only, in a probe mode, under `production_supervised` (decision 0166) or
+/// `production_reconnecting` (decision 0175), or with none.
 pub struct QfexExec {
     auth: TradeAuth,
     /// Each command's deadline, after which it ends `Unknown`.
@@ -769,10 +798,11 @@ impl QfexExec {
     /// and builds no codec for a configuration with no mode (decisions 0117 and 0122 item 4, 0143
     /// item 2), so the factory never builds this one; this crate's tests do, as decision 0163
     /// allows them (the module documentation). Decision 0166 admits QFEX order entry on
-    /// production under `production_supervised` alone, through [`QfexExec::supervised`], and
-    /// leaves this rule standing (its items 2 and 15).
+    /// production under `production_supervised`, and decision 0175 under
+    /// `production_reconnecting`, through [`QfexExec::supervised`], and each leaves this rule
+    /// standing (0166's items 2 and 15).
     /// Refused, naming the key and never a value, for everything `probe::unprobed` refuses, a
-    /// probe mode and `production_supervised` among it, and when `auth` was built for another
+    /// probe mode and both production modes among it, and when `auth` was built for another
     /// account key than `cfg` binds, or for the primary account where `cfg` selects a subaccount
     /// or the other way round.
     pub fn unprobed(auth: TradeAuth, cfg: &VenueConfig) -> Result<QfexExec, ConfigError> {
@@ -788,9 +818,10 @@ impl QfexExec {
         Ok(QfexExec { history, ..codec })
     }
 
-    /// The codec under `production_supervised` (decision 0166 items 2 to 4), for the account
+    /// The codec under `production_supervised` (decision 0166 items 2 to 4) or
+    /// `production_reconnecting` (decision 0175 items 1 to 5), for the account
     /// `auth` authenticates as: the codec with no probe mode under three fences (the module
-    /// documentation), each command it sends, its one arm included, awaiting its reply for
+    /// documentation), each command it sends, its one arm an epoch included, awaiting its reply for
     /// `qfex.exec.rpc_timeout`, at least the 1.5 s risk window. Its settings are those
     /// [`crate::probe::exec_mode`] admitted under `production_probe`'s guard, and its resync
     /// reads positions from the REST origin that guard admitted. Refused, naming the key and
@@ -812,12 +843,17 @@ impl QfexExec {
         bound(&auth, crate::auth::account_key(cfg)?, cfg)?;
         let settings = supervised.settings;
         let rest = supervised.rest.to_owned();
-        let mode = Mode::Supervised(settings);
+        let mode = if supervised.reconnects {
+            Mode::Reconnecting(settings)
+        } else {
+            Mode::Supervised(settings)
+        };
         Ok(QfexExec::with(auth, settings.rpc_timeout(), mode, rest))
     }
 
     /// The codec the factory builds for `cfg`'s mode: [`QfexExec::supervised`] under
-    /// `production_supervised` (decision 0166), [`QfexExec::probe`] otherwise, which refuses a
+    /// `production_supervised` (decision 0166) or `production_reconnecting` (decision 0175),
+    /// [`QfexExec::probe`] otherwise, which refuses a
     /// configuration with no mode.
     pub fn for_mode(auth: TradeAuth, cfg: &VenueConfig) -> Result<QfexExec, ConfigError> {
         match crate::probe::exec_mode(cfg)? {
@@ -854,15 +890,17 @@ impl QfexExec {
     }
 
     /// The probe mode's settings, `None` for the recording-only codec, the codec with no probe
-    /// mode and the codec under `production_supervised`.
+    /// mode and the codec under either production mode.
     pub fn probe_settings(&self) -> Option<Probe> {
         match self.mode {
             Mode::Probe(probe) => Some(probe),
-            Mode::Recording | Mode::Unprobed(_) | Mode::Supervised(_) => None,
+            Mode::Recording | Mode::Unprobed(_) | Mode::Supervised(_) | Mode::Reconnecting(_) => {
+                None
+            }
         }
     }
 
-    /// The settings it reads, under either probe mode, under `production_supervised` or with
+    /// The settings it reads, under either probe mode, under either production mode or with
     /// none; `None` for the recording-only codec.
     pub fn settings(&self) -> Option<Settings> {
         self.mode.settings()
@@ -953,9 +991,11 @@ impl QfexExec {
                 Placing::Stages
             }
             Mode::Probe(p) if p.environment() == Environment::Production => Placing::Refused,
-            Mode::Recording | Mode::Probe(_) | Mode::Unprobed(_) | Mode::Supervised(_) => {
-                Placing::Sent
-            }
+            Mode::Recording
+            | Mode::Probe(_)
+            | Mode::Unprobed(_)
+            | Mode::Supervised(_)
+            | Mode::Reconnecting(_) => Placing::Sent,
         }
     }
 
@@ -1429,7 +1469,7 @@ impl QfexExec {
                 // above; fbc-oms keeps the larger part an earlier FILLED or IOC_PARTIALLY_FILLED
                 // stated, and fills settle by fill_response.
                 let cancelled = matches!(status, Status::Cancelled | Status::IocCancelled);
-                if cancelled && matches!(self.mode, Mode::Supervised(_)) {
+                if cancelled && self.mode.production() {
                     update.cum_filled = Lots::ZERO;
                 }
                 sink.push(VenueMeta::NONE, ExecEvent::Order(update));
@@ -1625,6 +1665,13 @@ impl ExecCodec for QfexExec {
         if again && matches!(self.mode, Mode::Supervised(_)) {
             self.counts.openings_refused += 1;
             return self.end(fx, "QFEX production_supervised serves one connection epoch");
+        }
+        // Decision 0175 item 2: each epoch is a fresh start, beside a registry that starts over
+        // with it, so nothing an earlier one placed is read or matched again.
+        if matches!(self.mode, Mode::Reconnecting(_)) {
+            self.placed.clear();
+            self.ended.clear();
+            self.latest_fill_secs = None;
         }
         let Ok(frame) = self.auth.frame(ctx) else {
             return self.end(fx, "QFEX authentication could not be signed");

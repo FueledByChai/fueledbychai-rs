@@ -7,6 +7,9 @@
 //! that an ended order is held owing there too, as decision 0164 item 3 holds one (decision 0173,
 //! below).
 //!
+//! - **A start with no order open, under `production_reconnecting`** (decision 0175 item 3), at
+//!   every epoch: the next paragraph's rule, but each non-zero position on a held symbol is pushed
+//!   as below; one on a symbol not held still ends the epoch (`start_not_flat`). Its opening forgot every order placed, so no trades are read.
 //! - **An empty and flat start, under `production_supervised` alone** (decision 0166's fence
 //!   (b)). A `get_user_orders` page listing any row (an order, ours or not, a TWAP, a stop-kind
 //!   row, a row on a symbol not held) ends the epoch, counted (`start_listed`), before anything of
@@ -158,7 +161,8 @@
 //!   mode, the caps declare `SnapshotSource::Untrustworthy` and `SnapshotReads::Separate`, so no
 //!   resync seeds a position (decision 0055). Under `production_supervised` they declare it
 //!   trustworthy (decision 0166 item 6), and only an empty page beside REST rows counting no open
-//!   order and no position reaches `ResyncEnd`, so the seed is flat, every market flat:
+//!   order and no position reaches `ResyncEnd`, so the seed is flat, every market flat (under
+//!   `production_reconnecting`, the positions stated, every other market flat):
 //!   decision 0164 item 1's "seeds no position" holds for an untrustworthy snapshot alone
 //!   (decision 0166 item 15).
 //!
@@ -361,14 +365,16 @@ pub(super) struct Resync {
     per_order: bool,
     /// The read list, once the orders' pages ended (decision 0164 item 4).
     list: Vec<OrderRead>,
-    /// Whether its snapshot must show an empty and flat start: under `production_supervised`
-    /// (decision 0166's fence (b)).
+    /// Whether its snapshot must show an account with no order open: under
+    /// `production_supervised`, which also wants it flat (decision 0166's fence (b)), and
+    /// `production_reconnecting` (decision 0175 item 3).
     empty_start: bool,
 }
 
 /// Why a page ends the epoch: not as documented, a decode error; paging that cannot end; with no
 /// probe mode, a sign that QFEX did not honour the trades read's filter or paging; or, under
-/// `production_supervised`, a start-up page that is not empty (decision 0166's fence (b)).
+/// `production_supervised` or `production_reconnecting`, a start-up page that is not empty
+/// (decision 0166's fence (b), decision 0175 item 3).
 enum Stop {
     Malformed,
     Paging(&'static str),
@@ -376,11 +382,12 @@ enum Stop {
 }
 
 /// A sign, in a page of one order's trades, that QFEX did not honour the filter or the paging
-/// (decision 0164 items 6 and 7), or, under `production_supervised`, a start-up page that is not
-/// empty (decision 0166's fence (b)): each ends the epoch, counted.
+/// (decision 0164 items 6 and 7), or, under `production_supervised` or
+/// `production_reconnecting`, a start-up page that is not empty (decision 0166's fence (b),
+/// decision 0175 item 3): each ends the epoch, counted.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum Fence {
-    /// Under `production_supervised`, a `get_user_orders` page listing a row: an order, ours or
+    /// Under either of them, a `get_user_orders` page listing a row: an order, ours or
     /// not, a TWAP, a stop-kind row or a row on a symbol not held.
     Listed,
     /// A row naming no order, or another order than the one asked for.
@@ -402,7 +409,8 @@ impl Fence {
     fn why(self) -> &'static str {
         match self {
             Fence::Listed => {
-                "QFEX's start-up get_user_orders page listed a row under production_supervised"
+                "QFEX's start-up get_user_orders page listed a row: the account must start with no \
+                 order open"
             }
             Fence::OtherOrder => "QFEX get_user_trades listed a row of another order",
             Fence::OtherSymbol => {
@@ -549,7 +557,7 @@ impl QfexExec {
     /// mode, where decision 0132 item 5's read from a start time stands, and decision 0147 item 3
     /// as decision 0173 amends it.
     fn per_order(&self) -> bool {
-        matches!(self.mode, Mode::Unprobed(_) | Mode::Supervised(_))
+        matches!(self.mode, Mode::Unprobed(_)) || self.mode.production()
     }
 
     /// Whether a page of the resync is in flight.
@@ -731,7 +739,7 @@ impl QfexExec {
             },
             per_order,
             list: Vec::new(),
-            empty_start: matches!(self.mode, Mode::Supervised(_)),
+            empty_start: self.mode.production(),
         });
     }
 
@@ -856,7 +864,14 @@ impl QfexExec {
         // Decision 0166's fence (b): under production_supervised the start is flat, so a row on
         // any symbol, held or not, counting an open order or stating a position ends the epoch.
         let empty_start = self.resync.as_ref().is_some_and(|r| r.empty_start);
-        let unflat = |row: &PositionRow| row.open_orders > 0 || !row.position.is_zero();
+        // Decision 0175 item 3: under production_reconnecting a position on a held symbol is what
+        // the start seeds; one on a symbol not held, which no event could tell the consumer of,
+        // still ends the epoch.
+        let reconnecting = matches!(self.mode, Mode::Reconnecting(_));
+        let seeds =
+            |row: &PositionRow| reconnecting && specs.by_symbol(row.symbol.as_wire()).is_some();
+        let unflat =
+            |row: &PositionRow| row.open_orders > 0 || !row.position.is_zero() && !seeds(row);
         if empty_start && rows.iter().any(unflat) {
             if let Some(resync) = self.resync.as_mut() {
                 resync.evidence.positions = rows;
@@ -864,7 +879,8 @@ impl QfexExec {
             self.counts.start_not_flat += 1;
             self.end(
                 fx,
-                "QFEX's start-up positions were not flat under production_supervised",
+                "QFEX's start-up positions counted an open order, or stated a position this start \
+                 cannot seed",
             );
             return Ok(());
         }

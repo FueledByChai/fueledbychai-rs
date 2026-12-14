@@ -46,7 +46,8 @@ use fbc_core::{
 use fbc_venue_qfex::auth::TradeAuth;
 use fbc_venue_qfex::exec::{ARM, QfexExec, QfexExecCounts, REJECTS, TRADE};
 use fbc_venue_qfex::probe::{
-    KEY_EXEC_MODE, KEY_PRODUCTION_PLACES, PROBE_PLACE_STAGES, PRODUCTION_SUPERVISED,
+    KEY_EXEC_MODE, KEY_PRODUCTION_PLACES, PROBE_PLACE_STAGES, PRODUCTION_RECONNECTING,
+    PRODUCTION_SUPERVISED,
 };
 
 use probe_harness::{
@@ -61,6 +62,11 @@ type Make = fn() -> QfexExec;
 
 fn supervised() -> QfexExec {
     let cfg = with(loopback(SUB), KEY_EXEC_MODE, PRODUCTION_SUPERVISED);
+    QfexExec::supervised(TradeAuth::new(&cfg, secrets()).unwrap(), &cfg).unwrap()
+}
+
+fn reconnecting() -> QfexExec {
+    let cfg = with(loopback(SUB), KEY_EXEC_MODE, PRODUCTION_RECONNECTING);
     QfexExec::supervised(TradeAuth::new(&cfg, secrets()).unwrap(), &cfg).unwrap()
 }
 
@@ -82,8 +88,9 @@ fn unplaced() -> QfexExec {
 }
 
 /// Every mode that decodes QFEX's frames, by name, and whether it places.
-const DECODING: [(&str, Make, bool); 5] = [
+const DECODING: [(&str, Make, bool); 6] = [
     ("production_supervised", supervised, true),
+    ("production_reconnecting", reconnecting, true),
     ("no probe mode", no_mode, true),
     ("preprod_probe", preprod, true),
     ("production_probe's place stages", place_stages, true),
@@ -609,8 +616,9 @@ fn a_resyncs_pages_go_on_around_an_answer_and_still_refuse_a_query() {
 
         // A second epoch, whose resync reads the trades of the order left open on the first:
         // not under production_supervised, which serves one (decision 0166's fence (a)), nor
-        // where nothing is placed.
-        if !places || mode == "production_supervised" {
+        // under production_reconnecting, whose second forgot that order (decision 0175 item 2),
+        // nor where nothing is placed.
+        if !places || mode == "production_supervised" || mode == "production_reconnecting" {
             continue;
         }
         let mut lines: Vec<Line> = started().into_iter().map(Always).collect();

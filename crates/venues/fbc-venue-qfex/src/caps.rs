@@ -25,7 +25,8 @@ pub(crate) fn probe_caps() -> VenueCaps {
     }
 }
 
-/// Under `production_supervised` (decision 0166 item 5): [`caps`] with that mode's
+/// Under `production_supervised` (decision 0166 item 5) and `production_reconnecting` (decision
+/// 0175 item 1): [`caps`] with those modes'
 /// [`ExecCaps`](fbc_core::ExecCaps) ([`crate::exec::supervised_exec_caps`]: the probe's, with the
 /// resync trustworthy and a 6 s lag bound), every other field unchanged, readiness `Record`
 /// included, as the owner chose (the record's choice (b)), which no crate here reads.

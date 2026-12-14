@@ -1,14 +1,15 @@
 //! QFEX public market data and instrument discovery, with the trade socket's offline HMAC signer
 //! and authentication (`sign` and `auth`, review paths, decision 0009) and its order-entry codec
 //! ([`exec::QfexExec`]: authentication, private subscriptions, rate feedback, the private state,
-//! the offline v1 order encoder and, under a probe mode, under `production_supervised` or with no
+//! the offline v1 order encoder and, under a probe mode, under either production mode or with no
 //! mode, the arm's answer, decision 0132 item 5's resync, with no probe mode its read of missed
 //! fills decision 0164's, and item 8's cancel settlement; FBC-jxau).
 //!
 //! Order entry is off unless the configuration sets a mode ([`probe::exec_mode`]): decision 0132
 //! item 6's `preprod_probe` or decision 0143 item 2's `production_probe`, each for the
-//! owner-assisted probe alone, or decision 0166's `production_supervised`, QFEX order entry on
-//! production for owner-supervised sessions on one account, which is no probe mode. With
+//! owner-assisted probe alone, or decision 0166's `production_supervised` or decision 0175's
+//! `production_reconnecting`, QFEX order entry on production for sessions on one account, neither
+//! a probe mode. With
 //! `qfex.exec.mode` absent, `caps.exec` is `None`, `plan_exec` plans nothing and `exec_codec`
 //! builds nothing (decisions 0117 and 0122). For such a configuration the codec has a constructor
 //! of its own ([`exec::QfexExec::unprobed`], FBC-aecm): the probe's codec without the probe's
@@ -26,6 +27,10 @@
 //! `order_response` naming its order and a place by the one echoing its client id and symbol
 //! exactly (FBC-jdj7), and resyncs over a signed `GET /user/positions` and the trade socket's own
 //! pages (decisions 0132, 0143 item 4 and 0147).
+//!
+//! Decision 0175's `production_reconnecting` is `production_supervised` but for the codec's first
+//! fence and the flatness of its second: every connection is served, each start with no order open
+//! and the position the account holds on the symbols the spec table holds.
 //!
 //! Under `production_supervised` (decision 0166 items 2 to 5) the factory guards the origins as
 //! `production_probe` does (QFEX's three production origins exactly, or all three loopback for a
@@ -261,7 +266,7 @@ impl VenueFactory for Qfex {
         Box::new(QfexMd::new(ep.stream))
     }
 
-    /// Nothing, or under a probe mode or `production_supervised` exactly one order-entry
+    /// Nothing, or under a probe mode or either production mode exactly one order-entry
     /// connection, the account's trade socket (decision 0132 items 2 and 6, decision 0166 item
     /// 2): it authenticates in its frames, so its handshake carries no header.
     fn plan_exec(&self, cfg: &VenueConfig) -> Result<Vec<ExecEndpoint>, VenueError> {
@@ -276,7 +281,8 @@ impl VenueFactory for Qfex {
     }
 
     /// Nothing, or under a probe mode the codec in its probe mode, and under
-    /// `production_supervised` the codec with no probe mode under decision 0166's fences
+    /// `production_supervised` or `production_reconnecting` the codec with no probe mode under
+    /// decision 0166's fences, as decision 0175 amends them for the second
     /// ([`exec::QfexExec::for_mode`]), its credentials handed to `src/auth` unread.
     fn exec_codec(
         &self,

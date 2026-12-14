@@ -24,7 +24,8 @@
 //! codec does not recognise it.
 //!
 //! An order update's filled part is the frame's `quantity` less its `quantity_remaining`, a
-//! `CANCELLED`'s and an `IOC_CANCELLED`'s included, but under `production_supervised`, where
+//! `CANCELLED`'s and an `IOC_CANCELLED`'s included, but under `production_supervised` and
+//! `production_reconnecting` (decision 0175 item 5), where
 //! decision 0166's fence (c) sets a cancel's to zero in `mod.rs` once decision 0162 item 2 has
 //! read it there: the committed captures zero every number, so what a live `CANCELLED`'s
 //! `quantity_remaining` states is unmeasured.
@@ -652,7 +653,8 @@ fn read_row(row: &[Member<'_>], scope: &DecodeScope<'_>) -> Result<Row, &'static
 impl Row {
     /// Its price on `spec`'s grid, its quantity and its filled part in `spec`'s lots, each
     /// exactly or refused: the filled part `quantity` less `quantity_remaining`, which `mod.rs`
-    /// sets to zero for a cancel under `production_supervised` (decision 0166's fence (c)).
+    /// sets to zero for a cancel under either production mode (decision 0166's fence (c),
+    /// decision 0175 item 5).
     fn on(&self, spec: &InstrumentSpec) -> Result<(Ticks, Lots, Lots), &'static str> {
         Ok((
             ticks(spec, self.price)?,
