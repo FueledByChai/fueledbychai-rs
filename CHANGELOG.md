@@ -9,11 +9,11 @@ ticket text read from Beads (scripts/release-notes.sh --archive).
 a supervised QFEX session (decision 0166). By QFEX's pages, `Link::ladder` no longer closes the
 session's one connection there. And a drain at Stop now hands on what had already arrived, in any
 task of a current-thread runtime, with the limits given below. No v0.0.10 tag was cut: this release
-carries everything v0.0.10's entry describes, and the range above starts at the commit that wrote
-that entry. The owner cut the v0.0.11 tag on 3ea8c8b8, the last commit of that range, before this
-entry landed. So the tag holds all the code described here but not this entry: its own CHANGELOG.md
-ends at v0.0.10, and this one is read on the default branch. Agents never push a tag or create a
-GitHub release.
+carries everything v0.0.10's entry describes, and the range above starts at the last commit of
+v0.0.10's notes. The owner cut the v0.0.11 tag on 3ea8c8b8, the last commit of that range, before
+this entry landed. So the tag holds all the code described here but not this entry: its own
+CHANGELOG.md ends at v0.0.10, and this one is read on the default branch. Agents never push a tag or
+create a GitHub release.
 
 ### Pin bump from v0.0.10
 
@@ -33,10 +33,10 @@ codec with no mode.
   0156). QFEX's pages, read 2026-12-11, answer `get_order` in an envelope of its own,
   `get_order_response`. Every earlier release would have taken that for a frame it does not know and
   closed the connection. fbc-live's `Link::ladder` sends the query for an acknowledged order whose
-  cancel ended `Unknown`, or has gone unanswered for the Unknown ladder's intent timeout. So on QFEX
-  one such cancel could end a supervised session, which has one connection and never reconnects. The
-  answer is now read and the connection stays open. A place QFEX never acknowledged has no venue id,
-  so it gets no query.
+  cancel ended `Unknown`, was refused with `NO_SUCH_ORDER` (`RejectKind::NotFound`), or has gone
+  unanswered for the Unknown ladder's intent timeout. So on QFEX one such cancel could end a
+  supervised session, which has one connection and never reconnects. The answer is now read and the
+  connection stays open. A place QFEX never acknowledged has no venue id, so it gets no query.
 - **Whether to run `Link::ladder` on QFEX** (FBC-1ef2, PR #350, decisions 0132 items 5 and 8,
   0156, 0166 item 10 and 0171). v0.0.9's entry says to keep running it on your timer. On QFEX that
   was not safe before this release. If QFEX answers as its pages say, it now is. No rule of 0166
@@ -52,7 +52,10 @@ codec with no mode.
     by no reply and ends `Unknown`, which is a stop too. A `CANCELLED` still ends the order.
   - So a consumer that runs it sets the ladder's intent timeout (`LadderConfig::new`) above
     `qfex.exec.rpc_timeout`. With a shorter one, a cancel that is only slow is queried, and so ends
-    `Unknown`.
+    `Unknown`. No timeout prevents the query after a `NO_SUCH_ORDER`: it goes at the next pass, and
+    0166 item 10 (c) does not name that refusal as a stop, so a session that is still trading can
+    send it. Another cancel of that order before the query's deadline then ends `Unknown`, as
+    above. Only a consumer that does not run `Link::ladder` sends no query.
   - A query is still refused unsent, `NotSent(Backpressure)`, while a resync's order pages run.
 - **An answer the codec cannot use** (FBC-1ef2, PR #350, decision 0166 item 10 (c)). One that is
   not as QFEX documents it is a decode error like any other: the connection stays open, and the
