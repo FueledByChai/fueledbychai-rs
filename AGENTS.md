@@ -242,7 +242,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   and a market no read has shown for the maximum age reported `Halted` (`src/status.rs`, 0178;
   `tests/status.rs` and, in the runtime, `tests/status_stub.rs`, sharing `tests/status_harness/`,
   on `fixtures/qfex/rest/status/`), under
-  `qfex.exec.mode` `production_reconnecting` (0175) what `production_supervised` gives but every
+  `qfex.exec.mode` `production_reconnecting` (0175; and, by 0179, the `balances` channel subscribed
+  after the three, gating nothing, each `balance_response` pushed as `ExecEvent::Balance`, its
+  numbers kept in clear by the journal, `tests/balance.rs`) what `production_supervised` gives but every
   connection epoch served, each a fresh start with no order open and the position the account
   holds on the symbols the spec table holds (one on any other symbol ends the epoch); its item 6
   is the consumer's and no code here checks it: at each epoch's end it starts its registry, fill
