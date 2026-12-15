@@ -150,6 +150,16 @@ and a repeat), and `AMZN-USD` only ignored order types, with `IOC`. The variant'
 decodes to, and `tests/private_orders.rs` which v1 places the encoder sends on each symbol's
 discovered spec.
 
+`rest/status/` (FBC-64hq, decision 0178) holds hand-built answers to `GET /refdata?ticker=<symbol>`,
+which the same [REST refdata](https://docs.qfex.com/api-reference/rest/market-data/refdata) page
+lists, in the same shape: one symbol each, its entry the one `refdata.json` gives it but for its
+`status`, and `empty.json` an empty `data`. `aapl_active`, `aapl_inactive`, `aapl_delisted`,
+`nvda_active` and `nvda_inactive` carry the [enums page](https://docs.qfex.com/api-reference/enums)'s
+three SymbolStatus names (both pages read 2026-12-15), and `aapl_unknown` one made up, `HALF_OPEN`.
+The page lets `data` be null; the tests make that answer, and each malformed one, from these.
+`crates/venues/fbc-venue-qfex/tests/status.rs` proves what the status poll reports from each, and
+`tests/status_stub.rs` runs it in the runtime.
+
 `exec-recorded/` holds what the owner-run `qfex_preprod_probe` (crates/fbc-examples, FBC-l931)
 captures: every frame QFEX sent on its sessions' trade sockets, on pre-production or,
 with `--production`, on production (decision 0143), read back from the journal with the codec's

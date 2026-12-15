@@ -832,7 +832,7 @@ fn page_size(cfg: &VenueConfig) -> Result<u16, ConfigError> {
 }
 
 /// A positive whole `<n>ms` or `<n>s`, as `qfex.rest_timeout` is written.
-fn duration(cfg: &VenueConfig, key: &'static str) -> Result<Duration, ConfigError> {
+pub(crate) fn duration(cfg: &VenueConfig, key: &'static str) -> Result<Duration, ConfigError> {
     let raw = cfg.get(key).ok_or(ConfigError::Missing(key))?;
     let (number, unit) = if let Some(n) = raw.strip_suffix("ms") {
         (n, 1u64)

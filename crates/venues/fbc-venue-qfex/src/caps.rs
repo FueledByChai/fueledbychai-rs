@@ -92,7 +92,8 @@ pub(crate) fn caps() -> VenueCaps {
             // The `underlier` channel, its `external` prices only (the codec's docs).
             index: FeedSource::Stream,
             // The public MDS codec decodes no market's trading status, so none is reported and
-            // discovery's snapshot stands (decision 0130).
+            // discovery's snapshot stands (decision 0130). `Qfex::caps` declares `Poll` instead
+            // where the consumer's two status keys are set (decision 0178).
             status: FeedSource::None,
             ts_precision: Duration::from_nanos(1),
             topology: ConnTopology::Shared {
