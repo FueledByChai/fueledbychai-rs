@@ -3,11 +3,11 @@
 //! [`Registry`], and the one path the commands the link sends take to the session, with the
 //! same record made of a shard host's ladder commands, so the registry knows which request each
 //! answer names. It depends on fbc-core, fbc-oms and fbc-runtime only, and FBC-umqi moved it
-//! here whole, with its behaviour. The handler's six entry points are public methods of
-//! [`Link`] ([`Link::on_exec`], [`Link::on_epoch_end`], [`Link::on_submitted`],
+//! here whole, with its behaviour. The handler's entry points are public methods of [`Link`]
+//! ([`Link::on_exec`], [`Link::on_epoch_cause`], [`Link::on_epoch_end`], [`Link::on_submitted`],
 //! [`Link::on_unprotected`], [`Link::on_decode_error`], [`Link::on_resync`]), for a consumer's
 //! own handler, which hands each on; [`LinkHandler`] hands each call on, then calls the
-//! consumer's wake.
+//! consumer's wake, but after a cause, which notes nothing and whose end is told next.
 //!
 //! - **Submitting.** [`Link::submit`] hands an fbc-oms [`Authorization`] to the session's
 //!   [`ExecOrders`] and remembers, under the request id it was given, the order each item of the
@@ -88,8 +88,13 @@
 //!   refused, say), so under the same ingest sequence. Any other left the connection open (an
 //!   error frame with no id, say), and the end does not name it, even where the venue then
 //!   closed the socket over it: its own note, made as it came, stands before the end's. With no
-//!   error to name, the end says that the codec closed the connection ([`CODEC_CLOSED`]) or that
-//!   nothing told why it ended ([`ENDED_UNSAID`], until FBC-dmlw).
+//!   error to name, the end says why the session said it ended ([`ExecHandler::on_epoch_cause`],
+//!   [`EndCause`], FBC-dmlw): the cause's own words, and for a venue's close frame its code and
+//!   its reason through [`shown`], the venue's free text being as able to quote a credential as a
+//!   refusal's. A session running live always says. A decoder replay never does, nor does a
+//!   handler that wraps the link's without handing the cause on: the end then says that the codec
+//!   closed the connection ([`CODEC_CLOSED`]), or that nothing told why it ended
+//!   ([`ENDED_UNSAID`]).
 //!   A venue error is shown through [`shown`]: a venue's codec may withhold a login refusal's
 //!   echoed words itself, but an auth frame's refusal can be the venue's message as received,
 //!   and that frame can carry the session token. Each end is also reported to the registry
@@ -335,8 +340,8 @@ use fbc_oms::{
     TerminalKind,
 };
 use fbc_runtime::{
-    ExecHandler, ExecOrders, LadderSubmission, LadderWithdrawal, OnDemandResync, ResyncRefusal,
-    Unsubmitted,
+    EndCause, ExecHandler, ExecOrders, LadderSubmission, LadderWithdrawal, OnDemandResync,
+    ResyncRefusal, Unsubmitted,
 };
 
 /// Something the session reported, as the glue saw it. A resync's report is the largest note;
@@ -407,9 +412,10 @@ pub enum Note {
     /// The login was refused before the connection authenticated (module documentation): the
     /// venue's error as [`described`] shows it.
     LoginRefused(String),
-    /// A connection epoch ended, and why, as far as the session reported it: a venue error only
-    /// where the connection never authenticated after it (a refused login) or the codec reported
-    /// it with the close, any other being a note of its own, made as it came (module
+    /// A connection epoch ended, and why, as words to print: a venue error only where the
+    /// connection never authenticated after it (a refused login) or the codec reported it with
+    /// the close, any other being a note of its own, made as it came; otherwise what the session
+    /// said ended it, and in a replay, which says nothing, one of two fixed texts (module
     /// documentation).
     EpochEnd { key: ConnKey, why: String },
     /// The session told the orders of ours its connection's cancel-on-disconnect may not cover
@@ -528,16 +534,14 @@ struct Query {
     accepted: bool,
 }
 
-/// Why a connection ended when its end names no venue error (module documentation): its codec
-/// closed it ([`CODEC_CLOSED`]), or nothing the handler is told says ([`ENDED_UNSAID`],
-/// FBC-dmlw). Beside a socket that ended and a write that stalled, that is a codec asking for a
-/// reconnect with no event (a login it could not sign, a resync read that failed) and the
-/// session's own ends (a silence, a rotation, its resync deadline, a stop).
+/// Why a connection ended when its end names no venue error and the link was told no cause
+/// ([`Link::on_epoch_cause`]; module documentation), as in a decoder replay: its codec closed it
+/// ([`CODEC_CLOSED`]), or nothing the link was told says ([`ENDED_UNSAID`]). A live session tells
+/// each end's cause, so no end it tells reads as either: a consumer that acts on why a connection
+/// ended matches [`EndCause`] in its own [`ExecHandler::on_epoch_cause`], and hands the call on.
 pub const CODEC_CLOSED: &str = "the session closed it to log in again, naming no venue error";
-pub const ENDED_UNSAID: &str = concat!(
-    "the socket closed or failed, a write stalled, or the session ended it with no reason told ",
-    "(fbc-runtime does not say which yet, FBC-dmlw)"
-);
+pub const ENDED_UNSAID: &str =
+    "nothing told why it ended (a replay, or a handler that does not hand the cause on)";
 
 /// The longest word of a venue's text [`shown`] shows: a longer one could hold an echoed
 /// credential (a session token, a key, a signature, an account), so it is withheld, as a
@@ -620,6 +624,19 @@ pub fn shown(text: &str) -> String {
     match out.char_indices().nth(MOST_SHOWN) {
         Some((at, _)) => format!("{}...", &out[..at]),
         None => out,
+    }
+}
+
+/// Why the session said an epoch ended, as [`Note::EpochEnd`] gives it: the cause's own words,
+/// which hold no secret, but for the reason of a venue's close frame, free text of the venue's
+/// ([`VenueClose::raw_reason`](fbc_runtime::VenueClose::raw_reason)), shown through [`shown`].
+fn ended_for(cause: &EndCause) -> String {
+    match cause {
+        EndCause::VenueClosed(Some(close)) if !close.raw_reason().is_empty() => {
+            let (code, reason) = (close.code(), shown(close.raw_reason()));
+            format!("the venue closed it (code {code}: {reason})")
+        }
+        cause => cause.to_string(),
     }
 }
 
@@ -1066,6 +1083,8 @@ pub struct Link {
     epoch_authenticated: bool,
     epoch_closed: Option<u64>,
     epoch_error: Option<(u64, String)>,
+    /// Why the session said an epoch is ending, until that epoch's end, which it tells next.
+    epoch_cause: Option<(ConnKey, EndCause)>,
     /// The orders of the session the link was last attached to or submitted through: whose
     /// shard clock [`Link::now`] reads.
     clock: Option<ExecOrders>,
@@ -1123,6 +1142,7 @@ impl Link {
             epoch_authenticated: false,
             epoch_closed: None,
             epoch_error: None,
+            epoch_cause: None,
             clock: None,
             notes: Vec::new(),
             forgotten: (0, 0),
@@ -2641,6 +2661,13 @@ impl Link {
         }
     }
 
+    /// Why connection epoch `key` is ending ([`ExecHandler::on_epoch_cause`], FBC-dmlw): kept for
+    /// that epoch's end ([`Link::on_epoch_end`]), which the session tells next, and which names it
+    /// where it names no venue error (module documentation). Notes nothing.
+    pub fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.epoch_cause = Some((key, cause.clone()));
+    }
+
     /// Connection epoch `key` ended ([`ExecHandler::on_epoch_end`]): its authentication no
     /// longer counts for a resync's request time, it is reported to the registry at the last
     /// envelope's receive time (module documentation), noted with why ([`Note::EpochEnd`]), and
@@ -2660,14 +2687,16 @@ impl Link {
         let closed = self.epoch_closed.take();
         // Once the connection authenticated, only an error told by the input the codec closed it
         // on is why it ended (module documentation).
-        let cause = self
+        let error = self
             .epoch_error
             .take()
             .filter(|(at, _)| !self.epoch_authenticated || closed == Some(*at));
-        let why = match (cause, closed) {
-            (Some((_, error)), _) => error,
-            (None, Some(_)) => CODEC_CLOSED.to_owned(),
-            (None, None) => ENDED_UNSAID.to_owned(),
+        let told = self.epoch_cause.take_if(|(of, _)| *of == key);
+        let why = match (error, told, closed) {
+            (Some((_, error)), ..) => error,
+            (None, Some((_, cause)), _) => ended_for(&cause),
+            (None, None, Some(_)) => CODEC_CLOSED.to_owned(),
+            (None, None, None) => ENDED_UNSAID.to_owned(),
         };
         self.epoch_authenticated = false;
         self.notes.push(Note::EpochEnd { key, why });
@@ -2753,9 +2782,9 @@ fn kind(cmd: &VenueCommand) -> &'static str {
     }
 }
 
-/// The session's handler: hands each call to the [`Link`], then calls `wake`, the consumer's
-/// closure, so whoever waits on the link looks again (by waking a tokio `Notify`'s waiters,
-/// say). The link is not borrowed while `wake` runs.
+/// The session's handler: hands each call to the [`Link`], then, but after a cause, calls `wake`,
+/// the consumer's closure, so whoever waits on the link looks again (by waking a tokio
+/// `Notify`'s waiters, say). The link is not borrowed while `wake` runs.
 pub struct LinkHandler {
     pub link: Rc<RefCell<Link>>,
     pub wake: Box<dyn FnMut()>,
@@ -2765,6 +2794,12 @@ impl ExecHandler for LinkHandler {
     fn on_exec(&mut self, env: Envelope<ExecEvent>) {
         self.link.borrow_mut().on_exec(env);
         (self.wake)();
+    }
+
+    /// Why an epoch is ending: [`Link::on_epoch_cause`], with no wake, since the link notes
+    /// nothing for it and the end it belongs to is told next (FBC-dmlw).
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.link.borrow_mut().on_epoch_cause(key, cause);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {

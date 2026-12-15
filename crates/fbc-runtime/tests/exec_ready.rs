@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::causes::HeardLog;
 use common::toy::ToyVenue;
 use common::{ScriptedHttp, ScriptedWs};
 use exec_toy::{INST_A, OWN_NS, RPC_TIMEOUT, ToyExec, ToySigner};
@@ -51,9 +52,10 @@ use fbc_core::{
 };
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
-    AccountWideCodAuthority, Connector, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig,
-    ExecSessionError, IngestClock, ProxyConfig, RateLimiter, ReconnectPacing, ResyncDeadline,
-    ResyncDeadlineError, RpcIds, SafetyReserve, ScopeCounts, SessionError, WriteStall,
+    AccountWideCodAuthority, Connector, EndCause, ExecHandler, ExecOrders, ExecSession,
+    ExecSessionConfig, ExecSessionError, IngestClock, ProxyConfig, RateLimiter, ReconnectPacing,
+    ResyncDeadline, ResyncDeadlineError, RpcIds, SafetyReserve, ScopeCounts, SessionError,
+    WriteStall,
 };
 use tokio::time::advance;
 
@@ -518,7 +520,7 @@ enum Heard {
     End(ConnKey),
 }
 
-type Log = Rc<RefCell<Vec<Heard>>>;
+type Log = Rc<HeardLog<Heard>>;
 type Orders = Rc<RefCell<Option<ExecOrders>>>;
 
 /// A handler that keeps what it hears, with whether the session's orders took places then; on
@@ -541,6 +543,7 @@ impl Keep {
 
 impl ExecHandler for Keep {
     fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.log.causes.other();
         let orders = self.orders.borrow();
         let may_place = orders.as_ref().is_some_and(ExecOrders::may_place);
         let rejected = matches!(
@@ -559,10 +562,16 @@ impl ExecHandler for Keep {
     }
 
     fn on_submitted(&mut self, handle: SubmitHandle) {
+        self.log.causes.other();
         self.log.borrow_mut().push(Heard::Submitted(handle));
     }
 
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.log.causes.cause(key, cause);
+    }
+
     fn on_epoch_end(&mut self, key: ConnKey) {
+        self.log.causes.end(key);
         self.log.borrow_mut().push(Heard::End(key));
     }
 }
@@ -622,6 +631,11 @@ fn ends(log: &Log) -> Vec<ConnKey> {
         _ => None,
     };
     log.iter().filter_map(end).collect()
+}
+
+/// Why the epochs ended, in order (FBC-dmlw).
+fn why(log: &Log) -> Vec<EndCause> {
+    log.causes.of(CONN)
 }
 
 fn handles(log: &Log) -> Vec<SubmitHandle> {
@@ -923,6 +937,7 @@ async fn an_arm_rejected_ends_the_epoch_as_a_drop_through_the_pacing_while_a_que
     assert!(events(&log).iter().all(|(_, _, may_place)| !may_place));
     assert_eq!(ends(&log), [key(0), key(1)]);
     assert_eq!(session.counters().arm_failures, 1);
+    assert_eq!(why(&log), [EndCause::ArmFailed, EndCause::Stopped]);
     assert_eq!(session.counters().attempts, 2);
 }
 
@@ -970,6 +985,7 @@ async fn an_arm_unanswered_by_its_deadline_ends_the_epoch_as_a_drop_and_the_next
     assert_eq!(outcomes(&log), [unknown]);
     assert_eq!(ends(&log), [key(0), key(1)]);
     assert_eq!(session.counters().arm_failures, 1);
+    assert_eq!(why(&log), [EndCause::ArmFailed, EndCause::Stopped]);
 }
 
 /// A two-phase venue's provisional acceptance of the arm is no acceptance (PR #90 Reviewer A
@@ -1087,6 +1103,10 @@ async fn an_arm_accepted_only_provisionally_stays_pending_under_its_deadline() {
     assert_eq!((outcome, *at), (&last, key(2)));
     assert_eq!(ends(&log), [key(0), key(1), key(2)]);
     assert_eq!(session.counters().arm_failures, 2);
+    assert_eq!(
+        why(&log),
+        [EndCause::ArmFailed, EndCause::ArmFailed, EndCause::Stopped]
+    );
 }
 
 /// A codec that refuses to encode the arm leaves it unsent: the epoch ends as a drop, counted,
@@ -1117,6 +1137,7 @@ async fn an_arm_the_codec_refuses_ends_the_epoch_as_a_drop_with_nothing_written(
     // Its one nonce was reserved for the encode the codec refused.
     assert_eq!(*reserved.lock().unwrap(), [vec![0]]);
     assert_eq!(session.counters().arm_failures, 1);
+    assert_eq!(why(&log), [EndCause::ArmFailed]);
 }
 
 /// Buckets that cannot take the arm for now leave it unsent, as a codec's refusal does, and the
@@ -1153,6 +1174,8 @@ async fn an_arm_the_buckets_refuse_for_now_ends_the_epoch_and_holds_the_next_att
     assert_eq!(venue.encoded()[0], (arm_cmd(), RpcId(1)));
     assert_eq!(venue.resyncs(), 0);
     assert!(session.counters().arm_failures >= 1);
+    // The arm, not the budget that kept it from going out, is what failed the epoch.
+    assert_eq!(why(&log)[0], EndCause::ArmFailed);
 }
 
 /// An arm whose frames weigh more than the buckets ever admit ends the session, as a resync's
@@ -1176,6 +1199,7 @@ async fn an_arm_that_can_never_fit_ends_the_session() {
     assert_eq!(run, Err(ExecSessionError::ArmNeverFits));
     assert_eq!(venue.encoded(), [(arm_cmd(), RpcId(1))]);
     assert_eq!(venue.resyncs(), 0);
+    assert_eq!(why(&log), [EndCause::Failed]);
 }
 
 /// A resync whose frames the buckets refuse for now ends the epoch as a drop, and the next
@@ -1212,6 +1236,7 @@ async fn a_resync_the_buckets_refuse_for_now_ends_the_epoch_and_holds_the_next_a
     assert_eq!(venue.resyncs(), 1);
     // The arm is not what failed.
     assert_eq!(session.counters().arm_failures, 0);
+    assert_eq!(why(&log)[0], EndCause::RateBudget);
 }
 
 /// A resync whose frames weigh more together than the buckets ever admit ends the session.
@@ -1686,6 +1711,8 @@ async fn a_resync_not_ended_by_its_deadline_ends_the_epoch_as_a_drop_through_the
     assert_eq!(handles(&log), [sent]);
     assert_eq!(venue.resyncs(), 2);
     assert_eq!(ends(&log), [key(0), key(1)]);
+    let late = EndCause::ResyncDeadline { on_demand: false };
+    assert_eq!(why(&log), [late, EndCause::Stopped]);
     let counters = session.counters();
     assert_eq!(counters.resync_timeouts, 1);
     assert_eq!(counters.arm_failures, 0);

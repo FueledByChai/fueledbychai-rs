@@ -50,9 +50,9 @@ use fbc_oms::{
     MarketCapsConfig, OrdState, OrderKey, PreTradeCaps, Registry, ResyncSnapshot, TerminalKind,
 };
 use fbc_runtime::{
-    Connector, Decide, ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig,
-    InFlight, IngestClock, Ladder, LadderSubmission, LadderWithdrawal, Liveness, Member,
-    ProxyConfig, RateLimiter, ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds,
+    Connector, Decide, EndCause, ExecControl, ExecHandler, ExecOrders, ExecSession,
+    ExecSessionConfig, InFlight, IngestClock, Ladder, LadderSubmission, LadderWithdrawal, Liveness,
+    Member, ProxyConfig, RateLimiter, ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds,
     SafetyReserve, ShardHost, WriteStall,
 };
 
@@ -440,6 +440,10 @@ struct Handler {
 impl ExecHandler for Handler {
     fn on_exec(&mut self, env: Envelope<ExecEvent>) {
         self.inner.on_exec(env);
+    }
+
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.inner.on_epoch_cause(key, cause);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {

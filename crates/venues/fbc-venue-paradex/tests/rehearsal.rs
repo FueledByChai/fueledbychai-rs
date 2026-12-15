@@ -682,6 +682,104 @@ async fn a_refused_login_reaches_the_consumer_with_its_status_and_paradexs_error
     secrets_absent(&traced, &signatures, "the TRACE output");
 }
 
+/// Why connection 0's first epoch ended, in each form a consumer may log it: the one end told,
+/// since the run is let go with the second connection still open.
+fn first_end(g: &Glue) -> String {
+    let [(key, why)] = g.causes.as_slice() else {
+        panic!("{:?}", g.causes)
+    };
+    assert_eq!(key.epoch, 0);
+    why.clone()
+}
+
+/// FBC-dmlw: the venue answers the first connection's auth frame, then closes it with a reason
+/// that quotes the session token. The consumer is told the venue closed it, with the code and
+/// the reason's length alone, so no form of the cause shows the token; the session reconnects
+/// and the opening six are written on the second connection. Nor does the journal show it, nor
+/// anything logged but tungstenite's own two DEBUG records of a close frame it reads: decision 0079
+/// takes them to hold no payload, yet they hold the reason as the venue wrote it, which is
+/// FBC-q63j's to fix.
+#[tokio::test]
+async fn a_venues_close_reason_that_quotes_the_token_is_not_in_why_the_connection_ended() {
+    capture::install();
+    log::debug!(target: "rehearsal", "{LIVE}");
+    let book: Shared = Arc::new(Mutex::new(Book::default()));
+    let with = venue::responder(book.clone());
+    let reason = format!("token {TOKEN} expired");
+    let bytes = reason.len();
+    let answer = |conn| Step::Respond {
+        conn,
+        with: with.clone(),
+    };
+    let close = Step::CloseWith {
+        conn: 0,
+        code: 1008,
+        reason,
+    };
+    let mut steps = vec![Step::Accept, answer(0), close, Step::Accept];
+    steps.extend((0..6).map(|_| answer(1)));
+    let stub = Stub::start_with(&book, WsScript::new(steps));
+    let Wired {
+        glue,
+        mut session,
+        orders,
+        control,
+        writer,
+        journal,
+    } = wire(&stub, registry());
+
+    let g = Rc::clone(&glue);
+    let script = async move {
+        // The second connection placing: its opening six are answered, and its resync applied.
+        until(&g, "the second connection taking places", |g| {
+            nth(g, 1, |n| matches!(n, Note::Placing(true))).is_some()
+        })
+        .await;
+        assert!(orders.may_place());
+        tokio::time::timeout(STEP, stub.finished())
+            .await
+            .expect("the opening six within the step")
+            .unwrap();
+        drop(control);
+        stub
+    };
+    let stub = drive(&mut session, script).await;
+    writer.close().unwrap();
+
+    assert_eq!(stub.connections().len(), 2);
+    opening(&stub.methods(1));
+    // One login: the second connection authenticated with the first one's token.
+    let signatures = lock(&book).login_signatures.clone();
+    assert_eq!(signatures.len(), 1);
+    let why = first_end(&glue.borrow());
+    let expected = format!("the venue closed it (code 1008, a reason of {bytes} bytes not shown)");
+    assert!(why.starts_with(&expected), "{why}");
+    secrets_absent(&why, &signatures, "why the connection ended");
+    let journaled = String::from_utf8_lossy(&journal_bytes(&journal)).into_owned();
+    assert!(
+        journaled.contains("jwt_token"),
+        "the login answer is journaled"
+    );
+    secrets_absent(&journaled, &signatures, "the journal");
+    // Left out of the search until FBC-q63j, whose fix removes this filter.
+    let of_tungstenite = |l: &capture::Line| {
+        l.target.starts_with("tungstenite::")
+            && (l.text.starts_with("Received close frame: ")
+                || l.text.starts_with("Replying to close with "))
+    };
+    let logged: Vec<String> = capture::of_this_thread()
+        .into_iter()
+        .filter(|l| !of_tungstenite(l))
+        .map(|l| format!("{} {} {}", l.level, l.target, l.text))
+        .collect();
+    let logged = logged.join("\n");
+    assert!(
+        logged.contains(LIVE),
+        "the capture missed this thread's records"
+    );
+    secrets_absent(&logged, &signatures, "the TRACE output");
+}
+
 /// The on-demand resyncs the glue was told were asked, and those that failed, in order.
 fn on_demand(g: &Glue) -> (Vec<OnDemandResync>, Vec<WallNs>) {
     let asked = g.notes.iter().filter_map(|n| match n {
@@ -830,8 +928,9 @@ async fn on_demand_resyncs_read_with_the_sessions_token_and_a_failed_one_keeps_t
 /// fill repeated; a place over the resting cap, a place or amend while Killed and any ordinary
 /// order once the switch is lifted never written while a cancel is; a reconnect while an order
 /// rests on a Quoting market re-authenticating, re-arming and resyncing with nothing re-placed; a
-/// second holder of the market lease unable to arm; and no token, login signature or key in the
-/// TRACE output or the journal.
+/// second holder of the market lease unable to arm; the first connection's end told with its
+/// cause (FBC-dmlw); and no token, login signature or key in that cause, the TRACE output or the
+/// journal.
 #[tokio::test]
 async fn from_a_fresh_start_every_safety_rule_holds_against_the_stub() {
     capture::install();
@@ -1253,6 +1352,13 @@ async fn from_a_fresh_start_every_safety_rule_holds_against_the_stub() {
     // frames it wrote (the session token goes in the auth frame, which the stub read; only
     // there).
     let signatures = lock(&kept).login_signatures.clone();
+    // Nor in why the first connection ended.
+    let why = first_end(&glue.borrow());
+    assert!(
+        why.starts_with("the venue closed it, giving no code"),
+        "{why}"
+    );
+    secrets_absent(&why, &signatures, "why the connection ended");
     let traced = trace_output();
     assert!(
         traced.contains(LIVE),

@@ -31,6 +31,7 @@ use std::time::Duration;
 use armed_oms::{
     HELD, Held, Oms, Reserved, churn, reconnected, session_config_for, settle, watermark,
 };
+use common::causes::HeardLog;
 use common::{PONG, Peer, ScriptedWs};
 use exec_toy::{INST_A, RPC_TIMEOUT, ToyExec, ToySigner};
 use fbc_core::{
@@ -39,9 +40,9 @@ use fbc_core::{
 };
 use fbc_oms::{Authorization, ControlCommand};
 use fbc_runtime::{
-    ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig, ExecSessionError,
-    InProcessStream, Liveness, LivenessError, OrderEntryPeer, ResyncDeadline, SafetyReserve,
-    SessionError,
+    EndCause, ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig,
+    ExecSessionError, InProcessStream, Liveness, LivenessError, OrderEntryPeer, ResyncDeadline,
+    SafetyReserve, SessionError,
 };
 use tokio::time::{Instant, advance};
 
@@ -77,8 +78,13 @@ enum Heard {
     End(ConnKey),
 }
 
-type Log = Rc<RefCell<Vec<Heard>>>;
+type Log = Rc<HeardLog<Heard>>;
 type Orders = Rc<RefCell<Option<ExecOrders>>>;
+
+/// Why the order connection's epochs ended, in order (FBC-dmlw).
+fn why(log: &Log) -> Vec<EndCause> {
+    log.causes.of(CONN)
+}
 
 /// A handler that keeps what it hears; told an epoch ended, it submits the command it holds, if
 /// any, once, through the session's orders, and notes its request id.
@@ -91,14 +97,21 @@ struct Keep {
 
 impl ExecHandler for Keep {
     fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.log.causes.other();
         self.log.borrow_mut().push(Heard::Event(Box::new(env)));
     }
 
     fn on_submitted(&mut self, handle: SubmitHandle) {
+        self.log.causes.other();
         self.log.borrow_mut().push(Heard::Submitted(handle));
     }
 
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.log.causes.cause(key, cause);
+    }
+
     fn on_epoch_end(&mut self, key: ConnKey) {
+        self.log.causes.end(key);
         self.log.borrow_mut().push(Heard::End(key));
         if let Some(auth) = self.on_end.borrow_mut().take() {
             let orders = self.orders.borrow();
@@ -321,6 +334,7 @@ async fn a_silent_order_connection_ends_as_a_drop_and_reconnects_through_the_pac
     drop(thaw);
     let counters = session.counters();
     assert_eq!((counters.silences, counters.rotations), (1, 0));
+    assert_eq!(why(&seen.log), [EndCause::Silence, EndCause::Stopped]);
     assert_eq!(counters.attempts, 2);
     assert_eq!((counters.arm_failures, counters.resync_timeouts), (0, 0));
 }
@@ -408,6 +422,10 @@ async fn a_connection_whose_venue_declares_an_order_entry_lifetime_rotates_its_m
     drop(thaw);
     let counters = session.counters();
     assert_eq!((counters.rotations, counters.silences), (2, 0));
+    assert_eq!(
+        why(&seen.log)[..2],
+        [EndCause::Rotation, EndCause::Rotation]
+    );
     assert_eq!(counters.attempts, 3);
     assert_eq!(counters.unready_refusals, 1);
     assert_eq!((counters.arm_failures, counters.resync_timeouts), (0, 0));
@@ -573,6 +591,7 @@ async fn a_window_that_runs_out_as_the_connection_rotates_is_a_silence() {
     );
     let counters = session.counters();
     assert_eq!((counters.silences, counters.rotations), (1, 0));
+    assert_eq!(why(&seen.log)[0], EndCause::Silence);
 }
 
 /// An arm unanswered as the window runs out with its deadline ends the epoch as a silence,
@@ -613,6 +632,7 @@ async fn an_arm_unanswered_as_the_window_runs_out_ends_the_epoch_as_a_silence() 
     );
     let counters = session.counters();
     assert_eq!((counters.silences, counters.arm_failures), (1, 0));
+    assert_eq!(why(&seen.log)[0], EndCause::Silence);
 }
 
 /// A resync deadline that falls due as the window runs out ends the epoch as a silence, counted
@@ -655,6 +675,7 @@ async fn a_resync_deadline_due_as_the_window_runs_out_ends_the_epoch_as_a_silenc
     let counters = session.counters();
     assert_eq!((counters.silences, counters.resync_timeouts), (1, 0));
     assert_eq!((counters.arm_failures, counters.rotations), (0, 0));
+    assert_eq!(why(&seen.log)[0], EndCause::Silence);
 }
 
 /// The venue authenticates the connection, accepts its arm and begins its resync, which it never
@@ -715,6 +736,7 @@ async fn a_rotation_due_as_the_arm_fails_ends_the_epoch_as_a_drop() {
     assert_eq!((counters.arm_failures, counters.rotations), (1, 0));
     assert_eq!((counters.silences, counters.resync_timeouts), (0, 0));
     assert_eq!(counters.attempts, 2);
+    assert_eq!(why(&seen.log), [EndCause::ArmFailed, EndCause::Stopped]);
 }
 
 /// A rotation that falls due as the resync's deadline passes ends the epoch as a drop, counted
@@ -753,6 +775,8 @@ async fn a_rotation_due_as_the_resync_deadline_passes_ends_the_epoch_as_a_drop()
     assert_eq!((counters.resync_timeouts, counters.rotations), (1, 0));
     assert_eq!((counters.silences, counters.arm_failures), (0, 0));
     assert_eq!(counters.attempts, 2);
+    let late = EndCause::ResyncDeadline { on_demand: false };
+    assert_eq!(why(&seen.log), [late, EndCause::Stopped]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -963,6 +987,7 @@ async fn an_in_process_session_has_no_silence_window_or_rotation() {
     assert_eq!((counters.silences, counters.rotations), (0, 0));
     assert_eq!(counters.attempts, 1);
     assert_eq!(ends(&log), [key(0)]);
+    assert_eq!(why(&log), [EndCause::Stopped]);
 }
 
 /// An in-process venue end that authenticates the stream as it opens, accepts each arm and

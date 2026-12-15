@@ -98,6 +98,9 @@
 //!
 //! What the journal does not say, the replay cannot reproduce:
 //!
+//! - No record says why an epoch ended, so the replay tells each end as live and its cause never
+//!   ([`ExecHandler::on_epoch_cause`] is not called; FBC-a733). A handler that acts on a cause
+//!   acts otherwise here.
 //! - A context record names no connection, so a journal replayed must hold the records of one
 //!   order-entry session only: the replay takes every context in the journal as its session's,
 //!   and another session's would call its codec otherwise than live. A request another

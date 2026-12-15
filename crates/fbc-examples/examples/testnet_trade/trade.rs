@@ -39,7 +39,9 @@
 //! **A refused login** stops the run at once once [`LOGIN_REFUSALS`] logins in a row were
 //! refused, naming the last refusal (its HTTP status, Paradex's code and message, as the codec
 //! reports it) and the usual causes, instead of reconnecting until the step timeout; each
-//! connection that ends says why, as far as the session reports it ([`Note::EpochEnd`]).
+//! connection that ends says why ([`Note::EpochEnd`]): the refusal, or what the session says
+//! ended it, a venue's close frame with its code and its reason, what could hold a credential in
+//! it withheld.
 //!
 //! **Its output** goes through [`detached`] when run: a thread of its own writes it, so a stalled
 //! standard output never blocks the one-thread runtime the session, the timeouts and the

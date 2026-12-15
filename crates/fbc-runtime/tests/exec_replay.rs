@@ -41,6 +41,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armed_oms::{churn, cid, order_caps, reconnected, settle};
+use common::causes::HeardLog;
 use common::{ScriptedHttp, ScriptedWs};
 use exec_toy::{
     EXEC_STREAM, EXEC_URL_KEY, INST_A, OWN_NS, PING_EVERY, REST_URL_KEY, RESYNC_RETRY, RPC_TIMEOUT,
@@ -62,7 +63,7 @@ use fbc_journal::{
 };
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
-    Connector, ExactReport, ExecControl, ExecHandler, ExecReplay, ExecReplayConfig,
+    Connector, EndCause, ExactReport, ExecControl, ExecHandler, ExecReplay, ExecReplayConfig,
     ExecReplayCounters, ExecSession, ExecSessionConfig, ExecSessionError, IngestClock, Journal,
     OnDemandResync, OutboundDiff, ProxyConfig, RateLimiter, ReconnectPacing, ReplayError,
     ResyncDeadline, RpcIds, SafetyReserve, SessionError, WriteStall,
@@ -106,11 +107,22 @@ enum Heard {
     DecodeError(ConnKey),
 }
 
-/// A handler keeping what it is told.
+/// A handler keeping what it is told, each live epoch's end with its one cause (FBC-dmlw) beside
+/// the rest, so what is compared with a replay's, which tells none, stays the rest.
 #[derive(Clone, Default)]
-struct Log(Rc<RefCell<Vec<Heard>>>);
+struct Log(Rc<HeardLog<Heard>>);
 
 impl Log {
+    /// A replay's, whose ends come with no cause.
+    fn of_a_replay() -> Log {
+        Log(Rc::new(HeardLog::of_a_replay()))
+    }
+
+    /// Why each epoch ended, in order.
+    fn why(&self) -> Vec<(ConnKey, EndCause)> {
+        self.0.causes.told()
+    }
+
     fn heard(&self) -> Vec<Heard> {
         self.0.borrow().clone()
     }
@@ -131,20 +143,28 @@ impl Log {
 
 impl ExecHandler for Log {
     fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.0.causes.other();
         self.0.borrow_mut().push(Heard::Event(Box::new(env)));
     }
 
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.0.causes.cause(key, cause);
+    }
+
     fn on_epoch_end(&mut self, key: ConnKey) {
+        self.0.causes.end(key);
         self.0.borrow_mut().push(Heard::Ended(key));
     }
 
     fn on_unprotected(&mut self, orders: &[VenueOrderSnapshot]) {
+        self.0.causes.other();
         self.0
             .borrow_mut()
             .push(Heard::Unprotected(orders.to_vec()));
     }
 
     fn on_decode_error(&mut self, key: ConnKey) {
+        self.0.causes.other();
         self.0.borrow_mut().push(Heard::DecodeError(key));
     }
 }
@@ -372,6 +392,13 @@ async fn live(root: &Path) -> (Vec<Heard>, RpcId, RpcId) {
     ran.unwrap();
     drop(session);
     writer.close().unwrap();
+    assert_eq!(
+        log.why(),
+        [
+            (key(0), EndCause::VenueClosed(None)),
+            (key(1), EndCause::Stopped)
+        ]
+    );
     (log.heard(), queried, fees)
 }
 
@@ -398,7 +425,7 @@ fn replay(
     queried: RpcId,
     fees: RpcId,
 ) -> (Vec<Heard>, ExecReplayCounters) {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     // The control stands throughout: the live session's was dropped between inputs.
     let (mut replay, _control) = ExecReplay::new(replay_config(cfg), log.clone()).unwrap();
     replay.set_commands(move |rpc| {
@@ -530,6 +557,10 @@ impl ExecHandler for Stopping {
         }
     }
 
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.log.on_epoch_cause(key, cause);
+    }
+
     fn on_epoch_end(&mut self, key: ConnKey) {
         self.log.on_epoch_end(key);
     }
@@ -609,6 +640,7 @@ async fn stopping_live(root: &Path, at: fn(&ExecEvent) -> bool) -> Vec<Heard> {
     ran.unwrap();
     drop(session);
     writer.close().unwrap();
+    assert_eq!(log.why(), [(key(0), EndCause::Stopped)]);
     log.heard()
 }
 
@@ -616,7 +648,7 @@ async fn stopping_live(root: &Path, at: fn(&ExecEvent) -> bool) -> Vec<Heard> {
 /// the live handler held the session's, as it is handed the first event `at` picks: what it
 /// heard, and the counts.
 fn stopping_replay(root: &Path, at: fn(&ExecEvent) -> bool) -> (Vec<Heard>, ExecReplayCounters) {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (handler, control) = Stopping::new(&log, at);
     let cfg = toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1");
     let (mut replay, own) = ExecReplay::new(replay_config(cfg), handler).unwrap();
@@ -764,6 +796,13 @@ async fn deadline_live(root: &Path) -> (Vec<Heard>, u64) {
     let timeouts = session.counters().resync_timeouts;
     drop(session);
     writer.close().unwrap();
+    assert_eq!(
+        log.why(),
+        [
+            (key(0), EndCause::ResyncDeadline { on_demand: false }),
+            (key(1), EndCause::Stopped)
+        ]
+    );
     (log.heard(), timeouts)
 }
 
@@ -892,6 +931,10 @@ async fn silence_live(root: &Path) -> (Vec<Heard>, u64) {
     let silences = session.counters().silences;
     drop(session);
     writer.close().unwrap();
+    assert_eq!(
+        log.why(),
+        [(key(0), EndCause::Silence), (key(1), EndCause::Stopped)]
+    );
     (log.heard(), silences)
 }
 
@@ -1006,6 +1049,10 @@ async fn rotation_live(root: &Path, venue: &'static armed_oms::Held) -> Rotation
     let rotations = session.counters().rotations;
     drop(session);
     writer.close().unwrap();
+    assert_eq!(
+        log.why(),
+        [(key(0), EndCause::Rotation), (key(1), EndCause::Stopped)]
+    );
     RotationLive {
         heard: log.heard(),
         rpc,
@@ -1061,7 +1108,7 @@ async fn an_epoch_its_rotation_ended_replays_to_what_the_live_handler_heard() {
     assert_eq!(records[sent..closed].iter().filter(input).count(), 0);
 
     let replayed = || {
-        let log = Log::default();
+        let log = Log::of_a_replay();
         // A replay opens nothing, so any URL will do.
         let mut cfg = VenueConfig::new();
         cfg.insert("held.url", "ws://127.0.0.1:1/replayed");
@@ -1421,7 +1468,7 @@ fn odd_replay(odd: Odd) -> Result<(ExecReplay<Log>, ExecControl), ExecSessionErr
         venue: OddVenue::leak(odd),
         ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
     };
-    ExecReplay::new(config, Log::default())
+    ExecReplay::new(config, Log::of_a_replay())
 }
 
 /// A venue whose order entry the session would refuse is refused with the session's own error.
@@ -1453,7 +1500,7 @@ fn a_venue_the_session_refuses_is_refused_with_the_sessions_error() {
 /// is not UTF-8, which no session journals, with its ingest sequence.
 #[test]
 fn a_damaged_journal_stops_the_replay() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = toy_replay(&log);
     let records = vec![Ok(opened(key(0))), Err(JournalError::TooLarge)];
     let err = replay.run(records).unwrap_err();
@@ -1480,7 +1527,7 @@ fn a_damaged_journal_stops_the_replay() {
 /// (whose result it then reads), all with the recorded stamps.
 #[test]
 fn the_sessions_own_arm_and_resync_are_replayed_where_the_journal_places_them() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = toy_replay(&log);
     let mut records = armed_and_resyncing();
     records.extend([
@@ -1537,7 +1584,7 @@ fn the_sessions_own_arm_and_resync_are_replayed_where_the_journal_places_them() 
 /// opening the journal lost, as live; records of other connections and outputs are skipped.
 #[test]
 fn inputs_of_an_epoch_not_open_reach_no_codec() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = toy_replay(&log);
     let other = ConnKey { conn: 9, epoch: 0 };
     let records = vec![
@@ -1615,7 +1662,7 @@ fn inputs_of_an_epoch_not_open_reach_no_codec() {
 /// counted unplaced.
 #[test]
 fn a_call_whose_context_the_journal_lost_is_not_made() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = toy_replay(&log);
     let records = vec![
         // The opening's context lost: the acknowledgement finds no authentication asked.
@@ -1669,7 +1716,7 @@ fn a_call_whose_context_the_journal_lost_is_not_made() {
 /// reads as live. A deadline fired on the open epoch is the connected session's.
 #[test]
 fn a_consumers_command_is_encoded_only_as_the_caller_supplies_it() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = toy_replay(&log);
     replay.set_commands(|rpc| (rpc == RpcId(2)).then(|| VenueCommand::Query(query())));
     let mut records = armed_and_resyncing();
@@ -1708,7 +1755,7 @@ fn a_consumers_command_is_encoded_only_as_the_caller_supplies_it() {
 /// hands them on: the arm the dropped epoch sent, unanswered, is `Unknown`.
 #[test]
 fn a_deadline_fired_while_waiting_to_reconnect_is_handed_on_under_the_epoch_to_open() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = toy_replay(&log);
     let mut records = armed_and_resyncing();
     records.extend([
@@ -1738,7 +1785,7 @@ fn a_deadline_fired_while_waiting_to_reconnect_is_handed_on_under_the_epoch_to_o
 /// one first, the handler told, and authenticates anew: its arm is due again and replayed.
 #[test]
 fn an_opening_with_an_epoch_still_open_ends_that_one_first() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = toy_replay(&log);
     let mut records = armed_and_resyncing();
     records.extend([
@@ -1766,7 +1813,7 @@ fn a_second_endpoints_records_reach_the_codec_on_its_stream() {
         conn: CONN + 1,
         epoch,
     };
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let config = ExecReplayConfig {
         venue: OddVenue::leak(Odd::TwoEndpoints),
         ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
@@ -1807,7 +1854,7 @@ fn a_second_endpoints_records_reach_the_codec_on_its_stream() {
 /// decode is counted and the handler told.
 #[test]
 fn an_http_failure_and_an_undecodable_result_reach_the_codec() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = toy_replay(&log);
     let mut records = armed_and_resyncing();
     records.extend([
@@ -1834,7 +1881,7 @@ fn an_http_failure_and_an_undecodable_result_reach_the_codec() {
 /// the next encode context on that epoch is no arm, and goes to the caller's commands.
 #[test]
 fn an_arm_the_codec_refused_is_not_taken_for_the_next_encode() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let config = ExecReplayConfig {
         venue: OddVenue::leak(Odd::RefusesArm),
         ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
@@ -1866,7 +1913,7 @@ fn an_arm_counts_as_sent_only_where_its_frame_follows_its_context() {
         epoch: 0,
     };
     let run = |written: bool, closed_first: bool| {
-        let log = Log::default();
+        let log = Log::of_a_replay();
         let config = ExecReplayConfig {
             venue: OddVenue::leak(Odd::TwoEndpoints),
             ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
@@ -1907,7 +1954,7 @@ fn an_arm_counts_as_sent_only_where_its_frame_follows_its_context() {
 /// epoch's end.
 #[test]
 fn once_the_replays_control_drops_its_handler_is_handed_no_event() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, control) = toy_replay(&log);
     let mut records = armed_and_resyncing();
     records.push(frame(2, key(0), "item|rpc=1|i=0|res=ok"));
@@ -2034,7 +2081,7 @@ fn querying_replay(log: &Log) -> (ExecReplay<Log>, ExecControl) {
 /// wrote there, the arm and the resync's request.
 #[test]
 fn exact_replay_matches_every_byte_outside_the_spans() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = comparing_replay(&log);
     let mut records = opened_and_armed();
     records.extend([
@@ -2057,7 +2104,7 @@ fn exact_replay_matches_every_byte_outside_the_spans() {
 /// difference, paired with the authentication the codec asked for, whose one span covers it.
 #[test]
 fn exact_replay_compares_where_each_span_lies() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = comparing_replay(&log);
     let mut records = opened_and_armed();
     let Record::Outbound { frame, .. } = &mut records[2] else {
@@ -2099,7 +2146,7 @@ fn exact_replay_compares_where_each_span_lies() {
 /// epoch, and one still unmatched when its epoch ends.
 #[test]
 fn exact_replay_reports_what_it_did_not_reproduce() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = querying_replay(&log);
     let mut records = opened_and_armed();
     records.extend([
@@ -2147,7 +2194,7 @@ fn exact_replay_reports_what_it_did_not_reproduce() {
 /// is matched with both frames, and nothing is unwritten.
 #[test]
 fn exact_replay_matches_a_request_journaled_ahead_of_a_frame_asked_before_it() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = querying_replay(&log);
     let mut records = opened_and_armed();
     records.extend([
@@ -2177,7 +2224,7 @@ fn exact_replay_matches_a_request_journaled_ahead_of_a_frame_asked_before_it() {
 /// frame asked for in its place, passed over by the next query's, is not counted unwritten.
 #[test]
 fn a_difference_leaves_what_it_was_paired_with_to_match() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = querying_replay(&log);
     let mut records = opened_and_armed();
     records.extend([
@@ -2222,7 +2269,7 @@ fn a_frame_for_a_stream_with_no_connection_open_is_unwritten() {
         conn: CONN + 1,
         epoch: 0,
     };
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let config = ExecReplayConfig {
         venue: OddVenue::leak(Odd::TwoEndpoints),
         compare_outbound: true,
@@ -2260,7 +2307,7 @@ fn a_routed_frame_written_after_its_streams_later_frame_reads_as_a_difference() 
         conn: CONN + 1,
         epoch: 0,
     };
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let config = ExecReplayConfig {
         venue: OddVenue::leak(Odd::TwoEndpoints),
         compare_outbound: true,
@@ -2302,7 +2349,7 @@ fn a_routed_frame_written_after_its_streams_later_frame_reads_as_a_difference() 
 /// difference before the span and what is asked for after its marker are reported as ever.
 #[test]
 fn exact_replay_excludes_what_a_degraded_span_covers() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = querying_replay(&log);
     // Numbered as the sink numbered them: the marker takes no number and moves the count past
     // the three it dropped.
@@ -2346,7 +2393,7 @@ fn exact_replay_excludes_what_a_degraded_span_covers() {
 /// `Closed` the sink kept are excluded.
 #[test]
 fn exact_replay_numbers_records_past_every_degraded_span() {
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = querying_replay(&log);
     let mut records = opened_and_armed(); // 0 to 5
     records.extend([
@@ -2467,7 +2514,7 @@ fn exact_replay_places_a_gap_as_the_journals_sink_marked_it() {
     assert_eq!(at(&degraded), at(&kept) + 1);
     assert_eq!(at(&after), at(&degraded) + 1);
 
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let (mut replay, _control) = comparing_replay(&log);
     replay.run(journal.into_iter().map(Ok)).unwrap();
     let report = replay.exact().unwrap();
@@ -2544,7 +2591,7 @@ fn exact_replay_compares_a_requests_secret_headers_by_their_length() {
     let blank = |value: &str| "2".repeat(value.len());
     assert_eq!(values, [blank(auth).as_str(), blank(mark).as_str(), trace]);
 
-    let log = Log::default();
+    let log = Log::of_a_replay();
     let config = ExecReplayConfig {
         venue: OddVenue::leak(Odd::Headed),
         compare_outbound: true,

@@ -614,6 +614,15 @@ holds two of them for one pull request. The rules after the three roles bind all
     (`ExecCounters::rotations`), the next epoch opening without the floor, within the budget;
     neither firing calls a codec or has a record of its own, and an in-process stream has
     neither (FBC-ai32, 0160; `tests/exec_liveness.rs`);
+    why each epoch of each of its connections ended is told once, right before its
+    `ExecHandler::on_epoch_end` (`ExecHandler::on_epoch_cause`, `EndCause`, `src/end_cause.rs`):
+    the first thing that ended it (the codec's reconnect and its reason, the venue's close frame,
+    a connection lost, a write failed or stalled, a silence, a rotation, its arm, a resync's
+    deadline, its first frames refused by the buckets), a stop or a drain that ended it told over
+    that, and a run's error or a dropped run over both; a close frame's reason shown by its
+    length alone, its text read by `VenueClose::raw_reason` (0041), and no cause journaled, so
+    decoder replay tells none (FBC-dmlw; `tests/exec_session.rs`, `tests/exec_endpoints.rs`,
+    `tests/exec_liveness.rs`);
     an account-wide cancel-on-disconnect cap requires explicit authority for that account
     before a session plans or opens its endpoints; once armed, a disconnect cancels that
     account's orders across connections, including orders placed after the arm, and each new
@@ -1057,13 +1066,17 @@ holds two of them for one pull request. The rules after the three roles bind all
     later one applied through `Registry::resync_on_demand` at the held ask's time when its watermark
     is the ask's, otherwise noted as a problem and applied nowhere, 0171 item 10; venue text shown
     through `shown` and `described`, whose limits stay fixed, 0155 item 8), the session handler's
-    six entry points public methods of it, the sixth `Link::on_resync`, which records the session's
-    report of an ask whoever requested it, and `LinkHandler`, which hands each call on and then
-    calls the consumer's wake, a closure. It reads no clock but its session's shard clock
-    (FBC-y7lq, 0155 item 3): the link times each submission it sends on the `ExecOrders::now` of the
-    session it was last attached to or submitted through, or the shard host submitted a ladder
-    command it recorded through (`Link::now`, `None` before any), an `ExecOrders` on another clock
-    noted as a `Note::Problem` and read from then on, its submission still going; its `clippy.toml`
+    seven entry points public methods of it, among them `Link::on_resync`, which records the
+    session's report of an ask whoever requested it, and `Link::on_epoch_cause`, which keeps why an
+    epoch is ending for its `Note::EpochEnd`, whose `why` names the venue error it ended on, else
+    that cause, a close frame's reason through `shown`, else, told none as in a replay, one of two
+    fixed texts (FBC-dmlw, `tests/paths.rs`), and `LinkHandler`, which hands each call on and then,
+    but after a cause, calls the consumer's wake, a closure. It reads no clock but its session's
+    shard clock (FBC-y7lq, 0155 item 3): the link times each submission it sends on the
+    `ExecOrders::now` of the session it was last attached to or submitted through, or the shard
+    host submitted a ladder command it recorded through (`Link::now`, `None` before any), an
+    `ExecOrders` on another clock noted as a `Note::Problem` and read from then on, its submission
+    still going; its `clippy.toml`
     disallows the std `Instant` and `SystemTime` reads and `fbc_runtime::SystemWallClock`. And
     `src/not_ours.rs` (FBC-21g6, 0155 item 2), FBC-aoh5's classifier moved from `testnet_quote` with
     its behaviour: `CancelsNotOurs`, one per market,
