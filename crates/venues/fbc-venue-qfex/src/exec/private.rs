@@ -23,9 +23,11 @@
 //! nothing ([`answer`], [`Decoded::Answer`]): the modes that decode count it. The recording-only
 //! codec does not recognise it.
 //!
-//! An order update's filled part is the frame's `quantity` less its `quantity_remaining`, a
-//! `CANCELLED`'s and an `IOC_CANCELLED`'s included, but under `production_supervised` and
-//! `production_reconnecting` (decision 0175 item 5), where
+//! A `FILLED`'s and an `IOC_PARTIALLY_FILLED`'s `quantity` is the trade's (decision 0176), and the
+//! filled part of either is the order's own quantity, as the codec placed it, less its
+//! `quantity_remaining`. Any other order update's is the frame's `quantity` less its
+//! `quantity_remaining`, a `CANCELLED`'s and an `IOC_CANCELLED`'s included, but under
+//! `production_supervised` and `production_reconnecting` (decision 0175 item 5), where
 //! decision 0166's fence (c) sets a cancel's to zero in `mod.rs` once decision 0162 item 2 has
 //! read it there: the committed captures zero every number, so what a live `CANCELLED`'s
 //! `quantity_remaining` states is unmeasured.
@@ -389,8 +391,13 @@ pub(crate) enum Decoded {
     /// `IOC_CANCELLED` `Canceled(Unfilled)`; `CANCELLED` `Canceled(Venue)`, since a cancel
     /// accepted does not show it was ours that ended the order. Its `echo` is what may answer a
     /// place (decision 0132 item 8).
+    ///
+    /// `left` is the `quantity_remaining` of a `FILLED` or an `IOC_PARTIALLY_FILLED`, whose
+    /// `quantity` is the trade's (decision 0176): the update then states no total, and as its
+    /// filled part that trade's alone, until `resync.rs` reads both off the order it names.
     Order {
         update: OrderUpdate,
+        left: Option<Lots>,
         status: Status,
         echo: Echo,
     },
@@ -518,12 +525,23 @@ fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<
             });
         }
     };
-    let read = read_row(row, scope)?;
+    let fills = matches!(status, Status::Filled | Status::IocPartiallyFilled);
+    let read = match fills {
+        true => read_fill(row, scope)?,
+        false => read_row(row, scope)?,
+    };
     trade_named(row)?;
     let Some(spec) = held(row, specs)? else {
         return Ok(Decoded::Unheld);
     };
-    let (px, qty, cum_filled) = read.on(spec)?;
+    let (px, qty, cum_filled, left) = if fills {
+        // Decision 0176: its `quantity` is the trade's, not the order's.
+        let (traded, left) = (lots(spec, read.quantity)?, lots(spec, read.remaining)?);
+        (ticks(spec, read.price)?, None, traded, Some(left))
+    } else {
+        let (px, qty, cum) = read.on(spec)?;
+        (px, Some(qty), cum, None)
+    };
     let state = match status {
         Status::Ack => VenueOrderState::Open,
         Status::Filled | Status::IocPartiallyFilled if read.remaining.is_zero() => {
@@ -541,12 +559,13 @@ fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<
         state,
         cum_filled,
         px: Some(px),
-        qty: Some(qty),
+        qty,
         post_only: read.post_only,
         reduce_only: read.reduce_only,
     };
     Ok(Decoded::Order {
         update,
+        left,
         status,
         echo: echo(row),
     })
@@ -628,15 +647,22 @@ fn flags(row: &[Member<'_>]) -> (Option<bool>, Option<bool>) {
     (post_only, reduce_only)
 }
 
+/// Reads a row whose `quantity` is the order's, so never less than what is left of it.
 fn read_row(row: &[Member<'_>], scope: &DecodeScope<'_>) -> Result<Row, &'static str> {
+    let read = read_fill(row, scope)?;
+    if read.remaining > read.quantity {
+        return Err("quantity_remaining");
+    }
+    Ok(read)
+}
+
+/// Reads a row whose `quantity` is one trade's (decision 0176), so it bounds nothing left.
+fn read_fill(row: &[Member<'_>], scope: &DecodeScope<'_>) -> Result<Row, &'static str> {
     let vid = order_id(row, scope)?;
     let side = read_side(row, "side")?;
     let price = positive(row, "price")?;
     let quantity = positive(row, "quantity")?;
     let remaining = nonnegative(row, "quantity_remaining")?;
-    if remaining > quantity {
-        return Err("quantity_remaining");
-    }
     let (post_only, reduce_only) = flags(row);
     Ok(Row {
         vid,

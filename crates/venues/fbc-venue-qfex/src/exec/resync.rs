@@ -101,8 +101,8 @@
 //!     above, its quantity (fixed, since v1 refuses amends); the lots of the live
 //!     `fill_response`s naming its venue id, each `trade_id` counted once; those trade ids heard
 //!     since the last resync that pushed `ResyncEnd`, each with the opening it was heard on; and
-//!     the largest filled part, `quantity` less `quantity_remaining`, a `FILLED` or
-//!     `IOC_PARTIALLY_FILLED` naming it stated (a `CANCELLED` or `IOC_CANCELLED` is not read for
+//!     the largest filled part, that quantity less `quantity_remaining` (decision 0176), a
+//!     `FILLED` or `IOC_PARTIALLY_FILLED` naming it stated (a `CANCELLED` or `IOC_CANCELLED` is not read for
 //!     it).
 //!   - *Owing* (item 3): an order whose end a live update shows stays held, whatever its epoch,
 //!     while its lots heard live fall short of that filled part, as when its `FILLED` came before
@@ -250,6 +250,19 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether an order update on `inst` naming `cid` and `vid` is this order's: by our client id,
+    /// or by the venue id already bound to it.
+    fn named_by(
+        &self,
+        cid: Option<CidMatch>,
+        vid: Option<&VenueOrderId>,
+        inst: InstrumentId,
+    ) -> bool {
+        self.inst == inst
+            && (cid == Some(CidMatch::Ours(self.cid))
+                || self.vid.is_some() && self.vid.as_ref() == vid)
+    }
+
     /// Whether its lots heard live fall short of the filled part an order response stated
     /// (decision 0164 item 3).
     fn short(&self) -> bool {
@@ -538,9 +551,7 @@ fn track(
 ) -> Vec<Placed> {
     orders
         .extract_if(.., |order| {
-            let ours = order.inst == inst
-                && (cid == Some(CidMatch::Ours(order.cid))
-                    || order.vid.is_some() && order.vid.as_ref() == vid);
+            let ours = order.named_by(cid, vid, inst);
             if ours {
                 order.vid = vid.cloned();
                 order.stated = order.stated.max(stated.unwrap_or(Lots::ZERO));
@@ -602,6 +613,35 @@ impl QfexExec {
                 owing_read: false,
             });
         }
+    }
+
+    /// Reads the filled part and the total of `update`, a `FILLED` or an `IOC_PARTIALLY_FILLED`
+    /// with `left` lots left, off the order it names (decision 0176): the quantity the codec
+    /// placed it at, which never changes, less `left`. An `IOC_PARTIALLY_FILLED`'s is never above
+    /// its trade's, since no capture shows whether a cancelled remainder is still in its
+    /// `quantity_remaining`. An order the codec does not hold keeps what the frame states: its
+    /// trade's quantity and no total.
+    pub(super) fn read_fill_part(
+        &self,
+        update: &mut OrderUpdate,
+        status: Status,
+        left: Lots,
+    ) -> Result<(), DecodeError> {
+        let (cid, vid) = (update.cid, update.vid.as_ref());
+        let Some(order) = (self.placed.iter().chain(&self.ended))
+            .find(|order| order.named_by(cid, vid, update.inst))
+        else {
+            return Ok(());
+        };
+        let part = (order.qty.checked_sub(left)).ok_or(DecodeError::Malformed(
+            "a QFEX fill leaves more than the order's quantity",
+        ))?;
+        update.cum_filled = match status {
+            Status::IocPartiallyFilled => part.min(update.cum_filled),
+            _ => part,
+        };
+        update.qty = Some(order.qty);
+        Ok(())
     }
 
     /// Reads an order update off the stream, its status `status`, for the orders the codec
