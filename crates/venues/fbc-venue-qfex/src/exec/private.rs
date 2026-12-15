@@ -39,8 +39,8 @@
 use std::collections::HashSet;
 
 use fbc_core::{
-    CancelReason, CidMatch, DecodeScope, Fee, FillEvent, FillId, FillIdent, FillOrigin,
-    InstrumentId, InstrumentSpec, Liquidity3, Lots, OrderUpdate, PxExact, RejectKind, Side,
+    AssetSym, CancelReason, CidMatch, DecodeScope, Fee, FillEvent, FillId, FillIdent, FillOrigin,
+    InstrumentId, InstrumentSpec, Liquidity3, Lots, Money, OrderUpdate, PxExact, RejectKind, Side,
     SignedLots, SpecTable, Ticks, VenueMode, VenueOrderId, VenueOrderSnapshot, VenueOrderState,
 };
 use rust_decimal::Decimal;
@@ -54,6 +54,38 @@ use super::json::{self, Kind, Member, Node};
 /// the trade AsyncAPI's `GetOrderResponse`, whose one member holds an `order_response`'s schema.
 /// No capture shows one (FBC-1ef2).
 pub(crate) const ORDER_ANSWER: &str = "get_order_response";
+
+/// The envelope of a balance snapshot on the `balances` channel, as QFEX's trade AsyncAPI gives it
+/// (`BalanceResponse`, read 2026-12-15), which the codec subscribes and reads under
+/// `production_reconnecting` alone (decision 0179). It is none of [`ENVELOPES`], so every other
+/// mode leaves it unrecognised.
+pub(crate) const BALANCE: &str = "balance_response";
+
+/// A `balance_response`'s body as the account's equity and available balance, in USD nanos,
+/// each rounded toward zero to the nano (decision 0179 item 3): `available` is its
+/// `available_balance`, and `equity` that plus its `order_margin` and `position_margin`. Its other
+/// members may be anything. The error names the member, never a value.
+pub(crate) fn balance(body: &Node<'_>) -> Result<(Money, Money), &'static str> {
+    let row = object(body)?;
+    let available = number(row, "available_balance")?;
+    let equity = available
+        .checked_add(number(row, "order_margin")?)
+        .and_then(|sum| sum.checked_add(number(row, "position_margin").ok()?))
+        .ok_or("position_margin")?;
+    let usd = AssetSym::new("USD").ok_or("USD")?;
+    let money = |value: Decimal, what| {
+        value
+            .checked_mul(Decimal::from(1_000_000_000_u32))
+            .map(|n| n.trunc())
+            .and_then(|n| n.to_i128())
+            .map(|nanos| Money::new(nanos, usd))
+            .ok_or(what)
+    };
+    Ok((
+        money(equity, "equity")?,
+        money(available, "available_balance")?,
+    ))
+}
 
 /// The private-state envelopes the codec recognises, each the frame's only top-level member:
 /// [`ORDER_ANSWER`] in the modes that decode alone.
