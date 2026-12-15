@@ -16,7 +16,8 @@
 //! symbol whose price is off the grid or whose size is off the step is refused, never rounded
 //! (decision 0147 item 2, decision 0120 item 2). An order frame never makes a fill (decision 0005):
 //! only a `fill_response` does. The resync (`resync.rs`) reads the rows of the pages it asked for
-//! here too: an open order's as an `order_response`'s ([`snapshot`]), and a trade's ([`trade`]).
+//! here too: an open order's as an `order_response`'s whose `quantity` is the order's
+//! ([`snapshot`]), and a trade's ([`trade`]).
 //!
 //! A `get_order_response` ([`ORDER_ANSWER`], FBC-1ef2), which QFEX's pages give as the answer to a
 //! `get_order` query and no capture shows, is held to an `order_response`'s shape and decodes to
@@ -576,8 +577,9 @@ fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<
 }
 
 /// Reads a `get_order_response` ([`ORDER_ANSWER`]), held to the shape of an `order_response`: a
-/// symbol, what [`read_row`] reads and its `trade_id`. It is read more loosely in three ways,
-/// since nothing of it is pushed:
+/// symbol, what [`read_row`] reads, or [`read_fill`] for the two statuses whose `quantity` is a
+/// trade's (decision 0176), and its `trade_id`. It is read more loosely in three ways, since
+/// nothing of it is pushed:
 ///
 /// - its `status` need not be there, as the get_order page's example, an excerpt, names none,
 ///   and no status is unmapped;
@@ -586,8 +588,9 @@ fn order(body: &Node<'_>, scope: &DecodeScope<'_>, specs: &SpecTable) -> Result<
 ///   order was not found" on the enums page) and `NO_SUCH_ORDER` are read for the `order_id`
 ///   alone, as [`Decoded::NoSuchOrder`] is, and one of [`REJECTS`] for nothing more, since an
 ///   `order_response` with one is not held to them either;
-/// - its numbers are not read on the symbol's grid, and the symbol may be one the spec table does
-///   not hold, as in a page no read asked for.
+/// - its numbers are not read on the symbol's grid, nor is what it leaves held to the quantity the
+///   codec placed, and the symbol may be one the spec table does not hold, as in a page no read
+///   asked for.
 fn answer(body: &Node<'_>, scope: &DecodeScope<'_>) -> Result<Decoded, &'static str> {
     let row = object(body)?;
     let status = match json::get(row, "status") {
@@ -601,7 +604,10 @@ fn answer(body: &Node<'_>, scope: &DecodeScope<'_>) -> Result<Decoded, &'static 
         Some(refusal) if REJECTS.iter().any(|(code, _)| *code == refusal) => {}
         _ => {
             symbol(row)?;
-            read_row(row, scope)?;
+            match status {
+                Some("FILLED" | "IOC_PARTIALLY_FILLED") => read_fill(row, scope)?,
+                _ => read_row(row, scope)?,
+            };
             trade_named(row)?;
         }
     }
@@ -618,9 +624,10 @@ fn trade_named(row: &[Member<'_>]) -> Result<(), &'static str> {
     }
 }
 
-/// What an `order_response` and a page's order row both name: the order, its side, its price
-/// and quantity, each positive, what is left of it, from zero to its quantity, its client id,
-/// and the flags it echoes ([`flags`]).
+/// What an `order_response` and a page's order row both name: the order, its side, its price and
+/// quantity, each positive, what is left of it, never negative, its client id, and the flags it
+/// echoes ([`flags`]). The quantity is the order's, and no less than what is left, where
+/// [`read_row`] reads it, and one trade's where [`read_fill`] does.
 struct Row {
     vid: VenueOrderId,
     side: Side,
@@ -695,9 +702,9 @@ impl Row {
 }
 
 /// One `orders` row of a page the resync asked for (decision 0132 item 5), as an open order of
-/// its snapshot, read as an `order_response` is but for its status: `None` on a symbol the spec
-/// table does not hold, whatever else the row holds, since it is left out of the bracket
-/// (decision 0147 item 2).
+/// its snapshot, read as an `order_response` is but for its status, which is not read, its
+/// `quantity` always the order's (decision 0176 item 4): `None` on a symbol the spec table does not
+/// hold, whatever else the row holds, since it is left out of the bracket (decision 0147 item 2).
 pub(super) fn snapshot(
     row: &[Member<'_>],
     scope: &DecodeScope<'_>,

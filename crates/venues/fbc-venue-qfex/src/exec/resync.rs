@@ -44,8 +44,9 @@
 //!   `stop_orders` member is refused, as the probe's own read refuses it
 //!   (`account_reads::page_rows`). A row on a symbol the table does not hold is skipped and
 //!   counted, whatever it holds but its `order_id` (decision 0147 item 2). Each other row is read
-//!   as an `order_response` is, but for its status (`private::snapshot`), and one not as
-//!   documented, off the grid or off the step refuses the page.
+//!   as an `order_response` is, but for its status, which is not read, its `quantity` always the
+//!   order's (decision 0176 item 4; `private::snapshot`), and one not as documented, off the grid
+//!   or off the step refuses the page.
 //! - **Missed fills, under either probe mode.** Once the orders' pages end, and only when the
 //!   codec has a start time, `get_user_trades` pages run the same way from offset 0: `start_ts`,
 //!   the earlier of the latest fill time this codec decoded and the send time of the oldest

@@ -20,6 +20,8 @@
 //! - **The query stays in flight**, answered or not, until its deadline (decision 0132 item 8): a
 //!   cancel of the same order sent before then is accepted by the order's `CANCELLED`, while a
 //!   `NO_SUCH_ORDER` settles neither and leaves the cancel to end `Unknown` (decision 0177).
+//! - **A fill's status** is read as decision 0176 reads an `order_response`'s: its `quantity` may
+//!   be its trade's, less than what is left of the order.
 //! - **A malformed answer** is a decode error that leaves the epoch open, as an
 //!   `order_response`'s is.
 //! - **A resync's pages and the history's read** (decisions 0132 item 5, 0164 and 0174) go on
@@ -415,12 +417,75 @@ fn an_answer_is_read_pushes_nothing_and_leaves_the_epoch_and_every_other_step_as
     }
 }
 
+/// Decision 0176 in an answer, in every mode that decodes: an order placed for 1.00 has traded
+/// 0.20, and a `FILLED` or an `IOC_PARTIALLY_FILLED` answer states that trade's quantity and the
+/// 0.80 left of the order. Each is counted and pushes nothing, with no decode error, and the epoch
+/// stays open, so a cancel of the order is sent on it and settles.
+#[test]
+fn an_answer_of_a_fills_status_may_leave_more_than_its_trade() {
+    let mut whole = SpecTable::new();
+    whole.insert(InstrumentSpec {
+        min_size: Lots::new(100).unwrap(),
+        ..spec()
+    });
+    let place = VenueCommand::Place(NewOrder {
+        post_only: true,
+        ..gtc()
+    });
+    let traded = |envelope: &str, status: &str, quantity: &str| {
+        let order = row(
+            ORDER_ROW,
+            &[
+                ("client_order_id", Some(&quoted(&wire_cid(0)))),
+                ("order_id", Some(&quoted(ORDERS[0]))),
+                ("type", Some(r#""ALO""#)),
+                ("status", Some(&quoted(status))),
+                ("price", Some("200.5")),
+                ("quantity", Some(quantity)),
+                ("quantity_remaining", Some("0.8")),
+            ],
+        );
+        Step::Frame(format!(r#"{{"{envelope}":{order}}}"#))
+    };
+    for (mode, make, _) in DECODING {
+        let mut steps = started();
+        let at = steps.len();
+        steps.extend([
+            Step::Encode(place.clone(), 3),
+            traded("order_response", "FILLED", "0.2"),
+            Step::Encode(query(ORDERS[0]), 4),
+            traded("get_order_response", "FILLED", "0.2"),
+            traded("get_order_response", "IOC_PARTIALLY_FILLED", "0.2"),
+            Step::Deadline(4),
+            Step::Encode(cancel(ORDERS[0]), 5),
+            traded("order_response", "CANCELLED", "1.0"),
+        ]);
+        let (codec, outs, _) = run_twice_on(&whole, make, &steps);
+        let outs = &outs[at..];
+        assert!(sent_one(&outs[2]), "{mode}: {:?}", outs[2]);
+        assert_eq!(outs[3..5], [Out::quiet(), Out::quiet()], "{mode}");
+        assert_eq!(codec.counts().order_answers, 2, "{mode}");
+        assert_eq!(outs[5], Out::events(vec![unknown(4)]), "{mode}");
+        assert!(sent_one(&outs[6]), "{mode}: {:?}", outs[6]);
+        assert_eq!(*outcome(&outs[7], 5), accepted(AckLevel::Final), "{mode}");
+    }
+}
+
 /// A `get_order_response` not as documented is a decode error, in every mode that decodes: it
 /// pushes nothing and the epoch stays open, so the next cancel is sent and settles. One beside
 /// another private envelope, whichever comes first, is refused the same way, and neither is read.
 #[test]
 fn a_malformed_answer_is_a_decode_error_and_the_epoch_stays_open() {
     let bad = |changes: &[(&str, Option<&str>)]| answer_frame(changes);
+    let fill = |status: &str, changes: &[(&'static str, Option<&'static str>)]| {
+        let status = quoted(status);
+        let traded = [
+            ("status", Some(status.as_str())),
+            ("quantity", Some("0.2")),
+            ("quantity_remaining", Some("0.8")),
+        ];
+        answer_frame(&[&traded[..], changes].concat())
+    };
     let wrap = |body: &str| format!(r#"{{"get_order_response":{body}}}"#);
     let both = |first: &str, second: &str| {
         let (first, second) = (first.strip_suffix('}'), second.strip_prefix('{'));
@@ -446,6 +511,19 @@ fn a_malformed_answer_is_a_decode_error_and_the_epoch_stays_open() {
         bad(&[("quantity_remaining", None)]),
         bad(&[("quantity_remaining", Some("-0.1"))]),
         bad(&[("quantity_remaining", Some("1.1"))]),
+        // A fill's status frees what is left from the quantity (decision 0176), and no more.
+        fill("FILLED", &[("quantity", None)]),
+        fill("FILLED", &[("quantity_remaining", None)]),
+        fill("IOC_PARTIALLY_FILLED", &[("quantity", Some("0"))]),
+        fill(
+            "IOC_PARTIALLY_FILLED",
+            &[("quantity_remaining", Some("-0.8"))],
+        ),
+        bad(&[
+            ("status", Some(r#""CANCELLED""#)),
+            ("quantity", Some("0.2")),
+            ("quantity_remaining", Some("0.8")),
+        ]),
         bad(&[("client_order_id", Some("7"))]),
         bad(&[("trade_id", Some("7"))]),
         bad(&[("status", Some("7"))]),
