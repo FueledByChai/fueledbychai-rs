@@ -1,7 +1,8 @@
 //! FBC-cnyh: decision 0166's three fences on the codec `production_supervised` builds, and a
 //! rehearsal of the mode on QFEX's factory against the conformance stub; FBC-e0mj: a quote
-//! QFEX refuses; FBC-valg: a refusal that answers no place, told to the consumer; and FBC-1ef2:
-//! the Unknown ladder's query, answered.
+//! QFEX refuses; FBC-valg: a refusal that answers no place, told to the consumer; FBC-1ef2:
+//! the Unknown ladder's query, answered; and FBC-zvaz: a crossing quote, a cancel of QFEX's own
+//! and two cancels of one order, as the consumer hears them.
 //!
 //! - **Fence (a): one connection epoch per codec.** A second or later `on_open` asks for no
 //!   nonce, writes nothing, the authentication included, ends its epoch and is counted, so the
@@ -17,8 +18,8 @@
 //!   the session never may place and its registry, seeded by nothing, refuses Start.
 //! - **Fence (c): no filled part from a cancel.** The order update of a `CANCELLED` or an
 //!   `IOC_CANCELLED` carries `cum_filled` 0, after 0162 item 2 has read the frame: a post-only's
-//!   `CANCELLED` stating a part filled before any `fill_response` still accepts the place at
-//!   Final. A `FILLED` or `IOC_PARTIALLY_FILLED` stating a part still carries it. With no probe
+//!   `CANCELLED` under its `ACK`'s `request_id`, stating a part filled before any `fill_response`,
+//!   still accepts the place at Final. A `FILLED` or `IOC_PARTIALLY_FILLED` stating a part still carries it. With no probe
 //!   mode the very same frames carry `quantity` less `quantity_remaining` on the cancels too, and
 //!   nothing else differs, the counts included.
 //! - **`production_reconnecting`** (decision 0175): fence (a) and fence (b)'s flatness lifted.
@@ -43,14 +44,23 @@
 //!   refused for the price band ends in the registry with nothing of it resting, and the next
 //!   one goes out on the same epoch.
 //! - **A refusal that answers no place** (0132 item 8, 0162 item 3, FBC-valg). Under the mode and
-//!   in every other that decodes, a reject status naming a place its instrument's position has
-//!   made final, or echoing another client id, another held symbol or neither, is counted and
-//!   pushed as one `UncorrelatedError` with its kind and the status as its code, settling
-//!   nothing, with no decode error and the epoch kept open; one on a symbol the spec table does
-//!   not hold is counted alone (0147 item 2); and one before the stream is authenticated is
-//!   pushed right after the authentication. Against the stub, through fbc-live's link, each is
-//!   noted as a problem naming the status and never as a refused login, while the order it names
-//!   goes on counting as resting in fbc-oms until a cancel ends it.
+//!   in every other that decodes, a reject status naming a place it has refused already, or
+//!   echoing another client id, another held symbol or neither, is counted and pushed as one
+//!   `UncorrelatedError` with its kind and the status as its code, settling nothing, with no
+//!   decode error and the epoch kept open; one on a symbol the spec table does not hold is
+//!   counted alone (0147 item 2); and one before the stream is authenticated is pushed right
+//!   after the authentication. One naming a place its instrument's position has made final
+//!   refuses it still (0177 item 3). Against the stub, through fbc-live's link, that refusal is
+//!   noted as an asynchronous reject and each that answers nothing as a problem naming the
+//!   status, never as a refused login, while the order they name goes on counting as resting in
+//!   fbc-oms until a cancel ends it.
+//! - **A crossing quote, QFEX's own cancel, two cancels of one order** (0177, FBC-zvaz). Against
+//!   the stub under `production_reconnecting`, through fbc-live's link: a post-only refused with
+//!   another order's position between its `ACK` and its `CANCELLED` reaches the consumer as an
+//!   asynchronous reject; one QFEX cancels by itself right after its `ACK` as the venue's cancel
+//!   alone; and two cancels of one order in flight both end accepted, neither `Unknown`. The
+//!   session's journal, replayed, gives the same events. The codec's side, in every mode that
+//!   decodes, is `tests/cancelled.rs`.
 //! - **The Unknown ladder's query** (decision 0156's Consequences, FBC-1ef2). Under the mode, an
 //!   order whose cancel goes unanswered is queried through fbc-live's `Link::ladder`, and the stub
 //!   answers the `get_order` with a `get_order_response` as QFEX's pages give it, which no
@@ -92,8 +102,9 @@ use fbc_core::{
     Lots, MarketLease, MonoNs, NamespaceLease, NewOrder, NotSentReason, OpKind, OrderCaps,
     OrderKind, OrderRef, Reject, RejectKind, RpcId, Side, SignedLots, SnapshotSource, SpecTable,
     SubmitHandle, SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig, VenueFactory,
-    VenueOrderState, WallNs,
+    VenueOrderSnapshot, VenueOrderState, WallNs,
 };
+use fbc_journal::{JournalReader, JournalWriter, RedactionKey, SinkConfig, journal_queue};
 use fbc_live::link::{
     LadderNote, LadderPass, Link, LinkHandler, Note, Queried, QueryRead, described,
 };
@@ -104,8 +115,8 @@ use fbc_oms::{
 };
 use fbc_runtime::http::Method;
 use fbc_runtime::{
-    AccountWideCodAuthority, ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionError,
-    ReconnectPacing, ResyncRefusal,
+    AccountWideCodAuthority, ExecControl, ExecHandler, ExecOrders, ExecReplay, ExecReplayConfig,
+    ExecSession, ExecSessionError, Journal, ReconnectPacing, ResyncRefusal,
 };
 use fbc_venue_qfex::Qfex;
 use fbc_venue_qfex::auth::TradeAuth;
@@ -622,7 +633,9 @@ fn a_reconnecting_codec_starts_every_epoch_afresh_with_its_position_and_no_order
 /// Fence (c): under the mode a `CANCELLED` no cancel of ours named, its place final, pushes
 /// `Canceled(Venue)` with `cum_filled` 0 and no outcome; a post-only's `CANCELLED` stating a part
 /// filled and a part left, before any `fill_response`, accepts the place at Final, as 0162 item 2
-/// reads the frame, and its update carries `cum_filled` 0; and an `IOC_CANCELLED` stating a part
+/// reads the frame, though it carries the `request_id` of the place's `ACK`, so that only the part
+/// stated keeps it from refusing the place (decision 0177 item 1), and its update carries
+/// `cum_filled` 0; and an `IOC_CANCELLED` stating a part
 /// filled accepts its place at Final with `cum_filled` 0. The fence stops at those two statuses:
 /// a `FILLED` and an `IOC_PARTIALLY_FILLED` stating a part, before any `fill_response`, carry the
 /// quantity placed less `quantity_remaining` (decision 0176) under the mode too, which fbc-oms keeps against the
@@ -635,12 +648,14 @@ fn fence_c_a_cancels_update_carries_no_filled_part_and_0162_item_2_still_reads_i
     let (alo, ioc) = (Some(r#""ALO""#), Some(r#""IOC""#));
     let status = |s: &str| quoted(s);
     let (cancelled, ioc_cancelled) = (status("CANCELLED"), status("IOC_CANCELLED"));
+    let request = |n: u64| quoted(&format!("0000ffff-0000-4000-8000-{n:012x}"));
+    let (first, theirs, second) = (request(1), request(2), request(3));
     let mut steps = started();
     steps.extend([
         // A post-only GTC: its ACK, its instrument's position, then a CANCELLED stating
-        // nothing left, which no cancel of ours named.
+        // nothing left, which no cancel of ours named, under a request_id of its own.
         Step::Encode(place(0, true, Tif::Gtc), 3),
-        ours(0, ORDERS[0], &[("type", alo)]),
+        ours(0, ORDERS[0], &[("type", alo), ("request_id", Some(&first))]),
         Step::Frame(position_frame(&[
             ("symbol", Some(XMPL)),
             ("position", Some("0")),
@@ -652,12 +667,17 @@ fn fence_c_a_cancels_update_carries_no_filled_part_and_0162_item_2_still_reads_i
                 ("type", alo),
                 ("status", Some(&cancelled)),
                 ("quantity_remaining", Some("0")),
+                ("request_id", Some(&theirs)),
             ],
         ),
         // A post-only GTC: its ACK, then, with no position after it, a CANCELLED stating 0.6
-        // filled and 0.4 left, before any fill_response.
+        // filled and 0.4 left, before any fill_response, under the ACK's request_id.
         Step::Encode(place(1, true, Tif::Gtc), 4),
-        ours(1, ORDERS[1], &[("type", alo)]),
+        ours(
+            1,
+            ORDERS[1],
+            &[("type", alo), ("request_id", Some(&second))],
+        ),
         ours(
             1,
             ORDERS[1],
@@ -665,6 +685,7 @@ fn fence_c_a_cancels_update_carries_no_filled_part_and_0162_item_2_still_reads_i
                 ("type", alo),
                 ("status", Some(&cancelled)),
                 ("quantity_remaining", Some("0.4")),
+                ("request_id", Some(&second)),
             ],
         ),
         // A limit IOC ended with half of it filled.
@@ -819,8 +840,9 @@ fn fence_c_a_cancels_update_carries_no_filled_part_and_0162_item_2_still_reads_i
 type Make = fn() -> QfexExec;
 
 /// The codec of each mode that decodes QFEX's order responses and places, by its name.
-const DECODING: [(&str, Make); 4] = [
+const DECODING: [(&str, Make); 5] = [
     ("production_supervised", supervised),
+    ("production_reconnecting", reconnecting),
     ("no probe mode", unprobed),
     ("preprod_probe", preprod),
     ("production_probe's place stages", place_stages),
@@ -1138,13 +1160,14 @@ fn told(status: &str, kind: RejectKind) -> ExecEvent {
 }
 
 /// Decisions 0132 item 8 and 0162 item 3, in every mode that decodes and places: each status the
-/// codec maps as a refusal, naming a place exactly once its instrument's position has made it
-/// final, or echoing another client id of ours, another symbol the table holds, or no order at
-/// all, is pushed as one `UncorrelatedError` with its kind and the status as its code, and
-/// counted. It is no outcome, no asynchronous reject, no order update, no decode error and no end
-/// of the epoch, on which the next place is sent. On a symbol the spec table does not hold it is
-/// counted and pushes nothing (decision 0147 item 2). `RATE_LIMITED` is a hold alone (0126).
-/// Each run is journaled and replayed.
+/// codec maps as a refusal, naming a place it has refused already, or echoing another client id of
+/// ours, another symbol the table holds, or no order at all, is pushed as one `UncorrelatedError`
+/// with its kind and the status as its code, and counted. It is no outcome, no asynchronous
+/// reject, no order update, no decode error and no end of the epoch, on which the next place is
+/// sent. On a symbol the spec table does not hold it is counted and pushes nothing (decision 0147
+/// item 2). `RATE_LIMITED` is a hold alone (0126). The place itself is refused by the first that
+/// names it exactly, though its instrument's position made it final (decision 0177 item 3). Each
+/// run is journaled and replayed.
 #[test]
 fn a_refusal_that_answers_no_place_is_told_as_an_uncorrelated_error_in_every_mode() {
     let cid = |n: usize| quoted(&wire_cid(n));
@@ -1175,7 +1198,8 @@ fn a_refusal_that_answers_no_place_is_told_as_an_uncorrelated_error_in_every_mod
                     ("symbol", Some(XMPL)),
                     ("position", Some("0")),
                 ])),
-                // This place's exactly, once its position made it final.
+                // This place's exactly, once its position made it final, then again.
+                quote_response(0, status),
                 quote_response(0, status),
                 quote_response(0, "RATE_LIMITED"),
                 Step::Encode(quote(1), 4),
@@ -1192,7 +1216,7 @@ fn a_refusal_that_answers_no_place_is_told_as_an_uncorrelated_error_in_every_mod
                 (2, "another client id"),
                 (3, "another held symbol"),
                 (4, "no order"),
-                (7, "a place made final"),
+                (8, "a place refused already"),
             ] {
                 let want = Out::events(vec![told(status, kind)]);
                 assert_eq!(outs[at], want, "{say}, naming {names}");
@@ -1203,8 +1227,14 @@ fn a_refusal_that_answers_no_place_is_told_as_an_uncorrelated_error_in_every_mod
                 "{say}: {:?}",
                 outs[6]
             );
-            assert_eq!(outs[8], held(None), "{say}");
-            assert!(sent_one(&outs[9]), "{say}: {:?}", outs[9]);
+            let refusal = ExecEvent::AsyncReject {
+                target: OrderRef::Both(cids()[0], venue_id(ORDERS[0])),
+                op: OpKind::Place,
+                reject: reject(status, kind),
+            };
+            assert_eq!(outs[7], Out::events(vec![refusal]), "{say}, made final");
+            assert_eq!(outs[9], held(None), "{say}");
+            assert!(sent_one(&outs[10]), "{say}: {:?}", outs[10]);
             let counts = codec.counts();
             assert_eq!(
                 (
@@ -1215,7 +1245,7 @@ fn a_refusal_that_answers_no_place_is_told_as_an_uncorrelated_error_in_every_mod
                     counts.unmapped_statuses,
                     counts.unheld,
                 ),
-                (5, 0, 0, 1, 0, 0),
+                (5, 0, 1, 1, 0, 0),
                 "{say}"
             );
         }
@@ -1323,28 +1353,39 @@ fn a_refusal_before_the_stream_is_authenticated_is_told_right_after_it_is() {
 // ----- Against the conformance stub -----
 
 /// What the stub's venue remembers: each order it accepted, by its venue id, and how many
-/// places and cancels it heard; and the status it refuses its first place with, if any, or names
-/// that place with once it has acknowledged it and sent its position (`refuses_late`), or sends
-/// before the last private channel is confirmed, naming no order (`refuses_early`); and, for a
-/// venue that rests every place, leaves its first cancel unanswered and answers a `get_order`,
-/// what that answer says is left of the order (`queried`).
+/// places, cancels and requests it heard, one of its own making counted among the requests, since
+/// QFEX gives each a `request_id` of its own (decision 0177); and the status it refuses its first
+/// place with, if any, or names that place with, twice, once it has acknowledged it and sent its
+/// position (`refuses_late`), or sends before the last private channel is confirmed, naming no
+/// order (`refuses_early`); for a venue that rests every place, leaves its first cancel
+/// unanswered and answers a `get_order`, what that answer says is left of the order (`queried`);
+/// and whether it ends orders as decision 0177 says QFEX does (`ends`).
 #[derive(Default)]
 struct Book {
     orders: HashMap<String, Value>,
     adds: u64,
     cancels: u64,
+    requests: u64,
     queried: Option<&'static str>,
     refuses: Option<&'static str>,
     refuses_late: Option<&'static str>,
     refuses_early: Option<&'static str>,
+    ends: bool,
 }
 
 /// An `order_response` of `params`, an `add_order`'s, under `vid` and `status`, with
-/// `remaining` left, in the members the place stages captured (`setup::order_response`'s).
-fn order_response(params: &Value, vid: &str, status: &str, remaining: &str) -> String {
+/// `remaining` left, answering the venue's `request`th request, in the members the place stages
+/// captured (`setup::order_response`'s).
+fn order_response(
+    params: &Value,
+    vid: &str,
+    status: &str,
+    remaining: &str,
+    request: u64,
+) -> String {
     format!(
         concat!(
-            r#"{{"order_response":{{"request_id":"0000ffff-0000-4000-8000-00000000beef","#,
+            r#"{{"order_response":{{"request_id":"0000ffff-0000-4000-8000-{request:012x}","#,
             r#""order_margin":0,"account_order_margin":0,"order_id":"{vid}","symbol":{symbol},"#,
             r#""status":"{status}","quantity":{quantity},"price":{price},"take_profit":0,"#,
             r#""stop_loss":0,"side":{side},"type":{kind},"time_in_force":{tif},"#,
@@ -1352,6 +1393,7 @@ fn order_response(params: &Value, vid: &str, status: &str, remaining: &str) -> S
             r#""quantity_remaining":{remaining},"update_time":1760000000.5,"trade_id":null,"#,
             r#""reduce_only":false,"order_origin":"PORT"}}}}"#,
         ),
+        request = request,
         vid = vid,
         symbol = params["symbol"],
         status = status,
@@ -1405,42 +1447,62 @@ fn fill_response(params: &Value, vid: &str) -> String {
 }
 
 impl Book {
+    /// The next request's id.
+    fn request(&mut self) -> u64 {
+        self.requests += 1;
+        self.requests
+    }
+
     /// An `add_order`: the first filled whole as a maker; the second cancelled by the venue
     /// with nothing left stated; any later one acknowledged and resting. Each with the
     /// position frames QFEX sent after each order's changes in the place stages' captures. A
     /// venue that refuses answers its first place with that status alone, since no capture
-    /// shows what follows a refusal, and rests every later one on a flat account.
+    /// shows what follows a refusal, and rests every later one on a flat account. One that
+    /// `ends` orders rests the first, refuses the second as a crossing post-only, another
+    /// order's position between, and cancels the third by itself right after its `ACK`.
     fn add(&mut self, params: &Value) -> Responded {
         self.adds += 1;
+        let (id, own) = (self.request(), self.request());
         let vid = format!("{:08x}-5eed-4000-8000-{:012x}", self.adds, self.adds);
         let (symbol, qty) = (&params["symbol"], params["quantity"].to_string());
         if let (Some(status), 1) = (self.refuses, self.adds) {
             return Ok(vec![Frame::text(order_response(
-                params, &vid, status, &qty,
+                params, &vid, status, &qty, id,
             ))]);
         }
         self.orders.insert(vid.clone(), params.clone());
-        let ack = order_response(params, &vid, "ACK", &qty);
+        let ack = order_response(params, &vid, "ACK", &qty, id);
+        let cancelled = |left: &str, by| order_response(params, &vid, "CANCELLED", left, by);
         let frames = match (self.refuses_late, self.adds) {
             (Some(status), _) => vec![
                 ack,
                 position_response(symbol, "0", 1),
-                order_response(params, &vid, status, &qty),
+                order_response(params, &vid, status, &qty, id),
+                order_response(params, &vid, status, &qty, id),
             ],
-            _ if self.refuses.is_some() || self.queried.is_some() => {
+            (_, 2) if self.ends => vec![
+                ack,
+                position_response(symbol, "0", 1),
+                cancelled(&qty, id),
+                position_response(symbol, "0", 1),
+            ],
+            (_, 3) if self.ends => {
+                vec![ack, cancelled(&qty, own), position_response(symbol, "0", 1)]
+            }
+            _ if self.refuses.is_some() || self.queried.is_some() || self.ends => {
                 vec![ack, position_response(symbol, "0", 1)]
             }
             (_, 1) => vec![
                 ack,
                 position_response(symbol, "0", 1),
                 fill_response(params, &vid),
-                order_response(params, &vid, "FILLED", "0"),
+                order_response(params, &vid, "FILLED", "0", own),
                 position_response(symbol, &qty, 0),
             ],
             (_, 2) => vec![
                 ack,
                 position_response(symbol, "0.02", 1),
-                order_response(params, &vid, "CANCELLED", "0"),
+                cancelled("0", own),
                 position_response(symbol, "0.02", 0),
             ],
             _ => vec![ack, position_response(symbol, "0.02", 1)],
@@ -1456,7 +1518,7 @@ impl Book {
             .ok_or("a get_order this venue does not answer")?;
         let vid = params["order_id"].as_str().ok_or("no order_id")?;
         let order = self.orders.get(vid).ok_or(format!("no order {vid}"))?;
-        let answer = order_response(order, vid, "ACK", left);
+        let answer = order_response(order, vid, "ACK", left, 0);
         Ok(vec![Frame::text(answer.replacen(
             "order_response",
             "get_order_response",
@@ -1465,24 +1527,34 @@ impl Book {
     }
 
     /// A `cancel_order` by venue id: the order cancelled with all of it left, on a flat account
-    /// where no place filled; nothing for the first one a venue that is queried hears.
+    /// where no place filled; nothing for the first one a venue that is queried hears. One that
+    /// `ends` orders answers its first two together, as QFEX answers a pair naming one order: one
+    /// `CANCELLED`, then one `NO_SUCH_ORDER`.
     fn cancel(&mut self, params: &Value) -> Responded {
         self.cancels += 1;
+        let id = self.request();
         let vid = params["order_id"].as_str().ok_or("no order_id")?;
         let order = self.orders.get(vid).ok_or(format!("no order {vid}"))?;
-        if self.queried.is_some() && self.cancels == 1 {
+        if (self.queried.is_some() || self.ends) && self.cancels == 1 {
             return Ok(Vec::new());
         }
         let qty = order["quantity"].to_string();
-        let held = if self.refuses_late.is_some() || self.queried.is_some() {
+        let held = if self.refuses_late.is_some() || self.queried.is_some() || self.ends {
             "0"
         } else {
             "0.02"
         };
-        Ok(vec![
-            Frame::text(order_response(order, vid, "CANCELLED", &qty)),
+        let mut frames = vec![
+            Frame::text(order_response(order, vid, "CANCELLED", &qty, id)),
             Frame::text(position_response(&order["symbol"], held, 0)),
-        ])
+        ];
+        if self.ends {
+            let id = self.request();
+            frames.push(Frame::text(format!(
+                r#"{{"order_response":{{"request_id":"0000ffff-0000-4000-8000-{id:012x}","order_id":"{vid}","status":"NO_SUCH_ORDER"}}}}"#
+            )));
+        }
+        Ok(frames)
     }
 }
 
@@ -2361,12 +2433,26 @@ async fn a_quote_refused_for_the_price_band_ends_and_the_next_one_goes_out_on_th
     }
 }
 
-/// A supervised session against `server` whose handler is fbc-live's link, its registry fresh and
-/// the link attached to it, as a consumer wires one.
+/// A session under `cfg`'s mode whose handler is fbc-live's link, its registry fresh and the link
+/// attached to it, as a consumer wires one.
 fn linked(
     cfg: &VenueConfig,
 ) -> (
     ExecSession<LinkHandler>,
+    ExecControl,
+    ExecOrders,
+    Rc<RefCell<Link>>,
+    AccountKey,
+) {
+    linked_through(cfg, |link| link)
+}
+
+/// [`linked`], its handler `wrap`'s of the link's.
+fn linked_through<H: ExecHandler>(
+    cfg: &VenueConfig,
+    wrap: impl FnOnce(LinkHandler) -> H,
+) -> (
+    ExecSession<H>,
     ExecControl,
     ExecOrders,
     Rc<RefCell<Link>>,
@@ -2386,7 +2472,7 @@ fn linked(
         link: Rc::clone(&link),
         wake: Box::new(|| {}),
     };
-    let (session, control) = ExecSession::new(config, handler).unwrap();
+    let (session, control) = ExecSession::new(config, wrap(handler)).unwrap();
     let orders = session.orders();
     link.borrow_mut().attach(orders.clone(), acct);
     (session, control, orders, link, acct)
@@ -2425,6 +2511,21 @@ fn outcomes(link: &Link, rpc: RpcId) -> Vec<SubmitOutcome> {
         .collect()
 }
 
+/// The places of ours `link` noted refused after their `ACK`, each with why, in order.
+fn refusals(link: &Link) -> Vec<(ClientOrderId, Reject)> {
+    (link.notes().iter())
+        .filter_map(|note| match note {
+            Note::AsyncReject {
+                target: OrderRef::Both(cid, _),
+                op: OpKind::Place,
+                reject,
+            } => Some((*cid, reject.clone())),
+            Note::AsyncReject { .. } => panic!("{note:?}"),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The problem the link notes of `status`, of `kind`, as an error no request carries.
 fn problem(status: &str, kind: RejectKind) -> String {
     format!("venue error naming no request: {kind:?}, {status}")
@@ -2432,12 +2533,13 @@ fn problem(status: &str, kind: RejectKind) -> String {
 
 /// FBC-valg on the wire, through fbc-live's link: under the mode the stub acknowledges a post-only
 /// quote, sends its instrument's position, which makes the place final (decision 0162 item 3),
-/// and then names it in an `order_response` with a reject status. The link notes one problem,
-/// naming the status, and no refused login or asynchronous reject; the order stays open in
-/// fbc-oms and counts as resting whole, the epoch stays open with no decode error, and a cancel by
-/// the venue's id goes out and ends it. Every status the codec maps is one the link shows whole.
+/// and then names it twice in an `order_response` with a reject status. The link notes the first
+/// as the place's asynchronous reject (decision 0177 item 3) and the second, which answers no
+/// place, as one problem naming the status, and no refused login; the order stays open in fbc-oms
+/// and counts as resting whole, the epoch stays open with no decode error, and a cancel by the
+/// venue's id goes out and ends it. Every status the codec maps is one the link shows whole.
 #[tokio::test]
-async fn a_refusal_of_a_place_made_final_is_a_problem_to_the_link_and_its_order_rests_on() {
+async fn a_refusal_of_a_place_made_final_is_told_once_and_its_order_rests_on() {
     for (status, kind) in REJECTS {
         assert_eq!(described(&reject(status, kind)), status);
     }
@@ -2478,6 +2580,7 @@ async fn a_refusal_of_a_place_made_final_is_a_problem_to_the_link_and_its_order_
             let cancelled = {
                 let mut link = link.borrow_mut();
                 assert_eq!(problems(&link), [problem(status, kind)]);
+                assert_eq!(refusals(&link), [(cid, reject(status, kind))], "{status}");
                 let levels = [accepted(AckLevel::Provisional), accepted(AckLevel::Final)];
                 assert_eq!(outcomes(&link, placed), levels, "{status}");
                 let rec = link.registry().get(cid).unwrap();
@@ -2504,11 +2607,10 @@ async fn a_refusal_of_a_place_made_final_is_a_problem_to_the_link_and_its_order_
             let resting = link.registry().resting_on(xmpl, Side::Buy);
             assert_eq!(resting, Some(Lots::ZERO), "{status}");
             assert_eq!(problems(&link), [problem(status, kind)]);
+            assert_eq!(refusals(&link).len(), 1, "{status}");
             assert!(
-                !(link.notes().iter()).any(|note| matches!(
-                    note,
-                    Note::LoginRefused(_) | Note::AsyncReject { .. } | Note::EpochEnd { .. }
-                )),
+                !(link.notes().iter())
+                    .any(|note| matches!(note, Note::LoginRefused(_) | Note::EpochEnd { .. })),
                 "{status}: {:#?}",
                 link.notes()
             );
@@ -2576,6 +2678,16 @@ fn cancel_ours(
     acct: AccountKey,
     cid: ClientOrderId,
 ) -> RpcId {
+    submit_cancel(link, orders, acct, cid).0
+}
+
+/// [`cancel_ours`], and the command it sent.
+fn submit_cancel(
+    link: &Rc<RefCell<Link>>,
+    orders: &ExecOrders,
+    acct: AccountKey,
+    cid: ClientOrderId,
+) -> (RpcId, VenueCommand) {
     let mut link = link.borrow_mut();
     let caps = link.caps().clone();
     let choice = link.reg().cancellable(cid).unwrap().cancel(&caps);
@@ -2583,7 +2695,8 @@ fn cancel_ours(
         panic!("the cancel waits for an acknowledgement");
     };
     let auth = link.reg().authorize(acct, cmd).unwrap();
-    link.submit(orders, auth).unwrap()
+    let cmd = auth.command().clone();
+    (link.submit(orders, auth).unwrap(), cmd)
 }
 
 /// FBC-1ef2 on the wire, through fbc-live's link: under the mode two quotes rest and the first's
@@ -2735,6 +2848,216 @@ async fn the_ladders_query_is_answered_open_and_the_other_order_cancels_on_the_s
 #[tokio::test]
 async fn the_ladders_query_is_answered_part_filled_and_the_first_order_still_rests_whole() {
     the_ladder_queries("queried-part-filled", "0.01").await;
+}
+
+/// A handler that keeps what it heard, then hands each call on to fbc-live's link.
+struct Recorded {
+    heard: Heard,
+    link: LinkHandler,
+}
+
+impl ExecHandler for Recorded {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.heard.0.borrow_mut().push(env.body.clone());
+        self.link.on_exec(env);
+    }
+
+    fn on_epoch_end(&mut self, key: ConnKey) {
+        self.link.on_epoch_end(key);
+    }
+
+    fn on_submitted(&mut self, handle: SubmitHandle) {
+        self.link.on_submitted(handle);
+    }
+
+    fn on_unprotected(&mut self, orders: &[VenueOrderSnapshot]) {
+        self.link.on_unprotected(orders);
+    }
+
+    fn on_decode_error(&mut self, key: ConnKey) {
+        self.link.on_decode_error(key);
+    }
+}
+
+/// A replay's handler: what it heard.
+struct Replayed(Heard);
+
+impl ExecHandler for Replayed {
+    fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.0.0.borrow_mut().push(env.body);
+    }
+}
+
+/// A key for a journal's keyed hashes.
+fn redaction_key() -> Arc<RedactionKey> {
+    Arc::new(RedactionKey::new(&[17; 32]).unwrap())
+}
+
+/// What decoder replay of the journal in `journal` under `cfg` hears, each command it encodes
+/// supplied by its request id from `sent`.
+fn replay_of(
+    cfg: &VenueConfig,
+    sent: HashMap<RpcId, VenueCommand>,
+    journal: &std::path::Path,
+) -> Vec<ExecEvent> {
+    let config = ExecReplayConfig {
+        venue: &Qfex,
+        cfg: cfg.clone(),
+        creds: setup::secrets(),
+        ns: NS,
+        specs: setup::specs(),
+        conn: 0,
+        compare_outbound: true,
+    };
+    let heard = Heard::default();
+    let (mut replay, _control) = ExecReplay::new(config, Replayed(heard.clone())).unwrap();
+    replay.set_commands(move |rpc| sent.get(&rpc).cloned());
+    replay
+        .run(JournalReader::open(journal, 0).unwrap())
+        .unwrap();
+    assert!(replay.exact().unwrap().is_exact());
+    heard.events()
+}
+
+/// FBC-zvaz on the wire (decision 0177), under `production_reconnecting` and through fbc-live's
+/// link, the stub ending orders as the record says QFEX does. A first quote rests. A second is
+/// refused as crossing, another order's position between its `ACK` and its `CANCELLED`: the link
+/// notes one asynchronous reject, then the order's end. A third is cancelled by the venue right
+/// after its `ACK`: it ends `Canceled(Venue)` with no asynchronous reject. Then two cancels of
+/// the first go out together, answered by one `CANCELLED` and one `NO_SUCH_ORDER`: both are
+/// accepted at Final, once each and neither `Unknown`, past their deadline too, and the order
+/// ends once. The link notes no problem and no cancel not ours on the way, nothing rests in
+/// fbc-oms at the end, and the session's journal, replayed, gives the same events.
+#[tokio::test]
+async fn a_crossing_quote_a_venue_cancel_and_two_cancels_of_one_order_reach_the_link_as_such() {
+    let dir = dir("ends");
+    let symbol = setup::spec().venue_symbol;
+    let xmpl = setup::XMPL;
+    let book = Book {
+        ends: true,
+        ..Book::default()
+    };
+    let (server, _pusher) = stub_of(EMPTY_PAGE, FLAT, book).await;
+    let cfg = session_cfg(&server, PRODUCTION_RECONNECTING);
+    let heard = Heard::default();
+    let (mut session, control, orders, link, acct) = linked_through(&cfg, |link| Recorded {
+        heard: heard.clone(),
+        link,
+    });
+    let journal = dir.0.join("journal");
+    let sink = SinkConfig {
+        budget_bytes: 16 << 20,
+        soft_limit_pct: 90,
+    };
+    let (queue, drain) = journal_queue(sink, redaction_key()).unwrap();
+    let writer = JournalWriter::create(&journal, 0, redaction_key()).unwrap();
+    session.set_journal(Journal::new(Rc::new(RefCell::new(queue))));
+    let writer = drain.spawn(writer).unwrap();
+
+    let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
+    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let quotes: Vec<ClientOrderId> = (0..3).map(|_| mint.mint().unwrap()).collect();
+    let [rests, crosses, taken] = quotes[..] else {
+        unreachable!()
+    };
+    let state = |cid| link.borrow().registry().get(cid).unwrap().state();
+    let mut sent = HashMap::new();
+    let mut control = Some(control);
+    let script = async {
+        until("the session may place", &link, |_| orders.may_place()).await;
+        let lease = MarketLease::acquire(&dir.0, Qfex.id(), LABEL, &symbol).unwrap();
+        let started = link.borrow_mut().reg().start(xmpl, Leases::market(lease));
+        started.unwrap();
+        let passed = [accepted(AckLevel::Provisional), accepted(AckLevel::Final)];
+        for (cid, px) in [(rests, 20_050), (crosses, 20_040), (taken, 20_030)] {
+            let placed = {
+                let mut link = link.borrow_mut();
+                let quote = post_only(cid, Side::Buy, 2, px, false);
+                let cmd = link.reg().place(quote).unwrap();
+                let auth = link.reg().authorize(acct, cmd).unwrap();
+                let cmd = auth.command().clone();
+                let rpc = link.submit(&orders, auth).unwrap();
+                sent.insert(rpc, cmd);
+                rpc
+            };
+            until("the quote's end", &link, |link| {
+                let ended = cid == rests || link.registry().get(cid).unwrap().state().is_terminal();
+                outcomes(link, placed).len() == 2 && ended
+            })
+            .await;
+            assert_eq!(outcomes(&link.borrow(), placed), passed);
+        }
+        let by_venue = OrdState::Terminal(TerminalKind::Canceled(CancelReason::Venue));
+        assert_eq!((state(crosses), state(taken)), (by_venue, by_venue));
+        let crossing = Reject {
+            kind: RejectKind::PostOnlyWouldCross,
+            venue_code: None,
+            raw: "CANCELLED".into(),
+        };
+        assert_eq!(refusals(&link.borrow()), [(crosses, crossing)]);
+        assert_eq!(link.borrow().live_on(xmpl), [rests]);
+
+        let cancels = [(); 2].map(|()| {
+            let (rpc, cmd) = submit_cancel(&link, &orders, acct, rests);
+            sent.insert(rpc, cmd);
+            rpc
+        });
+        until("the first quote's end", &link, |link| {
+            link.live_on(xmpl).is_empty()
+        })
+        .await;
+        // Past the cancels' deadline, the setup's 2500 ms: neither is answered again.
+        tokio::time::sleep(Duration::from_millis(2_750)).await;
+        for rpc in cancels {
+            assert_eq!(outcomes(&link.borrow(), rpc), [accepted(AckLevel::Final)]);
+        }
+        assert_eq!(state(rests), by_venue);
+        let link = link.borrow();
+        assert_eq!(refusals(&link).len(), 1);
+        assert_eq!(problems(&link), Vec::<String>::new());
+        assert!(!link.cancels_not_ours_seen(), "{:#?}", link.notes());
+        assert!(
+            !(link.notes().iter()).any(|note| matches!(
+                note,
+                Note::CancelNotOurs { .. } | Note::Orphan { .. } | Note::EpochEnd { .. }
+            )),
+            "{:#?}",
+            link.notes()
+        );
+        assert_eq!(
+            link.registry().resting_on(xmpl, Side::Buy),
+            Some(Lots::ZERO)
+        );
+        drop(control.take());
+    };
+    let (ran, ()) = tokio::join!(session.run(), script);
+    ran.unwrap();
+    let counters = session.counters();
+    assert_eq!((counters.attempts, counters.decode_errors), (1, 0));
+    drop(session);
+    writer.close().unwrap();
+    assert!(server.failures().is_empty());
+    let want = [
+        "add_order",
+        "add_order",
+        "add_order",
+        "cancel_order",
+        "cancel_order",
+    ];
+    assert_eq!(kinds(&server, 0)[6..], want);
+
+    // The refusal comes after the place's final acceptance, and right before its order's end.
+    let events = heard.events();
+    let at = (events.iter())
+        .position(|e| matches!(e, ExecEvent::AsyncReject { .. }))
+        .unwrap();
+    assert!(
+        matches!(&events[at + 1], ExecEvent::Order(u)
+            if u.cid == Some(CidMatch::Ours(crosses))
+                && u.state == VenueOrderState::Canceled(CancelReason::Venue)),
+        "{events:#?}"
+    );
+    assert_eq!(replay_of(&cfg, sent, &journal), events);
 }
 
 /// The contrast the flip makes (0055, 0067): the very flat snapshot the session's start gives

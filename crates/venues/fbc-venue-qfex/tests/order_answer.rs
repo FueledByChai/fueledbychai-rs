@@ -18,7 +18,8 @@
 //!   not ours, of one not found and of a query refused, with no query in flight, with two, and
 //!   beside a place and a cancel awaiting theirs. Every other step gives the same either way.
 //! - **The query stays in flight**, answered or not, until its deadline (decision 0132 item 8): a
-//!   cancel of the same order sent before then is settled by no reply and ends `Unknown`.
+//!   cancel of the same order sent before then is accepted by the order's `CANCELLED`, while a
+//!   `NO_SUCH_ORDER` settles neither and leaves the cancel to end `Unknown` (decision 0177).
 //! - **A malformed answer** is a decode error that leaves the epoch open, as an
 //!   `order_response`'s is.
 //! - **A resync's pages and the history's read** (decisions 0132 item 5, 0164 and 0174) go on
@@ -485,13 +486,14 @@ fn a_malformed_answer_is_a_decode_error_and_the_epoch_stays_open() {
     }
 }
 
-/// Until its deadline a query counts as in flight, answered or not, so a cancel of the same order
-/// sent meanwhile is one of two requests naming it and no reply settles it (decision 0132 item 8),
-/// in every mode that decodes: a `CANCELLED` ends the order alone, a `NO_SUCH_ORDER` gives
-/// nothing, and the cancel ends `Unknown` at its deadline. Once the query has ended, the next
-/// cancel settles by its own reply.
+/// Until its deadline a query counts as in flight, answered or not, beside a cancel of the same
+/// order sent meanwhile, in every mode that decodes (decision 0177 items 4 and 5): a `CANCELLED`
+/// accepts the cancel and ends the order, the query ending at its deadline as before; a
+/// `NO_SUCH_ORDER`, which does not say which of the two it answers, gives nothing, and the cancel
+/// ends `Unknown` at its own. Once the query has ended, the next cancel settles by its own reply
+/// either way.
 #[test]
-fn a_cancel_of_an_order_whose_query_is_in_flight_is_settled_by_no_reply_answered_or_not() {
+fn a_query_in_flight_holds_back_a_cancels_no_such_order_and_not_its_cancelled() {
     let no_such = |envelope: &str| {
         let order = ORDERS[0];
         format!(r#"{{"{envelope}":{{"order_id":"{order}","status":"NO_SUCH_ORDER"}}}}"#)
@@ -519,38 +521,42 @@ fn a_cancel_of_an_order_whose_query_is_in_flight_is_settled_by_no_reply_answered
                 ),
                 Always(Step::Frame(reply.clone())),
                 Always(Step::Deadline(3)),
-                Always(Step::Deadline(4)),
+            ]);
+            // An answered cancel has no deadline left.
+            lines.extend((!ends).then(|| Always(Step::Deadline(4))));
+            lines.extend([
                 Always(Step::Encode(cancel(ORDERS[0]), 5)),
                 Always(Step::Frame(reply)),
             ]);
             let (outs, counts) = unchanged_and_counted(&say, make, &lines);
-            let [asked, sent, replied, late, unsettled, again, settled] = &outs[at..] else {
+            let [asked, sent, replied, late, unsettled @ .., again, settled] = &outs[at..] else {
                 panic!("{say}: {outs:?}");
             };
             assert!(
                 sent_one(asked) && sent_one(sent) && sent_one(again),
                 "{say}"
             );
-            assert_eq!(
-                replied.events.len(),
-                usize::from(ends),
-                "{say}: {replied:?}"
-            );
-            assert_eq!(ends, ended(replied), "{say}: {replied:?}");
             assert_eq!(*late, Out::events(vec![unknown(3)]), "{say}");
-            assert_eq!(*unsettled, Out::events(vec![unknown(4)]), "{say}");
-            let outcome = outcome(settled, 5);
             if ends {
-                assert_eq!(*outcome, accepted(AckLevel::Final), "{say}");
+                for (out, rpc) in [(replied, 4), (settled, 5)] {
+                    assert_eq!(*outcome(out, rpc), accepted(AckLevel::Final), "{say}");
+                    assert!(out.events.len() == 2 && ended(out), "{say}: {out:?}");
+                }
             } else {
+                assert_eq!(*replied, Out::quiet(), "{say}");
+                assert_eq!(*unsettled, [Out::events(vec![unknown(4)])], "{say}");
+                let outcome = outcome(settled, 5);
                 assert!(
                     matches!(outcome, SubmitOutcome::Rejected(r) if r.kind == RejectKind::NotFound),
                     "{say}: {outcome:?}"
                 );
             }
-            let settled = (counts.cancels_accepted, counts.cancels_not_found);
-            assert_eq!(settled, (u64::from(ends), u64::from(!ends)), "{say}");
-            assert_eq!(counts.replies_naming_several, 1, "{say}");
+            let settled = (
+                counts.cancels_accepted,
+                counts.cancels_not_found,
+                counts.replies_naming_several,
+            );
+            assert_eq!(settled, if ends { (2, 0, 0) } else { (0, 1, 1) }, "{say}");
         }
     }
 }

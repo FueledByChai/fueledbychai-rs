@@ -16,6 +16,9 @@
 //! - `cancel_order`: an `order_response` `CANCELLED` naming the order, nothing filled, which
 //!   settles the cancel at Final before the order's update (item 8).
 //!
+//! Each `order_response` carries a `request_id`, one per request, so a cancel's is not its
+//! order's `ACK`'s (decision 0177).
+//!
 //! Any other type fails the script. Its HTTP route answers the resync's `GET /user/positions`
 //! flat. Every id and value is made up; `user_id` is the harness's synthetic one.
 
@@ -56,6 +59,7 @@ pub struct Order {
 pub struct Book {
     pub orders: BTreeMap<String, Order>,
     next_vid: u64,
+    requests: u64,
     /// How many orders the stub has been asked to place.
     pub creates: u64,
     /// Called with [`Book::creates`] each time the stub reads an `add_order`, once it has built
@@ -68,6 +72,12 @@ impl Book {
     fn vid(&mut self) -> String {
         self.next_vid += 1;
         format!("0000c1a5-0000-4000-8000-{:012x}", self.next_vid)
+    }
+
+    /// The next request's `request_id`, as JSON.
+    fn request(&mut self) -> String {
+        self.requests += 1;
+        quoted(&format!("0000ffff-0000-4000-8000-{:012x}", self.requests))
     }
 }
 
@@ -86,11 +96,13 @@ fn raw(params: &Value, name: &str) -> Result<String, String> {
     }
 }
 
-/// `order` as an `order_response` with `status` and `remaining` left, under `vid`.
-fn order_response(vid: &str, order: &Order, status: &str, remaining: &str) -> Frame {
+/// `order` as an `order_response` with `status` and `remaining` left, under `vid` and the
+/// `request_id` `request`.
+fn order_response(vid: &str, order: &Order, status: &str, remaining: &str, request: &str) -> Frame {
     let (vid, cid) = (quoted(vid), quoted(&order.cid));
     let (symbol, side, status) = (quoted(&order.symbol), quoted(&order.side), quoted(status));
     Frame::text(order_frame(&[
+        ("request_id", Some(request)),
         ("order_id", Some(&vid)),
         ("symbol", Some(&symbol)),
         ("status", Some(&status)),
@@ -134,8 +146,8 @@ pub fn responder(book: Shared) -> Responder {
                     quantity: raw(params, "quantity")?,
                     open: true,
                 };
-                let vid = book.vid();
-                let ack = order_response(&vid, &order, "ACK", &order.quantity);
+                let (vid, id) = (book.vid(), book.request());
+                let ack = order_response(&vid, &order, "ACK", &order.quantity, &id);
                 book.orders.insert(vid, order);
                 book.creates += 1;
                 let created = book.creates;
@@ -149,6 +161,7 @@ pub fn responder(book: Shared) -> Responder {
                     return Err(format!("a cancel not by order id: {params}"));
                 }
                 let vid = params["order_id"].as_str().ok_or("no order_id")?;
+                let id = book.request();
                 let order = book
                     .orders
                     .get_mut(vid)
@@ -161,6 +174,7 @@ pub fn responder(book: Shared) -> Responder {
                     &order,
                     "CANCELLED",
                     &order.quantity,
+                    &id,
                 )])
             }
             other => Err(format!("an unexpected type {other}")),

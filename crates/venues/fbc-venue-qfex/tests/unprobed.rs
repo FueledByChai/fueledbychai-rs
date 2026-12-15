@@ -445,6 +445,9 @@ fn script() -> Vec<Step> {
     let (cancelled, filled) = (status("CANCELLED"), status("FILLED"));
     let reject = status(REJECTS[0].0);
     let alo = Some(r#""ALO""#);
+    // Each request's own `request_id` (decision 0177).
+    let request = |n: u32| quoted(&format!("0000ffff-0000-4000-8000-{n:012x}"));
+    let (gtc, crossing, our_cancel) = (request(1), request(2), request(3));
     let (our_cid_2, order_2) = (quoted(&wire_cid(2)), quoted(ORDERS[2]));
     let no_such = format!(
         r#"{{"order_response":{{"order_id":{},"status":"NO_SUCH_ORDER"}}}}"#,
@@ -510,12 +513,25 @@ fn script() -> Vec<Step> {
         inexact(&upper, None),
         inexact(&escaped, None),
         inexact(&quoted(&wire_cid(0)), Some(&elsewhere)),
-        ours(0, ORDERS[0], &[]),
+        ours(0, ORDERS[0], &[("request_id", Some(&gtc))]),
         Step::Frame(position_frame(&[])),
-        // 18-20: a post-only GTC: its ACK, then a CANCELLED with nothing filled.
+        // 18-20: a post-only GTC: its ACK, then a CANCELLED of the same request with nothing
+        // filled.
         Step::Encode(place(1, true, Tif::Gtc), 6),
-        ours(1, ORDERS[1], &[("type", alo)]),
-        ours(1, ORDERS[1], &[("type", alo), ("status", Some(&cancelled))]),
+        ours(
+            1,
+            ORDERS[1],
+            &[("request_id", Some(&crossing)), ("type", alo)],
+        ),
+        ours(
+            1,
+            ORDERS[1],
+            &[
+                ("request_id", Some(&crossing)),
+                ("type", alo),
+                ("status", Some(&cancelled)),
+            ],
+        ),
         // 21-23: a limit IOC filled whole, then its fill, keyed by its trade id.
         Step::Encode(place(2, false, Tif::Ioc), 7),
         ours(
@@ -537,7 +553,14 @@ fn script() -> Vec<Step> {
         ours(3, ORDERS[3], &[("status", Some(&reject))]),
         // 26-29: cancels by venue id: one CANCELLED, one NO_SUCH_ORDER.
         Step::Encode(cancel(ORDERS[0]), 9),
-        ours(0, ORDERS[0], &[("status", Some(&cancelled))]),
+        ours(
+            0,
+            ORDERS[0],
+            &[
+                ("request_id", Some(&our_cancel)),
+                ("status", Some(&cancelled)),
+            ],
+        ),
         Step::Encode(cancel(ORDERS[1]), 10),
         Step::frame(&no_such),
         // 30-31: a query by venue id that nothing answers: Unknown at its deadline.

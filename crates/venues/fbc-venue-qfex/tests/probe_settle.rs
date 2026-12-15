@@ -8,10 +8,11 @@
 //!   arm's own echo while the arm is in flight on its epoch; an err echoing the arm rejects it
 //!   with its documented code, unless its code is `RateLimited`, which holds every frame budget
 //!   for its kept hint, or for the declared window when it has none, and settles nothing.
-//! - Cancel settlement by the venue's order id (item 8): a `CANCELLED` `order_response` naming
-//!   the one cancel in flight that names the order accepts it at Final before the order's
-//!   update, a `NO_SUCH_ORDER` one rejects it `NotFound` and is no update; nothing else settles
-//!   it, an err least of all, and an `InvalidOrderId` err keeps the epoch open.
+//! - Cancel settlement by the venue's order id (item 8, decision 0177): a `CANCELLED`
+//!   `order_response` accepts at Final every cancel in flight that names its order, before the
+//!   order's update, a `NO_SUCH_ORDER` one rejects the earliest `NotFound` and is no update;
+//!   nothing else settles one, an err least of all, and an `InvalidOrderId` err keeps the epoch
+//!   open.
 //! - The private frames decoded under either probe mode (items 5 and 8, decision 0147 item 2):
 //!   an `order_response` into an order update by the status table, a live `FILLED` ending the
 //!   order only with nothing remaining; a `fill_response` into a fill keyed by its trade id,
@@ -22,10 +23,11 @@
 //! - Place settlement (item 8, FBC-jdj7): the first `order_response` echoing a place's client id
 //!   and symbol exactly answers it, an `ACK` provisionally, an executed status at Final, a
 //!   reject status of the enums page's by rejecting it; a provisional place's second phase
-//!   comes from an executed status, a `CANCELLED` (refused, final once filled, or ours) or its
-//!   instrument's next position; nothing echoing anything else settles it, which then ends
-//!   `Unknown` at its deadline. A reject status that answers no place and refuses none awaiting
-//!   its second phase is told as an `UncorrelatedError` and settles nothing (FBC-valg).
+//!   comes from an executed status, a `CANCELLED` (a refusal when it carries the `ACK`'s
+//!   `request_id` and nothing filled, final otherwise) or its instrument's next position, after
+//!   which a refusal may still come (decision 0177); nothing echoing anything else settles it,
+//!   which then ends `Unknown` at its deadline. A reject status that answers no place and
+//!   refuses none is told as an `UncorrelatedError` and settles nothing (FBC-valg).
 //! - Replaying the journal, redacted as 0132 item 3 and 0134 say, gives the same events and
 //!   effects (`probe_harness::run_twice`, which the scripts here run through).
 //!
@@ -671,7 +673,7 @@ fn only_outcomes(outs: &[Out], want: &[(usize, ExecEvent)]) {
 }
 
 #[test]
-fn a_reply_settles_only_the_one_cancel_it_names_and_nothing_by_its_arrival() {
+fn a_reply_settles_only_the_cancels_of_the_order_it_names_and_nothing_by_its_arrival() {
     let upper = ORDER.to_uppercase();
     for cfg in [preprod("primary"), production(SUB)] {
         // On one epoch, none of these settles the cancel: another order's CANCELLED, the same
@@ -770,27 +772,47 @@ fn a_reply_settles_only_the_one_cancel_it_names_and_nothing_by_its_arrival() {
             (0, 0, 0)
         );
 
-        // Two cancels of the order, or a cancel and a query of it: a reply naming it names
-        // more than one request, and settles neither; each ends Unknown at its deadline.
-        for second in [cancel(ORDER), query(ORDER)] {
-            let (codec, outs) = after_cancel(
-                &cfg,
-                vec![
-                    Step::Encode(second.clone(), 3),
-                    Step::Frame(cancelled()),
-                    Step::Frame(no_such(ORDER)),
-                    Step::Deadline(2),
-                    Step::Deadline(3),
-                ],
-            );
-            assert!(outs[0].result.is_ok() && outs[0].effects.len() == 1);
-            assert_eq!(outs[1], Out::events(vec![cancelled_update()]));
-            assert_eq!(outs[2], Out::quiet());
-            only_outcomes(&outs, &[(3, unknown(2)), (4, unknown(3))]);
-            assert_eq!(codec.counts().replies_naming_several, 2, "{second:?}");
-        }
-        // A query alone is never settled by an order_response, and a reply naming it is no
-        // second request.
+        // Two cancels of the order: its CANCELLED accepts both, in the order sent, and the
+        // NO_SUCH_ORDER behind it answers neither (decision 0177).
+        let (codec, outs) = after_cancel(
+            &cfg,
+            vec![
+                Step::Encode(cancel(ORDER), 3),
+                Step::Frame(cancelled()),
+                Step::Frame(no_such(ORDER)),
+            ],
+        );
+        let both = [settled(2, final_ack()), settled(3, final_ack())];
+        let mut want = both.to_vec();
+        want.push(cancelled_update());
+        assert_eq!(outs[1..], [Out::events(want), Out::quiet()]);
+        let counts = codec.counts();
+        assert_eq!(
+            (
+                counts.cancels_accepted,
+                counts.cancels_not_found,
+                counts.replies_naming_several
+            ),
+            (2, 0, 0)
+        );
+        // A cancel and a query of it: a NO_SUCH_ORDER settles neither, since it does not say
+        // which it answers, and a CANCELLED accepts the cancel alone; the query ends Unknown at
+        // its deadline.
+        let (codec, outs) = after_cancel(
+            &cfg,
+            vec![
+                Step::Encode(query(ORDER), 3),
+                Step::Frame(no_such(ORDER)),
+                Step::Frame(cancelled()),
+                Step::Deadline(3),
+            ],
+        );
+        assert_eq!(outs[1], Out::quiet());
+        let want = vec![settled(2, final_ack()), cancelled_update()];
+        assert_eq!(outs[2], Out::events(want));
+        only_outcomes(&outs, &[(2, settled(2, final_ack())), (3, unknown(3))]);
+        assert_eq!(codec.counts().replies_naming_several, 1);
+        // A query alone is never settled by an order_response, and holds no cancel back.
         let mut steps = armed(1, 1);
         steps.extend([
             Step::Encode(query(ORDER), 2),
@@ -1590,26 +1612,7 @@ fn an_executed_status_as_the_first_reply_accepts_a_place_at_final() {
 }
 
 #[test]
-fn after_an_ack_an_end_gives_the_second_phase_and_our_cancel_or_a_new_epoch_ends_the_wait() {
-    let ack = || Step::Frame(our_order(0, &[]));
-    let ended = |status: &str, remaining: &str| {
-        Step::Frame(our_order(
-            0,
-            &[
-                ("status", Some(&q(status))),
-                ("quantity_remaining", Some(remaining)),
-            ],
-        ))
-    };
-    let refused = |kind| ExecEvent::AsyncReject {
-        target: fbc_core::OrderRef::Both(cids()[0], venue_id(ORDER)),
-        op: OpKind::Place,
-        reject: Reject {
-            kind,
-            venue_code: None,
-            raw: "CANCELLED".into(),
-        },
-    };
+fn after_an_ack_an_end_gives_the_second_phase_and_a_new_epoch_ends_the_wait() {
     let canceled = |cum, alo| {
         our_update(
             0,
@@ -1619,101 +1622,76 @@ fn after_an_ack_an_end_gives_the_second_phase_and_our_cancel_or_a_new_epoch_ends
             alo,
         )
     };
+    let passed = || placed(1, 0, Some(ORDER), final_ack());
+    let here = || Step::Frame(position_frame(&[]));
     for cfg in place_modes() {
         // FILLED after the ACK: final, then the update; the next position is a position alone.
         let (_, outs) = after_place(
             &cfg,
             limit(0),
-            vec![
-                ack(),
-                ended("FILLED", "0"),
-                Step::Frame(position_frame(&[])),
-            ],
+            vec![our_ack(0, false), our_end(0, "FILLED", "0", false), here()],
         );
         assert_eq!(
             outs[1..],
             [
                 Out::events(vec![
-                    placed(1, 0, Some(ORDER), final_ack()),
+                    passed(),
                     our_update(0, ORDER, VenueOrderState::Filled, 100, false),
                 ]),
                 Out::events(vec![long()]),
             ]
         );
-        // CANCELLED with nothing filled and no cancel of ours: the place refused, a crossing
-        // post-only's as such (decision 0132 item 8, the enums page's ALO), then the update.
-        let (_, outs) = after_place(
-            &cfg,
-            limit(0),
-            vec![
-                ack(),
-                ended("CANCELLED", "1.0"),
-                Step::Frame(position_frame(&[])),
-            ],
-        );
-        assert_eq!(
-            outs[1..],
-            [
-                Out::events(vec![refused(RejectKind::Other), canceled(0, false)]),
-                Out::events(vec![long()]),
-            ]
-        );
-        let alo_cancelled = our_order(
-            0,
-            &[
-                ("status", Some(r#""CANCELLED""#)),
-                ("type", Some(r#""ALO""#)),
-            ],
-        );
-        let (codec, outs) = after_place(
-            &cfg,
-            alo(0),
-            vec![
-                Step::Frame(our_order(0, &[("type", Some(r#""ALO""#))])),
-                Step::frame(&alo_cancelled),
-            ],
-        );
-        assert_eq!(
-            outs[1],
-            Out::events(vec![
-                refused(RejectKind::PostOnlyWouldCross),
-                canceled(0, true)
-            ])
-        );
-        let counts = codec.counts();
-        assert_eq!((counts.places_refused, counts.places_final), (1, 0));
+        // CANCELLED carrying the ACK's request_id with nothing filled: the place refused, a
+        // crossing post-only's as such (the enums page's ALO), then the update.
+        for (place, alo, kind) in [
+            (limit(0), false, RejectKind::Other),
+            (alo(0), true, RejectKind::PostOnlyWouldCross),
+        ] {
+            let (codec, outs) = after_place(
+                &cfg,
+                place,
+                vec![our_ack(0, alo), our_refusal(0, "1.0", alo), here()],
+            );
+            assert_eq!(
+                outs[1..],
+                [
+                    Out::events(vec![refusal(0, kind, None, "CANCELLED"), canceled(0, alo)]),
+                    Out::events(vec![long()]),
+                ]
+            );
+            let counts = codec.counts();
+            assert_eq!((counts.places_refused, counts.places_final), (1, 0));
+        }
         // CANCELLED stating a part filled and a part left: the order traded, so the place
-        // passed.
-        let (_, outs) = after_place(&cfg, limit(0), vec![ack(), ended("CANCELLED", "0.4")]);
-        assert_eq!(
-            outs[1],
-            Out::events(vec![
-                placed(1, 0, Some(ORDER), final_ack()),
-                canceled(60, false)
-            ])
-        );
-        // Our own cancel accepted ends the wait with nothing more.
-        let (_, outs) = after_place(
-            &cfg,
-            limit(0),
-            vec![
-                ack(),
-                Step::Encode(cancel(ORDER), 2),
-                ended("CANCELLED", "1.0"),
-                Step::Frame(position_frame(&[])),
-            ],
-        );
-        assert_eq!(
-            outs[2..],
-            [
-                Out::events(vec![settled(2, final_ack()), canceled(0, false)]),
-                Out::events(vec![long()]),
-            ]
-        );
+        // passed, the ACK's request_id or not.
+        for end in [
+            our_refusal(0, "0.4", false),
+            our_end(0, "CANCELLED", "0.4", false),
+        ] {
+            let (_, outs) = after_place(&cfg, limit(0), vec![our_ack(0, false), end]);
+            assert_eq!(outs[1], Out::events(vec![passed(), canceled(60, false)]));
+        }
+        // A cancel, ours or QFEX's own: the place passed, then our cancel's answer, then the
+        // update.
+        for ours in [true, false] {
+            let mut rest = vec![our_ack(0, false)];
+            rest.extend(ours.then(|| Step::Encode(cancel(ORDER), 2)));
+            rest.extend([our_end(0, "CANCELLED", "1.0", false), here()]);
+            let (codec, outs) = after_place(&cfg, limit(0), rest);
+            let mut want = vec![passed()];
+            want.extend(ours.then(|| settled(2, final_ack())));
+            want.push(canceled(0, false));
+            assert_eq!(
+                outs[outs.len() - 2..],
+                [Out::events(want), Out::events(vec![long()])]
+            );
+            let counts = codec.counts();
+            assert_eq!((counts.places_refused, counts.places_final), (0, 1));
+        }
         // A new epoch drops the wait: its positions finalize nothing.
-        let mut rest = vec![ack()];
+        let mut rest = vec![our_ack(0, false)];
         rest.extend(epoch(2));
-        rest.push(Step::Frame(position_frame(&[])));
+        rest.push(here());
         let (_, outs) = after_place(&cfg, limit(0), rest);
         assert_eq!(*outs.last().unwrap(), Out::events(vec![long()]));
         only_outcomes(&outs, &[(0, placed(1, 0, Some(ORDER), provisional()))]);
@@ -1735,12 +1713,13 @@ fn refusal(n: usize, kind: RejectKind, code: Option<&str>, raw: &str) -> ExecEve
 }
 
 /// [`our_order`] for our `n`th order with `status` and `quantity_remaining` `left`, its `type`
-/// ALO when `alo`.
-fn our_end(n: usize, status: &str, left: &str, alo: bool) -> Step {
+/// ALO when `alo`, carrying QFEX's `request` id.
+fn our_status(n: usize, status: &str, left: &str, alo: bool, request: &str) -> Step {
     let kind = if alo { r#""ALO""# } else { r#""LIMIT""# };
     Step::Frame(our_order(
         n,
         &[
+            ("request_id", Some(&q(request))),
             ("status", Some(&q(status))),
             ("quantity_remaining", Some(left)),
             ("type", Some(kind)),
@@ -1748,16 +1727,30 @@ fn our_end(n: usize, status: &str, left: &str, alo: bool) -> Step {
     ))
 }
 
-/// Our `n`th order's `ACK`, its `type` ALO when `alo`.
-fn our_ack(n: usize, alo: bool) -> Step {
-    our_end(n, "ACK", "1.0", alo)
+/// [`our_status`] carrying another `request_id` than the order's [`our_ack`].
+fn our_end(n: usize, status: &str, left: &str, alo: bool) -> Step {
+    our_status(n, status, left, alo, "0000ffff-0000-4000-8000-0000000000b2")
 }
 
-/// FBC-jdj7 (reviewers' finding on `quantity_remaining`): what a `CANCELLED` after an `ACK`
-/// counts as filled is the codec's own hearing, a `fill_response` naming the order since its
-/// `ACK`, or the `CANCELLED` stating a part filled and a part left; a `quantity_remaining` of
-/// zero alone, which the committed captures cannot tell from QFEX's "nothing left open", never
-/// makes a place with no fill heard pass.
+/// Our `n`th order's `ACK`, its `type` ALO when `alo`.
+fn our_ack(n: usize, alo: bool) -> Step {
+    our_status(n, "ACK", "1.0", alo, PLACE_REQUEST)
+}
+
+/// Our `n`th order's `CANCELLED` carrying its [`our_ack`]'s `request_id`: the refusal of its
+/// place where nothing filled (decision 0177 item 1).
+fn our_refusal(n: usize, left: &str, alo: bool) -> Step {
+    our_status(n, "CANCELLED", left, alo, PLACE_REQUEST)
+}
+
+/// The `request_id` QFEX gives our place.
+const PLACE_REQUEST: &str = "0000ffff-0000-4000-8000-0000000000a1";
+
+/// FBC-jdj7 (reviewers' finding on `quantity_remaining`): what a `CANCELLED` carrying its
+/// `ACK`'s `request_id` counts as filled is the codec's own hearing, a `fill_response` naming the
+/// order since its `ACK`, or the `CANCELLED` stating a part filled and a part left; a
+/// `quantity_remaining` of zero alone, which the committed captures cannot tell from QFEX's
+/// "nothing left open", never makes a place with no fill heard pass.
 #[test]
 fn a_cancelled_after_an_ack_reads_something_filled_from_the_fills_heard_not_its_remaining_alone() {
     let canceled = |cum, alo| {
@@ -1776,11 +1769,8 @@ fn a_cancelled_after_an_ack_reads_something_filled_from_the_fills_heard_not_its_
             (limit(0), false, RejectKind::Other),
             (alo(0), true, RejectKind::PostOnlyWouldCross),
         ] {
-            let (codec, outs) = after_place(
-                &cfg,
-                place,
-                vec![our_ack(0, alo), our_end(0, "CANCELLED", "0", alo)],
-            );
+            let (codec, outs) =
+                after_place(&cfg, place, vec![our_ack(0, alo), our_refusal(0, "0", alo)]);
             assert_eq!(
                 outs[1],
                 Out::events(vec![
@@ -1799,7 +1789,7 @@ fn a_cancelled_after_an_ack_reads_something_filled_from_the_fills_heard_not_its_
                 vec![
                     our_ack(0, false),
                     Step::Frame(fill_frame(&[])),
-                    our_end(0, "CANCELLED", left, false),
+                    our_refusal(0, left, false),
                 ],
             );
             assert!(outs[1].outcomes().is_empty(), "{:?}", outs[1]);
@@ -1820,7 +1810,7 @@ fn a_cancelled_after_an_ack_reads_something_filled_from_the_fills_heard_not_its_
             vec![
                 our_ack(0, false),
                 Step::frame(&other_fill),
-                our_end(0, "CANCELLED", "1.0", false),
+                our_refusal(0, "1.0", false),
             ],
         );
         assert_eq!(
@@ -1834,13 +1824,13 @@ fn a_cancelled_after_an_ack_reads_something_filled_from_the_fills_heard_not_its_
 }
 
 /// FBC-jdj7 (reviewers' finding): a reject status echoing a place's client id and symbol exactly
-/// after its `ACK` is its second phase, an asynchronous reject with the status as its code, and
-/// no later position makes it final; one echoing another client id, or none exactly, refuses
-/// nothing and is told as an error no request carries (FBC-valg), and so is one after the
-/// place's refusal or after its position made it final; one on a symbol the spec table does not
-/// hold is counted alone (decision 0147 item 2).
+/// after its `ACK` refuses it, an asynchronous reject with the status as its code, before its
+/// instrument's position, which then makes it final no more, and after it (decision 0177 item
+/// 3); one echoing another client id, or none exactly, refuses nothing and is told as an error
+/// no request carries (FBC-valg), and so is one after the place's refusal; one on a symbol the
+/// spec table does not hold is counted alone (decision 0147 item 2).
 #[test]
-fn a_reject_status_after_an_ack_refuses_the_place_awaiting_its_second_phase() {
+fn a_reject_status_after_an_ack_refuses_the_place_before_its_position_and_after_it() {
     for cfg in place_modes() {
         for (status, kind) in mapped_rejects() {
             let (codec, outs) = after_place(
@@ -1875,7 +1865,7 @@ fn a_reject_status_after_an_ack_refuses_the_place_awaiting_its_second_phase() {
         }
         // Not this place's exactly: another client id, another symbol, which the spec table
         // does not hold, our id upper-cased, no client id; the place then final on its position,
-        // and a reject after that refuses nothing.
+        // its own reject after that refusing it still, once.
         let upper = format!(
             r#"{{"order_response":{{"client_order_id":{},"symbol":"AAPL-USD","status":"REJECTED"}}}}"#,
             q(&wire_cid(0).to_uppercase())
@@ -1896,8 +1886,10 @@ fn a_reject_status_after_an_ack_refuses_the_place_awaiting_its_second_phase() {
                 Step::frame(none),
                 Step::Frame(position_frame(&[])),
                 Step::Frame(reject_frame(0, "REJECTED")),
+                Step::Frame(reject_frame(0, "REJECTED")),
             ],
         );
+        let refused = refusal(0, RejectKind::Other, Some("REJECTED"), "REJECTED");
         assert_eq!(
             outs[1..],
             [
@@ -1906,20 +1898,20 @@ fn a_reject_status_after_an_ack_refuses_the_place_awaiting_its_second_phase() {
                 Out::events(vec![told("REJECTED", RejectKind::Other)]),
                 Out::events(vec![told("REJECTED", RejectKind::Other)]),
                 Out::events(vec![placed(1, 0, Some(ORDER), final_ack()), long()]),
+                Out::events(vec![refused]),
                 Out::events(vec![told("REJECTED", RejectKind::Other)]),
             ]
         );
         let counts = codec.counts();
-        assert_eq!((counts.places_refused, counts.rejects_unmatched), (0, 5));
+        assert_eq!((counts.places_refused, counts.rejects_unmatched), (1, 5));
     }
 }
 
-/// FBC-jdj7 (reviewers' finding): a cancel of ours answered `NO_SUCH_ORDER` cancelled nothing,
-/// so a later `CANCELLED` of the place awaiting its second phase is not its answer and, with
-/// nothing filled, refuses the place; one gone `Unknown` at its deadline may still have reached
-/// QFEX, so it still stands and its `CANCELLED` ends the wait with nothing more.
+/// Decision 0177 items 1 and 2: whether a `CANCELLED` refuses a place is its `request_id`'s to
+/// say, whatever became of a cancel of ours that names the order: in flight, answered
+/// `NO_SUCH_ORDER`, or gone `Unknown` at its deadline.
 #[test]
-fn our_cancel_answered_no_such_order_stands_no_longer_for_the_place_awaiting_its_phase() {
+fn a_cancel_of_ours_decides_nothing_about_its_orders_refusal() {
     let canceled = || {
         our_update(
             0,
@@ -1929,51 +1921,43 @@ fn our_cancel_answered_no_such_order_stands_no_longer_for_the_place_awaiting_its
             false,
         )
     };
+    let passed = || placed(1, 0, Some(ORDER), final_ack());
+    let refused = || refusal(0, RejectKind::Other, None, "CANCELLED");
     for cfg in place_modes() {
-        let (codec, outs) = after_place(
-            &cfg,
-            limit(0),
-            vec![
-                our_ack(0, false),
-                Step::Encode(cancel(ORDER), 2),
-                Step::frame(&no_such(ORDER)),
-                our_end(0, "CANCELLED", "1.0", false),
-            ],
-        );
-        assert_eq!(outs[2], Out::events(vec![settled(2, not_found())]));
-        assert_eq!(
-            outs[3],
-            Out::events(vec![
-                refusal(0, RejectKind::Other, None, "CANCELLED"),
-                canceled()
-            ])
-        );
-        assert_eq!(codec.counts().places_refused, 1);
-        let (codec, outs) = after_place(
-            &cfg,
-            limit(0),
-            vec![
-                our_ack(0, false),
-                Step::Encode(cancel(ORDER), 2),
-                Step::Deadline(2),
-                our_end(0, "CANCELLED", "1.0", false),
-            ],
-        );
-        assert_eq!(outs[2], Out::events(vec![unknown(2)]));
-        assert_eq!(outs[3], Out::events(vec![canceled()]));
-        let counts = codec.counts();
-        assert_eq!((counts.places_refused, counts.places_final), (0, 0));
+        for (end, phase) in [
+            (our_refusal(0, "1.0", false), refused()),
+            (our_end(0, "CANCELLED", "1.0", false), passed()),
+        ] {
+            for (answer, heard) in [
+                (None, None),
+                (
+                    Some(Step::Frame(no_such(ORDER))),
+                    Some(settled(2, not_found())),
+                ),
+                (Some(Step::Deadline(2)), Some(unknown(2))),
+            ] {
+                let mut rest = vec![our_ack(0, false), Step::Encode(cancel(ORDER), 2)];
+                rest.extend(answer.clone());
+                rest.push(end.clone());
+                let (_, outs) = after_place(&cfg, limit(0), rest);
+                if let Some(heard) = &heard {
+                    assert_eq!(outs[2], Out::events(vec![heard.clone()]));
+                }
+                let mut want = vec![phase.clone()];
+                want.extend(heard.is_none().then(|| settled(2, final_ack())));
+                want.push(canceled());
+                assert_eq!(*outs.last().unwrap(), Out::events(want), "{answer:?}");
+            }
+        }
     }
 }
 
-/// FBC-jdj7, the second phase from a position (decision 0162): where a position of
-/// the instrument comes between a post-only's `ACK` and its `CANCELLED`, the place is final on
-/// the position and the `CANCELLED` is its order's update alone, with no asynchronous reject;
-/// a reject status then is told as an error no request carries, counted, and refuses nothing.
-/// The order ends either way: only the outcome's label is wrong, as the module documentation
-/// says.
+/// Decision 0177 items 1 and 3: where a position of the instrument comes between a post-only's
+/// `ACK` and the `CANCELLED` that carries the `ACK`'s `request_id`, the place is final on the
+/// position and refused by the `CANCELLED`, a crossing one, before its order's update; a reject
+/// status after that is told as an error no request carries, counted, and refuses nothing.
 #[test]
-fn a_position_between_a_post_onlys_ack_and_its_cancelled_makes_it_final_and_the_end_an_update() {
+fn a_position_between_a_post_onlys_ack_and_its_refusal_hides_no_refusal() {
     for cfg in place_modes() {
         let (codec, outs) = after_place(
             &cfg,
@@ -1981,7 +1965,7 @@ fn a_position_between_a_post_onlys_ack_and_its_cancelled_makes_it_final_and_the_
             vec![
                 our_ack(0, true),
                 Step::Frame(position_frame(&[])),
-                our_end(0, "CANCELLED", "1.0", true),
+                our_refusal(0, "1.0", true),
                 Step::Frame(reject_frame(0, "REJECTED")),
             ],
         );
@@ -1989,13 +1973,16 @@ fn a_position_between_a_post_onlys_ack_and_its_cancelled_makes_it_final_and_the_
             outs[1..],
             [
                 Out::events(vec![placed(1, 0, Some(ORDER), final_ack()), long()]),
-                Out::events(vec![our_update(
-                    0,
-                    ORDER,
-                    VenueOrderState::Canceled(CancelReason::Venue),
-                    0,
-                    true
-                )]),
+                Out::events(vec![
+                    refusal(0, RejectKind::PostOnlyWouldCross, None, "CANCELLED"),
+                    our_update(
+                        0,
+                        ORDER,
+                        VenueOrderState::Canceled(CancelReason::Venue),
+                        0,
+                        true
+                    )
+                ]),
                 Out::events(vec![told("REJECTED", RejectKind::Other)]),
             ]
         );
@@ -2006,7 +1993,7 @@ fn a_position_between_a_post_onlys_ack_and_its_cancelled_makes_it_final_and_the_
                 counts.places_refused,
                 counts.rejects_unmatched
             ),
-            (1, 0, 1)
+            (1, 1, 1)
         );
     }
 }

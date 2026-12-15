@@ -353,7 +353,8 @@ pub enum AloCross {
     /// An `err` echoing its `add_order`: no order is made.
     Err,
     /// Its `ACK`, written as [`QfexModel::ack_echo`] says, then an `order_response` `CANCELLED`
-    /// naming its client id: acknowledged, then ended before it could rest.
+    /// naming its client id and carrying the `ACK`'s `request_id`: acknowledged, then refused
+    /// before it could rest (decision 0177 item 1).
     AckedCancelled,
     /// It fills whole as a taker, its `fill_response` (its `aggressor_side` its own side) and
     /// `FILLED` `order_response` naming its client id: QFEX lets a crossing post-only take.
@@ -2729,7 +2730,7 @@ impl QfexModel {
         match how {
             AloCross::Cancelled => {
                 self.orders.push(ended(State::Cancelled));
-                vec![order_response(&ended(State::Cancelled), "CANCELLED", true)]
+                vec![refused(&ended(State::Cancelled))]
             }
             AloCross::Unmapped => {
                 self.orders.push(ended(State::Cancelled));
@@ -2743,7 +2744,7 @@ impl QfexModel {
                 self.orders.push(ended(State::Cancelled));
                 vec![
                     echoed(&order, "ACK", self.ack_echo),
-                    order_response(&ended(State::Cancelled), "CANCELLED", true),
+                    refused(&ended(State::Cancelled)),
                 ]
             }
             AloCross::Err => {
@@ -3598,10 +3599,19 @@ fn paged<T: Clone>(all: &[T], v: &Value) -> Vec<T> {
     all.iter().skip(from).take(take).cloned().collect()
 }
 
+/// The made-up `request_id` of the frames that answer `order`'s place, or, not `its_place`, of
+/// those that answer a cancel of it, ours or the venue's own (decision 0177).
+fn request_id(order: &Order, its_place: bool) -> String {
+    let of = if its_place { 'a' } else { 'b' };
+    let tail = &order.id[order.id.len() - 12..];
+    format!("0000ffff-000{of}-4000-8000-{tail}")
+}
+
 /// `order`'s members as an `order_response` and a page's row both give them, its client id
-/// among them with `cid`.
+/// among them with `cid`, a `CANCELLED` one's `request_id` a cancel's.
 fn order_members(order: &Order, status: &str, cid: bool) -> Value {
     let mut members = serde_json::json!({
+        "request_id": request_id(order, status != "CANCELLED"),
         "order_id": order.id, "symbol": SYMBOL, "status": status,
         "quantity": number(order.quantity), "price": order.price, "side": order.side,
         "type": order.kind, "time_in_force": order.tif, "user_id": USER_ID,
@@ -3616,10 +3626,22 @@ fn order_members(order: &Order, status: &str, cid: bool) -> Value {
 
 /// `order`'s `order_response` with `status`, naming its client id with `cid`.
 fn order_response(order: &Order, status: &str, cid: bool) -> Frame {
-    let mut members = order_members(order, status, cid);
+    response(order_members(order, status, cid))
+}
+
+/// The `order_response` of `members`.
+fn response(mut members: Value) -> Frame {
     members["take_profit"] = serde_json::json!(0.0);
     members["stop_loss"] = serde_json::json!(0.0);
     Frame::text(serde_json::json!({ "order_response": members }).to_string())
+}
+
+/// The `CANCELLED` `order_response` by which QFEX refuses `order`'s place, carrying the place's
+/// own `request_id` (decision 0177 item 1) and naming its client id.
+fn refused(order: &Order) -> Frame {
+    let mut members = order_members(order, "CANCELLED", true);
+    members["request_id"] = Value::String(request_id(order, true));
+    response(members)
 }
 
 /// `order`'s `order_response` with `status`, its client id written as `echo` says

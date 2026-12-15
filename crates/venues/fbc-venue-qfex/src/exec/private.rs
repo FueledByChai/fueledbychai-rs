@@ -279,14 +279,14 @@ pub(super) fn trade_rows<'n, 'a>(
 ///     the codec sends neither, so the order's own price is not what was refused.
 ///
 /// One rejects a place, and so ends its order in fbc-oms, only as the place's first answer. After
-/// the place's `ACK`, while it awaits its second phase, one is an `AsyncReject`; once a position
-/// has made the place final (decision 0162 item 3), or where it echoes no place in flight or
-/// awaiting that phase exactly, it is an `UncorrelatedError` with the same kind and code, counted
-/// (`rejects_unmatched`) and told once the stream is authenticated, but on a symbol the spec table
-/// does not hold, where it is counted alone (decision 0147 item 2). fbc-oms ends no order on
-/// either, so an order refused so keeps counting as resting. Neither is a decode error, which
-/// decision 0166 item 10 (c) has the consumer stop on: each is the consumer's to judge, and
-/// fbc-live's link notes the second as a problem (FBC-valg).
+/// the place's `ACK` one is an `AsyncReject`, a position having made the place final or not
+/// (decision 0177 item 3); once the place was refused, its order ended or it is final with
+/// something filled, or where it echoes no place exactly, it is an `UncorrelatedError` with the
+/// same kind and code, counted (`rejects_unmatched`) and told once the stream is authenticated,
+/// but on a symbol the spec table does not hold, where it is counted alone (decision 0147 item
+/// 2). fbc-oms ends no order on either, so an order refused so keeps counting as resting. Neither
+/// is a decode error, which decision 0166 item 10 (c) has the consumer stop on: each is the
+/// consumer's to judge, and fbc-live's link notes the second as a problem (FBC-valg).
 ///
 /// QFEX may refuse a place by an err instead: its
 /// [errors page](https://docs.qfex.com/websocket/errors) shows one for a price outside the price
@@ -481,11 +481,14 @@ pub(crate) fn decode(
 
 /// What an `order_response` echoes of the place it may answer: its `client_order_id` and its
 /// `symbol`, each only when it is a string written with no escape, so a place is matched on the
-/// echo's own bytes, byte for byte (decision 0132 item 8).
+/// echo's own bytes, byte for byte (decision 0132 item 8); and its `request_id`, read alike and
+/// only when it is not empty, which QFEX makes: the same on a place's `ACK` and on the `CANCELLED`
+/// that refuses it, and another on a cancel's (decision 0177).
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
 pub(crate) struct Echo {
     pub(crate) cid: Option<String>,
     pub(crate) symbol: Option<String>,
+    pub(crate) request: Option<String>,
 }
 
 fn echo(row: &[Member<'_>]) -> Echo {
@@ -497,6 +500,7 @@ fn echo(row: &[Member<'_>]) -> Echo {
     Echo {
         cid: plain("client_order_id"),
         symbol: plain("symbol"),
+        request: plain("request_id").filter(|id| !id.is_empty()),
     }
 }
 
@@ -1061,11 +1065,17 @@ mod tests {
             let (p, r, _) = members(text);
             assert_eq!((p, r), (post_only, reduce_only), "{text}");
         }
-        let (.., plain) = members(r#"{"client_order_id":"abc-1","symbol":"XMPL-USD"}"#);
+        let (.., plain) =
+            members(r#"{"client_order_id":"abc-1","symbol":"XMPL-USD","request_id":"r-1"}"#);
         assert_eq!(plain.cid.as_deref(), Some("abc-1"));
         assert_eq!(plain.symbol.as_deref(), Some("XMPL-USD"));
-        let (.., escaped) = members(r#"{"client_order_id":"\u0061bc-1","symbol":5}"#);
-        assert_eq!(escaped, Echo::default());
+        assert_eq!(plain.request.as_deref(), Some("r-1"));
+        for request in [r#""\u0072-1""#, r#""""#, "null", "17"] {
+            let (.., none) = members(&format!(
+                r#"{{"client_order_id":"\u0061bc-1","symbol":5,"request_id":{request}}}"#
+            ));
+            assert_eq!(none, Echo::default(), "{request}");
+        }
     }
 
     /// Every reject status is one of the enums page's, once, and none is a status the codec

@@ -48,14 +48,21 @@ use fbc_core::{
 
 use super::ids::CLIENT_ID_FORMAT;
 
-/// How long after an `ACK` a refusal may still come: QFEX's 500 ms speed bump
-/// ([`crate::probe::SPEED_BUMP`]) plus a margin of 1 s, sized by FBC-jdj7 from the place stages'
-/// measured `ACK` times (decision 0132 item 6). On the run's journal clock, from each
-/// `add_order`'s write to its `ACK`'s arrival, the 12 post-only places, which wait in no hold,
-/// were acknowledged in 109 ms to 161 ms, and the 4 other places in 613 ms to 624 ms, each after
-/// the 500 ms hold (`fixtures/qfex/exec-recorded/places-production/evidence.json`, `stage_two`'s
-/// `ack_latency`; its README). The one refusal after an `ACK` the run saw, a crossing post-only's
-/// `CANCELLED`, carried exactly its `ACK`'s `update_time` in the owner's journal of the run
+/// How long after an `ACK` whoever waits for a refusal allows for it, the caps' window: fbc-oms
+/// cancels an unflagged crossing IOC nothing has filled no sooner (decision 0156 item 5), the
+/// conformance suite's `two_phase_ack` waits it out (decision 0085), and `production_supervised`
+/// and `production_reconnecting` take no shorter request deadline (decision 0166 item 3). It
+/// decides nothing this codec reads: a `CANCELLED` refuses a place by its `request_id`, however
+/// late it comes (decision 0177).
+///
+/// It is QFEX's 500 ms speed bump ([`crate::probe::SPEED_BUMP`]) plus a margin of 1 s, sized by
+/// FBC-jdj7 from the place stages' measured `ACK` times (decision 0132 item 6). On the run's
+/// journal clock, from each `add_order`'s write to its `ACK`'s arrival, the 12 post-only places,
+/// which wait in no hold, were acknowledged in 109 ms to 161 ms, and the 4 other places in
+/// 613 ms to 624 ms, each after the 500 ms hold
+/// (`fixtures/qfex/exec-recorded/places-production/evidence.json`, `stage_two`'s `ack_latency`;
+/// its README). The one refusal after an `ACK` the run saw, a crossing post-only's `CANCELLED`,
+/// carried exactly its `ACK`'s `update_time` in the owner's journal of the run
 /// (the committed frames zero it), and came as the frame right after it
 /// (`places-production/`'s `-019-` and `-020-`). The 1 s margin is eight times the longest
 /// answer measured past the hold (124 ms) and six times the slowest post-only `ACK` (161 ms).

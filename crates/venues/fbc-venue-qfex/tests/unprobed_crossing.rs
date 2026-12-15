@@ -127,7 +127,9 @@ enum Ioc {
     /// more until a cancel names it.
     PartLeftOpen,
     /// [`PART`] filled, a `FILLED` stating the rest left, then QFEX's own `CANCELLED` of the
-    /// remainder (decision 0164 item 2).
+    /// remainder (decision 0164 item 2), under the `request_id` of the IOC's `ACK`: no capture
+    /// shows which it carries, and this one would refuse the IOC were nothing filled (decision
+    /// 0177 item 1).
     PartThenVenueEnd,
     /// [`PART`] filled, an `IOC_PARTIALLY_FILLED` stating the rest left, and nothing after it:
     /// the venue holds the order ended, so a cancel meets `NO_SUCH_ORDER`.
@@ -145,7 +147,7 @@ struct Order {
 }
 
 /// What the stub's venue holds: the account's position in lots, the orders by venue id, how
-/// many places and trades it has made, and, for the test's waits, how many places and cancels it
+/// many places and trades it has made and `request_id`s it has given, and, for the test's waits, how many places and cancels it
 /// has answered and how many `position_response`s it has sent in those answers.
 struct Book {
     ioc: Ioc,
@@ -153,6 +155,7 @@ struct Book {
     orders: HashMap<String, Order>,
     adds: u64,
     trades: u64,
+    requests: u64,
     answers: usize,
     positions: usize,
 }
@@ -165,14 +168,22 @@ impl Book {
             orders: HashMap::new(),
             adds: 0,
             trades: 0,
+            requests: 0,
             answers: 0,
             positions: 0,
         }
     }
 
-    /// An `order_response` of the order `vid` in `status`, stating what is left of it, in the
-    /// members of `fixtures/qfex/private/order_response.json`.
-    fn order_response(&self, vid: &str, status: &str) -> String {
+    /// A `request_id` no frame carried yet, as JSON.
+    fn request(&mut self) -> String {
+        self.requests += 1;
+        quoted(&format!("0000ffff-0000-4000-8000-{:012x}", self.requests))
+    }
+
+    /// An `order_response` of the order `vid` in `status` under the `request_id` `request`,
+    /// stating what is left of it, in the members of
+    /// `fixtures/qfex/private/order_response.json`.
+    fn order_response(&self, vid: &str, status: &str, request: &str) -> String {
         let o = &self.orders[vid];
         let p = &o.params;
         let (vid, status, left) = (quoted(vid), quoted(status), wire(o.left));
@@ -183,6 +194,7 @@ impl Book {
             p["client_order_id"].to_string(),
         );
         order_frame(&[
+            ("request_id", Some(request)),
             ("order_id", Some(&vid)),
             ("symbol", Some(&symbol)),
             ("status", Some(&status)),
@@ -240,11 +252,14 @@ impl Book {
         ])
     }
 
-    /// Ends the order `vid` in `status`, with the position update QFEX sent after each order's
-    /// end in the place stages' captures.
-    fn end(&mut self, vid: &str, status: &str) -> [String; 2] {
+    /// Ends the order `vid` in `status` under the `request_id` `request`, with the position update
+    /// QFEX sent after each order's end in the place stages' captures.
+    fn end(&mut self, vid: &str, status: &str, request: &str) -> [String; 2] {
         self.orders.get_mut(vid).unwrap().open = false;
-        [self.order_response(vid, status), self.position_response()]
+        [
+            self.order_response(vid, status, request),
+            self.position_response(),
+        ]
     }
 
     /// An `add_order`: acknowledged with the position, then answered as [`Ioc`] says for the
@@ -264,31 +279,35 @@ impl Book {
             open: true,
         };
         self.orders.insert(vid.clone(), order);
-        let mut frames = vec![self.order_response(&vid, "ACK"), self.position_response()];
+        let (id, traded) = (self.request(), self.request());
+        let mut frames = vec![
+            self.order_response(&vid, "ACK", &id),
+            self.position_response(),
+        ];
         let ioc = if self.adds == 1 { self.ioc } else { Ioc::Whole };
         match ioc {
             Ioc::Whole => {
                 frames.push(self.fill(&vid, qty));
-                frames.extend(self.end(&vid, "FILLED"));
+                frames.extend(self.end(&vid, "FILLED", &traded));
             }
             Ioc::PartLeftOpen => {
                 frames.push(self.fill(&vid, PART));
                 frames.extend([
-                    self.order_response(&vid, "FILLED"),
+                    self.order_response(&vid, "FILLED", &traded),
                     self.position_response(),
                 ]);
             }
             Ioc::PartThenVenueEnd => {
                 frames.push(self.fill(&vid, PART));
                 frames.extend([
-                    self.order_response(&vid, "FILLED"),
+                    self.order_response(&vid, "FILLED", &traded),
                     self.position_response(),
                 ]);
-                frames.extend(self.end(&vid, "CANCELLED"));
+                frames.extend(self.end(&vid, "CANCELLED", &id));
             }
             Ioc::PartiallyFilledAlone => {
                 frames.push(self.fill(&vid, PART));
-                frames.extend(self.end(&vid, "IOC_PARTIALLY_FILLED"));
+                frames.extend(self.end(&vid, "IOC_PARTIALLY_FILLED", &traded));
             }
             Ioc::AckedOnly => {}
         }
@@ -296,16 +315,18 @@ impl Book {
     }
 
     /// A `cancel_order` by venue id: an open order cancelled with what is left of it stated, and
-    /// `NO_SUCH_ORDER`, its order id and status alone, for one the venue holds ended.
+    /// `NO_SUCH_ORDER`, its ids and status alone, for one the venue holds ended, each under a
+    /// `request_id` of the cancel's own.
     fn cancel(&mut self, params: &Value) -> Responded {
         self.answers += 1;
         let vid = params["order_id"].as_str().ok_or("no order_id")?;
         let open = self.orders.get(vid).ok_or(format!("no order {vid}"))?.open;
+        let id = self.request();
         let frames = if open {
-            self.end(vid, "CANCELLED").to_vec()
+            self.end(vid, "CANCELLED", &id).to_vec()
         } else {
             vec![format!(
-                r#"{{"order_response":{{"order_id":{},"status":"NO_SUCH_ORDER"}}}}"#,
+                r#"{{"order_response":{{"request_id":{id},"order_id":{},"status":"NO_SUCH_ORDER"}}}}"#,
                 quoted(vid)
             )]
         };
@@ -914,6 +935,9 @@ async fn a_partial_fill_the_venue_then_ends_frees_the_unprobed_crossings_next_at
     drop(session);
     let (cid, next_cid) = done.expect("the script did not finish");
 
+    // The `CANCELLED` carried its `ACK`'s `request_id` and refused nothing, a part having filled.
+    let refusal = |e: &ExecEvent| matches!(e, ExecEvent::AsyncReject { .. });
+    assert!(!run.heard.any(refusal), "{:#?}", run.heard.events());
     assert_eq!(run.after_opening(), ["add_order", "add_order"]);
     let adds = run.params_of("add_order");
     assert_add_order(&adds[0], cid, LONG);
