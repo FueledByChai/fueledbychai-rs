@@ -1150,7 +1150,7 @@ The evidence directory holds:
 ### Run it from the deployment box (design §13.3, the per-IP limit check)
 
 Paradex's per-IP rate limit is counted per IP address, so this question can only be answered
-from the address that will trade. Run the same command once on singapore8, with:
+from the address that will trade. Run the same command once on the deployment box, with:
 
 - the testnet credentials exported in that shell only;
 - a fresh `--evidence-dir` on that machine;
@@ -1177,4 +1177,5 @@ WebSocket methods. If Paradex returns no such header, the run says so. In either
 question stays open, and the record names what would settle it (for example, a dedicated burst
 of WebSocket methods with no REST request between two reads).
 
-Agents never run this program, against testnet or anything else, and never touch singapore8.
+Agents never run this program, against testnet or anything else, and never touch the deployment
+box.
