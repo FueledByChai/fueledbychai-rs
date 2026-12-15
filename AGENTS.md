@@ -237,7 +237,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   (`src/factory.rs`, market data and order entry, 0072),
   `crates/venues/fbc-venue-binance-usdm` with its market-data-only factory and codec,
   `crates/venues/fbc-venue-qfex` with its read-only public MDS factory and codec (0117), under
-  `qfex.exec.mode` `production_reconnecting` (0175) what `production_supervised` gives but every
+  `qfex.exec.mode` `production_reconnecting` (0175; and, by 0179, the `balances` channel subscribed
+  after the three, gating nothing, each `balance_response` pushed as `ExecEvent::Balance`, its
+  numbers kept in clear by the journal, `tests/balance.rs`) what `production_supervised` gives but every
   connection epoch served, each a fresh start with no order open and the position the account
   holds on the symbols the spec table holds (one on any other symbol ends the epoch); its item 6
   is the consumer's and no code here checks it: at each epoch's end it starts its registry, fill
