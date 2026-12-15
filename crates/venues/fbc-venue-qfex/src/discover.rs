@@ -4,9 +4,10 @@
 //! `{ "type": "refdata", "data": [...] }` with one entry per perpetual. Its schema lists the
 //! required fields; this parser refuses a missing or
 //! malformed field it uses rather than inventing a grid or quantity. `ACTIVE`, `INACTIVE` and
-//! `DELISTED` map to Trading, Halted and Delisted respectively. The public reference data does
-//! not specify funding, fees or position limits. Its changing absolute `min_price` and
-//! `max_price` are not a static basis-point band, so `price_band` remains unset.
+//! `DELISTED` map to Trading, Halted and Delisted respectively, by the one function the status
+//! poll calls too (decision 0178); only discovery refuses an answer for any other status. The
+//! public reference data does not specify funding, fees or position limits. Its changing absolute
+//! `min_price` and `max_price` are not a static basis-point band, so `price_band` remains unset.
 //!
 //! Each symbol's `order_types` and `order_time_in_force` become its `order_shapes` (decision
 //! 0136), each an array of strings or null in the OpenAPI contract, named as the
@@ -49,8 +50,18 @@ pub(crate) fn plan(cfg: &VenueConfig) -> Result<HttpPlan<Vec<InstrumentSpecDraft
     let url = refdata_url(cfg)?;
     let timeout = rest_timeout(cfg)?;
     let mut effects = Effects::new();
-    effects.push(Effect::Http {
-        tag: REFDATA_TAG,
+    effects.push(request(REFDATA_TAG, url, timeout));
+    Ok(HttpPlan::new(effects, |responses, scope| {
+        let answer = responses.first().ok_or(PlanError::Answers)?;
+        decode_refdata(answer.body, scope)
+    })
+    .expect("one request makes a valid plan"))
+}
+
+/// The public `GET` of `url`, as discovery and the status poll both send and charge it.
+pub(crate) fn request(tag: HttpTag, url: WireUrl, timeout: Duration) -> Effect {
+    Effect::Http {
+        tag,
         req: HttpRequest {
             method: HttpMethod::Get,
             url,
@@ -61,17 +72,18 @@ pub(crate) fn plan(cfg: &VenueConfig) -> Result<HttpPlan<Vec<InstrumentSpecDraft
         timeout,
         class: TrafficClass::Normal,
         charge: RateCharge::one(OpKind::Rest, None),
-    });
-    Ok(HttpPlan::new(effects, |responses, scope| {
-        let answer = responses.first().ok_or(PlanError::Answers)?;
-        decode_refdata(answer.body, scope)
-    })
-    .expect("one request makes a valid plan"))
+    }
 }
 
-/// A configured HTTP origin, with no path, user, query or fragment. Plain HTTP is confined to
-/// loopback test stubs; production refdata is HTTPS.
+/// The reference data's URL on the configured origin ([`rest_origin`]).
 pub fn refdata_url(cfg: &VenueConfig) -> Result<WireUrl, ConfigError> {
+    let origin = rest_origin(cfg)?;
+    Ok(WireUrl::plain(format!("{origin}{REFDATA_PATH}")))
+}
+
+/// A configured HTTP origin, without its trailing `/` and with no path, user, query or fragment.
+/// Plain HTTP is confined to loopback test stubs; production refdata is HTTPS.
+pub(crate) fn rest_origin(cfg: &VenueConfig) -> Result<&str, ConfigError> {
     let raw = cfg
         .get(KEY_REST_URL)
         .ok_or(ConfigError::Missing(KEY_REST_URL))?;
@@ -101,10 +113,10 @@ pub fn refdata_url(cfg: &VenueConfig) -> Result<WireUrl, ConfigError> {
     {
         return Err(bad());
     }
-    Ok(WireUrl::plain(format!("{origin}{REFDATA_PATH}")))
+    Ok(origin)
 }
 
-fn rest_timeout(cfg: &VenueConfig) -> Result<Duration, ConfigError> {
+pub(crate) fn rest_timeout(cfg: &VenueConfig) -> Result<Duration, ConfigError> {
     let raw = cfg
         .get(KEY_REST_TIMEOUT)
         .ok_or(ConfigError::Missing(KEY_REST_TIMEOUT))?;
@@ -145,34 +157,44 @@ pub fn decode_refdata(
     body: &[u8],
     scope: &DecodeScope<'_>,
 ) -> Result<Vec<InstrumentSpecDraft>, PlanError> {
-    let doc: Value = serde_json::from_slice(body).map_err(|_| malformed("refdata JSON"))?;
-    let doc = doc.as_object().ok_or(malformed("refdata object"))?;
-    if text(doc, "type")? != "refdata" {
-        return Err(malformed("type").into());
-    }
-    let data = match doc.get("data").ok_or(PlanError::Missing("data"))? {
-        Value::Null => return Ok(Vec::new()),
-        Value::Array(data) => data,
-        _ => return Err(malformed("data").into()),
-    };
+    let data = listed(body)?;
     let mut drafts = Vec::with_capacity(data.len());
-    for entry in data {
+    for entry in &data {
         let entry = entry.as_object().ok_or(malformed("data item"))?;
         drafts.push(draft(entry, scope)?);
     }
     Ok(drafts)
 }
 
+/// The entries of a `refdata` answer, unread: none where `data` is null.
+pub(crate) fn listed(body: &[u8]) -> Result<Vec<Value>, PlanError> {
+    let mut doc: Value = serde_json::from_slice(body).map_err(|_| malformed("refdata JSON"))?;
+    let doc = doc.as_object_mut().ok_or(malformed("refdata object"))?;
+    if text(doc, "type")? != "refdata" {
+        return Err(malformed("type").into());
+    }
+    match doc.remove("data").ok_or(PlanError::Missing("data"))? {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(data) => Ok(data),
+        _ => Err(malformed("data").into()),
+    }
+}
+
+/// The enums page's SymbolStatus as our trading status; `None` for any other name.
+pub(crate) fn symbol_status(name: &str) -> Option<TradingStatus> {
+    match name {
+        "ACTIVE" => Some(TradingStatus::Trading),
+        "INACTIVE" => Some(TradingStatus::Halted),
+        "DELISTED" => Some(TradingStatus::Delisted),
+        _ => None,
+    }
+}
+
 fn draft(
     m: &Map<String, Value>,
     scope: &DecodeScope<'_>,
 ) -> Result<InstrumentSpecDraft, PlanError> {
-    let status = match text(m, "status")? {
-        "ACTIVE" => TradingStatus::Trading,
-        "INACTIVE" => TradingStatus::Halted,
-        "DELISTED" => TradingStatus::Delisted,
-        _ => return Err(malformed("status").into()),
-    };
+    let status = symbol_status(text(m, "status")?).ok_or(malformed("status"))?;
     let base = asset(m, "base_asset")?;
     let quote = asset(m, "quote_asset")?;
     let settle_ccy = asset(m, "margin_asset")?;

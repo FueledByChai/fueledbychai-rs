@@ -236,7 +236,12 @@ holds two of them for one pull request. The rules after the three roles bind all
   trades and the order book), its order-entry capabilities (`src/exec`, 0054) and its factory
   (`src/factory.rs`, market data and order entry, 0072),
   `crates/venues/fbc-venue-binance-usdm` with its market-data-only factory and codec,
-  `crates/venues/fbc-venue-qfex` with its read-only public MDS factory and codec (0117), under
+  `crates/venues/fbc-venue-qfex` with its read-only public MDS factory and codec (0117), with both
+  `qfex.status_interval` and `qfex.status_max_age` set, in any mode, the status poll beside its
+  socket, reading each subscribed market from `GET /refdata?ticker=`, a lost read changing nothing
+  and a market no read has shown for the maximum age reported `Halted` (`src/status.rs`, 0178;
+  `tests/status.rs` and, in the runtime, `tests/status_stub.rs`, sharing `tests/status_harness/`,
+  on `fixtures/qfex/rest/status/`), under
   `qfex.exec.mode` `production_reconnecting` (0175) what `production_supervised` gives but every
   connection epoch served, each a fresh start with no order open and the position the account
   holds on the symbols the spec table holds (one on any other symbol ends the epoch); its item 6

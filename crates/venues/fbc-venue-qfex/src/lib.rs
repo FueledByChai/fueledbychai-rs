@@ -51,6 +51,15 @@
 //! The public WebSocket and its `bbo`, `level2`, `trade`, `mark_price`, `underlier` and
 //! `funding` messages are documented at <https://docs.qfex.com/websocket/main> and the
 //! corresponding MDS channel pages; [`QfexMd`] says what each becomes.
+//!
+//! Where the consumer sets both [`KEY_STATUS_INTERVAL`] and [`KEY_STATUS_MAX_AGE`], which need
+//! [`KEY_REST_URL`] and [`KEY_REST_TIMEOUT`] beside them, each subscribed market's trading status is
+//! read again from `GET /refdata` on a poll endpoint beside that socket, in every mode, and reported
+//! as [`MdEvent::Status`](fbc_core::MdEvent) each time it changes (decision 0178). The consumer
+//! passes it on as `PlanVenue::status` to `fbc-oms`'s planner, which plans no place and no amend on
+//! a halted market, reducing orders included (decision 0111). A lost read changes nothing, but a
+//! market no read has shown for the maximum age is reported halted until an answer shows it again:
+//! an outage of QFEX's REST that long holds back a Flatten though QFEX halted nothing.
 
 pub mod account_reads;
 pub mod auth;
@@ -61,6 +70,7 @@ mod md;
 pub mod probe;
 mod rate;
 pub mod sign;
+mod status;
 mod trade_rate;
 
 use std::collections::BTreeSet;
@@ -68,14 +78,15 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use fbc_core::{
     AccountKey, AccountSummary, AssetKey, BookId, ConfigError, ConfigScope, EndpointPlan,
-    ExecCodec, ExecEndpoint, FieldSpec, FieldUnit, HttpPlan, InstrumentSpecDraft, MdCodec,
-    MdTransport, Secrets, SpecTable, StreamId, Subscription, SymbolError, TouchSourceId, VenueCaps,
-    VenueConfig, VenueError, VenueFactory, WireUrl,
+    ExecCodec, ExecEndpoint, FeedSource, FieldSpec, FieldUnit, HttpPlan, InstrumentSpecDraft,
+    MdCodec, MdTransport, Secrets, SpecTable, StreamId, Subscription, SymbolError, TouchSourceId,
+    VenueCaps, VenueConfig, VenueError, VenueFactory, WireUrl,
 };
 
 use md::channel;
 pub use md::{QfexMd, QfexMdCounts};
 use probe::ExecMode;
+pub use status::{KEY_STATUS_INTERVAL, KEY_STATUS_MAX_AGE, STATUS_STREAM};
 
 /// The public MDS WebSocket URL, e.g. `wss://mds.qfex.com`.
 pub const KEY_MDS_URL: &str = "qfex.mds_url";
@@ -107,6 +118,9 @@ const SCHEMA: &[FieldSpec] = &[
         unit: FieldUnit::Duration,
         doc: "positive public REST request timeout as <n>ms or <n>s",
     },
+    // Both or neither, in every mode (decision 0178 item 1).
+    status::STATUS_INTERVAL_FIELD,
+    status::STATUS_MAX_AGE_FIELD,
     // Read by `exec_account_key` (decision 0122).
     auth::ACCOUNT_ID_FIELD,
     auth::ACCOUNT_KEY_FIELD,
@@ -208,15 +222,20 @@ impl VenueFactory for Qfex {
     }
 
     /// Market data only, or with the probe's order entry under a probe mode, or under
-    /// `production_supervised` with decision 0166's (its item 5).
+    /// `production_supervised` with decision 0166's (its item 5); its trading status polled where
+    /// both status keys are set (decision 0178 item 1).
     fn caps(&self, cfg: &VenueConfig) -> Result<VenueCaps, ConfigError> {
         let mode = probe::exec_mode(cfg)?;
         mds_url(cfg)?;
-        Ok(match mode {
+        let mut caps = match mode {
             ExecMode::MarketData => caps::caps(),
             ExecMode::Probe(_) => caps::probe_caps(),
             ExecMode::Supervised(_) => caps::supervised_caps(),
-        })
+        };
+        if status::settings(cfg)?.is_some() {
+            caps.md.status = FeedSource::Poll;
+        }
+        Ok(caps)
     }
 
     /// The consumer's account key `cfg` binds its explicitly selected provider account to
@@ -236,6 +255,7 @@ impl VenueFactory for Qfex {
         cfg: &VenueConfig,
     ) -> Result<HttpPlan<Vec<InstrumentSpecDraft>>, VenueError> {
         probe::exec_mode(cfg)?;
+        status::settings(cfg)?;
         discover::plan(cfg)
     }
 
@@ -247,23 +267,38 @@ impl VenueFactory for Qfex {
     ) -> Result<Vec<EndpointPlan>, VenueError> {
         probe::exec_mode(cfg)?;
         let url = mds_url(cfg)?;
+        let poll = status::settings(cfg)?;
         for sub in subs {
             channel(specs, *sub)?;
         }
         if subs.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(vec![EndpointPlan {
+        let subs: Vec<Subscription> = subs.iter().copied().collect();
+        let mut plans = vec![EndpointPlan {
             stream: StreamId(0),
             transport: MdTransport::Socket {
                 url: WireUrl::plain(url.to_owned()),
             },
-            subs: subs.iter().copied().collect(),
-        }])
+            subs: subs.clone(),
+        }];
+        if let Some(poll) = poll {
+            plans.push(EndpointPlan {
+                stream: STATUS_STREAM,
+                transport: MdTransport::Poll {
+                    base_url: WireUrl::plain(poll.origin),
+                },
+                subs,
+            });
+        }
+        Ok(plans)
     }
 
-    fn md_codec(&self, _cfg: &VenueConfig, ep: &EndpointPlan) -> Box<dyn MdCodec> {
-        Box::new(QfexMd::new(ep.stream))
+    fn md_codec(&self, cfg: &VenueConfig, ep: &EndpointPlan) -> Box<dyn MdCodec> {
+        match &ep.transport {
+            MdTransport::Socket { .. } => Box::new(QfexMd::new(ep.stream)),
+            MdTransport::Poll { .. } => Box::new(status::QfexStatus::new(cfg)),
+        }
     }
 
     /// Nothing, or under a probe mode or either production mode exactly one order-entry
