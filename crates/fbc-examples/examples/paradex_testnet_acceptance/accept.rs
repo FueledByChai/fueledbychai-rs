@@ -60,8 +60,8 @@ use fbc_oms::{
 };
 use fbc_runtime::http::{Bytes, Method, Request};
 use fbc_runtime::{
-    Connector, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig, IngestClock, Journal,
-    RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
+    Connector, EndCause, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig, IngestClock,
+    Journal, RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
 };
 use fbc_venue_paradex::ParadexFactory;
 use fbc_venue_paradex::exec::{open_orders_request, order_history_request, positions_request};
@@ -713,6 +713,10 @@ impl ExecHandler for Tap {
         self.tracker.borrow_mut().saw(&env.body);
         self.inner.on_exec(env);
         self.sample();
+    }
+
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.inner.on_epoch_cause(key, cause);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {

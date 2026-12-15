@@ -28,9 +28,9 @@ use fbc_oms::{
     MarketCapsConfig, PreTradeCaps, Registry,
 };
 use fbc_runtime::{
-    Connector, ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig, InFlight,
-    IngestClock, ProxyConfig, RateLimiter, ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds,
-    SafetyReserve, WriteStall,
+    Connector, EndCause, ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig,
+    InFlight, IngestClock, ProxyConfig, RateLimiter, ReconnectPacing, ReservedBound,
+    ResyncDeadline, RpcIds, SafetyReserve, WriteStall,
 };
 
 static TOY: ToyFactory = ToyFactory;
@@ -238,6 +238,10 @@ impl ExecHandler for Timed {
             self.seen.borrow_mut().authenticated = Some(env.stamp.recv_mono);
         }
         self.link.borrow_mut().on_exec(env);
+    }
+
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.link.borrow_mut().on_epoch_cause(key, cause);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {

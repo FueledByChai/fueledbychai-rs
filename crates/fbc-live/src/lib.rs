@@ -20,7 +20,8 @@
 //!   once the host takes it back ([`Link::host_withdrew`](link::Link::host_withdrew), from
 //!   `Decide::withdrawn`, handing back whole one it left unrecorded). Its
 //!   [`LinkHandler`](link::LinkHandler) is a session's handler that hands each call to the link and
-//!   then calls the consumer's wake, a closure. Once the link notes a cancel not ours,
+//!   then, but after an epoch's cause, calls the consumer's wake, a closure. Each connection epoch's
+//!   end is a note that says why it ended. Once the link notes a cancel not ours,
 //!   [`Link::cancels_not_ours_seen`](link::Link::cancels_not_ours_seen) holds for good. The
 //!   consumer runs fbc-oms's Unknown ladder through it on its own timer
 //!   ([`Link::ladder`](link::Link::ladder)), which queries each order on the ladder and sends each

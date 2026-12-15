@@ -1,6 +1,7 @@
 //! `fbc_live::link::LinkHandler` hands each of a session handler's six calls to its `Link` and
 //! then calls the consumer's wake, once per call, with the link no longer borrowed (decision 0155
-//! item 2; the sixth, an on-demand resync's report, decision 0171 item 10). The same calls on
+//! item 2; the sixth, an on-demand resync's report, decision 0171 item 10), and why a connection
+//! epoch ended, told right before its end, with no wake of its own (FBC-dmlw). The same calls on
 //! `Link` itself, for a consumer's own handler, note the same.
 
 use std::cell::RefCell;
@@ -13,7 +14,7 @@ use fbc_core::{
 };
 use fbc_live::link::{ENDED_UNSAID, Link, LinkHandler, Note, OnDemand};
 use fbc_oms::{FillLedger, LadderConfig, LedgerConfig, Registry};
-use fbc_runtime::{ExecHandler, OnDemandResync};
+use fbc_runtime::{EndCause, ExecHandler, OnDemandResync};
 
 /// A link over a fresh registry under the conformance toy's order caps.
 fn link() -> Link {
@@ -113,6 +114,33 @@ fn the_handler_hands_each_call_to_the_link_then_wakes_the_consumer_once() {
     }
     // The epoch's end was reported to the registry at its last envelope.
     assert_eq!(link.registry().order_entry_epoch_end(), Some(MonoNs(100)));
+}
+
+#[test]
+fn the_handler_hands_why_an_epoch_ended_to_the_link_and_wakes_the_consumer_at_the_end_alone() {
+    // FBC-dmlw: the cause notes nothing, so no one is woken for it; the end, told next, names it.
+    let mut own = link();
+    let link = Rc::new(RefCell::new(link()));
+    let woken = Rc::new(RefCell::new(0));
+    let mut h = LinkHandler {
+        link: Rc::clone(&link),
+        wake: Box::new({
+            let woken = Rc::clone(&woken);
+            move || *woken.borrow_mut() += 1
+        }),
+    };
+    h.on_epoch_cause(KEY, &EndCause::Silence);
+    assert_eq!((*woken.borrow(), link.borrow().notes().len()), (0, 0));
+    h.on_epoch_end(KEY);
+    assert_eq!((*woken.borrow(), link.borrow().notes().len()), (1, 1));
+    own.on_epoch_cause(KEY, &EndCause::Silence);
+    own.on_epoch_end(KEY);
+    for link in [&*link.borrow(), &own] {
+        assert!(matches!(
+            link.notes(),
+            [Note::EpochEnd { key: KEY, why }] if *why == EndCause::Silence.to_string()
+        ));
+    }
 }
 
 #[test]

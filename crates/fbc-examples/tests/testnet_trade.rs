@@ -4940,8 +4940,8 @@ async fn a_refused_auth_frame_is_shown_with_its_code_and_never_the_token_it_echo
 #[tokio::test]
 async fn a_connection_the_venue_closed_is_named_and_the_run_goes_on_on_the_next() {
     // The venue closes the first connection as it opens: the session reconnects, and the
-    // round trip completes on the second. The run says the first ended, and that the runtime
-    // does not say why (FBC-dmlw).
+    // round trip completes on the second. The run says the first ended, and that the venue
+    // closed it (FBC-dmlw).
     let placed = Arc::new(Mutex::new(Placed::default()));
     let with = responder(Arc::clone(&placed));
     let mut script = vec![Step::Accept, Step::Close { conn: 0 }, Step::Accept];
@@ -4957,9 +4957,8 @@ async fn a_connection_the_venue_closed_is_named_and_the_run_goes_on_on_the_next(
     stub.finished().await.unwrap();
     assert!(
         printed.contains(
-            "NOTE the order socket's connection ConnKey { conn: 0, epoch: 0 } ended: the socket \
-             closed or failed, a write stalled, or the session ended it with no reason told \
-             (fbc-runtime does not say which yet, FBC-dmlw)"
+            "NOTE the order socket's connection ConnKey { conn: 0, epoch: 0 } ended: the venue \
+             closed it, giving no code; the session reconnects, logs in and arms again"
         ),
         "{printed}"
     );
@@ -4972,13 +4971,48 @@ async fn a_connection_the_venue_closed_is_named_and_the_run_goes_on_on_the_next(
 }
 
 #[tokio::test]
+async fn a_close_frames_code_and_reason_are_printed_and_never_the_token_the_reason_echoes() {
+    // FBC-dmlw: the venue closes the first connection with a code and a reason, free text of its
+    // own that here echoes the session token. The line says why the connection ended, the code
+    // and the reason's words, the token withheld as a refused login's is.
+    let placed = Arc::new(Mutex::new(Placed::default()));
+    let with = responder(Arc::clone(&placed));
+    let close = Step::CloseWith {
+        conn: 0,
+        code: 1008,
+        reason: format!("bearer {TOKEN} expired"),
+    };
+    let mut script = vec![Step::Accept, close, Step::Accept];
+    script.extend((0..8).map(|_| Step::Respond {
+        conn: 1,
+        with: with.clone(),
+    }));
+    let stub = StubServer::start(WsScript::new(script), routes())
+        .await
+        .unwrap();
+    let opts = options(&stub, "10");
+    let (report, printed) = run_against(&opts).await;
+    stub.finished().await.unwrap();
+    assert!(
+        printed.contains(
+            "NOTE the order socket's connection ConnKey { conn: 0, epoch: 0 } ended: the venue \
+             closed it (code 1008: bearer <withheld> expired); the session reconnects, logs in \
+             and arms again"
+        ),
+        "{printed}"
+    );
+    no_credential_in(&printed);
+    assert!(report.ok, "{printed}");
+}
+
+#[tokio::test]
 async fn a_connections_end_names_a_venue_error_only_when_the_codec_closed_on_it() {
     // FBC-mecp: three connections, each authenticated. On the first the venue refuses the first
     // private channel, on which the codec closes the connection, so its end names the refusal.
     // On the second the venue sends an error frame with no id, which the codec reports with the
     // connection kept open, and then closes the socket: the error is told as it comes, and the
-    // end names no reason. On the third the run arms and resyncs, and places nothing, since a
-    // venue error after the login leaves it uncertain.
+    // end says that the venue closed it (FBC-dmlw). On the third the run arms and resyncs, and
+    // places nothing, since a venue error after the login leaves it uncertain.
     let placed = Arc::new(Mutex::new(Placed::default()));
     let with = responder(Arc::clone(&placed));
     let refuse = Responder::new(|frame| {
@@ -5033,7 +5067,7 @@ async fn a_connections_end_names_a_venue_error_only_when_the_codec_closed_on_it(
     };
     assert_eq!(ended(0).1, "-32602: no such channel", "{printed}");
     let (end, why) = ended(1);
-    assert_eq!(why, link::ENDED_UNSAID, "{printed}");
+    assert_eq!(why, "the venue closed it, giving no code", "{printed}");
     let told = "venue error naming no request: Other, -32700: Parse error\n";
     assert!(printed[..end].contains(told), "{printed}");
     assert_eq!(

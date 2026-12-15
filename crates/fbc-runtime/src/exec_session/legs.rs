@@ -20,9 +20,10 @@ use tokio::time::Instant;
 
 use super::{
     Decoding, DrainRun, Drained, ExecHandler, ExecSessionError, Feed, Sink, context, poll_drained,
-    read_drained, together,
+    read_drained, tell_end, together,
 };
 use crate::auth::HandshakeHeaders;
+use crate::end_cause::{EndCause, read_end};
 use crate::in_process::Link;
 use crate::journal::Journal;
 use crate::liveness::Alive;
@@ -224,6 +225,7 @@ impl Leg {
     /// Rotates epoch `key`: counted, and ended with no floor to wait (decision 0160 item 6).
     fn rotate(&mut self, feed: &mut Feed<'_>, key: ConnKey) -> Result<(), ExecSessionError> {
         self.core.counters.rotations += 1;
+        self.core.note_end(EndCause::Rotation);
         self.end(feed, key, Then::Rotate)
     }
 
@@ -271,16 +273,29 @@ impl Leg {
         Some(stamp)
     }
 
-    /// Ends epoch `key`: its buckets forgotten, its HTTP requests' deadlines standing, its close
-    /// journaled (unless it was as the control dropped) and the handler told. A drop also tells
-    /// the pacing and opens the next epoch, to be connected as the pacing allows; a rotation
-    /// opens the next with no floor to wait, within the budget (decision 0160); a stop or a
-    /// session error leaves no attempt to come.
+    /// Ends epoch `key` for what was noted as its cause ([`Core::note_end`]), as
+    /// [`Self::end_for`] does.
     fn end(
         &mut self,
         feed: &mut Feed<'_>,
         key: ConnKey,
         then: Then,
+    ) -> Result<(), ExecSessionError> {
+        let cause = self.core.end_cause();
+        self.end_for(feed, key, then, &cause)
+    }
+
+    /// Ends epoch `key`: its buckets forgotten, its HTTP requests' deadlines standing, its close
+    /// journaled (unless it was as the control dropped) and the handler told, with `cause`. A
+    /// drop also tells the pacing and opens the next epoch, to be connected as the pacing allows;
+    /// a rotation opens the next with no floor to wait, within the budget (decision 0160); a stop
+    /// or a session error leaves no attempt to come.
+    fn end_for(
+        &mut self,
+        feed: &mut Feed<'_>,
+        key: ConnKey,
+        then: Then,
+        cause: &EndCause,
     ) -> Result<(), ExecSessionError> {
         self.state = State::Waiting(None);
         self.ws = None;
@@ -290,7 +305,7 @@ impl Leg {
         if self.closed_early.take() != Some(key) {
             self.core.control(|| ControlEvent::Closed(key));
         }
-        feed.handler.on_epoch_end(key);
+        tell_end(&mut *feed.handler, key, cause);
         if then != Then::Stop {
             let now = Instant::now();
             if then == Then::Drop {
@@ -372,17 +387,17 @@ impl Legs {
 
     /// The streams whose reconnect a leg's core did not execute because the session drains
     /// ([`Core::reconnects_dropped`]), taken from every leg.
-    pub(super) fn take_reconnects_dropped(&mut self) -> Vec<StreamId> {
+    pub(super) fn take_reconnects_dropped(&mut self) -> Vec<(StreamId, &'static str)> {
         let legs = self.legs.iter_mut();
         let dropped = legs.map(|leg| std::mem::take(&mut leg.core.reconnects_dropped));
         dropped.flatten().collect()
     }
 
-    /// Whether a leg's core did not execute a reconnect of `stream` because the session drains
-    /// ([`Core::reconnects_dropped`]).
-    pub(super) fn reconnect_dropped(&self, stream: StreamId) -> bool {
+    /// The reason the codec gave for a reconnect of `stream` a leg's core did not execute because
+    /// the session drains ([`Core::reconnect_dropped`]).
+    pub(super) fn reconnect_dropped(&self, stream: StreamId) -> Option<&'static str> {
         let mut legs = self.legs.iter();
-        legs.any(|leg| leg.core.reconnects_dropped.contains(&stream))
+        legs.find_map(|leg| leg.core.reconnect_dropped(stream))
     }
 
     /// Every leg journals into `journal` from now on.
@@ -447,22 +462,28 @@ impl Legs {
         }
     }
 
-    /// The run ended: each open leg's epoch ends, journaled closed with a frame waiting on it
-    /// stamped behind the close ([`Self::stop`]) and its socket closed (a close frame, if the
-    /// buckets admit one) when the session stopped, closed so once `drained` after every input
-    /// the drain took (decision 0169 item 6), retired as a drop when it failed, as the order
-    /// connection's (0053), the handler told; no leg connects again, and the requests still in
-    /// flight are dropped.
+    /// The run ended, in an error when `failed`: each open leg's epoch ends, journaled closed with
+    /// a frame waiting on it stamped behind the close ([`Self::stop`]) and its socket closed (a
+    /// close frame, if the buckets admit one) when the session stopped, closed so once drained
+    /// after every input the drain took (decision 0169 item 6), retired as a drop when it failed,
+    /// as the order connection's (0053), the handler told which of the three ended it, whatever the
+    /// leg noted (FBC-dmlw); no leg connects again, and the requests still in flight are dropped.
     pub(super) fn finish(
         &mut self,
         feed: &mut Feed<'_>,
-        drained: bool,
+        failed: bool,
     ) -> Result<(), ExecSessionError> {
         let stopped = stopped(feed);
         if stopped {
             self.stop(&*feed.codec);
         }
-        let closing = stopped || drained;
+        // A run that ended in no error was stopped or drained.
+        let closing = stopped || !failed;
+        let cause = match (failed, stopped) {
+            (true, _) => EndCause::Failed,
+            (false, true) => EndCause::Stopped,
+            (false, false) => EndCause::Drained,
+        };
         for leg in &mut self.legs {
             leg.core.http.clear();
             if let Some(key) = leg.open_key() {
@@ -470,7 +491,7 @@ impl Legs {
                     close(socket, &leg.core.rates, key);
                 }
                 let then = if closing { Then::Stop } else { Then::Drop };
-                leg.end(feed, key, then)?;
+                leg.end_for(feed, key, then, &cause)?;
             }
             leg.state = State::Waiting(None);
         }
@@ -495,7 +516,7 @@ impl Legs {
                     leg.core.control(|| ControlEvent::Closed(key));
                 }
                 if let Some(handler) = handler.as_deref_mut() {
-                    handler.on_epoch_end(key);
+                    tell_end(handler, key, &EndCause::RunDropped);
                 }
             }
         }
@@ -547,7 +568,7 @@ pub(super) async fn take(
         LegWake::Dialed(Some(link)) => {
             leg.core.pacer.opened();
             let key = leg.core.current();
-            leg.core.control(|| ControlEvent::Opened(key));
+            leg.core.opened(key);
             (leg.state, leg.ws) = (State::Open(key), Some(link));
             // The window and the rotation run from the open, before `on_open` (decision 0160).
             leg.alive = Some(Alive::open(true, None, leg.silence, leg.rotate_after).0);
@@ -574,11 +595,16 @@ pub(super) async fn take(
             let origin = leg.decode(feed, key, rx, &message, &mut fx);
             execute(leg, feed, fx, origin).await?
         }
-        LegWake::Frame(..) => false,
+        LegWake::Frame(end, ..) => {
+            let why = read_end(end.and_then(Result::err).as_ref());
+            leg.core.note_end(EndCause::Lost(why));
+            false
+        }
         // A silence ends the epoch as a drop below, the socket let go with no close frame
         // (decision 0160 item 3).
         LegWake::Silent => {
             leg.core.counters.silences += 1;
+            leg.core.note_end(EndCause::Silence);
             false
         }
         // A rotation takes no command, since a leg carries none (decision 0115 item 1), and lets

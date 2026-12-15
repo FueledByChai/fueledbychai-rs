@@ -31,6 +31,7 @@ use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
+use common::causes::HeardLog;
 use common::toy::ToyVenue;
 use common::{ScriptedHttp, ScriptedWs, hanging, refusing};
 use exec_toy::{EXEC_STREAM, OWN_NS, ToyExec, ToySigner};
@@ -45,11 +46,11 @@ use fbc_core::{
     VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueMode, WallNs, WireSlice,
     WireUrl,
 };
-use fbc_journal::{ControlEvent, JournalSink, Record, RecordRef, Recorded};
+use fbc_journal::{ControlEvent, JournalSink, Record, RecordRef, Recorded, WsControl};
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
-    BucketKey, Connector, DrainBound, ExecControl, ExecCounters, ExecHandler, ExecOrders,
-    ExecReplay, ExecReplayConfig, ExecReplayCounters, ExecSession, ExecSessionConfig,
+    BucketKey, Cause, Connector, DrainBound, EndCause, ExecControl, ExecCounters, ExecHandler,
+    ExecOrders, ExecReplay, ExecReplayConfig, ExecReplayCounters, ExecSession, ExecSessionConfig,
     ExecSessionError, InProcessStream, IngestClock, Input, Journal, Ladder, Member, OrderEntryPeer,
     ProxyConfig, RateLimiter, ReconnectPacing, ResyncRefusal, SafetyReserve, SessionError,
     ShardHost, SubmitRefusal, WriteStall,
@@ -580,7 +581,7 @@ enum Heard {
     Undecoded(ConnKey),
 }
 
-type Log = Rc<RefCell<Vec<Heard>>>;
+type Log = Rc<HeardLog<Heard>>;
 
 /// A handler that keeps what it hears; holding the session's control, it drops it on the first
 /// `ReduceOnly` mode.
@@ -600,17 +601,24 @@ impl Keep {
 
 impl ExecHandler for Keep {
     fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.log.causes.other();
         if matches!(env.body, ExecEvent::Mode { mode, .. } if mode == VenueMode::ReduceOnly) {
             drop(self.control.borrow_mut().take());
         }
         self.log.borrow_mut().push(Heard::Event(Box::new(env)));
     }
 
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.log.causes.cause(key, cause);
+    }
+
     fn on_epoch_end(&mut self, key: ConnKey) {
+        self.log.causes.end(key);
         self.log.borrow_mut().push(Heard::End(key));
     }
 
     fn on_decode_error(&mut self, key: ConnKey) {
+        self.log.causes.other();
         self.log.borrow_mut().push(Heard::Undecoded(key));
     }
 }
@@ -636,6 +644,19 @@ fn ends(log: &Log) -> Vec<(usize, ConnKey)> {
         }
     }
     ends
+}
+
+/// Why each epoch ended, as the handler was told right before its end (FBC-dmlw), in order.
+fn why(log: &Log) -> Vec<(ConnKey, EndCause)> {
+    log.causes.told()
+}
+
+/// The venue's close frame that carried neither a code nor a reason, as [`common::Peer`] sends.
+const CLOSED: EndCause = EndCause::VenueClosed(None);
+
+/// The codec's reconnect for `reason`.
+fn asked(reason: &'static str) -> EndCause {
+    EndCause::Reconnect { reason }
 }
 
 /// Waits, in real time, until `done` holds.
@@ -771,6 +792,12 @@ async fn each_endpoint_opens_its_own_epochs_with_its_nonces_routes_frames_and_re
     // The account stream's first epoch ended alone, after its events and before its second's;
     // the stop ended both connections' epochs.
     assert_eq!(ends(&log), [(3, acct(0)), (5, key(0)), (5, acct(1))]);
+    let causes = [
+        (acct(0), CLOSED),
+        (key(0), EndCause::Stopped),
+        (acct(1), EndCause::Stopped),
+    ];
+    assert_eq!(why(&log), causes);
     let undecoded = log.borrow();
     let undecoded = undecoded.iter().filter_map(|h| match h {
         Heard::Undecoded(key) => Some(*key),
@@ -840,6 +867,12 @@ async fn a_drop_of_the_order_connection_reconnects_it_paced_while_the_account_st
     let envs = events(&log);
     assert_eq!(envs[0].stamp.conn, acct(0));
     assert_eq!(ends(&log), [(0, key(0)), (1, key(1)), (1, acct(0))]);
+    let causes = [
+        (key(0), CLOSED),
+        (key(1), EndCause::Stopped),
+        (acct(0), EndCause::Stopped),
+    ];
+    assert_eq!(why(&log), causes);
     assert_eq!(session.counters().refused_effects, 1);
     assert_eq!(session.current(), key(1));
 }
@@ -883,6 +916,49 @@ async fn the_arm_and_resync_answered_on_the_account_stream_ready_the_order_conne
     let stamps: Vec<_> = events(&log).iter().map(|e| e.stamp.conn).collect();
     assert_eq!(stamps, [key(0), acct(0), acct(0), acct(0)]);
     assert_eq!(session.counters().arm_failures, 0);
+}
+
+/// FBC-dmlw: the account stream's ends are told as the order connection's are. The venue's close
+/// frame is told with its code and its reason, here one that holds a token, which neither `Debug`
+/// nor `Display` shows; a connection that ends with no close frame is told lost.
+#[tokio::test]
+async fn an_account_stream_the_venue_closes_and_one_that_is_lost_are_told_apart() {
+    let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
+    let (config, _) = setup(Two::leak(), &trade.url(), &account.url(), floor(10));
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let reason = format!("token {} expired", exec_toy::TOY_TOKEN);
+    let sent = reason.clone();
+    let script = async move {
+        let mut t = trade.accept().await;
+        let mut a = account.accept().await;
+        let _ = (t.recv().await, a.recv().await);
+        a.close_with(1008, &sent);
+        let mut a2 = account.accept().await;
+        let _ = a2.recv().await;
+        a2.cut();
+        let mut a3 = account.accept().await;
+        let _ = a3.recv().await;
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    let told = why(&log);
+    let [
+        (first, EndCause::VenueClosed(Some(close))),
+        (second, EndCause::Lost(Cause::Io(_) | Cause::Protocol(_))),
+        (order, EndCause::Stopped),
+        (third, EndCause::Stopped),
+    ] = &told[..]
+    else {
+        panic!("{told:?}");
+    };
+    assert_eq!([*first, *second, *third], [acct(0), acct(1), acct(2)]);
+    assert_eq!(*order, key(0));
+    assert_eq!((close.code(), close.raw_reason()), (1008, reason.as_str()));
+    for text in [format!("{told:?}"), told[0].1.to_string()] {
+        assert!(!text.contains(exec_toy::TOY_TOKEN), "{text}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -931,6 +1007,14 @@ async fn a_reconnect_one_endpoints_input_asks_for_ends_only_the_epoch_of_the_str
         ends(&log),
         [(0, acct(0)), (1, key(0)), (1, key(1)), (1, acct(1))]
     );
+    // Each told the reason the codec gave, though another connection's input asked (FBC-dmlw).
+    let causes = [
+        (acct(0), asked("bye")),
+        (key(0), asked("bye")),
+        (key(1), EndCause::Stopped),
+        (acct(1), EndCause::Stopped),
+    ];
+    assert_eq!(why(&log), causes);
     assert_eq!(session.counters().refused_effects, 2);
     assert_eq!(venue.opens_on(EXEC_STREAM).len(), 2);
     assert_eq!(venue.opens_on(ACCOUNT).len(), 2);
@@ -1021,6 +1105,25 @@ impl JournalSink for Kept {
     }
 }
 
+/// Whether `r` is the close frame the session heard in epoch `on`.
+fn closing_heard(r: &Record, on: ConnKey) -> bool {
+    matches!(r, Record::InboundControl { stamp, frame: WsControl::Close(_) } if stamp.conn == on)
+}
+
+/// Has the venue's `peer` of epoch `on` send a close frame and hold the connection open behind
+/// it, until the returned sender drops; returns once the session has heard the frame, as `kept`
+/// shows (FBC-dmlw).
+async fn close_heard(
+    peer: &common::Peer,
+    kept: &RefCell<Kept>,
+    on: ConnKey,
+) -> tokio::sync::oneshot::Sender<()> {
+    peer.close_with(1000, "done");
+    let held = peer.hold();
+    until(|| kept.borrow().0.iter().any(|r| closing_heard(r, on))).await;
+    held
+}
+
 #[tokio::test]
 async fn a_stop_on_an_account_event_closes_both_epochs_and_journals_the_frame_waiting_behind_it() {
     let (mut trade, mut account) = (ScriptedWs::start().await, ScriptedWs::start().await);
@@ -1045,6 +1148,8 @@ async fn a_stop_on_an_account_event_closes_both_epochs_and_journals_the_frame_wa
     let envs = events(&log);
     assert_eq!(envs.len(), 1);
     assert_eq!(ends(&log), [(1, key(0)), (1, acct(0))]);
+    let causes = [(key(0), EndCause::Stopped), (acct(0), EndCause::Stopped)];
+    assert_eq!(why(&log), causes);
     // Each connection's epoch journaled opened and closed once, the frame that waited stamped
     // after the account stream's close, so replay hands it to no codec.
     let records = kept.borrow().0.clone();
@@ -1089,6 +1194,7 @@ async fn a_stop_while_the_order_connection_connects_closes_the_account_stream() 
     run.unwrap();
     assert_eq!(events(&log).len(), 2);
     assert_eq!(ends(&log), [(2, acct(0))]);
+    assert_eq!(why(&log), [(acct(0), EndCause::Stopped)]);
     // A stop, not a drop: no epoch opened after it.
     assert_eq!(session.current_on(ACCOUNT), Some(acct(0)));
 }
@@ -1187,12 +1293,14 @@ async fn account_on_open_frames_that_can_never_fit_together_end_the_session() {
     assert_eq!(run.err(), Some(ExecSessionError::OpenNeverFits));
     // The epoch it opened is ended, the handler told, and retired as a drop.
     assert_eq!(ends(&log), [(0, acct(0))]);
+    assert_eq!(why(&log), [(acct(0), EndCause::Failed)]);
     assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
 }
 
 #[tokio::test]
 async fn a_nonce_source_refusing_the_account_streams_open_ends_the_session() {
-    // While the order connection still connects, and once it is open.
+    // While the order connection still connects, and once it is open, its venue's close frame
+    // heard.
     for trade_open in [false, true] {
         let mut trade = ScriptedWs::start().await;
         let (hung, _accepts) = hanging().await;
@@ -1209,16 +1317,22 @@ async fn a_nonce_source_refusing_the_account_streams_open_ends_the_session() {
             refuse_from: 2,
             log,
         });
-        let (mut session, _control) = ExecSession::new(config, |_| {}).unwrap();
+        let log = Log::default();
+        let (mut session, _control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+        let kept = Rc::new(RefCell::new(Kept::default()));
+        session.set_journal(Journal::new(Rc::clone(&kept)));
         let script = async move {
+            let mut held = None;
             if trade_open {
                 let mut t = trade.accept().await;
                 let _ = t.recv().await;
+                held = Some((close_heard(&t, &kept, key(0)).await, t));
             }
             // The account stream opens only now.
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             while let Some(Ok(_)) = ws.next().await {}
+            drop(held);
         };
         let (run, ()) = tokio::join!(session.run(), script);
         let refused = ExecSessionError::NonceRefused(NonceRefused::Exhausted);
@@ -1227,6 +1341,12 @@ async fn a_nonce_source_refusing_the_account_streams_open_ends_the_session() {
             Some(refused),
             "order connection open: {trade_open}"
         );
+        // The error is told over the close frame (FBC-dmlw).
+        let mut causes = vec![(acct(0), EndCause::Failed)];
+        if trade_open {
+            causes.insert(0, (key(0), EndCause::Failed));
+        }
+        assert_eq!(why(&log), causes);
     }
 }
 
@@ -1239,21 +1359,26 @@ async fn a_run_dropped_with_both_endpoints_open_has_their_epochs_ended_once() {
     let kept = Rc::new(RefCell::new(Kept::default()));
     session.set_journal(Journal::new(Rc::clone(&kept)));
     let watch = Rc::clone(&log);
-    tokio::select! {
+    // Each connection held open behind the close frame its venue sent, until the run is dropped.
+    let _held = tokio::select! {
         _ = session.run() => panic!("the run ended"),
-        () = async {
+        held = async {
             let mut t = trade.accept().await;
             let mut a = account.accept().await;
             let _ = (t.recv().await, a.recv().await);
             a.send("mode|m=halted");
             until(|| events(&watch).len() == 1).await;
-        } => {}
-    }
+            (close_heard(&t, &kept, key(0)).await, close_heard(&a, &kept, acct(0)).await)
+        } => held,
+    };
     assert!(ends(&log).is_empty());
     assert_eq!(session.run().await.err(), Some(ExecSessionError::Ended));
     assert_eq!(ends(&log), [(1, key(0)), (1, acct(0))]);
     drop(session);
     assert_eq!(ends(&log).len(), 2);
+    // The drop is told over the close frames (FBC-dmlw).
+    let dropped = EndCause::RunDropped;
+    assert_eq!(why(&log), [(key(0), dropped.clone()), (acct(0), dropped)]);
     // Each journaled closed once.
     let closed: Vec<ConnKey> = kept
         .borrow()
@@ -1289,6 +1414,10 @@ impl ExecHandler for ReadsEnded {
     fn on_exec(&mut self, env: Envelope<ExecEvent>) {
         self.on.on_exec(env);
         self.note("event");
+    }
+
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.on.on_epoch_cause(key, cause);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {
@@ -1867,6 +1996,9 @@ async fn a_silent_account_stream_ends_only_its_own_epoch_and_fires_no_timer_due_
     assert_eq!(session.counters().silences, u64::from(EPOCHS));
     assert_eq!(session.current(), key(0));
     assert_eq!(session.current_on(ACCOUNT), Some(acct(EPOCHS)));
+    let mut told: Vec<_> = (0..EPOCHS).map(|e| (acct(e), EndCause::Silence)).collect();
+    told.push((key(0), EndCause::Stopped));
+    assert_eq!(why(&log)[..told.len()], told);
 }
 
 /// The reverse: the order connection hears nothing within the window while the account stream
@@ -1909,6 +2041,12 @@ async fn a_silent_order_connection_leaves_the_account_stream_open() {
     drop(thaw);
     assert_eq!(session.counters().silences, 1);
     assert_eq!(session.current(), key(1));
+    let causes = [
+        (key(0), EndCause::Silence),
+        (key(1), EndCause::Stopped),
+        (acct(0), EndCause::Stopped),
+    ];
+    assert_eq!(why(&log), causes);
 }
 
 /// A venue that declares a 10 s order-entry lifetime, under a 2 s margin: each endpoint rotates
@@ -1963,6 +2101,14 @@ async fn each_endpoint_rotates_alone_before_the_venues_lifetime() {
     drop(thaw);
     let counters = session.counters();
     assert_eq!((counters.rotations, counters.silences), (2, 0));
+    let causes = [
+        (acct(0), CLOSED),
+        (key(0), EndCause::Rotation),
+        (acct(1), EndCause::Rotation),
+        (key(1), EndCause::Stopped),
+        (acct(2), EndCause::Stopped),
+    ];
+    assert_eq!(why(&log), causes);
     assert_eq!(session.current(), key(1));
     assert_eq!(session.current_on(ACCOUNT), Some(acct(2)));
 }
@@ -2025,6 +2171,10 @@ impl ExecHandler for MovesTheClock {
         let key = env.stamp.conn;
         self.keep.on_exec(env);
         self.heard(key);
+    }
+
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.keep.on_epoch_cause(key, cause);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {
@@ -2158,6 +2308,7 @@ async fn an_account_input_that_ends_its_epoch_as_its_rotation_falls_due_is_a_dro
     drop(thaw);
     let counters = session.counters();
     assert_eq!((counters.rotations, counters.silences), (0, 0));
+    assert_eq!(log.causes.of(CONN + 1)[0], asked("quit"));
     assert_eq!(heard_around_its_end(&log, acct(0)), (1, 0));
     assert_eq!(session.current(), key(1));
     assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
@@ -2219,6 +2370,7 @@ async fn an_account_window_run_out_by_an_input_on_its_rotations_turn_is_a_silenc
     drop(thaw);
     let counters = session.counters();
     assert_eq!((counters.rotations, counters.silences), (0, 1));
+    assert_eq!(log.causes.of(CONN + 1)[0], EndCause::Silence);
     assert_eq!(session.current(), key(1));
     assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
 }
@@ -2262,6 +2414,7 @@ async fn an_account_stream_that_hears_nothing_ends_one_window_after_its_open() {
     run.unwrap();
     drop(thaw);
     assert_eq!(session.counters().silences, 1);
+    assert_eq!(why(&log)[0], (acct(0), EndCause::Silence));
     assert_eq!(session.current(), key(0));
     assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
 }
@@ -2310,6 +2463,8 @@ async fn an_account_window_that_runs_out_as_its_rotation_falls_due_is_a_silence(
     drop(thaw);
     let counters = session.counters();
     assert_eq!((counters.silences, counters.rotations), (1, 1));
+    assert_eq!(log.causes.of(CONN + 1)[0], EndCause::Silence);
+    assert_eq!(log.causes.of(CONN)[0], EndCause::Rotation);
     assert_eq!(session.current(), key(1));
     assert_eq!(session.current_on(ACCOUNT), Some(acct(1)));
 }
@@ -2605,6 +2760,10 @@ impl ExecHandler for Drains {
         self.keep.on_exec(env);
     }
 
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.keep.on_epoch_cause(key, cause);
+    }
+
     fn on_epoch_end(&mut self, key: ConnKey) {
         self.keep.on_epoch_end(key);
     }
@@ -2670,7 +2829,7 @@ fn replayed(
     records: &[Record],
     cfg: &VenueConfig,
 ) -> (Log, ExecReplayCounters, fbc_runtime::ExactReport) {
-    let log = Log::default();
+    let log = Log::new(HeardLog::of_a_replay());
     let config = ExecReplayConfig {
         venue: Two::leak(),
         cfg: cfg.clone(),
@@ -2724,11 +2883,11 @@ const AFTER: [&str; 3] = ["mode|m=postonly", "mode|m=cancelonly", "relay|to=1"];
 
 /// The done line (decision 0169 items 2 to 4, 6 and 8): the drain asked from another thread
 /// while the order connection's write waits on a peer that stopped reading. What was already
-/// waiting on the order connection, what came to the account stream meanwhile with its close
-/// frame, and an HTTP result on each connection (one on each kept alive, whose exchange ends
-/// only on a later poll than the one that read it) are each handed on once the write completes,
-/// journaled before its epoch's `Closed`, with nothing they ask for written, no timer due
-/// meanwhile fired, and the cooperative budget spent twice on the way; a decoder replay of the
+/// waiting on the order connection, what came to the account stream meanwhile, each with its
+/// close frame, and an HTTP result on each connection (one on each kept alive, whose exchange
+/// ends only on a later poll than the one that read it) are each handed on once the write
+/// completes, journaled before its epoch's `Closed`, with nothing they ask for written, no timer
+/// due meanwhile fired, and the cooperative budget spent twice on the way; a decoder replay of the
 /// journal hands on the same, and exact replay counts what was not written.
 #[tokio::test(start_paused = true)]
 async fn a_drain_hands_on_every_frame_and_http_result_received_on_both_connections_and_replays_them()
@@ -2759,8 +2918,10 @@ async fn a_drain_hands_on_every_frame_and_http_result_received_on_both_connectio
         };
         a.send("ask|path=/held2");
         let held2 = http.request().await;
-        // Frames waiting behind one whose write the order connection's peer holds back.
+        // Frames, then a close frame, waiting behind one whose write the order connection's peer
+        // holds back.
         t.send_all(BEHIND.map(str::to_owned));
+        t.close_with(1000, "done");
         let release = t.hold();
         settle(|| in_write(&watch)).await;
         // The call, from another thread; the timer falls due while the write waits.
@@ -2805,6 +2966,10 @@ async fn a_drain_hands_on_every_frame_and_http_result_received_on_both_connectio
     ];
     assert_eq!(on, want);
     assert_eq!(ends(&log), [(6, key(0)), (6, acct(0))]);
+    // Both by the drain, told apart from a stop: the control dropped only once the run returned
+    // (FBC-dmlw); the close frame each connection's venue sent before it is not why it ended.
+    let causes = [(key(0), EndCause::Drained), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     let undecoded = log
         .borrow()
         .iter()
@@ -2815,7 +2980,7 @@ async fn a_drain_hands_on_every_frame_and_http_result_received_on_both_connectio
         told(&log)
     );
     let counters = session.counters();
-    assert_eq!((counters.drained, counters.drains_cut), (12, 0));
+    assert_eq!((counters.drained, counters.drains_cut), (13, 0));
     assert_eq!((counters.decode_errors, counters.attempts), (1, 2));
     assert_eq!(counters.refused_effects, 0);
     assert_eq!(session.stale(Input::Event), 0);
@@ -2844,13 +3009,13 @@ async fn a_drain_hands_on_every_frame_and_http_result_received_on_both_connectio
     let drained = |r: &Record| {
         let on_trade = BEHIND[1..].iter().any(|text| inbound(r, key(0), text));
         let on_acct = AFTER.iter().any(|text| inbound(r, acct(0), text));
-        let closing = matches!(r, Record::InboundControl { stamp, .. } if stamp.conn == acct(0));
+        let closing = closing_heard(r, key(0)) || closing_heard(r, acct(0));
         on_trade || on_acct || closing || matches!(r, Record::HttpResult { .. })
     };
     let at: Vec<usize> = (0..records.len())
         .filter(|&i| drained(&records[i]))
         .collect();
-    assert_eq!(at.len(), 12, "{at:?}");
+    assert_eq!(at.len(), 13, "{at:?}");
     assert!(at.iter().all(|&i| big < i && i < closed), "{at:?}");
     let written = big + first(&records[big..], |r| matches!(r, Record::WriteResult { .. }));
     let out = |r: &Record| matches!(r, Record::Outbound { .. } | Record::HttpRequest { .. });
@@ -3030,6 +3195,8 @@ async fn a_drain_while_the_order_connection_waits_to_reconnect_drains_the_accoun
     ];
     assert_eq!(on, want);
     assert_eq!(ends(&log), [(0, key(0)), (2, acct(0))]);
+    let causes = [(key(0), CLOSED), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     let reports = reports.borrow();
     assert!(
         matches!(reports[..], [(_, Err(NotSentReason::Disconnected))]),
@@ -3084,6 +3251,8 @@ async fn a_drain_whose_bound_passes_is_cut_and_a_second_call_keeps_the_first_bou
     let counters = session.counters();
     assert_eq!((counters.drained, counters.drains_cut), (1, 1));
     assert_eq!(ended(&log), [key(0), acct(0)]);
+    let causes = [(key(0), EndCause::Drained), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
 }
 
 /// Dropping the control while the drain runs, here as the handler is handed a drained event,
@@ -3131,6 +3300,9 @@ async fn dropping_the_control_during_a_drain_stops_it_and_stamps_the_frame_waiti
     assert!(closed < waited, "{records:?}");
     assert_eq!(session.counters().drained, 1);
     assert_eq!(ended(&log), [key(0), acct(0)]);
+    // A stop during the drain is a stop, on both (0169 item 7).
+    let causes = [(key(0), EndCause::Stopped), (acct(0), EndCause::Stopped)];
+    assert_eq!(why(&log), causes);
 }
 
 /// A drain asked before the run connects nothing: the run takes nothing, reports the command
@@ -3188,6 +3360,8 @@ async fn a_drain_asked_while_the_session_waits_closes_both_connections() {
         [(fee.unwrap(), Err(NotSentReason::Disconnected))]
     );
     assert_eq!(ended(&log), [key(0), acct(0)]);
+    let causes = [(key(0), EndCause::Drained), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     let counters = session.counters();
     assert_eq!((counters.drained, counters.drains_cut), (0, 0));
     assert!(t.client_closed() && a.client_closed());
@@ -3240,6 +3414,9 @@ async fn a_drained_input_that_asks_to_reconnect_ends_that_connections_drain_and_
     let counters = session.counters();
     assert_eq!((counters.drained, counters.attempts), (3, 2));
     assert_eq!(ended(&log), [key(0), acct(0)]);
+    // The reconnects the drained inputs asked for end its reads alone.
+    let causes = [(key(0), EndCause::Drained), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     assert!(t.client_closed() && a.client_closed());
     assert!(trade.try_accept().is_none() && account.try_accept().is_none());
 }
@@ -3320,6 +3497,7 @@ async fn an_in_process_drain_hands_on_every_frame_its_peer_has_made_due() {
     assert_eq!(modes, want);
     assert_eq!(session.counters().drained, 2);
     assert_eq!(ended(&log), [key(0)]);
+    assert_eq!(why(&log), [(key(0), EndCause::Drained)]);
     assert_eq!(peer.borrow().closes, 1);
 }
 
@@ -3908,6 +4086,11 @@ async fn a_write_stalled_after_the_drain_is_asked_ends_its_epoch_and_the_drain_t
     ];
     assert_eq!(modes_on(&log), want);
     assert_eq!(ends(&log), [(0, key(0)), (2, acct(0))]);
+    let causes = [
+        (key(0), EndCause::WriteStalled),
+        (acct(0), EndCause::Drained),
+    ];
+    assert_eq!(why(&log), causes);
     let counters = session.counters();
     assert_eq!((counters.write_stalls, counters.drained), (1, 2));
     assert_eq!(counters.attempts, 2);
@@ -4034,6 +4217,8 @@ async fn a_drain_asked_as_the_arm_is_refused_ends_the_epoch_as_a_drain() {
     assert_eq!((counters.arm_failures, counters.drained), (0, 1));
     assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::Halted))]);
     assert_eq!(ended(&log), [key(0), acct(0)]);
+    let causes = [(key(0), EndCause::Drained), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     assert!(t.client_closed() && a.client_closed());
     assert!(trade.try_accept().is_none());
 }
@@ -4095,6 +4280,8 @@ async fn a_reconnect_of_the_order_connection_asked_before_the_drain_call_ends_it
     assert_eq!(heard, (None, None));
     assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::CancelOnly))]);
     assert_eq!(ends(&log), [(1, key(0)), (1, acct(0))]);
+    let causes = [(key(0), asked("quit")), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     let counters = session.counters();
     assert_eq!((counters.drained, counters.drains_cut), (0, 0));
     assert_eq!(counters.attempts, 2);
@@ -4147,6 +4334,9 @@ async fn a_reconnect_of_the_account_stream_asked_before_the_drain_call_ends_its_
     assert_eq!((heard, account_heard), (None, vec!["big".to_owned()]));
     assert_eq!(modes_on(&log), [(key(0), mode(VenueMode::Halted))]);
     assert_eq!(ends(&log), [(1, key(0)), (1, acct(0))]);
+    // Read no more, but open until the drain ended it.
+    let causes = [(key(0), EndCause::Drained), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     let counters = session.counters();
     assert_eq!((counters.drained, counters.drains_cut), (1, 0));
     assert_eq!(counters.attempts, 2);
@@ -4298,6 +4488,8 @@ async fn a_reconnect_on_open_asks_as_the_drain_is_asked_ends_the_order_connectio
     assert_eq!(*reports.borrow(), [(fee, Err(NotSentReason::Disconnected))]);
     assert!(events(&log).is_empty(), "{:?}", told(&log));
     assert_eq!(ends(&log), [(0, key(0)), (0, acct(0))]);
+    let causes = [(key(0), asked("open")), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     let counters = session.counters();
     assert_eq!((counters.drained, counters.drains_cut), (0, 0));
     assert_eq!(counters.attempts, 2);
@@ -4360,6 +4552,8 @@ async fn an_order_connection_reconnect_asked_before_the_drain_call_ends_its_epoc
     ];
     assert_eq!(modes_on(&log), want);
     assert_eq!(ends(&log), [(0, key(0)), (2, acct(0))]);
+    let causes = [(key(0), asked("last")), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     let counters = session.counters();
     assert_eq!((counters.drained, counters.drains_cut), (2, 0));
     assert_eq!((counters.attempts, counters.write_stalls), (2, 0));
@@ -4424,6 +4618,8 @@ async fn a_reconnect_behind_one_ending_the_order_connections_epoch_before_the_dr
     ];
     assert_eq!(modes_on(&log), want);
     assert_eq!(ends(&log), [(0, key(0)), (2, acct(0))]);
+    let causes = [(key(0), asked("last")), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     let counters = session.counters();
     assert_eq!((counters.drained, counters.drains_cut), (2, 0));
     assert_eq!(counters.attempts, 2);
@@ -4639,6 +4835,8 @@ async fn an_account_stream_input_asking_before_the_drain_call_to_reconnect_the_o
     assert_eq!((heard, account_heard), (Vec::new(), vec!["big".to_owned()]));
     assert_eq!(modes_on(&log), [(acct(0), mode(VenueMode::PostOnly))]);
     assert_eq!(ends(&log), [(0, key(0)), (1, acct(0))]);
+    let causes = [(key(0), asked("last")), (acct(0), EndCause::Drained)];
+    assert_eq!(why(&log), causes);
     let counters = session.counters();
     assert_eq!((counters.drained, counters.drains_cut), (1, 0));
     assert_eq!((counters.attempts, counters.refused_effects), (2, 0));
@@ -5105,6 +5303,10 @@ impl ExecHandler for DrainOnAuth {
             }
         }
         self.keep.on_exec(env);
+    }
+
+    fn on_epoch_cause(&mut self, k: ConnKey, cause: &EndCause) {
+        self.keep.on_epoch_cause(k, cause);
     }
 
     fn on_epoch_end(&mut self, k: ConnKey) {

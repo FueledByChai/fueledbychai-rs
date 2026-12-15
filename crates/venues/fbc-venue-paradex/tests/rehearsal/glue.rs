@@ -23,7 +23,7 @@ use fbc_oms::{
     Admission, Authorization, FillLedger, FillRouted, FillTime, LadderConfig, OrderKey, OrderOp,
     Registry, ResyncReport, ResyncSnapshot, Routed,
 };
-use fbc_runtime::{ExecHandler, ExecOrders, OnDemandResync};
+use fbc_runtime::{EndCause, ExecHandler, ExecOrders, OnDemandResync};
 use tokio::sync::Notify;
 
 /// Something the session reported, as the glue saw it. Every field shows in a failing test's
@@ -98,6 +98,9 @@ pub struct Glue {
     orders: Option<ExecOrders>,
     placing: bool,
     pub notes: Vec<Note>,
+    /// Why each connection epoch ended, as the session told it and in each form a consumer may
+    /// log it: the cause's `Display`, then its `Debug` (FBC-dmlw).
+    pub causes: Vec<(ConnKey, String)>,
     /// Woken each time the session has handed the handler something, so a test waits on what
     /// happened rather than on a clock.
     pub changed: Rc<Notify>,
@@ -121,6 +124,7 @@ impl Glue {
             orders: None,
             placing: false,
             notes: Vec::new(),
+            causes: Vec::new(),
             changed: Rc::new(Notify::new()),
         }
     }
@@ -442,6 +446,11 @@ impl ExecHandler for GlueHandler {
         glue.on_event(env);
         glue.note_placing();
         glue.changed.notify_waiters();
+    }
+
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        let shown = format!("{cause}; {cause:?}; {cause:#?}");
+        self.0.borrow_mut().causes.push((key, shown));
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {

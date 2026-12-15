@@ -45,9 +45,10 @@ use fbc_oms::{
     Registry, Retained, RetentionConfig,
 };
 use fbc_runtime::{
-    ClosedLoop, Connector, ConsumerInput, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig,
-    InProcessStream, IngestClock, Ladder, MdHandler, MdReplay, MdReplayConfig, Member, PeerFeed,
-    ProxyConfig, RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, ShardHost, WriteStall,
+    ClosedLoop, Connector, ConsumerInput, EndCause, ExecHandler, ExecOrders, ExecSession,
+    ExecSessionConfig, InProcessStream, IngestClock, Ladder, MdHandler, MdReplay, MdReplayConfig,
+    Member, PeerFeed, ProxyConfig, RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, ShardHost,
+    WriteStall,
 };
 use fbc_sim::{Bracket, QueueConfig, SimCodec, SimConfig, SimLatency, SimPeer};
 
@@ -488,6 +489,10 @@ impl ExecHandler for Linked {
         if let Some(qty) = fill {
             world.place(Side::Sell, ASK, qty, on);
         }
+    }
+
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.0.borrow_mut().link.on_epoch_cause(key, cause);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {

@@ -557,7 +557,7 @@ impl<H: MdHandler> MdSession<H> {
             return Ok(End::Stop);
         }
         let key = self.current();
-        self.core.control(|| ControlEvent::Opened(key));
+        self.core.opened(key);
         let end = if self.core.stop.has_changed().is_err() {
             Ok(End::Stop)
         } else {

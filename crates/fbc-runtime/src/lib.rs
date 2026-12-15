@@ -87,7 +87,9 @@
 //! scope, every event stamped and handed to the consumer's [`ExecHandler`] inline, and reconnects
 //! paced by the consumer's [`ReconnectPacing`]. It takes a venue whose cancel-on-disconnect
 //! is per connection (0058), or an account-wide venue only with explicit account-bound
-//! authority (0121), and arms it and resyncs before it places or amends.
+//! authority (0121), and arms it and resyncs before it places or amends. Why each connection
+//! epoch ended is told right before its end ([`ExecHandler::on_epoch_cause`], [`EndCause`];
+//! FBC-dmlw), live only.
 //! With a [`Journal`] set it records what crosses its boundary (FBC-2pr, decision 0078), and
 //! [`ExecReplay`] feeds that journal back to one codec of its venue through the same calls, with
 //! the recorded stamps and the contexts and nonces the journal holds, so a recorded session
@@ -132,6 +134,7 @@ mod bounds;
 mod connector;
 mod drain_bound;
 mod driver_turn;
+mod end_cause;
 mod epoch;
 mod error;
 mod exact;
@@ -186,6 +189,7 @@ pub use books::{BookHandler, BookKeeper, MdBooks, TradingBookConflict, TradingBo
 pub use bounds::{BoundError, InFlight, ReservedBound};
 pub use connector::{Connector, ProxyConfig};
 pub use drain_bound::{DrainBound, DrainBoundError};
+pub use end_cause::{EndCause, VenueClose};
 pub use epoch::{Admit, EpochError, Epochs, Input};
 pub use error::{Cause, NetError, Step};
 pub use exact::{ExactReport, OutboundDiff};

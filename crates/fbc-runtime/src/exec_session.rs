@@ -392,6 +392,23 @@
 //! - beside a branch of its own task that spends the whole budget before it at every poll. The
 //!   drain reads nothing until its bound passes, and is counted cut.
 //!
+//! **Why an epoch ended (FBC-dmlw).** The handler is told one cause per epoch's end, right before
+//! the end itself ([`ExecHandler::on_epoch_cause`], [`EndCause`]), on the order connection and on
+//! every other endpoint. A run that ends in an error tells [`EndCause::Failed`] of every epoch
+//! still open, and a run dropped, or a session dropped after one, [`EndCause::RunDropped`].
+//! Otherwise the control's drop tells [`EndCause::Stopped`], during a drain too, and a drain
+//! [`EndCause::Drained`] of each epoch open as it began, whatever the epoch heard meanwhile: a
+//! close frame a drained read brought is not why it ended. An epoch that ended by itself is told
+//! the first thing that ended it: the codec's reconnect and the reason it gave, on the order
+//! connection one asked before the session read its drain call included (another endpoint's epoch
+//! stays open then, for the drain to end); the venue's close frame, whatever the session did
+//! before it read the connection's end; the connection lost with no close frame; a write that
+//! failed or stalled; the silence window; a rotation; the arm; a resync's deadline; or the buckets
+//! refusing its first frames for now. The counts stay as they were: a silence judged after a close
+//! frame is counted one, and told the venue's close. An attempt that never opened an epoch tells
+//! neither an end nor a cause, and nor does a session dropped as its handler panics. No record
+//! holds a cause, so decoder replay tells none.
+//!
 //! One thread drives a session (design §5.1): [`ExecSession::run`] spawns no task.
 
 use std::fmt;
@@ -427,6 +444,7 @@ use crate::bounds::{InFlight, ReservedBound};
 use crate::connector::Connector;
 use crate::drain_bound::DrainBound;
 use crate::driver_turn::driver_turn;
+use crate::end_cause::{EndCause, read_end};
 use crate::epoch::{Admit, EpochError, Epochs, Input};
 use crate::exec_gate::Hold;
 use crate::exec_orders::{
@@ -459,6 +477,8 @@ pub trait ExecHandler {
     /// after every event of it the handler is given and before any of the next (as 0039 for
     /// market data). Nothing by default.
     ///
+    /// Live, [`ExecHandler::on_epoch_cause`] tells why right before it.
+    ///
     /// A consumer whose fbc-oms [`Registry`](fbc_oms::Registry) holds the account's orders
     /// calls [`Registry::order_entry_epoch_ended`](fbc_oms::Registry::order_entry_epoch_ended)
     /// here, at each end, with the last `recv_mono` of the envelopes this handler was given
@@ -475,6 +495,22 @@ pub trait ExecHandler {
     /// `NotSent(StaleAuthorization)` (decision 0161).
     fn on_epoch_end(&mut self, key: ConnKey) {
         let _ = key;
+    }
+
+    /// Why connection epoch `key` is ending (FBC-dmlw): called once per epoch, right before its
+    /// [`ExecHandler::on_epoch_end`] with nothing between the two, on each of the session's
+    /// connections. One cause is told: the first that ended the epoch, but that a stop or a
+    /// drain which ends it is told over what it had heard ([`EndCause::Stopped`],
+    /// [`EndCause::Drained`]), and a run's error or a dropped run over both.
+    ///
+    /// Live only: decoder replay tells none, since no record says why an epoch ended, so a
+    /// handler that acts on the cause acts otherwise in replay. A cause's `Debug` and `Display`
+    /// hold no secret; a close frame's reason is the venue's free text, shown by its length
+    /// alone ([`VenueClose`](crate::VenueClose)). A handler that wraps another hands this on:
+    /// one that does not leaves the other told of the end with no cause, never of a wrong one.
+    /// Nothing by default.
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        let _ = (key, cause);
     }
 
     /// What became of a command submitted through the session's [`ExecOrders`]: called at most
@@ -1341,8 +1377,8 @@ impl<H: ExecHandler> ExecSession<H> {
             };
             // The other endpoints' epochs end with the run: closed on a stop or once drained,
             // retired on an error, the handler told (decisions 0115, 0169 item 6).
-            let drained = ran.is_ok() && self.draining();
-            ran.and(self.legs.finish(&mut feed!(self), drained))
+            let failed = ran.is_err();
+            ran.and(self.legs.finish(&mut feed!(self), failed))
         };
         self.core.http.clear();
         // Nothing more is reported: the requests still in flight give back their places in the
@@ -1420,7 +1456,7 @@ impl<H: ExecHandler> ExecSession<H> {
             if !self.was_closed_early(key) {
                 self.core.control(|| ControlEvent::Closed(key));
             }
-            self.handler.on_epoch_end(key);
+            tell_end(&mut self.handler, key, &EndCause::RunDropped);
         }
         self.legs.left(Some(&mut self.handler));
     }
@@ -1458,12 +1494,13 @@ impl<H: ExecHandler> ExecSession<H> {
         self.drain.borrow().is_some()
     }
 
-    /// Whether a reconnect of the order connection's stream, asked for before the session read
-    /// the drain call, was not made since (decision 0169 item 2): by the order connection's own
-    /// calls, or by another endpoint's, routed to it (0115 item 4).
-    fn reconnect_dropped(&self) -> bool {
+    /// The reason the codec gave for a reconnect of the order connection's stream asked for
+    /// before the session read the drain call, and not made since (decision 0169 item 2): by the
+    /// order connection's own calls, or by another endpoint's, routed to it (0115 item 4).
+    fn reconnect_dropped(&self) -> Option<&'static str> {
         let own = self.stream;
-        self.core.reconnects_dropped.contains(&own) || self.legs.reconnect_dropped(own)
+        let dropped = self.core.reconnect_dropped(own);
+        dropped.or_else(|| self.legs.reconnect_dropped(own))
     }
 
     /// The drain begins, once (decision 0169 items 3 to 5): its bound runs from now; the
@@ -1492,7 +1529,7 @@ impl<H: ExecHandler> ExecSession<H> {
         let dropped = dropped
             .into_iter()
             .chain(self.legs.take_reconnects_dropped());
-        dropped.for_each(|stream| run.end(stream));
+        dropped.for_each(|(stream, _)| run.end(stream));
         self.drain_run = Some(run);
         for queued in self.orders.stop_taking() {
             if self.stopped() {
@@ -1570,7 +1607,7 @@ impl<H: ExecHandler> ExecSession<H> {
     /// told it ended either way.
     async fn connected(&mut self, ws: Link) -> Result<End, ExecSessionError> {
         let key = self.current();
-        self.core.control(|| ControlEvent::Opened(key));
+        self.core.opened(key);
         let end = self.epoch(ws, key).await;
         self.orders.set_ready(None);
         // The epoch's resync deadline ends with it (FBC-nwpr).
@@ -1592,7 +1629,15 @@ impl<H: ExecHandler> ExecSession<H> {
         {
             self.orders.set_conn(ConnKey { epoch, ..key });
         }
-        self.handler.on_epoch_end(key);
+        // A stop or a drain that ended it is told over what the epoch had heard, an error over
+        // both (FBC-dmlw).
+        let cause = match &end {
+            Err(_) => EndCause::Failed,
+            Ok(End::Stop) if self.stopped() => EndCause::Stopped,
+            Ok(End::Stop) if self.drain_run.is_some() => EndCause::Drained,
+            Ok(End::Stop | End::Dropped | End::Rotated) => self.core.end_cause(),
+        };
+        tell_end(&mut self.handler, key, &cause);
         end
     }
 
@@ -1631,7 +1676,8 @@ impl<H: ExecHandler> ExecSession<H> {
                 // since, ended its epoch in the turn that read the call: nothing more is read
                 // or taken on it, its end is told before the drain begins, and the drain then
                 // takes the other endpoints alone, nothing reconnecting (items 2 and 6).
-                if self.reconnect_dropped() {
+                if let Some(reason) = self.reconnect_dropped() {
+                    self.core.note_end(EndCause::Reconnect { reason });
                     ended_at_call = true;
                     break;
                 }
@@ -1755,6 +1801,7 @@ impl<H: ExecHandler> ExecSession<H> {
                     }
                     None => {
                         self.core.counters.silences += 1;
+                        self.core.note_end(EndCause::Silence);
                         false
                     }
                 };
@@ -1790,6 +1837,7 @@ impl<H: ExecHandler> ExecSession<H> {
             let draining = self.draining();
             if open && !draining && self.orders.gate.borrow().failed(key.epoch) {
                 self.arm_failures += 1;
+                self.core.note_end(EndCause::ArmFailed);
                 open = false;
             }
             // So does one whose resync's deadline has passed with its `ResyncEnd` not handed to
@@ -1797,11 +1845,13 @@ impl<H: ExecHandler> ExecSession<H> {
             // among them going out (FBC-nwpr).
             // An on-demand resync's deadline ends it alike, counted apart (decision 0171 item 6).
             if open && !draining && self.resync_due(key).is_some_and(|at| at <= Instant::now()) {
-                if self.orders.gate.borrow().on_demand_pending(key.epoch) {
+                let on_demand = self.orders.gate.borrow().on_demand_pending(key.epoch);
+                if on_demand {
                     self.on_demand.timeouts += 1;
                 } else {
                     self.resync_timeouts += 1;
                 }
+                self.core.note_end(EndCause::ResyncDeadline { on_demand });
                 open = false;
             }
             // A rotation ends the epoch once what waited is taken (item 6), unless the arm failed
@@ -1810,6 +1860,7 @@ impl<H: ExecHandler> ExecSession<H> {
             // (decision 0169 item 2).
             if open && rotating && !draining {
                 rotated = true;
+                self.core.note_end(EndCause::Rotation);
                 open = false;
             }
         }
@@ -1849,8 +1900,13 @@ impl<H: ExecHandler> ExecSession<H> {
         rx: Option<KernelRxNs>,
         read: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     ) -> Result<bool, ExecSessionError> {
-        let Some(Ok(message)) = read else {
-            return Ok(false);
+        let message = match read {
+            Some(Ok(message)) => message,
+            end => {
+                let why = read_end(end.and_then(Result::err).as_ref());
+                self.core.note_end(EndCause::Lost(why));
+                return Ok(false);
+            }
         };
         alive.heard();
         let mut fx = Effects::new();
@@ -2891,6 +2947,7 @@ async fn together(
         // not reconnect at every floor, sending nothing, until they have room (Reviewer B, B1).
         Some(Err(Refused { ready_at: Some(at) })) => {
             core.pacer.hold_until(at);
+            core.note_end(EndCause::RateBudget);
             return Ok(false);
         }
         Some(Err(Refused { ready_at: None })) => return Err(never),
@@ -2916,6 +2973,13 @@ fn together_requests(stream: StreamId, effects: &mut Vec<Effect>) -> Vec<Request
             .or_else(|| http_of(e).map(Vec::from))
     };
     effects.iter().filter_map(requests).flatten().collect()
+}
+
+/// Tells `handler` connection epoch `key` ended, and why right before it (FBC-dmlw): the one
+/// place that tells either, so no end is told without its cause and no cause twice.
+fn tell_end(handler: &mut dyn ExecHandler, key: ConnKey, cause: &EndCause) {
+    handler.on_epoch_cause(key, cause);
+    handler.on_epoch_end(key);
 }
 
 /// Whether a venue of `caps` serves an on-demand resync (decision 0171 item 2).
@@ -3762,6 +3826,18 @@ mod tests {
             frame,
             nanos: 250,
         });
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn an_exec_handler_by_default_ignores_why_an_epoch_ended() {
+        let mut seen = Vec::new();
+        let mut handler = |env: Envelope<ExecEvent>| seen.push(env.stamp.ingest_seq);
+        tell_end(
+            &mut handler,
+            ConnKey { conn: 1, epoch: 0 },
+            &EndCause::Stopped,
+        );
         assert!(seen.is_empty());
     }
 

@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
+use common::causes::HeardLog;
 use common::toy::ToyVenue;
 use common::{Answer, ScriptedHttp, ScriptedWs, Socks5Stub, refusing};
 use exec_toy::{EXEC_STREAM, OWN_NS, TOY_TOKEN, ToyExec, ToySigner};
@@ -38,9 +39,9 @@ use fbc_core::{
     VenueMode, Via, WallNs, WireSlice, WireUrl,
 };
 use fbc_runtime::{
-    BucketKey, Connector, ExecControl, ExecCounters, ExecHandler, ExecSession, ExecSessionConfig,
-    ExecSessionError, IngestClock, Input, ProxyConfig, RateError, RateLimiter, ReconnectPacing,
-    Request, SafetyReserve, SessionError, Step, WriteStall,
+    BucketKey, Cause, Connector, EndCause, ExecControl, ExecCounters, ExecHandler, ExecSession,
+    ExecSessionConfig, ExecSessionError, IngestClock, Input, ProxyConfig, RateError, RateLimiter,
+    ReconnectPacing, Request, SafetyReserve, SessionError, Step, WriteStall,
 };
 use futures_util::{FutureExt, StreamExt};
 use tokio::io::AsyncWriteExt;
@@ -616,7 +617,7 @@ enum Heard {
     Undecoded(ConnKey),
 }
 
-type Log = Rc<RefCell<Vec<Heard>>>;
+type Log = Rc<HeardLog<Heard>>;
 
 /// A handler that keeps what it hears; holding the session's control, it drops it on the
 /// first `ResyncBegin`.
@@ -636,6 +637,7 @@ impl Keep {
 
 impl ExecHandler for Keep {
     fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.log.causes.other();
         if matches!(env.body, ExecEvent::ResyncBegin { .. }) {
             drop(self.control.borrow_mut().take());
         }
@@ -643,11 +645,17 @@ impl ExecHandler for Keep {
         self.log.borrow_mut().push(heard);
     }
 
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.log.causes.cause(key, cause);
+    }
+
     fn on_epoch_end(&mut self, key: ConnKey) {
+        self.log.causes.end(key);
         self.log.borrow_mut().push(Heard::End(key));
     }
 
     fn on_decode_error(&mut self, key: ConnKey) {
+        self.log.causes.other();
         self.log.borrow_mut().push(Heard::Undecoded(key));
     }
 }
@@ -828,6 +836,7 @@ async fn an_event_pushed_once_the_handler_stopped_the_session_is_of_an_ended_epo
     };
     let (run, ()) = tokio::join!(session.run(), script);
     run.unwrap();
+    assert_eq!(log.causes.told(), [(key(0), EndCause::Stopped)]);
     let log = log.borrow();
     assert_eq!(log.len(), 2, "{log:?}");
     assert!(matches!(
@@ -846,7 +855,8 @@ async fn a_dropped_connection_reconnects_no_sooner_than_the_consumers_floor() {
     let mut server = ScriptedWs::start().await;
     let floor = ReconnectPacing::new(ms(300), ms(300), 100, Duration::from_secs(60), ms(5_000));
     let (config, _) = setup(ExecToy::leak(), &server.url(), floor.unwrap());
-    let (mut session, control) = ExecSession::new(config, |_| {}).unwrap();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
     let script = async move {
         let mut first = server.accept().await;
         let _ = (first.recv().await, first.recv().await);
@@ -863,6 +873,72 @@ async fn a_dropped_connection_reconnects_no_sooner_than_the_consumers_floor() {
     assert!(waited >= ms(300), "reconnected after {waited:?}");
     assert_eq!(session.counters().attempts, 2);
     assert_eq!(session.current(), key(1));
+    // The server's close frame carried neither a code nor a reason.
+    let closed = EndCause::VenueClosed(None);
+    let told = [(key(0), closed), (key(1), EndCause::Stopped)];
+    assert_eq!(log.causes.told(), told);
+}
+
+/// FBC-dmlw: a venue's close frame is told with its code and its reason, and neither the cause's
+/// `Debug` nor its `Display` shows the reason, which here holds a token.
+#[tokio::test]
+async fn an_epoch_the_venue_closes_is_told_with_the_close_frames_code_and_reason() {
+    let mut server = ScriptedWs::start().await;
+    let (config, _) = setup(ExecToy::leak(), &server.url(), quick());
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let reason = format!("token {TOY_TOKEN} expired");
+    let sent = reason.clone();
+    let script = async move {
+        let mut first = server.accept().await;
+        let _ = (first.recv().await, first.recv().await);
+        first.close_with(1008, &sent);
+        let mut second = server.accept().await;
+        let _ = (second.recv().await, second.recv().await);
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    let told = log.causes.told();
+    let [
+        (closed, EndCause::VenueClosed(Some(close))),
+        (stopped, EndCause::Stopped),
+    ] = &told[..]
+    else {
+        panic!("{told:?}");
+    };
+    assert_eq!((*closed, *stopped), (key(0), key(1)));
+    assert_eq!((close.code(), close.raw_reason()), (1008, reason.as_str()));
+    for text in [format!("{told:?}"), told[0].1.to_string()] {
+        assert!(text.contains("1008"), "{text}");
+        assert!(!text.contains(TOY_TOKEN), "{text}");
+    }
+}
+
+/// FBC-dmlw: a connection that ends with no close frame is told lost, by what its read failed on:
+/// its end or a reset, as the kernel has it.
+#[tokio::test]
+async fn an_epoch_whose_connection_ends_with_no_close_frame_is_told_lost() {
+    let mut server = ScriptedWs::start().await;
+    let (config, _) = setup(ExecToy::leak(), &server.url(), quick());
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
+    let script = async move {
+        let mut first = server.accept().await;
+        let _ = (first.recv().await, first.recv().await);
+        first.cut();
+        let mut second = server.accept().await;
+        let _ = (second.recv().await, second.recv().await);
+        drop(control);
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    let told = log.causes.told();
+    let [(lost, EndCause::Lost(why)), (stopped, EndCause::Stopped)] = &told[..] else {
+        panic!("{told:?}");
+    };
+    assert_eq!((*lost, *stopped), (key(0), key(1)));
+    assert!(matches!(why, Cause::Io(_) | Cause::Protocol(_)), "{why:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1370,18 +1446,24 @@ async fn a_refused_play_is_played_again_up_to_plays_times_and_the_last_is_return
 
 #[tokio::test(start_paused = true)]
 async fn a_timer_due_during_a_stalled_write_fires_into_on_timer_and_the_window_ends_the_epoch() {
-    let (early, write_stalls, timer, current) = replayed(play_a_timer_during_a_stalled_write).await;
+    let (early, write_stalls, timer, (current, why)) =
+        replayed(play_a_timer_during_a_stalled_write).await;
     // Not before the window either, stall counted or not (DeepSeek DS-1 on 07e55ea8).
     assert!(!early, "the epoch ended before the write-stall window");
     assert_eq!(write_stalls, 1);
     assert_eq!(timer, Some(TimerTag(5)));
     assert_eq!(current, key(1));
+    // The stall is why the first ended (FBC-dmlw).
+    assert_eq!(why, Some((key(0), EndCause::WriteStalled)));
 }
 
+/// The epoch a play left the session in, and why the first one ended.
+type Left = (ConnKey, Option<(ConnKey, EndCause)>);
+
 /// One play of the test above: whether the epoch ended before the window, the write stalls
-/// counted, the first timer fired and the current epoch; and whether the kernel refused the
-/// write ([`replayed`]).
-async fn play_a_timer_during_a_stalled_write() -> ((bool, u64, Option<TimerTag>, ConnKey), bool) {
+/// counted, the first timer fired and what it left; and whether the kernel refused the write
+/// ([`replayed`]).
+async fn play_a_timer_during_a_stalled_write() -> ((bool, u64, Option<TimerTag>, Left), bool) {
     let frozen = freeze();
     let mut server = ScriptedWs::start().await;
     let venue = ExecToy::leak();
@@ -1442,7 +1524,8 @@ async fn play_a_timer_during_a_stalled_write() -> ((bool, u64, Option<TimerTag>,
     let write_stalls = session.counters().write_stalls;
     let timer = venue.timers().first().map(|(tag, _)| *tag);
     let refused = early && write_stalls == 0;
-    ((early, write_stalls, timer, session.current()), refused)
+    let left = (session.current(), log.causes.told().first().cloned());
+    ((early, write_stalls, timer, left), refused)
 }
 
 #[tokio::test(start_paused = true)]
@@ -1858,6 +1941,11 @@ async fn stray_effects_are_refused_and_a_reconnect_the_codec_asks_for_opens_the_
         })
         .collect();
     assert_eq!(ends, [key(0), key(1)]);
+    // Each told why: the reason the codec gave, then the stop (FBC-dmlw). The reconnect refused,
+    // for a stream the session does not drive, ended nothing.
+    let asked = EndCause::Reconnect { reason: "bye" };
+    let told = [(key(0), asked), (key(1), EndCause::Stopped)];
+    assert_eq!(log.causes.told(), told);
 }
 
 #[tokio::test]
@@ -1924,6 +2012,8 @@ async fn a_nonce_source_that_reserves_another_count_ends_the_session_which_runs_
     assert!(server.try_accept().is_none());
     assert_eq!(session.counters().attempts, 1);
     assert!(matches!(heard.borrow()[..], [Heard::End(k)] if k == key(0)));
+    // The error itself is what `run` returned (FBC-dmlw).
+    assert_eq!(heard.causes.told(), [(key(0), EndCause::Failed)]);
 }
 
 #[tokio::test]
@@ -1956,7 +2046,8 @@ async fn on_open_frames_the_buckets_refuse_for_now_end_the_epoch_and_go_once_the
     let (config, _) = setup(ExecToy::leak(), &server.url(), pacing.unwrap());
     let shared = config.limiter.clone();
     spend_the_accounts_budget(&shared);
-    let (mut session, control) = ExecSession::new(config, |_| {}).unwrap();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
     let script = async move {
         // Each epoch opened while the budget is spent sends nothing and is dropped, to try
         // again after the floor (Codex r4188802873); once the second is out, one goes.
@@ -1979,6 +2070,10 @@ async fn on_open_frames_the_buckets_refuse_for_now_end_the_epoch_and_go_once_the
     run.unwrap();
     assert!(empty >= 1);
     assert!(shared.counts().refused.account >= 1);
+    // Each epoch that sent nothing is told the budget had no room, the last its stop (FBC-dmlw).
+    let mut why = vec![EndCause::RateBudget; empty];
+    why.push(EndCause::Stopped);
+    assert_eq!(log.causes.of(CONN), why);
 }
 
 /// Takes the account's whole budget of 50 a second, as another session sharing `limiter` would;
@@ -2038,7 +2133,8 @@ async fn nothing_behind_a_reconnect_on_open_asks_for_is_charged() {
     // The heavy frame behind the reconnect would never fit; it is never reached, so it is not
     // charged and every epoch opens (Codex r4188995331).
     config.cfg.insert(OPEN_BYE, "yes");
-    let (mut session, control) = ExecSession::new(config, |_| {}).unwrap();
+    let log = Log::default();
+    let (mut session, control) = ExecSession::new(config, Keep::new(&log)).unwrap();
     let script = async move {
         for _ in 0..2 {
             let mut peer = server.accept().await;
@@ -2051,6 +2147,8 @@ async fn nothing_behind_a_reconnect_on_open_asks_for_is_charged() {
     let (run, ()) = tokio::join!(session.run(), script);
     run.unwrap();
     assert!(session.current().epoch >= 2);
+    let asked = EndCause::Reconnect { reason: "bye" };
+    assert_eq!(log.causes.of(CONN)[..2], [asked.clone(), asked]);
 }
 
 #[tokio::test]
@@ -2089,6 +2187,7 @@ async fn a_run_dropped_mid_epoch_has_its_epoch_ended_by_the_next_call_or_the_ses
         // Dropping the session ends it otherwise (Codex r4189174470); never twice.
         drop(session);
         assert!(matches!(log.borrow()[..], [Heard::End(k)] if k == key(0)));
+        assert_eq!(log.causes.told(), [(key(0), EndCause::RunDropped)]);
         // Its bucket is forgotten with it (Codex r4189428438).
         assert_eq!(charged(), 0);
     }

@@ -11,6 +11,7 @@
 
 #![allow(dead_code)]
 
+pub mod causes;
 pub mod tls;
 pub mod toy;
 
@@ -427,6 +428,7 @@ enum Out {
     Send(Message),
     SendAll(Vec<Message>),
     Drop,
+    Cut,
     Stall(Option<std::time::Duration>),
     Hold(oneshot::Receiver<()>),
 }
@@ -605,6 +607,7 @@ async fn script_ws<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(Out::Hold(release)) => {
                     let _ = release.await;
                 }
+                Some(Out::Cut) => break,
                 _ => {
                     let _ = ws.close(None).await;
                     break;
@@ -709,9 +712,15 @@ impl Peer {
         release
     }
 
-    /// Closes the connection.
+    /// Closes the connection, with a close frame that carries neither a code nor a reason.
     pub fn drop_conn(&self) {
         let _ = self.to_client.send(Out::Drop);
+    }
+
+    /// Lets the TCP connection go with no close frame, as a peer that dies or a network that
+    /// fails does (FBC-dmlw).
+    pub fn cut(&self) {
+        let _ = self.to_client.send(Out::Cut);
     }
 
     /// Whether the client sent a WebSocket close frame: a graceful close. Settled once

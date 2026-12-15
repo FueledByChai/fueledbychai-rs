@@ -42,6 +42,7 @@ use armed_oms::{
     HELD, Held, Oms, REST, Reserved, churn, cid, order_caps, reconnected, session_config,
     session_config_for, settle, watermark,
 };
+use common::causes::HeardLog;
 use common::{Peer, ScriptedHttp, ScriptedWs};
 use exec_toy::{INST_A, OWN_NS, RESYNC_RETRY};
 use fbc_core::{
@@ -62,9 +63,9 @@ use fbc_oms::{
     PositionCheck, ResyncReport, ResyncSnapshot,
 };
 use fbc_runtime::{
-    BucketKey, DrainBound, ExecControl, ExecHandler, ExecOrders, ExecReplay, ExecReplayConfig,
-    ExecSession, ExecSessionConfig, InFlight, Journal, Liveness, OnDemandResync, ReservedBound,
-    ResyncDeadline, ResyncRefusal, SafetyReserve,
+    BucketKey, DrainBound, EndCause, ExecControl, ExecHandler, ExecOrders, ExecReplay,
+    ExecReplayConfig, ExecSession, ExecSessionConfig, InFlight, Journal, Liveness, OnDemandResync,
+    ReservedBound, ResyncDeadline, ResyncRefusal, SafetyReserve,
 };
 use tokio::time::{Instant, advance};
 
@@ -95,7 +96,7 @@ enum Heard {
     Ended(ConnKey),
 }
 
-type Log = Rc<RefCell<Vec<Heard>>>;
+type Log = Rc<HeardLog<Heard>>;
 /// What the handler runs on each event before it keeps it.
 type Hook = Rc<RefCell<Option<Box<dyn FnMut(&ExecEvent)>>>>;
 /// What the handler runs on each event's whole envelope, after its hook.
@@ -115,8 +116,20 @@ struct Keep {
 }
 
 impl Keep {
+    /// A replay's, whose epochs' ends come with no cause (FBC-dmlw).
+    fn of_a_replay() -> Keep {
+        Keep {
+            log: Rc::new(HeardLog::of_a_replay()),
+            ..Keep::default()
+        }
+    }
+
     /// Runs the `told` hook on `heard`, then keeps it.
     fn keep(&self, heard: Heard) {
+        match &heard {
+            Heard::Ended(key) => self.log.causes.end(*key),
+            _ => self.log.causes.other(),
+        }
         if let Some(told) = self.told.borrow_mut().as_mut() {
             told(&heard);
         }
@@ -126,6 +139,7 @@ impl Keep {
 
 impl ExecHandler for Keep {
     fn on_exec(&mut self, env: Envelope<ExecEvent>) {
+        self.log.causes.other();
         if let Some(hook) = self.hook.borrow_mut().as_mut() {
             hook(&env.body);
         }
@@ -142,6 +156,10 @@ impl ExecHandler for Keep {
 
     fn on_unprotected(&mut self, orders: &[VenueOrderSnapshot]) {
         self.keep(Heard::Unprotected(orders.len()));
+    }
+
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.log.causes.cause(key, cause);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {
@@ -632,7 +650,7 @@ async fn reads_the_buckets_refuse_go_unwritten_the_reserve_kept_and_replay_finds
     drop(session);
     writer.close().unwrap();
 
-    let again = Keep::default();
+    let again = Keep::of_a_replay();
     let config = ExecReplayConfig {
         venue,
         cfg,
@@ -780,6 +798,9 @@ async fn an_on_demand_resync_unanswered_at_its_deadline_ends_the_epoch_as_a_drop
     drop(thaw);
     let c = session.counters();
     assert_eq!((c.on_demand_timeouts, c.resync_timeouts), (1, 0));
+    let deadline = EndCause::ResyncDeadline { on_demand: true };
+    let told = [(key(0), deadline), (key(1), EndCause::Stopped)];
+    assert_eq!(keep.log.causes.told(), told);
     assert_eq!(c.on_demand_resyncs, 2);
 }
 
@@ -865,7 +886,7 @@ async fn an_on_demand_read_that_fails_is_resync_failed_and_the_epoch_goes_on() {
     drop(session);
     writer.close().unwrap();
 
-    let again = Keep::default();
+    let again = Keep::of_a_replay();
     let config = ExecReplayConfig {
         venue: &HELD,
         cfg,
@@ -1235,7 +1256,7 @@ async fn a_drain_asked_as_the_resync_is_built_leaves_it_written_and_told_asked()
     drop(session);
     writer.close().unwrap();
 
-    let again = Keep::default();
+    let again = Keep::of_a_replay();
     let config = ExecReplayConfig {
         venue: &HELD,
         cfg,
@@ -1414,7 +1435,7 @@ async fn a_stop_brought_as_the_resync_is_built_writes_nothing_of_it_and_tells_no
     assert_eq!((c.on_demand_resyncs, c.on_demand_unwritten), (1, 0));
     drop(session);
     writer.close().unwrap();
-    let again = Keep::default();
+    let again = Keep::of_a_replay();
     let config = ExecReplayConfig {
         venue: held,
         cfg,
@@ -1516,7 +1537,7 @@ async fn a_stop_brought_as_a_resync_the_buckets_refuse_is_built_tells_the_handle
     drop(session);
     writer.close().unwrap();
 
-    let again = Keep::default();
+    let again = Keep::of_a_replay();
     let config = ExecReplayConfig {
         venue: held,
         cfg,
@@ -1630,7 +1651,7 @@ async fn a_drain_asked_as_a_resync_the_buckets_refuse_is_built_leaves_it_unwritt
     drop(session);
     writer.close().unwrap();
 
-    let again = Keep::default();
+    let again = Keep::of_a_replay();
     let config = ExecReplayConfig {
         venue: held,
         cfg,
@@ -1747,7 +1768,7 @@ async fn the_handler_is_told_asked_as_the_asks_first_read_is_journaled_before_it
         "{after:?}"
     );
 
-    let again = Keep::default();
+    let again = Keep::of_a_replay();
     let config = ExecReplayConfig {
         venue: &HELD,
         cfg,
@@ -1829,7 +1850,7 @@ async fn an_ask_whose_codec_asks_no_read_is_told_unwritten_live_and_in_replay() 
     drop(session);
     writer.close().unwrap();
 
-    let again = Keep::default();
+    let again = Keep::of_a_replay();
     let config = ExecReplayConfig {
         venue,
         cfg,

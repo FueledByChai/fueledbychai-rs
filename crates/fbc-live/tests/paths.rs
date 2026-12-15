@@ -1,7 +1,9 @@
 //! The link's paths a consumer's session walks that no sample's test reaches on every run: what it
 //! notes for an event out of its place, a venue error after the login, an epoch the codec closed,
 //! what a connection's end names (a login refused that no login followed, or the error the codec
-//! closed the connection on, never one after the login that left it open, FBC-mecp), a request the
+//! closed the connection on, never one after the login that left it open, FBC-mecp; otherwise why
+//! the session said it ended, a close frame's reason with what could hold a secret withheld,
+//! FBC-dmlw), a request the
 //! link never submitted, an amend reported sent, a request reported twice, an outcome naming no
 //! item of its request, a fill the registry refuses, an unprotected order it cannot
 //! cancel (decision 0155 item 9), a place reported not sent (FBC-y7lq), which a sample's test
@@ -46,9 +48,9 @@ use fbc_oms::{
     MarketCapsConfig, PreTradeCaps, Registry,
 };
 use fbc_runtime::{
-    Connector, ExecControl, ExecOrders, ExecSession, ExecSessionConfig, InFlight, IngestClock,
-    ProxyConfig, RateLimiter, ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds,
-    SafetyReserve, WriteStall,
+    Cause, Connector, EndCause, ExecControl, ExecOrders, ExecSession, ExecSessionConfig, InFlight,
+    IngestClock, ProxyConfig, RateLimiter, ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds,
+    SafetyReserve, VenueClose, WriteStall,
 };
 
 static TOY: ToyFactory = ToyFactory;
@@ -468,11 +470,19 @@ fn events_out_of_their_place_and_a_venue_error_after_the_login_are_noted_as_prob
 /// The notes of one connection epoch that hands a fresh link `inputs`, the events of each one
 /// pushed by one codec call and so stamped alike, and then ends.
 fn notes_of_an_epoch(inputs: Vec<Vec<ExecEvent>>) -> Vec<Note> {
+    notes_of_an_epoch_told(inputs, None)
+}
+
+/// As [`notes_of_an_epoch`], the link told `cause` as why it ended right before the end.
+fn notes_of_an_epoch_told(inputs: Vec<Vec<ExecEvent>>, cause: Option<EndCause>) -> Vec<Note> {
     let mut link = link_over(Registry::new());
     for (seq, events) in (0u64..).zip(inputs) {
         for event in events {
             link.on_exec(env(seq, 100 + seq, event));
         }
+    }
+    if let Some(cause) = cause {
+        link.on_epoch_cause(KEY, &cause);
     }
     link.on_epoch_end(KEY);
     link.forget(usize::MAX)
@@ -546,6 +556,110 @@ fn an_end_names_the_login_refused_on_its_connection_unless_it_authenticated_afte
     assert_eq!(end_of(&notes), ENDED_UNSAID);
     let notes = notes_of_an_epoch(vec![vec![refused()], authenticated(), vec![closed()]]);
     assert_eq!(end_of(&notes), CODEC_CLOSED);
+}
+
+/// The venue's close frame of `code` and `reason`.
+fn venue_closed(code: u16, reason: &str) -> EndCause {
+    EndCause::VenueClosed(Some(VenueClose::new(code, reason.to_owned())))
+}
+
+#[test]
+fn an_end_that_names_no_venue_error_says_why_the_session_said_it_ended() {
+    // FBC-dmlw: where FBC-mecp's rules name no venue error, the end says what the session told,
+    // whether or not the codec reported the connection closed.
+    let authenticated = || vec![conn(ConnState::Authenticated)];
+    let closed = || conn(ConnState::Closed);
+    let busy = || ExecEvent::UncorrelatedError(reject("the venue is busy"));
+    let login = EndCause::Reconnect {
+        reason: "the login was refused",
+    };
+    for (inputs, cause) in [
+        (vec![authenticated()], EndCause::Stopped),
+        (vec![authenticated()], EndCause::Drained),
+        (
+            vec![authenticated(), vec![busy()]],
+            EndCause::Lost(Cause::Io(std::io::ErrorKind::ConnectionReset)),
+        ),
+        (vec![authenticated(), vec![closed()]], login.clone()),
+        (
+            vec![authenticated(), vec![busy()], vec![closed()]],
+            login.clone(),
+        ),
+        (vec![], EndCause::VenueClosed(None)),
+    ] {
+        let notes = notes_of_an_epoch_told(inputs, Some(cause.clone()));
+        assert_eq!(end_of(&notes), cause.to_string());
+    }
+
+    // The error the codec closed on, or the login refused that no login followed, says more than
+    // the codec's fixed words, so the end names it as before.
+    let refused = || ExecEvent::UncorrelatedError(reject("the key is unknown"));
+    for inputs in [
+        vec![vec![refused(), closed()]],
+        vec![authenticated(), vec![refused(), closed()]],
+    ] {
+        let notes = notes_of_an_epoch_told(inputs, Some(login.clone()));
+        assert_eq!(end_of(&notes), "the key is unknown");
+    }
+}
+
+#[test]
+fn a_venues_close_frame_is_named_by_its_code_and_its_reason_as_a_refusal_is_shown() {
+    // FBC-dmlw: the reason is the venue's free text, shown as a login refusal's words are: what
+    // could hold a credential withheld. The token's shape is built at run time.
+    let token = format!("{0}.{0}.{0}", "SyntheticPart");
+    for (cause, text) in [
+        (
+            venue_closed(1008, &format!("token {token} expired")),
+            "the venue closed it (code 1008: token <withheld> expired)",
+        ),
+        (
+            venue_closed(1001, "going away\nnow"),
+            "the venue closed it (code 1001: going away now)",
+        ),
+        (
+            venue_closed(1000, ""),
+            "the venue closed it (code 1000, no reason)",
+        ),
+        (
+            EndCause::VenueClosed(None),
+            "the venue closed it, giving no code",
+        ),
+    ] {
+        let notes = notes_of_an_epoch_told(vec![], Some(cause));
+        assert_eq!(end_of(&notes), text);
+        assert!(!format!("{notes:?}").contains(&token));
+    }
+}
+
+#[test]
+fn a_cause_is_told_of_its_own_epochs_end_alone() {
+    // FBC-dmlw: a cause names the end of the epoch it was told of, and no other's; the end of an
+    // epoch told none (a replay's, or under a handler that does not hand the cause on) says so.
+    let mut link = link_over(Registry::new());
+    let next = ConnKey { conn: 0, epoch: 1 };
+    let other = ConnKey { conn: 1, epoch: 0 };
+    link.on_epoch_cause(KEY, &EndCause::Silence);
+    link.on_epoch_end(other);
+    link.on_epoch_end(KEY);
+    link.on_epoch_end(next);
+    let ends: Vec<_> = link
+        .notes()
+        .iter()
+        .map(|note| match note {
+            Note::EpochEnd { key, why } => (*key, why.as_str()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let silence = EndCause::Silence.to_string();
+    assert_eq!(
+        ends,
+        [
+            (other, ENDED_UNSAID),
+            (KEY, silence.as_str()),
+            (next, ENDED_UNSAID),
+        ]
+    );
 }
 
 #[test]

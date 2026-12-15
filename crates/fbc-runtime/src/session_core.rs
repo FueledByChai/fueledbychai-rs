@@ -38,7 +38,9 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::connector::Connector;
 use crate::drain_bound::DrainBound;
+use crate::end_cause::{EndCause, VenueClose, ws_cause};
 use crate::epoch::{Admit, Epochs, Input};
+use crate::error::Cause;
 use crate::http::{self, Bytes, Response, StatusCode};
 use crate::journal::Journal;
 use crate::pacing::{Pacer, ReconnectPacing};
@@ -469,10 +471,14 @@ pub(crate) struct Core {
     /// session to execute them on their own connection.
     pub(crate) spilled: VecDeque<(Effect, Option<Stamp>)>,
     /// The streams whose reconnect, asked for before the session read its drain call, was not
-    /// executed because the session drains, nothing reconnecting (decision 0169 item 2): the
-    /// order connection's epoch then ends before the drain begins, and the drain reads nothing
-    /// on another endpoint's stream, as on one a drained input asks to reconnect.
-    pub(crate) reconnects_dropped: Vec<StreamId>,
+    /// executed because the session drains, nothing reconnecting (decision 0169 item 2), each
+    /// with the reason the codec gave first: the order connection's epoch then ends before the
+    /// drain begins, and the drain reads nothing on another endpoint's stream, as on one a
+    /// drained input asks to reconnect.
+    pub(crate) reconnects_dropped: Vec<(StreamId, &'static str)>,
+    /// What ended the epoch, or will: the first thing that did ([`Core::note_end`], FBC-dmlw).
+    /// Read by an order-entry session alone.
+    cause: Option<EndCause>,
 }
 
 /// An HTTP request in flight.
@@ -534,12 +540,33 @@ impl Core {
             siblings: Vec::new(),
             spilled: VecDeque::new(),
             reconnects_dropped: Vec::new(),
+            cause: None,
         }
     }
 
     /// The current connection epoch.
     pub(crate) fn current(&self) -> ConnKey {
         self.epochs.current()
+    }
+
+    /// Begins epoch `key`, connected, with nothing yet that ends it, and records it opened.
+    pub(crate) fn opened(&mut self, key: ConnKey) {
+        self.cause = None;
+        self.control(|| ControlEvent::Opened(key));
+    }
+
+    /// Notes `cause` as what ends the epoch, unless something noted before it does: a close frame
+    /// heard, then a silence, is the venue's close (FBC-dmlw).
+    pub(crate) fn note_end(&mut self, cause: EndCause) {
+        self.cause.get_or_insert(cause);
+    }
+
+    /// What ended the epoch, as it was noted ([`Self::note_end`]). Every end but a stop, a drain,
+    /// an error or a dropped run notes its own.
+    pub(crate) fn end_cause(&mut self) -> EndCause {
+        debug_assert!(self.cause.is_some(), "an epoch ended with no cause noted");
+        let unsaid = || EndCause::Lost(Cause::Protocol("no cause recorded"));
+        self.cause.take().unwrap_or_else(unsaid)
     }
 
     /// Whether the session's drain has been asked (decision 0169).
@@ -555,15 +582,22 @@ impl Core {
     /// decision 0169 items 2 and 3).
     pub(crate) fn not_executed<'a>(&mut self, effects: impl IntoIterator<Item = &'a Effect>) {
         for effect in effects {
-            if let Effect::Reconnect { stream, .. } = effect
-                && !self.reconnects_dropped.contains(stream)
+            if let Effect::Reconnect { stream, reason } = effect
+                && self.reconnect_dropped(*stream).is_none()
             {
-                self.reconnects_dropped.push(*stream);
+                self.reconnects_dropped.push((*stream, reason));
             }
             if ends_epoch(effect, self.own) {
                 break;
             }
         }
+    }
+
+    /// The reason the codec gave for a reconnect of `stream` the core did not make because the
+    /// session drains ([`Self::reconnects_dropped`]).
+    pub(crate) fn reconnect_dropped(&self, stream: StreamId) -> Option<&'static str> {
+        let mut dropped = self.reconnects_dropped.iter();
+        dropped.find_map(|(of, reason)| (*of == stream).then_some(*reason))
     }
 
     /// Drops what waits to be executed on another stream's connection ([`Self::spilled`]), once
@@ -793,8 +827,14 @@ impl Core {
     /// Normal (FBC-drf): every ingest sequence the session takes is journaled, or lies in a gap
     /// the journal marks. The journal writes its payload or reason only as a keyed hash
     /// (decision 0041). A ping or a close is charged for the answer the WebSocket layer sends
-    /// to it: a pong of its own, and a close (decision 0030, Codex r4179720976).
+    /// to it: a pong of its own, and a close (decision 0030, Codex r4179720976). A close is noted
+    /// as what ends the epoch, which the connection's end then does (FBC-dmlw).
     fn take_control(&mut self, key: ConnKey, rx: Option<KernelRxNs>, frame: WsControl) {
+        if let WsControl::Close(close) = &frame {
+            let close = close.as_ref();
+            let close = close.map(|close| VenueClose::new(close.code, close.reason.clone()));
+            self.note_end(EndCause::VenueClosed(close));
+        }
         let stamp = self.clock.stamp(key, rx);
         if !matches!(frame, WsControl::Pong(_)) {
             self.rates.record(Instant::now(), key, CONTROL);
@@ -983,7 +1023,8 @@ impl Core {
                         self.timers.push(Reverse((at, self.timer_seq, epoch, tag)));
                     }
                 }
-                (Effect::Reconnect { stream, .. }, Some(ws)) if stream == own => {
+                (Effect::Reconnect { stream, reason }, Some(ws)) if stream == own => {
+                    self.note_end(EndCause::Reconnect { reason });
                     close(ws, &self.rates, key);
                     open = false;
                 }
@@ -1021,7 +1062,8 @@ impl Core {
     }
 
     /// Writes `message` on `ws`; false when the write failed, did not complete within the
-    /// write-stall window (counted), or the control's drop interrupted it. Requests in flight
+    /// write-stall window (counted), each noted as what ends the epoch ([`Self::note_end`]), or
+    /// the control's drop interrupted it. Requests in flight
     /// keep going while the write waits, and timers due no later than the window fire as they
     /// fall due (FBC-ha3), before the window ends it. A result that comes back, or a current
     /// epoch's timer that fires, meanwhile reaches `inputs` at once, so the handler gets its
@@ -1061,12 +1103,18 @@ impl Core {
             let taking = !halted && !draining;
             let woke = tokio::select! {
                 biased;
-                sent = &mut send => return Ok(sent.is_ok()),
+                sent = &mut send => {
+                    if let Err(error) = &sent {
+                        self.note_end(EndCause::WriteFailed(ws_cause(error)));
+                    }
+                    return Ok(sent.is_ok());
+                }
                 _ = self.stop.changed() => return Ok(false),
                 () = asked(&mut self.drain), if !draining => continue,
                 _ = sleep_or_never(timer), if taking => None,
                 _ = sleep_or_never(stalled) => {
                     self.counters.write_stalls += 1;
+                    self.note_end(EndCause::WriteStalled);
                     return Ok(false);
                 }
                 Some(done) = self.http.next(), if taking => Some(done),
@@ -1853,6 +1901,64 @@ mod tests {
         fn halted(&self) -> bool {
             self.0
         }
+    }
+
+    /// A connection whose every write fails, its error's text holding what was written.
+    struct Refuses;
+
+    impl Wire for Refuses {
+        async fn send(&mut self, message: Message) -> Result<(), WsError> {
+            let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, message.to_string());
+            Err(WsError::Io(error))
+        }
+        async fn next(&mut self) -> Option<Result<Message, WsError>> {
+            None
+        }
+        fn close_now(&mut self) {}
+        fn kernel_rx(&self) -> Option<KernelRxNs> {
+            None
+        }
+    }
+
+    /// FBC-dmlw: a write that fails is noted as what ended the epoch, by the error's kind and not
+    /// its text; what comes after it ended is not what ended it, and the next epoch begins with
+    /// nothing noted.
+    #[tokio::test]
+    async fn a_failed_write_is_noted_as_what_ended_the_epoch_and_nothing_after_it() {
+        let reserve = crate::ratelimit::SafetyReserve::percent(0).unwrap();
+        let (_control, stop) = watch::channel(());
+        let ms = Duration::from_millis;
+        let pacing = ReconnectPacing::new(ms(10), ms(100), 10, ms(1_000), ms(1_000)).unwrap();
+        let mut core = Core::new(CoreConfig {
+            own: StreamId(1),
+            connector: Connector::new(crate::ProxyConfig::Direct),
+            clock: IngestClock::new(),
+            pacing,
+            write_stall: ms(1_000),
+            conn: 1,
+            stop,
+            http_max_body: 0,
+            rates: RateLimiter::new(&[], reserve).unwrap(),
+        });
+        core.opened(core.current());
+        let mut fx = Effects::new();
+        fx.push(Effect::Send {
+            stream: StreamId(1),
+            frame: fbc_core::WireSlice::plain(b"token".to_vec()),
+            rpc: None,
+            class: TrafficClass::Normal,
+            charge: RateCharge::one(OpKind::Control, None),
+        });
+        let open = core
+            .execute(&mut Some(Refuses), &mut Nothing(false), fx, false, None)
+            .await;
+        assert_eq!(open, Ok(false));
+        core.note_end(EndCause::Silence);
+        let failed = EndCause::WriteFailed(Cause::Io(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(core.end_cause(), failed);
+        core.note_end(EndCause::Silence);
+        core.opened(core.current());
+        assert_eq!(core.cause, None);
     }
 
     /// FBC-bnl: once the control has dropped, or the inputs halted, the core executes no
