@@ -284,7 +284,9 @@ pub enum AckLevel {
     /// Received and provisionally accepted: a two-phase venue may still reject it within its
     /// risk window ([`AckModel::TwoPhase`](crate::AckModel::TwoPhase)).
     Provisional,
-    /// Accepted for good.
+    /// Accepted for good, as far as the venue's frames show. A codec may still report a later
+    /// refusal of a place as an [`ExecEvent::AsyncReject`](crate::ExecEvent::AsyncReject), as
+    /// QFEX's does (decision 0177 item 3), so a consumer reads refusals until the order ends.
     Final,
 }
 

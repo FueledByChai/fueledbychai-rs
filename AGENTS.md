@@ -300,18 +300,20 @@ holds two of them for one pull request. The rules after the three roles bind all
   err rejecting it unless `RateLimited`, which holds every frame budget for its kept hint and
   leaves the arm to its deadline, 0132 item 1, 0147), the private frames decoded into order
   updates, fills and positions with the epoch kept open, a frame on a symbol the spec table does
-  not hold counted and pushing nothing (`src/exec/private.rs`, 0147 item 2), a cancel settled by
-  the `order_response` naming its order,
-  `CANCELLED` accepting and `NO_SUCH_ORDER` rejecting `NotFound`, and a place by the first
+  not hold counted and pushing nothing (`src/exec/private.rs`, 0147 item 2), each cancel in flight
+  accepted by a `CANCELLED` naming its order and the earliest sent of them rejected `NotFound` by a
+  `NO_SUCH_ORDER`, none while a query of the order is in flight too (0177), and a place by the first
   `order_response` echoing its client id and symbol byte for byte (FBC-jdj7): `ACK` provisionally,
   an executed status at Final, a status of `REJECTS` (each one QFEX's enums page describes as
   refusing a new order but `RATE_LIMITED`, those for its price bands, size limits and
   open-interest limits among them, FBC-e0mj; no capture shows one, and the modify statuses,
   `NOT_FOUND`, `CANCELLED_STP` and the undescribed `EXPIRED` stay unmapped, settling nothing)
   rejecting it; a place an `ACK` accepted gets its second phase from an executed status, a
-  `CANCELLED` (with nothing filled and no cancel of ours standing, an `AsyncReject`, a crossing
-  post-only's refusal), a reject status echoing it (an `AsyncReject`) or its instrument's next
-  `position_response`; an err settling nothing and a place nothing echoes ending `Unknown` (0132
+  `CANCELLED` (carrying the `ACK`'s `request_id` with nothing filled, an `AsyncReject`, a crossing
+  post-only's refusal; any other a cancel), a reject status echoing it (an `AsyncReject`) or its
+  instrument's next `position_response`, after which either `AsyncReject` may still come (0162,
+  0177; `tests/cancelled.rs`, `tests/supervised_session.rs`); an err settling nothing and a place
+  nothing echoes ending `Unknown` (0132
   item 8; every captured file under `fixtures/qfex/exec-recorded/` decoded to its events in
   `tests/exec_recorded.rs`, the scrubbed ids and amounts put back and scrubbed again to the
   committed bytes), and item 5's resync (`src/exec/resync.rs`): a signed `GET /user/positions`, the

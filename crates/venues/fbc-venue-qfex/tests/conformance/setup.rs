@@ -240,11 +240,13 @@ struct Order {
 }
 
 /// What the stub's venue remembers between requests: each order it accepted by its venue id,
-/// and the last id it gave.
+/// the last id it gave, and how many requests it heard, since QFEX gives each a `request_id` of
+/// its own (decision 0177).
 #[derive(Default)]
 struct Book {
     orders: HashMap<String, Order>,
     last: u64,
+    requests: u64,
 }
 
 impl Book {
@@ -268,13 +270,13 @@ pub fn replier() -> Replier {
 }
 
 /// An `order_response` of `params`, an `add_order`'s, under the venue id `vid` and `status`,
-/// in the members and their order of the place stages' captured `ACK`s
-/// (`fixtures/qfex/exec-recorded/places-production/`), every value made up: written by hand,
-/// since `serde_json`'s map orders members by name.
-fn order_response(params: &Value, vid: &str, status: &str) -> String {
+/// answering the venue's `request`th request, in the members and their order of the place
+/// stages' captured `ACK`s (`fixtures/qfex/exec-recorded/places-production/`), every value made
+/// up: written by hand, since `serde_json`'s map orders members by name.
+fn order_response(params: &Value, vid: &str, status: &str, request: u64) -> String {
     format!(
         concat!(
-            r#"{{"order_response":{{"request_id":"0000ffff-0000-4000-8000-00000000beef","#,
+            r#"{{"order_response":{{"request_id":"0000ffff-0000-4000-8000-{request:012x}","#,
             r#""order_margin":0,"account_order_margin":0,"order_id":"{vid}","symbol":{symbol},"#,
             r#""status":"{status}","quantity":{quantity},"price":{price},"take_profit":0,"#,
             r#""stop_loss":0,"side":{side},"type":{kind},"time_in_force":{tif},"#,
@@ -282,6 +284,7 @@ fn order_response(params: &Value, vid: &str, status: &str) -> String {
             r#""quantity_remaining":{quantity},"update_time":1760000000.5,"trade_id":null,"#,
             r#""reduce_only":false,"order_origin":"PORT"}}}}"#,
         ),
+        request = request,
         vid = vid,
         symbol = params["symbol"],
         status = status,
@@ -316,12 +319,14 @@ fn answer(book: &mut Book, frame: &Frame, answers: &[Answer]) -> Responded {
     let [only] = answers else {
         return Err(format!("{} answers for a single request", answers.len()));
     };
+    book.requests += 1;
+    let id = book.requests;
     match req["type"].as_str().unwrap_or("") {
         "add_order" => match only {
             Answer::Accept => {
                 let vid = book.accept(p);
                 Ok(vec![
-                    Frame::text(order_response(p, &vid, "ACK")),
+                    Frame::text(order_response(p, &vid, "ACK", id)),
                     Frame::text(position_response(&p["symbol"], 1)),
                 ])
             }
@@ -329,11 +334,13 @@ fn answer(book: &mut Book, frame: &Frame, answers: &[Answer]) -> Responded {
                 p,
                 "00000000-0000-4000-8000-000000000000",
                 "REJECTED",
+                id,
             ))]),
             Answer::RejectCode(code) => Ok(vec![Frame::text(order_response(
                 p,
                 "00000000-0000-4000-8000-000000000000",
                 code,
+                id,
             ))]),
             Answer::Silent => Ok(Vec::new()),
         },
@@ -342,12 +349,15 @@ fn answer(book: &mut Book, frame: &Frame, answers: &[Answer]) -> Responded {
             let order = book.orders.get(vid).ok_or(format!("no order {vid}"))?;
             match only {
                 Answer::Accept => Ok(vec![
-                    Frame::text(order_response(&order.params, vid, "CANCELLED")),
+                    Frame::text(order_response(&order.params, vid, "CANCELLED", id)),
                     Frame::text(position_response(&order.params["symbol"], 0)),
                 ]),
                 Answer::Reject | Answer::RejectCode(_) => {
-                    let refused =
-                        json!({"order_response": {"order_id": vid, "status": "NO_SUCH_ORDER"}});
+                    let refused = json!({"order_response": {
+                        "request_id": format!("0000ffff-0000-4000-8000-{id:012x}"),
+                        "order_id": vid,
+                        "status": "NO_SUCH_ORDER",
+                    }});
                     Ok(vec![Frame::text(refused.to_string())])
                 }
                 Answer::Silent => Ok(Vec::new()),

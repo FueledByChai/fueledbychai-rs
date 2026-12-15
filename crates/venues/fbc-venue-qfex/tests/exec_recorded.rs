@@ -13,13 +13,19 @@
 //!   scrub blanked every id to `2`s and zeroed every number, so the decoder rightly refuses an
 //!   order, a fill and a page row as they stand (a UUID is required, a price and a quantity are
 //!   positive). The test puts made-up values back in exactly those places, and nowhere else: our
-//!   client id, a venue UUID and a trade UUID of the same length where the scrub blanked one, a
-//!   price, a quantity and what is left of it where it zeroed one; each fee stays its kept sign.
+//!   client id, a venue UUID, a trade UUID and a `request_id` of the same length where the scrub
+//!   blanked one, a price, a quantity and what is left of it where it zeroed one; each fee stays
+//!   its kept sign.
 //!   Each frame so filled in, scrubbed again by the README's rules (ids blanked at their length,
 //!   numbers zeroed, a fee its sign, each symbol the placeholder), is the committed file byte for
 //!   byte, so every member name, string value, order and nesting is QFEX's. Every other frame
 //!   (the authentication, the confirmations, the arm's ack, the empty pages and the positions)
 //!   decodes as committed.
+//! - **The `request_id`s are made up to decision 0177's evidence, not read from here.** The scrub
+//!   left every one the same placeholder, so as committed an order's `ACK` and any `CANCELLED` of
+//!   it carry one id, which would read each of our cancels as its place's refusal. The test gives
+//!   each order's frames an id of their own and a `CANCELLED` our cancel asked for another, as the
+//!   record says QFEX does. These captures cannot show it.
 //! - **The scripts.** Each session is a codec of its own on the account it ran on: opened, the
 //!   captured frames in order, and the commands the slice's README restates (the arm after the
 //!   third confirmation, the resync with a flat `GET /user/positions` answer of the private
@@ -31,7 +37,7 @@
 //! - **What it shows (decision 0132 item 8).** An `ACK` echoing a place's client id and symbol
 //!   exactly accepts it provisionally with its `order_id`, and the next position of its
 //!   instrument makes it final; a `FILLED` after an `ACK` makes it final at once; the crossing
-//!   post-only's `CANCELLED`, with nothing filled and no cancel of ours, refuses it
+//!   post-only's `CANCELLED`, with nothing filled and its `ACK`'s `request_id`, refuses it
 //!   (`PostOnlyWouldCross`, before the update); a `CANCELLED` naming a cancel of ours accepts the
 //!   cancel; a `fill_response` is a fill keyed by its `trade_id`, its fee a cost; and an `ACK`
 //!   echoing anything else settles nothing. The taker session's events, applied to an fbc-oms
@@ -265,6 +271,16 @@ impl Ours {
         format!("{:08x}-7ade-4000-8000-{:012x}", self.k, self.k)
     }
 
+    /// The made-up `request_id` of its place's frames.
+    fn request(&self) -> String {
+        format!("{:08x}-4e57-4000-8000-{:012x}", self.k, self.k)
+    }
+
+    /// The made-up `request_id` of our cancel of it.
+    fn cancel_request(&self) -> String {
+        format!("{:08x}-ce57-4000-8000-{:012x}", self.k, self.k)
+    }
+
     fn cid(&self) -> fbc_core::ClientOrderId {
         cids()[self.n]
     }
@@ -298,9 +314,12 @@ impl Ours {
 
     /// `text`, an `order_response`, a `fill_response` or a page holding one order row of it,
     /// with the scrubbed ids and numbers put back: ours, at 200.50 for one lot, nothing left
-    /// once `FILLED`.
+    /// once `FILLED`, an `order_response` carrying its place's `request_id`.
     fn put_back(&self, text: &str) -> String {
         let mut text = set(text, "order_id", &quoted(&self.vid()));
+        if text.contains("\"order_response\"") {
+            text = set(&text, "request_id", &quoted(&self.request()));
+        }
         text = set(&text, "client_order_id", &quoted(&wire_cid(self.n)));
         text = set(&text, "price", PX);
         text = set(&text, "quantity", QTY);
@@ -485,8 +504,24 @@ impl Session {
 
     /// The next frame, of `kind`, put back for `ours`: scrubbed again, it is the committed file.
     fn ours(&mut self, kind: &str, ours: &Ours, want: Vec<ExecEvent>) {
+        self.put(kind, want, |text| ours.put_back(text));
+    }
+
+    /// The next frame, the `CANCELLED` our cancel of `ours` asked for, put back as
+    /// [`Self::ours`] does but for that request's own `request_id`.
+    fn ended(&mut self, ours: &Ours, want: Vec<ExecEvent>) {
+        self.put("order_response", want, |text| {
+            set(
+                &ours.put_back(text),
+                "request_id",
+                &quoted(&ours.cancel_request()),
+            )
+        });
+    }
+
+    fn put(&mut self, kind: &str, want: Vec<ExecEvent>, fill: impl Fn(&str) -> String) {
         let committed = self.take(kind);
-        let filled = ours.put_back(&committed);
+        let filled = fill(&committed);
         assert_eq!(scrub(&filled), committed, "{}: {filled}", self.dir);
         self.steps.push(Step::Frame(filled));
         self.wants.push(Want::Events(want));
@@ -718,8 +753,7 @@ fn pages_session(prefix: &str) -> (Session, [Ours; 3]) {
     }
     for (at, rpc) in [(0, 6), (1, 7), (2, 8)] {
         s.send(p[at].cancel(), rpc);
-        s.ours(
-            "order_response",
+        s.ended(
             &p[at],
             vec![
                 p[at].cancelled(rpc),
@@ -840,6 +874,23 @@ fn the_scrub_of_a_frame_put_back_is_the_committed_frame_and_nothing_else_changed
     ] {
         assert_ne!(scrub(&wrong), committed, "{wrong}");
     }
+}
+
+/// Decision 0177 reads an order's refusal off its frames' `request_id`s, and no committed capture
+/// can show it: every `order_response` carries one, each the same placeholder.
+#[test]
+fn every_captured_order_response_carries_the_one_placeholder_for_its_request_id() {
+    let mut held = 0;
+    for (dir, name) in frame_files() {
+        let text = read(&dir, &name);
+        if envelope(&text) != "order_response" {
+            continue;
+        }
+        let blank = format!(r#""request_id":"{}""#, "2".repeat(36));
+        assert!(text.contains(&blank), "{dir}/{name}");
+        held += 1;
+    }
+    assert_eq!(held, 28);
 }
 
 /// The drop test's X, as session one on the primary account captured its ACK, under a client

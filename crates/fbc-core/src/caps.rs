@@ -654,9 +654,11 @@ pub struct CancelBatch {
 pub enum AckModel {
     /// One acknowledgement: accepted is final.
     SinglePhase,
-    /// Accepted first, then possibly rejected by a risk check within `risk_reject_window`.
+    /// Accepted first, then possibly rejected by a risk check.
     TwoPhase {
-        /// How long after acceptance a risk reject can still arrive.
+        /// How long after acceptance whoever waits for a risk reject allows for one. It is no
+        /// promise that none comes later: a codec reports one whenever the venue's frames show it
+        /// (decision 0177).
         risk_reject_window: Duration,
     },
 }

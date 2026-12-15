@@ -27,8 +27,9 @@ stages (`fixtures/qfex/exec-recorded/`), and the market-data frames the shape of
   fills kept their fee's sign, and the same with a negative fee, a rebate. QFEX documents no
   rebate and the run captured none: the rebate case proves the sign convention alone.
 - `position_signed/`: a `position_response` long and one short.
-- `decoder_deterministic/orders.frames`: a post-only GTC's `ACK` and `CANCELLED`, a limit IOC's
-  `ACK` and `FILLED`, and its fill.
+- `decoder_deterministic/orders.frames`: a post-only GTC's `ACK` and `CANCELLED` under one
+  `request_id`, as a crossing one's are (decision 0177), a limit IOC's `ACK` and `FILLED`, and its
+  fill.
 - `restart_cid/resting.frames`: what a restarted process is shown of the suite's ids 1 to 8: a
   resync, its positions read answered flat over HTTP, then a `get_user_orders` page with our ids
   8 and 5 resting beside an order whose client id is not ours.
