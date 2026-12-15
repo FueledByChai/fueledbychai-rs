@@ -22,9 +22,9 @@ Date: 2026-12-15
   `order_response` there carries a `request_id`. QFEX makes it; nothing the codec sends carries one.
   QFEX's trade AsyncAPI lists it as an optional string and does not say what it is, so this record
   rests on these journals:
-  - **Every post-only place refused for crossing,** more than a hundred: the `CANCELLED` carried the
-    `ACK`'s `request_id`, and came under 1 ms after it.
-  - **Every order our own cancel ended,** tens of thousands: the `CANCELLED` carried another id.
+  - **Every post-only place refused for crossing:** the `CANCELLED` carried the `ACK`'s `request_id`,
+    and came under 1 ms after it.
+  - **Every order our own cancel ended:** the `CANCELLED` carried another id.
   - **3 orders QFEX cancelled by itself,** 0.5 s to 0.9 s after their `ACK`, unfilled: another id in
     each, two of them sharing one. Each came about 40 s after an earlier connection had dropped.
   - **7 pairs of cancels of one order:** each pair was answered by one `CANCELLED` and then one
@@ -66,7 +66,8 @@ Date: 2026-12-15
 
 - **A time after the `ACK`**, the declared 1.5 s risk window or a few milliseconds. Not taken: the
   window would hide the 3 cancels QFEX made itself, and a shorter one rests on speed. The codec has no
-  clock, and in those journals `update_time` was never equal on the two frames.
+  clock, and `update_time` tells nothing: it was the same on the two frames of the one refusal the
+  place-stage run of 0148 saw, and never the same on those of these live runs.
 - **The old rule where a frame carries no `request_id`.** Not taken: it would hide a cancel nobody
   asked for on exactly the frames least understood.
 - **Accept nothing at Final until the order ends.** Not taken, for 0162's reasons.
