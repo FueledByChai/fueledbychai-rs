@@ -57,8 +57,8 @@ was contradicted.
 - **Fill fields** (FBC-uiy, FBC-4zz): fill side on a maker fill, realizedFunding sign,
   feeCurrency, fill ids across fill types, funding without fill ids, PositionEvent size and
   CLOSED: no fill arose.
-- **The per-IP limit check from the deployment box (singapore8)**: these runs ran from the
-  owner's machine, and each sample read 19 of 20 remaining.
+- **The per-IP limit check from the deployment box**: these runs ran from the owner's machine,
+  and each sample read 19 of 20 remaining.
 - **Self-trade prevention**: the program never crosses its own orders.
 - **Risk refusals** of an IOC or MARKET order other than the price band (NOT_ENOUGH_MARGIN,
   reduce-only): none arose.
