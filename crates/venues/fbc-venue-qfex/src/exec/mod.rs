@@ -1441,9 +1441,13 @@ impl QfexExec {
         match decoded {
             Decoded::Order {
                 mut update,
+                left,
                 status,
                 echo,
             } => {
+                if let Some(left) = left {
+                    self.read_fill_part(&mut update, status, left)?;
+                }
                 self.track_update(&update, status);
                 match status {
                     Status::Ack => {

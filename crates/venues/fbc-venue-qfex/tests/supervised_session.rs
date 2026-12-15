@@ -624,8 +624,8 @@ fn a_reconnecting_codec_starts_every_epoch_afresh_with_its_position_and_no_order
 /// filled and a part left, before any `fill_response`, accepts the place at Final, as 0162 item 2
 /// reads the frame, and its update carries `cum_filled` 0; and an `IOC_CANCELLED` stating a part
 /// filled accepts its place at Final with `cum_filled` 0. The fence stops at those two statuses:
-/// a `FILLED` and an `IOC_PARTIALLY_FILLED` stating a part, before any `fill_response`, carry
-/// `quantity` less `quantity_remaining` under the mode too, which fbc-oms keeps against the
+/// a `FILLED` and an `IOC_PARTIALLY_FILLED` stating a part, before any `fill_response`, carry the
+/// quantity placed less `quantity_remaining` (decision 0176) under the mode too, which fbc-oms keeps against the
 /// `CANCELLED` or `IOC_CANCELLED` ending the remainder, and each such order, its fills unheard,
 /// goes owing (decision 0164 item 3, the codec with no probe mode's). With no probe mode the
 /// same frames carry `quantity` less `quantity_remaining` on the cancels too, and every other
@@ -877,6 +877,91 @@ const STILL_UNMAPPED: [&str; 6] = [
 
 /// The instrument's smallest order as a frame states its size: what every mode here places.
 const LEAST: &str = "0.01";
+
+/// Decision 0176: on a fill QFEX's `quantity` is the trade's and its `quantity_remaining` the
+/// order's, as production sent each partial fill of a resting order in the owner's journals. The
+/// update of an order we placed states our quantity and the part of it filled so far, whatever
+/// the trade's size beside what is left, to the fill that ends it or the `CANCELLED` that does,
+/// in every mode that decodes. One leaving more than we placed is a decode error, the epoch open.
+#[test]
+fn a_partial_fill_states_the_orders_quantity_and_the_part_of_it_filled_so_far() {
+    let alo = Some(r#""ALO""#);
+    let status = |s: &str| quoted(s);
+    let filled = |n: usize, traded: &str, left: &str| {
+        ours(
+            n,
+            ORDERS[n],
+            &[
+                ("type", alo),
+                ("status", Some(&status("FILLED"))),
+                ("quantity", Some(traded)),
+                ("quantity_remaining", Some(left)),
+                (
+                    "trade_id",
+                    Some(r#""77777777-7777-4777-8777-777777777777""#),
+                ),
+            ],
+        )
+    };
+    let mut steps = started();
+    steps.extend([
+        // 1.00 placed: 0.20 trades, less than is left of it, then 0.50, then the last 0.30.
+        Step::Encode(place(0, true, Tif::Gtc), 3),
+        ours(0, ORDERS[0], &[("type", alo)]),
+        filled(0, "0.2", "0.8"),
+        filled(0, "0.5", "0.3"),
+        filled(0, "0.3", "0"),
+        // 1.00 placed: 0.60 trades, more than is left; one frame leaves more than was placed;
+        // then the rest is cancelled, which names the order's quantity again.
+        Step::Encode(place(1, true, Tif::Gtc), 4),
+        ours(1, ORDERS[1], &[("type", alo)]),
+        filled(1, "0.6", "0.4"),
+        filled(1, "0.2", "1.2"),
+        ours(
+            1,
+            ORDERS[1],
+            &[
+                ("type", alo),
+                ("status", Some(&status("CANCELLED"))),
+                ("quantity_remaining", Some("0.4")),
+            ],
+        ),
+        // An IOC_PARTIALLY_FILLED of 0.20 stating nothing left: never more than its trade.
+        Step::Encode(place(2, false, Tif::Ioc), 5),
+        ours(
+            2,
+            ORDERS[2],
+            &[
+                ("status", Some(&status("IOC_PARTIALLY_FILLED"))),
+                ("quantity", Some("0.2")),
+                ("quantity_remaining", Some("0")),
+            ],
+        ),
+    ]);
+    let lots = |n| Lots::new(n).unwrap();
+    let (open, full) = (VenueOrderState::Open, VenueOrderState::Filled);
+    for codec in [supervised, reconnecting, unprobed, preprod] {
+        let (_, outs, _) = run_twice_on(&table(), codec, &steps);
+        let at = STARTED;
+        for (step, state, cum) in [
+            (at + 2, &open, 20),
+            (at + 3, &open, 70),
+            (at + 4, &full, 100),
+            (at + 7, &open, 60),
+            (at + 11, &full, 20),
+        ] {
+            let stated = update(&outs[step]);
+            assert_eq!(&stated.state, state, "step {step}");
+            assert_eq!(stated.cum_filled, lots(cum), "step {step}");
+            assert_eq!(stated.qty, Some(lots(100)), "step {step}");
+        }
+        assert!(outs[at + 8].result.is_err(), "{:?}", outs[at + 8]);
+        assert!(outs[at + 8].events.is_empty() && outs[at + 8].effects.is_empty());
+        let gone = update(&outs[at + 9]);
+        assert_eq!(gone.state, VenueOrderState::Canceled(CancelReason::Venue));
+        assert_eq!(gone.qty, Some(lots(100)));
+    }
+}
 
 /// Our `n`th post-only GTC, of the instrument's minimum size.
 fn quote(n: usize) -> VenueCommand {

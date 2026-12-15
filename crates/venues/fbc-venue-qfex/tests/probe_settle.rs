@@ -497,6 +497,15 @@ fn update(state: VenueOrderState, cum: i64, cid: Option<CidMatch>) -> ExecEvent 
     })
 }
 
+/// [`update`] of an order the codec does not hold, as a fill's status states it: no total
+/// (decision 0176).
+fn traded(state: VenueOrderState, cum: i64, cid: Option<CidMatch>) -> ExecEvent {
+    match update(state, cum, cid) {
+        ExecEvent::Order(u) => ExecEvent::Order(OrderUpdate { qty: None, ..u }),
+        _ => unreachable!(),
+    }
+}
+
 /// [`ORDER_ROW`]'s client id: not canonical, so not ours.
 fn theirs() -> Option<CidMatch> {
     Some(CidMatch::Unparseable)
@@ -723,11 +732,11 @@ fn a_reply_settles_only_the_one_cancel_it_names_and_nothing_by_its_arrival() {
         );
         assert_eq!(
             outs[5],
-            Out::events(vec![update(VenueOrderState::Open, 0, theirs())])
+            Out::events(vec![traded(VenueOrderState::Open, 100, theirs())])
         );
         assert_eq!(
             outs[6],
-            Out::events(vec![update(VenueOrderState::Open, 60, theirs())])
+            Out::events(vec![traded(VenueOrderState::Open, 100, theirs())])
         );
         assert_eq!(
             outs[7],
@@ -992,15 +1001,17 @@ fn an_order_response_decodes_to_an_order_update_by_its_status_and_quantities() {
     let filled = VenueOrderState::Filled;
     let open = VenueOrderState::Open;
     // Each status and quantity left, the state and the lots filled it reads as: a FILLED or
-    // IOC_PARTIALLY_FILLED ends the order only with nothing left (decision 0132 item 8).
+    // IOC_PARTIALLY_FILLED ends the order only with nothing left (decision 0132 item 8). Its
+    // quantity is its trade's (decision 0176), and the codec holds no order here to read the rest
+    // off: the trade's lots are stated, whatever is left, and no total.
     let table: Vec<(&str, &str, VenueOrderState, i64)> = vec![
         ("ACK", "1.0", open.clone(), 0),
         ("FILLED", "0", filled.clone(), 100),
         ("FILLED", "0.0", filled.clone(), 100),
         ("FILLED", "-0.0", filled.clone(), 100),
-        ("FILLED", "0.4", open.clone(), 60),
-        ("FILLED", "1.0", open.clone(), 0),
-        ("IOC_PARTIALLY_FILLED", "0.4", open.clone(), 60),
+        ("FILLED", "0.4", open.clone(), 100),
+        ("FILLED", "4.0", open.clone(), 100),
+        ("IOC_PARTIALLY_FILLED", "0.4", open.clone(), 100),
         ("IOC_PARTIALLY_FILLED", "0", filled.clone(), 100),
         (
             "IOC_CANCELLED",
@@ -1022,9 +1033,14 @@ fn an_order_response_decodes_to_an_order_update_by_its_status_and_quantities() {
                 ("quantity_remaining", Some(remaining)),
             ]);
             let (out, codec) = decoded(&cfg, &frame);
+            let read = if status.ends_with("FILLED") {
+                traded
+            } else {
+                update
+            };
             assert_eq!(
                 out,
-                Out::events(vec![update(state.clone(), *cum, theirs())]),
+                Out::events(vec![read(state.clone(), *cum, theirs())]),
                 "{frame}"
             );
             assert_eq!(codec.counts().private_state, 1);
@@ -1037,7 +1053,7 @@ fn an_order_response_decodes_to_an_order_update_by_its_status_and_quantities() {
         ]);
         assert_eq!(
             decoded(&cfg, &frame).0,
-            Out::events(vec![update(filled.clone(), 100, theirs())])
+            Out::events(vec![traded(filled.clone(), 100, theirs())])
         );
         // The client id: none when empty, absent or null; ours when it is ours.
         for cid in [Some(r#""""#), None, Some("null")] {
