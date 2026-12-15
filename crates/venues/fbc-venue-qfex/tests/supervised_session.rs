@@ -809,7 +809,16 @@ fn fence_c_a_cancels_update_carries_no_filled_part_and_0162_item_2_still_reads_i
     // With no probe mode the same frames state quantity less quantity_remaining: 1.00, 0.60,
     // 0.50, 0.70 and 0.60 in lots of 0.01; and nothing else differs, the counts included.
     // `production_reconnecting` keeps the fence (decision 0175 item 5), and all else of it.
-    let (_, again, _) = run_twice_on(&table(), reconnecting, &steps);
+    // Its one difference: the balances channel's subscription after the auth reply (decision
+    // 0179 item 1).
+    let (_, mut again, _) = run_twice_on(&table(), reconnecting, &steps);
+    let Some(Effect::Send { frame, .. }) = again[1].effects.pop() else {
+        panic!("{:?}", again[1]);
+    };
+    assert_eq!(
+        frame.bytes(),
+        br#"{"type":"subscribe","params":{"channels":["balances"]}}"#
+    );
     assert_eq!(again, outs);
     let (plain_codec, plain, _) = run_twice_on(&table(), unprobed, &steps);
     for (step, filled) in [
@@ -1939,6 +1948,18 @@ const OPENING: [&str; 6] = [
     "subscribe",
 ];
 
+/// The opening's seven frames under `production_reconnecting`, sorted: [`OPENING`]'s and the
+/// balances channel's subscription (decision 0179 item 1).
+const RECONNECTING_OPENING: [&str; 7] = [
+    "auth",
+    "cancel_on_disconnect",
+    "get_user_orders",
+    "subscribe",
+    "subscribe",
+    "subscribe",
+    "subscribe",
+];
+
 /// Fence (a) on the wire: under the mode, once the stub closes the session's first connection,
 /// the session opens a second as its pacing allows, on which the codec writes nothing, not even
 /// the authentication: the epoch ends at once and no arm, resync or place is sent again. Under
@@ -2092,9 +2113,9 @@ async fn a_reconnecting_session_places_again_after_a_drop_holding_the_position_s
     assert_eq!(server.connections().len(), 3);
     for (conn, places) in [(0, 1), (1, 0), (2, 1)] {
         let mut sent = kinds(&server, conn);
-        assert_eq!(sent.split_off(6), vec!["add_order"; places], "{conn}");
+        assert_eq!(sent.split_off(7), vec!["add_order"; places], "{conn}");
         sent.sort_unstable();
-        assert_eq!(sent, OPENING, "{conn}");
+        assert_eq!(sent, RECONNECTING_OPENING, "{conn}");
     }
 }
 
@@ -3195,7 +3216,7 @@ async fn a_crossing_quote_a_venue_cancel_and_two_cancels_of_one_order_reach_the_
         "cancel_order",
         "cancel_order",
     ];
-    assert_eq!(kinds(&server, 0)[6..], want);
+    assert_eq!(kinds(&server, 0)[7..], want);
 
     // The refusal comes after the place's final acceptance, and right before its order's end.
     let events = heard.events();

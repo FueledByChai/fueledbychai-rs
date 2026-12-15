@@ -186,6 +186,13 @@
 //!   the codec never unsubscribes, and without them the session would not hear its cancels and
 //!   fills. The authentication deadline runs until the last confirmation, so a confirmation
 //!   that never comes ends that epoch only.
+//! - **The balance, under `production_reconnecting` alone (FBC-b4l1, decision 0179).** The
+//!   auth reply also sends [`BALANCES`]'s subscription, after the three. Its confirmation and its
+//!   `{"unsubscribed":…}` are counted and gate and end nothing, and each `balance_response` is
+//!   pushed as `ExecEvent::Balance` (`available_balance`, and that plus `order_margin` and
+//!   `position_margin` as the equity, in USD); one not as documented is a decode error with the
+//!   epoch open. The journal keeps its numbers in clear, so replay reads the same balance. Every
+//!   other mode sends the three alone and does not recognise either frame.
 //! - **Errs and acks (decision 0134).** The journal keeps an err or an ack that echoes a request
 //!   as its shape and the few values item 3 lists (`echo.rs`), and the codec decides from what it
 //!   keeps, live as in replay: it blanks the spans `redact_inbound` names before it reads any
@@ -372,6 +379,11 @@ pub const TRADE: StreamId = StreamId(0);
 /// The private channels subscribed once authenticated, in this order.
 pub const CHANNELS: [&str; 3] = ["order_responses", "fills", "positions"];
 
+/// The channel subscribed after [`CHANNELS`] under `production_reconnecting` alone, whose
+/// confirmation gates nothing and whose `balance_response` frames are the account's balance
+/// (decision 0179).
+pub const BALANCES: &str = "balances";
+
 /// QFEX's authentication deadline, from the authenticate page, which the codec also holds the
 /// confirmations of its subscriptions to (FBC-bsou).
 pub const AUTH_DEADLINE: Duration = Duration::from_secs(60);
@@ -403,6 +415,12 @@ pub struct QfexExecCounts {
     pub subscribed: u64,
     /// `unsubscribed` replies naming one of [`CHANNELS`]; each ended its epoch.
     pub unsubscribed: u64,
+    /// Under `production_reconnecting`, `subscribed` and `unsubscribed` replies naming
+    /// [`BALANCES`]: each changed nothing else (decision 0179 item 2).
+    pub balance_replies: u64,
+    /// Under `production_reconnecting`, `balance_response` frames pushed as the account's balance
+    /// (decision 0179 item 3).
+    pub balances: u64,
     /// Private state frames inspected or decoded, valid or not; recording-only, each ended its
     /// epoch.
     pub private_state: u64,
@@ -1360,7 +1378,9 @@ impl QfexExec {
         }
         // Not yet reported: that waits for the last confirmation.
         self.phase = Phase::Subscribing(0);
-        for channel in CHANNELS {
+        // Decision 0179 item 1: the balances channel last, under production_reconnecting alone.
+        let balances = matches!(self.mode, Mode::Reconnecting(_)).then_some(BALANCES);
+        for channel in CHANNELS.into_iter().chain(balances) {
             let (frame, charge, class) = subscription(channel);
             fx.push(Effect::Send {
                 stream: TRADE,
@@ -1407,6 +1427,11 @@ impl QfexExec {
         sink: &mut dyn ExecSink,
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
+        if matches!(self.mode, Mode::Reconnecting(_))
+            && let Some(read) = self.on_balances(top, sink)
+        {
+            return read;
+        }
         if let Some((name, at)) = channel_reply(top) {
             match name {
                 "subscribed" => {
@@ -1454,6 +1479,35 @@ impl QfexExec {
         let state = read.map_err(|_| DecodeError::Malformed("invalid QFEX private state"))?;
         self.last = Some(state);
         Ok(())
+    }
+
+    /// Under `production_reconnecting`, a reply about [`BALANCES`], counted and changing nothing
+    /// else, or a `balance_response`, pushed as the account's balance (decision 0179 items 2 and
+    /// 3): `None` for any other frame. One not as documented is a decode error with the epoch kept
+    /// open, as a private frame's is in this mode.
+    fn on_balances(
+        &mut self,
+        top: &[Member<'_>],
+        sink: &mut dyn ExecSink,
+    ) -> Option<Result<(), DecodeError>> {
+        let [(name, value)] = top else {
+            return None;
+        };
+        if matches!(name.as_ref(), "subscribed" | "unsubscribed") && value.str() == Some(BALANCES) {
+            self.counts.balance_replies += 1;
+            return Some(Ok(()));
+        }
+        if name != private::BALANCE {
+            return None;
+        }
+        Some(match private::balance(value) {
+            Ok((equity, available)) => {
+                self.counts.balances += 1;
+                sink.push(VenueMeta::NONE, ExecEvent::Balance { equity, available });
+                Ok(())
+            }
+            Err(_) => Err(DecodeError::Malformed("invalid QFEX balance")),
+        })
     }
 
     /// A private state frame in a probe mode or with none (FBC-jxau, decision 0132 items 5 and
