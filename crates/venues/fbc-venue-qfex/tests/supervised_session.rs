@@ -22,6 +22,10 @@
 //!   still accepts the place at Final. A `FILLED` or `IOC_PARTIALLY_FILLED` stating a part still carries it. With no probe
 //!   mode the very same frames carry `quantity` less `quantity_remaining` on the cancels too, and
 //!   nothing else differs, the counts included.
+//! - **A partial fill** (decision 0176), in every mode that decodes and places. Its update states
+//!   the quantity placed and the part of it filled, which, and no trade's size, makes an order
+//!   that ended before a `fill_response` owing (0164 item 3, 0173 item 3). Against the stub under
+//!   each production mode, fbc-oms keeps the order's total and what rests of it.
 //! - **`production_reconnecting`** (decision 0175): fence (a) and fence (b)'s flatness lifted.
 //!   Every opening authenticates, arms and resyncs, a start holding a position, long or short,
 //!   pushes it, and a page listing a row or a positions row counting an open order still ends the
@@ -98,11 +102,11 @@ use fbc_conformance::{
 };
 use fbc_core::{
     AccountKey, AckLevel, CancelReason, Channel, CidMatch, CidMint, ClientOrderId, ConnKey,
-    ConnState, CtxCall, DecodeError, Effect, Envelope, ExecCodec, ExecEvent, InstrumentId, ItemRef,
-    Lots, MarketLease, MonoNs, NamespaceLease, NewOrder, NotSentReason, OpKind, OrderCaps,
-    OrderKind, OrderRef, Reject, RejectKind, RpcId, Side, SignedLots, SnapshotSource, SpecTable,
-    SubmitHandle, SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig, VenueFactory,
-    VenueOrderSnapshot, VenueOrderState, WallNs,
+    ConnState, CtxCall, DecodeError, Effect, Envelope, ExecCodec, ExecEvent, InstrumentId,
+    InstrumentSpec, ItemRef, Lots, MarketLease, MonoNs, NamespaceLease, NewOrder, NotSentReason,
+    OpKind, OrderCaps, OrderKind, OrderRef, Reject, RejectKind, RpcId, Side, SignedLots,
+    SnapshotSource, SpecTable, SubmitHandle, SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig,
+    VenueFactory, VenueOrderSnapshot, VenueOrderState, WallNs,
 };
 use fbc_journal::{JournalReader, JournalWriter, RedactionKey, SinkConfig, journal_queue};
 use fbc_live::link::{
@@ -132,8 +136,8 @@ use serde_json::Value;
 use glue::{Glue, GlueHandler};
 use probe_harness::{
     ARM_ON, AUTHENTICATED, NS, ORDER_ROW, Out, SUB, Step, ack, authenticated, cancel, cids,
-    confirm, epoch, gtc, held, order_frame, position_frame, quoted, refused, row, run_twice_on,
-    secrets, spec_for, unknown, venue_id, wire_cid, with,
+    confirm, epoch, fill_frame, gtc, held, order_frame, position_frame, quoted, refused, row,
+    run_twice_on, secrets, spec_for, unknown, venue_id, wire_cid, with,
 };
 use unprobed_venue::{Dir, ladder, session_config, setup_cfg};
 
@@ -900,31 +904,44 @@ const STILL_UNMAPPED: [&str; 6] = [
 /// The instrument's smallest order as a frame states its size: what every mode here places.
 const LEAST: &str = "0.01";
 
+/// [`table`] with [`place`]'s 1.00 as the smallest order, the one size the place stages take.
+fn whole() -> SpecTable {
+    let mut specs = SpecTable::new();
+    specs.insert(InstrumentSpec {
+        min_size: Lots::new(100).unwrap(),
+        ..setup::spec()
+    });
+    specs
+}
+
+/// A `FILLED` of our `n`th post-only order: `traded` of it in this trade, `left` of it resting.
+fn filled(n: usize, traded: &str, left: &str) -> Step {
+    ours(
+        n,
+        ORDERS[n],
+        &[
+            ("type", Some(r#""ALO""#)),
+            ("status", Some(r#""FILLED""#)),
+            ("quantity", Some(traded)),
+            ("quantity_remaining", Some(left)),
+            (
+                "trade_id",
+                Some(r#""77777777-7777-4777-8777-777777777777""#),
+            ),
+        ],
+    )
+}
+
 /// Decision 0176: on a fill QFEX's `quantity` is the trade's and its `quantity_remaining` the
 /// order's, as production sent each partial fill of a resting order in the owner's journals. The
 /// update of an order we placed states our quantity and the part of it filled so far, whatever
 /// the trade's size beside what is left, to the fill that ends it or the `CANCELLED` that does,
-/// in every mode that decodes. One leaving more than we placed is a decode error, the epoch open.
+/// in every mode that decodes and places. One leaving more than we placed is a decode error, the
+/// epoch open.
 #[test]
 fn a_partial_fill_states_the_orders_quantity_and_the_part_of_it_filled_so_far() {
     let alo = Some(r#""ALO""#);
     let status = |s: &str| quoted(s);
-    let filled = |n: usize, traded: &str, left: &str| {
-        ours(
-            n,
-            ORDERS[n],
-            &[
-                ("type", alo),
-                ("status", Some(&status("FILLED"))),
-                ("quantity", Some(traded)),
-                ("quantity_remaining", Some(left)),
-                (
-                    "trade_id",
-                    Some(r#""77777777-7777-4777-8777-777777777777""#),
-                ),
-            ],
-        )
-    };
     let mut steps = started();
     steps.extend([
         // 1.00 placed: 0.20 trades, less than is left of it, then 0.50, then the last 0.30.
@@ -962,8 +979,8 @@ fn a_partial_fill_states_the_orders_quantity_and_the_part_of_it_filled_so_far() 
     ]);
     let lots = |n| Lots::new(n).unwrap();
     let (open, full) = (VenueOrderState::Open, VenueOrderState::Filled);
-    for codec in [supervised, reconnecting, unprobed, preprod] {
-        let (_, outs, _) = run_twice_on(&table(), codec, &steps);
+    for (mode, make) in DECODING {
+        let (_, outs, _) = run_twice_on(&whole(), make, &steps);
         let at = STARTED;
         for (step, state, cum) in [
             (at + 2, &open, 20),
@@ -973,15 +990,81 @@ fn a_partial_fill_states_the_orders_quantity_and_the_part_of_it_filled_so_far() 
             (at + 11, &full, 20),
         ] {
             let stated = update(&outs[step]);
-            assert_eq!(&stated.state, state, "step {step}");
-            assert_eq!(stated.cum_filled, lots(cum), "step {step}");
-            assert_eq!(stated.qty, Some(lots(100)), "step {step}");
+            assert_eq!(&stated.state, state, "{mode}, step {step}");
+            assert_eq!(stated.cum_filled, lots(cum), "{mode}, step {step}");
+            assert_eq!(stated.qty, Some(lots(100)), "{mode}, step {step}");
         }
-        assert!(outs[at + 8].result.is_err(), "{:?}", outs[at + 8]);
+        assert!(outs[at + 8].result.is_err(), "{mode}: {:?}", outs[at + 8]);
         assert!(outs[at + 8].events.is_empty() && outs[at + 8].effects.is_empty());
         let gone = update(&outs[at + 9]);
         assert_eq!(gone.state, VenueOrderState::Canceled(CancelReason::Venue));
-        assert_eq!(gone.qty, Some(lots(100)));
+        assert_eq!(gone.qty, Some(lots(100)), "{mode}");
+    }
+}
+
+/// Decisions 0164 item 3, 0173 item 3 and 0176: an order is owing by the part of it filled, not
+/// by a trade's size. Of 1.00 placed, 0.30 trades and then 0.20, the second `fill_response`
+/// unheard as the rest is `CANCELLED`: 0.50 filled and 0.30 heard, so it goes owing, though no
+/// trade was larger than what was heard. While it is owing a `FILLED` naming it is still read off
+/// it, held as ended; the missing `fill_response` releases it, and the same frame then states
+/// only its trade. In every mode that decodes and places, within the one epoch.
+#[test]
+fn an_order_is_owing_by_the_part_of_it_filled_until_its_missing_fill_comes() {
+    let heard = |trade: u8, quantity: &str| {
+        Step::Frame(fill_frame(&[
+            ("symbol", Some(XMPL)),
+            ("order_id", Some(&quoted(ORDERS[0]))),
+            ("client_order_id", Some(&quoted(&wire_cid(0)))),
+            ("side", Some(r#""BUY""#)),
+            ("price", Some("200.5")),
+            ("quantity", Some(quantity)),
+            (
+                "trade_id",
+                Some(&quoted(&format!(
+                    "77777777-7777-4777-8777-7777777777{trade:02x}"
+                ))),
+            ),
+        ]))
+    };
+    let mut steps = started();
+    steps.extend([
+        Step::Encode(place(0, true, Tif::Gtc), 3),
+        ours(0, ORDERS[0], &[("type", Some(r#""ALO""#))]),
+        filled(0, "0.3", "0.7"),
+        heard(1, "0.3"),
+        filled(0, "0.2", "0.5"),
+        ours(
+            0,
+            ORDERS[0],
+            &[
+                ("type", Some(r#""ALO""#)),
+                ("status", Some(r#""CANCELLED""#)),
+                ("quantity_remaining", Some("0.5")),
+            ],
+        ),
+        filled(0, "0.2", "0.5"),
+        heard(2, "0.2"),
+        filled(0, "0.2", "0.5"),
+    ]);
+    let lots = |n| Lots::new(n).unwrap();
+    for (mode, make) in DECODING {
+        let (codec, outs, _) = run_twice_on(&whole(), make, &steps);
+        let outs = &outs[STARTED..];
+        let gone = &update(&outs[5]).state;
+        assert_eq!(*gone, VenueOrderState::Canceled(CancelReason::Venue));
+        assert_eq!(codec.counts().orders_owing, 1, "{mode}");
+        let held = update(&outs[6]);
+        assert_eq!(
+            (held.qty, held.cum_filled),
+            (Some(lots(100)), lots(50)),
+            "{mode}"
+        );
+        let released = update(&outs[8]);
+        assert_eq!(
+            (released.qty, released.cum_filled),
+            (None, lots(20)),
+            "{mode}"
+        );
     }
 }
 
@@ -1359,7 +1442,8 @@ fn a_refusal_before_the_stream_is_authenticated_is_told_right_after_it_is() {
 /// position (`refuses_late`), or sends before the last private channel is confirmed, naming no
 /// order (`refuses_early`); for a venue that rests every place, leaves its first cancel
 /// unanswered and answers a `get_order`, what that answer says is left of the order (`queried`);
-/// and whether it ends orders as decision 0177 says QFEX does (`ends`).
+/// and whether it ends orders as decision 0177 says QFEX does (`ends`), or fills a part of each
+/// place in two trades, as decision 0176 says QFEX states them (`parts`).
 #[derive(Default)]
 struct Book {
     orders: HashMap<String, Value>,
@@ -1371,6 +1455,7 @@ struct Book {
     refuses_late: Option<&'static str>,
     refuses_early: Option<&'static str>,
     ends: bool,
+    parts: bool,
 }
 
 /// An `order_response` of `params`, an `add_order`'s, under `vid` and `status`, with
@@ -1459,7 +1544,8 @@ impl Book {
     /// venue that refuses answers its first place with that status alone, since no capture
     /// shows what follows a refusal, and rests every later one on a flat account. One that
     /// `ends` orders rests the first, refuses the second as a crossing post-only, another
-    /// order's position between, and cancels the third by itself right after its `ACK`.
+    /// order's position between, and cancels the third by itself right after its `ACK`. One that
+    /// fills in `parts` trades 0.30 and then 0.20 of each place, of 1.00, and rests the 0.50 left.
     fn add(&mut self, params: &Value) -> Responded {
         self.adds += 1;
         let (id, own) = (self.request(), self.request());
@@ -1473,7 +1559,13 @@ impl Book {
         self.orders.insert(vid.clone(), params.clone());
         let ack = order_response(params, &vid, "ACK", &qty, id);
         let cancelled = |left: &str, by| order_response(params, &vid, "CANCELLED", left, by);
+        let part = |traded: f64, left: &str, by| {
+            let mut trade = params.clone();
+            trade["quantity"] = traded.into();
+            order_response(&trade, &vid, "FILLED", left, by)
+        };
         let frames = match (self.refuses_late, self.adds) {
+            _ if self.parts => vec![ack, part(0.3, "0.7", own), part(0.2, "0.5", own)],
             (Some(status), _) => vec![
                 ack,
                 position_response(symbol, "0", 1),
@@ -2848,6 +2940,65 @@ async fn the_ladders_query_is_answered_open_and_the_other_order_cancels_on_the_s
 #[tokio::test]
 async fn the_ladders_query_is_answered_part_filled_and_the_first_order_still_rests_whole() {
     the_ladder_queries("queried-part-filled", "0.01").await;
+}
+
+/// Decision 0176's Consequences on the wire, under each production mode and through fbc-live's
+/// link: of a post-only quote of 1.00 the venue trades 0.30 and then 0.20, each `FILLED` stating
+/// its trade's quantity and what is left of the order. fbc-oms keeps the order's total, 1.00, and
+/// rests the 0.50 left; the order and the epoch go on, with no decode error.
+#[tokio::test]
+async fn fbc_oms_keeps_an_orders_total_and_what_rests_of_it_through_its_partial_fills() {
+    let lots = |n| Lots::new(n).unwrap();
+    let xmpl = setup::XMPL;
+    for mode in [PRODUCTION_SUPERVISED, PRODUCTION_RECONNECTING] {
+        let dir = dir(&format!("parts-{mode}"));
+        let book = Book {
+            parts: true,
+            ..Book::default()
+        };
+        let (server, _pusher) = stub_of(EMPTY_PAGE, FLAT, book).await;
+        let cfg = session_cfg(&server, mode);
+        let (mut session, control, orders, link, acct) = linked(&cfg);
+        let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
+        let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+        let cid = mint.mint().unwrap();
+        let mut control = Some(control);
+        let script = async {
+            until("the session may place", &link, |_| orders.may_place()).await;
+            let symbol = setup::spec().venue_symbol;
+            let lease = MarketLease::acquire(&dir.0, Qfex.id(), LABEL, &symbol).unwrap();
+            {
+                let mut link = link.borrow_mut();
+                link.reg().start(xmpl, Leases::market(lease)).unwrap();
+                let quote = post_only(cid, Side::Buy, 100, 20_050, false);
+                let cmd = link.reg().place(quote).unwrap();
+                let auth = link.reg().authorize(acct, cmd).unwrap();
+                link.submit(&orders, auth).unwrap();
+            }
+            until("both trades", &link, |link| {
+                link.registry().get(cid).unwrap().cum_venue() == lots(50)
+            })
+            .await;
+            let link = link.borrow();
+            let rec = link.registry().get(cid).unwrap();
+            assert_eq!(rec.qty(), lots(100), "{mode}");
+            assert_eq!(rec.state(), OrdState::PartiallyFilled, "{mode}");
+            let resting = link.registry().resting_on(xmpl, Side::Buy);
+            assert_eq!(resting, Some(lots(50)), "{mode}");
+            assert_eq!(link.live_on(xmpl), [cid], "{mode}");
+            assert_eq!(problems(&link), Vec::<String>::new(), "{mode}");
+            assert!(orders.may_place(), "{mode}: the epoch is open");
+            drop(control.take());
+        };
+        let (ran, ()) = tokio::join!(session.run(), script);
+        ran.unwrap();
+        let counters = session.counters();
+        assert_eq!(
+            (counters.attempts, counters.decode_errors),
+            (1, 0),
+            "{mode}"
+        );
+    }
 }
 
 /// A handler that keeps what it heard, then hands each call on to fbc-live's link.
