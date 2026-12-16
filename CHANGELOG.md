@@ -3,6 +3,160 @@
 What shipped, by release: the commits that carry a ticket id between two tags, with the
 ticket text read from Beads (scripts/release-notes.sh --archive).
 
+## v0.0.15 — 2026-12-16 (v0.0.14..8b789c87)
+
+1 ticket, PR #361, decision record 0179. No crate is new. For a consumer that trades QFEX live:
+under `production_reconnecting` QFEX's codec now reports the account's equity and available balance,
+for display alone, and a balance that is refused, missing or not as documented does not stop trading
+but in the cases listed below. Agents never push a tag or create a GitHub release.
+
+### Pin bump from v0.0.14
+
+What a consumer meets when it moves its pin from v0.0.14 to v0.0.15. Nothing public is removed, no
+signature changed, no trait method is newly required, and no dependency version or Cargo feature
+moved, so nothing here stops a build. A consumer on an earlier pin applies each earlier entry's pin
+bump first; this section does not repeat them.
+
+A consumer that does not run `production_reconnecting` has nothing to do: every other mode sends and
+reads what it did. One that does has four things to look at before it moves the pin:
+
+- **If you open a new `ExecSession` at every disconnect**, change that first: read "The codec gives
+  up" below.
+- **A frame that stopped trading may now be passed over**: read "One unexplained frame" below.
+- **A balance QFEX sends in a shape it does not document can stop trading**: read "What can still
+  stop trading" below. Be there for the first run.
+- **A QFEX stub or test of your own** meets one more frame on each connection.
+
+#### fbc-venue-qfex
+
+**The account's balance: FBC-b4l1, PR #361, decision 0179.** Under `production_reconnecting` alone,
+with no key to turn it on or off.
+
+- **New events: `ExecEvent::Balance { equity, available }`**, in USD. `available` is QFEX's
+  `available_balance`; `equity` is that plus `order_margin` and `position_margin`, unrealised profit
+  and loss included, by QFEX's definitions page.
+- **How often:** QFEX documents one as soon as its `balances` channel is subscribed, then one every
+  60 s, and one on each trade, deposit, withdrawal, funding payment, reward and change of order
+  margin. Placing and cancelling change that margin; QFEX says it joins those into about one a
+  second. So expect up to about one a second while you quote, each a call of your wake and one more
+  journal record.
+- **To show it:**
+  - read it in your own `ExecHandler::on_exec`, around `LinkHandler`: the link neither keeps nor
+    notes it;
+  - mark one as old by your own clock. A balance shown before is not withdrawn when a later
+    connection brings none;
+  - the first of a connection may be all zeros, which nothing tells from an empty account;
+  - compare the equity with QFEX's app on the first live run: no capture shows this channel;
+  - make no order decision on it. It is for display, and trading never waits for it.
+- **If no balance comes, nothing tells you why.** Check first that the API key has QFEX's "View
+  balance" (`view_balance`) permission. The session's journal may show QFEX's answer.
+- **One more frame on each connection**, sent once the order, fill and position channels are
+  confirmed: `{"type":"subscribe","params":{"channels":["balances"]}}`, charged 0.1 as any
+  subscription, as Normal traffic. A stub or test that counts or scripts the opening frames must
+  expect it. Have the stub answer `{"subscribed":"balances"}` and a `balance_response`: with no
+  answer no connection ends, but from the session's third on the codec does not ask.
+- **A refusal that quotes that request ends nothing**, whatever its code. A `RateLimited` one still
+  holds back every place and is a stop, as from any request (0166 item 10 (c)).
+- **One unexplained frame on each connection that asked is taken for the refusal too**, and nothing
+  tells you. It is the first one, after the request and before the connection's resync has ended,
+  so before any place, that does not say what it answers: an error quoting no request, or a frame
+  the codec cannot read or does not know. In v0.0.14 a frame the codec could not read or did not
+  know was a decode error, so your stop rule saw it; an error quoting no request ended the
+  connection or, with a code about one request such as `InvalidParameter`, was only counted. The
+  frame passed over may have been something else:
+  - a garbled fill of an earlier connection's order. You never see that fill. The check of 0175 item
+    6, that the position streamed equals the one stated before you place, still covers the position;
+  - a `RateLimited` error that the journal blanks. Nothing is then held back until QFEX says it
+    again.
+- **The codec gives up after two connections in a row that came to nothing**: each asked, and ended
+  before both a balance had come and its resync had ended. One that dropped early for any other
+  reason counts, and so does one whose request the rate budget had no room for. It then asks no more
+  in that order-entry session.
+  - **The count is the session's.** Each new `ExecSession` may lose two connections again, one
+    opened to start over (0175 item 6) included. If you open a new session at every disconnect, the
+    codec never gives up, and should QFEX close the connection at this request you would never
+    place. Let one session reconnect by its own pacing, still starting your registry, fill ledger
+    and link over at each connection's end, and open a new session only where 0175 item 6 asks for
+    one.
+  - **A connection that brought a balance and ended its resync starts the count again**, even if the
+    balance then ends it, as the next bullet or "What is not known" has it.
+- **What can still stop trading or end a connection over it**, beside a `RateLimited` error. The
+  first two do when they come after the resync, or before it once the connection has already had a
+  frame read as the refusal; the third at any time:
+  - a decode error, which is a stop, on a balance that is not readable JSON; on a balance under
+    another member than `balance_response`, or a confirmation of another shape than QFEX documents;
+    or on a refusal that the journal blanks or the codec does not know;
+  - an ended connection, on an error that quotes no request and whose code is about the session,
+    `PermissionDenied` for one, or is not documented;
+  - a decode error too, on a balance in the same message as an order, a fill or a position.
+
+  A `balance_response` that lacks one of the three amounts, gives one that is no number, or repeats
+  a member stops nothing: it is counted, and brings no event. No key turns the channel off. If one
+  of the three keeps stopping you, go back to v0.0.14.
+- **The journal holds every amount of a `balance_response` readable**: the balance and margins, and
+  deposits, realised and unrealised profit and loss, funding, rewards and fees too. It already did,
+  but no codec asked for one. The ids stay keyed hashes. Keep such a journal on your own machines,
+  and scrub all of those amounts before it goes to anyone else.
+- **A journal of this mode written before v0.0.15** still replays, to the same events unless one of
+  its connections met a frame now taken for the refusal. With `compare_outbound` set, `ExecReplay`
+  no longer finds it exact: the codec asks for a frame that the journal does not hold.
+- **New public items:** `exec::BALANCES`, the channel, `exec::BALANCES_TRIES`, and
+  `QfexExecCounts`' fields `balance_replies`, `balance_refusals`, `balances` and `balances_unread`.
+  An err taken for the refusal is counted under its code too.
+
+##### What is not known
+
+- How QFEX refuses the channel, whether it does for a key without the permission, and whether it
+  then closes the connection. If it sends a balance, lets the resync end, and then closes or refuses
+  without quoting the request, the codec goes on asking, and you trade only between the ends.
+- An order, a fill or a position QFEX wrapped inside another member, a shape it does not document,
+  would be taken for the refusal once (FBC-q0mp).
+- The "What is not known" of v0.0.14 and v0.0.12 stands, as v0.0.14's entry has it.
+
+#### The crates with no source change
+
+- **Every other crate.** fbc-journal's format version stays 10, and its reader still reads 2 to 10.
+
+### By crate
+
+| Crate | Ticket | PR | What | Decision |
+| --- | --- | --- | --- | --- |
+| fbc-venue-qfex | FBC-b4l1 | #361 | The account's balance under `production_reconnecting` | 0179 |
+
+### Every ticket, in landing order (scripts/release-notes.sh)
+
+The generated list: the ticket's first commit, date and title.
+
+- **FBC-b4l1** QFEX: under production_reconnecting the trade codec subscribes the balances channel and pushes the account's balance, and a refused, missing or odd balance does not stop trading — 2026-12-15 · debc0e6b (QFEX's live codec subscribes the balances channel and pushes the account's balance (0179))
+
+### Archived ticket: its text, from Beads
+
+The ticket's text as Beads holds it.
+
+#### FBC-b4l1 QFEX: under production_reconnecting the trade codec subscribes the balances channel and pushes the account's balance, and a refused, missing or odd balance does not stop trading — 2026-12-15 · debc0e6b
+
+The consumer wants to show the account's balance while it trades live. QFEX's trade socket offers a balances channel (subscribe_balance and BalanceResponse in https://docs.qfex.com/websocket/trade.yaml, read 2026-12-15): a confirmation, then at once a balance_response, then one every 60 s and on each trade, deposit, withdrawal, funding, reward and margin change. fbc-core has ExecEvent::Balance, which Paradex's codec pushes and QFEX's does not.
+
+Scope, under qfex.exec.mode = production_reconnecting (0175) alone: the trade codec subscribes the channel and pushes each balance_response as ExecEvent::Balance. Every other mode keeps its three subscriptions and its frames. A new decision record carries the choice, for the owner to approve.
+
+The balance is for display, so nothing about it may cost trading. A first draft (PR 361) broke that in three ways, each shown on its code or read in it:
+1. It sends the subscription with the other three, where an err ends the epoch (0134 item 5), so a refused one ends the connection at each reconnect. After the three are confirmed a PermissionDenied still ends it. QFEX documents a view_balance key permission for its REST balance reads and does not say whether the channel needs it.
+2. A balance_response not as documented is a decode error, which fbc-live notes as a problem that ends the consumer's trading.
+3. A refusal whose message holds a JSON escape is kept whole by the journal (0134 item 2), which the codec reads as undecodable: both of the above at once.
+
+Decisions: 0009, 0058, 0134, 0166, 0175.
+
+**Done when:** In crates/venues/fbc-venue-qfex/tests/balance.rs and tests/supervised_session.rs:
+
+- under production_reconnecting the balances subscription goes out once the three channels are confirmed and never before, as Normal traffic; every other mode sends the three alone and its frames are unchanged;
+- a balance_response is pushed as the account's balance in USD, live and in replay alike; one not as documented, or repeating a member, pushes nothing, is no decode error and keeps the epoch;
+- a refused subscription ends no epoch and is no decode error: an err echoing the request, whatever its documented or undocumented code, at any time; and, until the epoch's resync has ended, one frame that does not say what it answers, an err naming no request, one the journal keeps whole, plain text and an unknown JSON shape among them, whatever came before it, a balance included;
+- after two epochs in a row that asked and ended before both a balance_response had come and their resync had ended, the codec asks no more;
+- an err that is not about the balance, a frame naming private state the codec can read, and, past the resync, a frame that is no JSON or not recognised are read exactly as before;
+- against the conformance stub refusing the subscription in each of those ways, a production_reconnecting session arms, resyncs, places and fills on its first connection, and the link notes no problem; and where the stub closes the connection at the subscription, the third connection asks for no balance and places.
+
+The decision record and AGENTS.md's Layout say what the code does. scripts/check.sh passes.
+
 ## v0.0.14 — 2026-12-15 (v0.0.13..fe86a5e3)
 
 5 tickets, PRs #356, #357, #358, #360 and #362, decision records 0177 and 0178. No crate is new. For
