@@ -7,10 +7,9 @@ with one crate per venue. The Rust counterpart of
 First venues: Paradex, then Hibachi (instrument discovery, market data, trading status and the offline order signer so far); QFEX (public market data, and order entry on production on one account, under a mode that serves one connection, decision 0166, for owner-supervised sessions, or one that reconnects, decision 0175); Binance USD-M futures for reference market data.
 
 Releases: [CHANGELOG.md](CHANGELOG.md) lists what each tag from v0.0.7 on shipped, by crate,
-ticket and pull request, and the API changes a consumer meets when it moves its pin (v0.0.12:
-"Pin bump from v0.0.11"; v0.0.11: "Pin bump from v0.0.10"; v0.0.10, never tagged, its changes in
-v0.0.11: "Pin bump from v0.0.9"; v0.0.9: "Pin bump from v0.0.8"; v0.0.8: "Pin bump from v0.0.7";
-v0.0.7: "Pin bump from v0.0.6"); earlier tags have no entry.
+ticket and pull request, and, under "Pin bump from" the tag before it, the API changes a consumer
+meets when it moves its pin. v0.0.10 was never tagged, and v0.0.11 holds its changes. v0.0.13's entry
+landed after its tag, so v0.0.14 is the first tag that holds it. Earlier tags have no entry.
 
 Status: scaffolding. The Cargo workspace exists with thirteen crates:
 
