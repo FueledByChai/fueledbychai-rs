@@ -65,6 +65,14 @@
 //!   alone; and two cancels of one order in flight both end accepted, neither `Unknown`. The
 //!   session's journal, replayed, gives the same events. The codec's side, in every mode that
 //!   decodes, is `tests/cancelled.rs`.
+//! - **The balance** (decision 0179, FBC-b4l1). Against the stub under `production_reconnecting`,
+//!   through fbc-live's link: a venue that refuses the `balances` subscription, at once, after
+//!   confirming it or after a balance, or answers it with a `balance_response` the codec cannot
+//!   read, costs the session nothing, its first connection arming, resyncing, placing and filling
+//!   with no problem noted; and one that closes the connection at that subscription, saying
+//!   nothing, refusing it or confirming it first, costs two connections, the third asking for no
+//!   balance and placing. No capture shows how QFEX refuses one. The codec's side is
+//!   `tests/balance.rs`.
 //! - **The Unknown ladder's query** (decision 0156's Consequences, FBC-1ef2). Under the mode, an
 //!   order whose cancel goes unanswered is queried through fbc-live's `Link::ladder`, and the stub
 //!   answers the `get_order` with a `get_order_response` as QFEX's pages give it, which no
@@ -173,6 +181,18 @@ fn supervised_cfg() -> VenueConfig {
 fn supervised() -> QfexExec {
     let cfg = supervised_cfg();
     QfexExec::supervised(TradeAuth::new(&cfg, secrets()).unwrap(), &cfg).unwrap()
+}
+
+/// Takes the balances channel's subscription from `outs`' step `confirmed`, the last of the three
+/// confirmations: the one thing `production_reconnecting` does that no other mode does there
+/// (decision 0179 item 1).
+fn take_balances(outs: &mut [Out], confirmed: usize) {
+    let taken = outs[confirmed].effects.pop();
+    assert!(
+        matches!(&taken, Some(Effect::Send { frame, .. })
+            if frame.bytes() == br#"{"type":"subscribe","params":{"channels":["balances"]}}"#),
+        "{taken:?}"
+    );
 }
 
 /// The codec `production_reconnecting` builds on the same origins (decision 0175).
@@ -809,16 +829,8 @@ fn fence_c_a_cancels_update_carries_no_filled_part_and_0162_item_2_still_reads_i
     // With no probe mode the same frames state quantity less quantity_remaining: 1.00, 0.60,
     // 0.50, 0.70 and 0.60 in lots of 0.01; and nothing else differs, the counts included.
     // `production_reconnecting` keeps the fence (decision 0175 item 5), and all else of it.
-    // Its one difference: the balances channel's subscription after the auth reply (decision
-    // 0179 item 1).
     let (_, mut again, _) = run_twice_on(&table(), reconnecting, &steps);
-    let Some(Effect::Send { frame, .. }) = again[1].effects.pop() else {
-        panic!("{:?}", again[1]);
-    };
-    assert_eq!(
-        frame.bytes(),
-        br#"{"type":"subscribe","params":{"channels":["balances"]}}"#
-    );
+    take_balances(&mut again, 4);
     assert_eq!(again, outs);
     let (plain_codec, plain, _) = run_twice_on(&table(), unprobed, &steps);
     for (step, filled) in [
@@ -1406,7 +1418,10 @@ fn a_refusal_before_the_stream_is_authenticated_is_told_right_after_it_is() {
             refusal("INVALID_PRICE"),
             confirmed(2),
         ]);
-        let (codec, outs, _) = run_twice_on(&table(), make, &steps);
+        let (codec, mut outs, _) = run_twice_on(&table(), make, &steps);
+        if mode == "production_reconnecting" {
+            take_balances(&mut outs, 6);
+        }
         let held_back = [Out::quiet(), Out::quiet(), Out::quiet()];
         assert_eq!(
             outs[3..6],
@@ -1455,6 +1470,10 @@ fn a_refusal_before_the_stream_is_authenticated_is_told_right_after_it_is() {
 /// place in two trades, as decision 0176 says QFEX states them (`parts`).
 #[derive(Default)]
 struct Book {
+    /// What it answers the `balances` subscription with, in place of what QFEX's pages say: the
+    /// confirmation and a balance at once, all zeros while none is cached
+    /// ([`NO_BALANCE_CACHED`]).
+    balance: Option<Vec<String>>,
     orders: HashMap<String, Value>,
     adds: u64,
     cancels: u64,
@@ -1466,6 +1485,10 @@ struct Book {
     ends: bool,
     parts: bool,
 }
+
+/// The "default zero-valued object" QFEX's trade AsyncAPI says the first `balance_response` is
+/// when no balance is cached.
+const NO_BALANCE_CACHED: &str = r#"{"balance_response":{"id":"","user_id":"","deposit":0,"realised_pnl":0,"order_margin":0,"position_margin":0,"unrealised_pnl":0,"net_funding":0,"available_balance":0,"referral_rewards":0,"builder_rewards":0,"fees":0}}"#;
 
 /// An `order_response` of `params`, an `add_order`'s, under `vid` and `status`, with
 /// `remaining` left, answering the venue's `request`th request, in the members the place stages
@@ -1673,6 +1696,11 @@ fn responder(page: String, book: Arc<Mutex<Book>>) -> Responder {
             "auth" => Ok(vec![Frame::text(AUTHENTICATED)]),
             "subscribe" => {
                 let channel = req["params"]["channels"][0].as_str().ok_or("no channel")?;
+                if channel == "balances" {
+                    let documented = || vec![confirm(channel), NO_BALANCE_CACHED.to_owned()];
+                    let answer = book.balance.clone().unwrap_or_else(documented);
+                    return Ok(answer.into_iter().map(Frame::text).collect());
+                }
                 let mut frames = vec![Frame::text(confirm(channel))];
                 if let (Some(status), "order_responses") = (book.refuses_early, channel) {
                     let refusal =
@@ -2111,12 +2139,177 @@ async fn a_reconnecting_session_places_again_after_a_drop_holding_the_position_s
         glue.borrow().problems
     );
     assert_eq!(server.connections().len(), 3);
+    // Each connection asked for the balance and brought one, here all zeros (decision 0179).
+    let zero = fbc_core::Money::new(0, fbc_core::AssetSym::new("USD").unwrap());
+    let balances = (run.heard.events().iter())
+        .filter(|e| matches!(e, ExecEvent::Balance { equity, available } if (*equity, *available) == (zero, zero)))
+        .count();
+    assert_eq!(balances, 3);
     for (conn, places) in [(0, 1), (1, 0), (2, 1)] {
         let mut sent = kinds(&server, conn);
         assert_eq!(sent.split_off(7), vec!["add_order"; places], "{conn}");
         sent.sort_unstable();
         assert_eq!(sent, RECONNECTING_OPENING, "{conn}");
     }
+}
+
+/// Decision 0179 on the wire, under `production_reconnecting` and through fbc-live's link: for
+/// each answer QFEX might give the `balances` subscription in place of a balance, the session
+/// arms, resyncs and places on its first connection, the place fills, and the link notes no
+/// problem, no refused login and no epoch's end. The answers: a refusal echoing the subscription,
+/// one whose message holds an escape, one echoing nothing with a code QFEX does not document, one
+/// in plain text and one in a shape QFEX documents nowhere, each at once, after a confirmation, and
+/// after a confirmation and a balance; and a `balance_response` stating no balance, and one that
+/// repeats a member.
+#[tokio::test]
+async fn a_balance_refused_or_unreadable_costs_a_session_nothing() {
+    let dir = dir("no-balance");
+    let asked = r#"{"type":"subscribe","params":{"channels":["balances"]}}"#;
+    let refused = |message: &str| {
+        format!(
+            r#"{{"err":{{"error_code":"PermissionDenied","message":{message},"incoming_message":{asked}}}}}"#
+        )
+    };
+    let refusals = [
+        refused(r#""no""#),
+        refused(r#""needs \"view_balance\"""#),
+        r#"{"err":{"error_code":"NotListed"}}"#.to_owned(),
+        "permission denied".to_owned(),
+        r#"{"type":"error","error_code":"PermissionDenied"}"#.to_owned(),
+    ];
+    let unread = [
+        r#"{"balance_response":{"available_balance":null}}"#,
+        r#"{"balance_response":{"available_balance":1,"order_margin":0,"position_margin":0,"fees":0,"fees":0}}"#,
+    ];
+    let confirmed = |answer: &String| vec![confirm("balances"), answer.clone()];
+    let served = |answer: &String| {
+        let first = [confirm("balances"), NO_BALANCE_CACHED.to_owned()];
+        first.into_iter().chain([answer.clone()]).collect()
+    };
+    let answers = (refusals.iter().map(|answer| vec![answer.clone()]))
+        .chain(refusals.iter().map(confirmed))
+        .chain(refusals.iter().map(served))
+        .chain(unread.map(|answer| confirmed(&answer.to_owned())));
+    for frames in answers {
+        let answer = frames.join(" ");
+        let book = Book {
+            balance: Some(frames),
+            ..Book::default()
+        };
+        let (server, _pusher) = stub_of(EMPTY_PAGE, FLAT, book).await;
+        let cfg = session_cfg(&server, PRODUCTION_RECONNECTING);
+        let (mut session, control, orders, link, acct) = linked(&cfg);
+        let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
+        let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+        let cid = mint.mint().unwrap();
+        let mut control = Some(control);
+        let script = async {
+            until("the session may place", &link, |_| orders.may_place()).await;
+            place_through(&link, &orders, acct, cid, &dir);
+            until("the fill", &link, |link| {
+                link.registry().position(setup::XMPL) == Some(SignedLots(2))
+            })
+            .await;
+            let link = link.borrow();
+            assert_eq!(problems(&link), Vec::<String>::new(), "{answer}");
+            assert!(
+                !(link.notes().iter())
+                    .any(|note| matches!(note, Note::LoginRefused(_) | Note::EpochEnd { .. })),
+                "{answer}: {:#?}",
+                link.notes()
+            );
+            drop(control.take());
+        };
+        let (ran, ()) = tokio::join!(session.run(), script);
+        ran.unwrap();
+        let counters = session.counters();
+        let seen = (counters.attempts, counters.decode_errors);
+        assert_eq!(seen, (1, 0), "{answer}");
+        drop(session);
+        assert_eq!(kinds(&server, 0)[7..], ["add_order"], "{answer}");
+    }
+}
+
+/// Decision 0179 item 3 on the wire: a venue that closes the connection at the `balances`
+/// subscription, saying nothing, refusing it or confirming it first, costs the session two
+/// connections. The third asks for no balance, and places and fills.
+#[tokio::test]
+async fn a_venue_that_closes_at_the_balances_subscription_costs_two_connections() {
+    let refusal =
+        r#"{"err":{"error_code":"PermissionDenied","incoming_message":{"type":"subscribe"}}}"#;
+    for answer in [
+        Vec::new(),
+        vec![refusal.to_owned()],
+        vec![confirm("balances")],
+    ] {
+        a_venue_that_closes_after(answer).await;
+    }
+}
+
+async fn a_venue_that_closes_after(answer: Vec<String>) {
+    let dir = dir("balance-closes");
+    let book = Book {
+        balance: Some(answer),
+        ..Book::default()
+    };
+    let (server, pusher) = stub_of(EMPTY_PAGE, FLAT, book).await;
+    let cfg = session_cfg(&server, PRODUCTION_RECONNECTING);
+    let wait = Duration::from_millis(50);
+    let day = Duration::from_secs(86_400);
+    let pacing = ReconnectPacing::new(wait, wait, 5, day, Duration::from_secs(10)).unwrap();
+    let (mut session, control, orders, link, acct) = linked_paced(&cfg, Some(pacing), |link| link);
+    let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
+    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let cid = mint.mint().unwrap();
+    let mut control = Some(control);
+    let asked = |conn: usize| {
+        (server.connections().get(conn)).is_some_and(|c| {
+            (c.received.iter()).any(|f| matches!(f, Frame::Text(text) if text.contains("balances")))
+        })
+    };
+    let script = async {
+        for conn in [0, 1] {
+            until("the subscription", &link, |_| asked(conn)).await;
+            pusher.close(conn).await.unwrap();
+        }
+        until("the third connection may place", &link, |_| {
+            server.connections().len() == 3 && orders.may_place()
+        })
+        .await;
+        place_through(&link, &orders, acct, cid, &dir);
+        until("the fill", &link, |link| {
+            link.registry().position(setup::XMPL) == Some(SignedLots(2))
+        })
+        .await;
+        drop(control.take());
+    };
+    let (ran, ()) = tokio::join!(session.run(), script);
+    ran.unwrap();
+    drop(session);
+    assert_eq!(server.connections().len(), 3);
+    assert!(asked(0) && asked(1) && !asked(2));
+    let mut sent = kinds(&server, 2);
+    assert_eq!(sent.split_off(6), ["add_order"]);
+    sent.sort_unstable();
+    assert_eq!(sent, OPENING);
+}
+
+/// Starts the market under its lease and places one post-only buy of 2 lots through `link`.
+fn place_through(
+    link: &Rc<RefCell<Link>>,
+    orders: &ExecOrders,
+    acct: AccountKey,
+    cid: ClientOrderId,
+    dir: &Dir,
+) {
+    let symbol = setup::spec().venue_symbol;
+    let lease = MarketLease::acquire(&dir.0, Qfex.id(), LABEL, &symbol).unwrap();
+    let mut link = link.borrow_mut();
+    let reg = link.reg();
+    reg.start(setup::XMPL, Leases::market(lease)).unwrap();
+    let cmd = reg.place(post_only(cid, Side::Buy, 2, 20_050, false));
+    let auth = link.reg().authorize(acct, cmd.unwrap()).unwrap();
+    link.submit(orders, auth).unwrap();
 }
 
 /// Fence (b) on the wire: under the mode, for each listing page and each positions answer
@@ -2571,7 +2764,25 @@ fn linked_through<H: ExecHandler>(
     Rc<RefCell<Link>>,
     AccountKey,
 ) {
-    let config = session_config(&Qfex, cfg);
+    linked_paced(cfg, None, wrap)
+}
+
+/// [`linked_through`], its reconnects paced by `pacing` where one is given.
+fn linked_paced<H: ExecHandler>(
+    cfg: &VenueConfig,
+    pacing: Option<ReconnectPacing>,
+    wrap: impl FnOnce(LinkHandler) -> H,
+) -> (
+    ExecSession<H>,
+    ExecControl,
+    ExecOrders,
+    Rc<RefCell<Link>>,
+    AccountKey,
+) {
+    let mut config = session_config(&Qfex, cfg);
+    if let Some(pacing) = pacing {
+        config.pacing = pacing;
+    }
     let acct = config.acct;
     let order = Qfex.caps(cfg).unwrap().exec.unwrap().order;
     let ledger = LedgerConfig {

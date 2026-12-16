@@ -236,18 +236,16 @@ pub fn text(codec: &mut dyn ExecCodec, frame: &str) -> Out {
 
 /// A text frame, read against the spec table `specs`.
 pub fn text_with(codec: &mut dyn ExecCodec, frame: &str, specs: &SpecTable) -> Out {
+    frame_with(codec, RawFrame::Text(frame), specs)
+}
+
+/// A frame, text or binary, read against the spec table `specs`.
+pub fn frame_with(codec: &mut dyn ExecCodec, frame: RawFrame<'_>, specs: &SpecTable) -> Out {
     let caps = caps();
     let mut sink = Sink::default();
     let mut fx = Effects::new();
     let result = dispatch(&caps, NS, |scope| {
-        codec.on_frame(
-            TRADE,
-            RawFrame::Text(frame),
-            scope,
-            specs,
-            &mut sink,
-            &mut fx,
-        )
+        codec.on_frame(TRADE, frame, scope, specs, &mut sink, &mut fx)
     });
     Out {
         result: result.map_err(|e| format!("{e:?}")),
