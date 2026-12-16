@@ -59,8 +59,9 @@ with no key to turn it on or off.
   holds back every place and is a stop, as from any request (0166 item 10 (c)).
 - **One unexplained frame on each connection that asked is taken for the refusal too**, and nothing
   tells you. It is the first one, after the request and before the connection's resync has ended,
-  so before any place, that does not say what it answers: an error quoting no request, or a frame
-  the codec cannot read or does not know. In v0.0.14 a frame the codec could not read or did not
+  so before any place, that does not say what it answers: an error quoting no request, unless its
+  code reads `RateLimited`, or a frame the codec cannot read or does not know. Where an error
+  quoting the request came first, none is. In v0.0.14 a frame the codec could not read or did not
   know was a decode error, so your stop rule saw it; an error quoting no request ended the
   connection or, with a code about one request such as `InvalidParameter`, was only counted. The
   frame passed over may have been something else:
@@ -80,19 +81,21 @@ with no key to turn it on or off.
     one.
   - **A connection that brought a balance and ended its resync starts the count again**, even if the
     balance then ends it, as the next bullet or "What is not known" has it.
-- **What can still stop trading or end a connection over it**, beside a `RateLimited` error. The
-  first two do when they come after the resync, or before it once the connection has already had a
-  frame read as the refusal; the third at any time:
+- **What can still stop trading or end a connection over it**, beside a `RateLimited` error. Each
+  of these two does when it comes after the resync, or before it once the connection has already had
+  a frame read as the refusal:
   - a decode error, which is a stop, on a balance that is not readable JSON; on a balance under
     another member than `balance_response`, or a confirmation of another shape than QFEX documents;
     or on a refusal that the journal blanks or the codec does not know;
   - an ended connection, on an error that quotes no request and whose code is about the session,
-    `PermissionDenied` for one, or is not documented;
-  - a decode error too, on a balance in the same message as an order, a fill or a position.
+    `PermissionDenied` for one, or is not documented.
 
   A `balance_response` that lacks one of the three amounts, gives one that is no number, or repeats
-  a member stops nothing: it is counted, and brings no event. No key turns the channel off. If one
-  of the three keeps stopping you, go back to v0.0.14.
+  a member stops nothing: it is counted, and brings no event. One in the same message as an order, a
+  fill or a position is passed over, with no event and no count, and the rest is read as ever; only
+  if that balance repeats a member is the message a decode error.
+
+  No key turns the channel off. If one of the two keeps stopping you, go back to v0.0.14.
 - **The journal holds every amount of a `balance_response` readable**: the balance and margins, and
   deposits, realised and unrealised profit and loss, funding, rewards and fees too. It already did,
   but no codec asked for one. The ids stay keyed hashes. Keep such a journal on your own machines,
