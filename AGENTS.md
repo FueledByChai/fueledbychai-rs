@@ -243,9 +243,14 @@ holds two of them for one pull request. The rules after the three roles bind all
   `tests/status.rs` and, in the runtime, `tests/status_stub.rs`, sharing `tests/status_harness/`,
   on `fixtures/qfex/rest/status/`), under
   `qfex.exec.mode` `production_reconnecting` (0175; and, by 0179, the `balances` channel subscribed
-  after the three, gating nothing, each `balance_response` pushed as `ExecEvent::Balance`, its
-  numbers kept in clear by the journal, `tests/balance.rs`) what `production_supervised` gives but every
-  connection epoch served, each a fresh start with no order open and the position the account
+  once the three are confirmed, each `balance_response` pushed as `ExecEvent::Balance`, its numbers
+  kept in clear by the journal, one not as documented counted and no decode error: a refused
+  subscription ends no epoch, one frame that does not say what it answers, an unreadable or unknown
+  one included but never private state, taken for that refusal until the epoch's resync has ended,
+  and after two epochs in a row that asked and ended before both a balance had come and the resync
+  had ended the codec asks no more until a new session; `tests/balance.rs`,
+  `tests/supervised_session.rs`) what `production_supervised` gives but every connection epoch
+  served, each a fresh start with no order open and the position the account
   holds on the symbols the spec table holds (one on any other symbol ends the epoch); its item 6
   is the consumer's and no code here checks it: at each epoch's end it starts its registry, fill
   ledger and link over, reconnects after at least the 6 s lag bound, places on a market it held

@@ -174,8 +174,8 @@
 //!   as the AsyncAPI's `subscribe_orders`, `subscribe_fills` and `subscribe_positions` show,
 //!   and pushes no connection event. The stream is reported authenticated once per epoch, on
 //!   the last of the three `{"subscribed":…}` confirmations, in any order: the session sends its
-//!   cancel-on-disconnect arm and resync on that report, so none of the epoch's subscriptions
-//!   is outstanding when they go out, and what the arm cancels reaches a confirmed channel.
+//!   cancel-on-disconnect arm and resync on that report, so none of the three is outstanding
+//!   when they go out, and what the arm cancels reaches a confirmed channel.
 //!   Only a channel's first confirmation in the epoch confirms it; a repeat keeps the epoch
 //!   open, and an ack (whose echoed channel the journal spans, 0134 item 4) confirms nothing.
 //!   Every other frame meanwhile takes the path it takes once the stream is authenticated, and
@@ -186,13 +186,26 @@
 //!   the codec never unsubscribes, and without them the session would not hear its cancels and
 //!   fills. The authentication deadline runs until the last confirmation, so a confirmation
 //!   that never comes ends that epoch only.
-//! - **The balance, under `production_reconnecting` alone (FBC-b4l1, decision 0179).** The
-//!   auth reply also sends [`BALANCES`]'s subscription, after the three. Its confirmation and its
-//!   `{"unsubscribed":…}` are counted and gate and end nothing, and each `balance_response` is
-//!   pushed as `ExecEvent::Balance` (`available_balance`, and that plus `order_margin` and
-//!   `position_margin` as the equity, in USD); one not as documented is a decode error with the
-//!   epoch open. The journal keeps its numbers in clear, so replay reads the same balance. Every
-//!   other mode sends the three alone and does not recognise either frame.
+//! - **The balance, under `production_reconnecting` alone (FBC-b4l1, decision 0179).** It is for
+//!   display, and trading never waits for it. [`BALANCES`]'s subscription goes out once the three
+//!   are confirmed, with the stream's report, as Normal traffic. Its confirmation and its
+//!   `{"unsubscribed":…}` are counted and end nothing. Each `balance_response` is pushed as
+//!   `ExecEvent::Balance` (`available_balance`, and that plus `order_margin` and
+//!   `position_margin` as the equity, in USD); one not as documented, or alone in its frame and
+//!   repeating a member, is counted and pushes nothing, and is no decode error, on which a
+//!   consumer stops trading. The journal keeps a balance's numbers in clear, so replay reads the
+//!   same one.
+//!
+//!   QFEX refusing the subscription ends nothing either. An err echoing a `subscribe` once the
+//!   stream is authenticated is that refusal, whatever its code. Until the epoch's resync has
+//!   ended, so with no place in flight, one frame that does not say what it answers is taken for
+//!   it too, since no page gives a refusal's shape: an err naming no request type, or a frame the
+//!   codec cannot read or does not recognise and which names no private state. What else it could
+//!   answer, the arm, the resync or a cancel, has its own deadline, and a fill lost so leaves the
+//!   streamed position other than the inventory, which a consumer checks before it places (0175
+//!   item 6). After [`BALANCES_TRIES`] epochs in a row that asked and ended before both a
+//!   `balance_response` had come and their resync had ended, the codec asks no more. Every other
+//!   mode sends the three alone and recognises neither frame.
 //! - **Errs and acks (decision 0134).** The journal keeps an err or an ack that echoes a request
 //!   as its shape and the few values item 3 lists (`echo.rs`), and the codec decides from what it
 //!   keeps, live as in replay: it blanks the spans `redact_inbound` names before it reads any
@@ -201,12 +214,14 @@
 //!   is authenticated every other err ends the epoch. Once it is, an err with a request's code
 //!   is counted and settles nothing, its request left to end `Unknown` at its deadline, and one
 //!   with a code about the session ([`ErrCode::ends_session`]) or an undocumented one ends the
-//!   epoch. An ack is counted and settles nothing. The one exception to both is the arm's own
-//!   echo, which answers the arm as the probe's paragraph says, and is then read as every err
-//!   or ack is.
+//!   epoch. An ack is counted and settles nothing. The exceptions are the arm's own echo, which
+//!   answers the arm as the probe's paragraph says, and is then read as every err or ack is, and
+//!   the balance's refusal, above.
 //! - **A frame that is not a JSON object**, a frame kept whole among them (which replay reads
 //!   as a run of `2`s), is refused (`DecodeError::Malformed`) and ends the epoch, in every state
-//!   (0134 item 6). So does a frame that repeats a member or matches two envelopes.
+//!   (0134 item 6). So does a frame that repeats a member or matches two envelopes. The balance's
+//!   paragraph above has the exceptions, under `production_reconnecting` alone: the one frame
+//!   taken for its refusal, and a `balance_response` that repeats a member.
 //! - **Private state.** An `order_response` whose status is `RATE_LIMITED` holds every frame
 //!   budget, cancels included, and so, in the modes that decode, does a `get_order_response`
 //!   with that status: only a request's echo names a bucket (0126), and neither frame carries
@@ -330,8 +345,8 @@
 //!
 //! Each frame and its rate charge: the authentication as one tenth of a weight unit under
 //! `Control` (the rate page lists no weight for it, and `Control` charges both buckets), each
-//! subscription as the page's 0.1 under `Subscribe`, both Safety traffic; each command as
-//! `order.rs` says.
+//! subscription as the page's 0.1 under `Subscribe`, all Safety traffic but the balance's, which
+//! is Normal; each command as `order.rs` says.
 
 mod caps;
 pub(crate) mod echo;
@@ -379,10 +394,13 @@ pub const TRADE: StreamId = StreamId(0);
 /// The private channels subscribed once authenticated, in this order.
 pub const CHANNELS: [&str; 3] = ["order_responses", "fills", "positions"];
 
-/// The channel subscribed after [`CHANNELS`] under `production_reconnecting` alone, whose
-/// confirmation gates nothing and whose `balance_response` frames are the account's balance
-/// (decision 0179).
+/// The channel subscribed once [`CHANNELS`] are confirmed, under `production_reconnecting`
+/// alone, whose `balance_response` frames are the account's balance (decision 0179).
 pub const BALANCES: &str = "balances";
+
+/// How many epochs in a row may ask for [`BALANCES`] and end before both a `balance_response` has
+/// come and their resync has ended, before the codec asks no more (decision 0179 item 3).
+pub const BALANCES_TRIES: u8 = 2;
 
 /// QFEX's authentication deadline, from the authenticate page, which the codec also holds the
 /// confirmations of its subscriptions to (FBC-bsou).
@@ -416,11 +434,17 @@ pub struct QfexExecCounts {
     /// `unsubscribed` replies naming one of [`CHANNELS`]; each ended its epoch.
     pub unsubscribed: u64,
     /// Under `production_reconnecting`, `subscribed` and `unsubscribed` replies naming
-    /// [`BALANCES`]: each changed nothing else (decision 0179 item 2).
+    /// [`BALANCES`]: each ended nothing (decision 0179 item 2).
     pub balance_replies: u64,
+    /// Under `production_reconnecting`, frames read as QFEX refusing [`BALANCES`]'s subscription:
+    /// each ended nothing, an err among them counted by its code too (decision 0179 item 3).
+    pub balance_refusals: u64,
     /// Under `production_reconnecting`, `balance_response` frames pushed as the account's balance
-    /// (decision 0179 item 3).
+    /// (decision 0179 item 4).
     pub balances: u64,
+    /// Under `production_reconnecting`, `balance_response` frames not as documented: each pushed
+    /// nothing, and was no decode error (decision 0179 item 4).
+    pub balances_unread: u64,
     /// Private state frames inspected or decoded, valid or not; recording-only, each ended its
     /// epoch.
     pub private_state: u64,
@@ -574,6 +598,17 @@ enum Phase {
     Subscribing(u8),
     /// Every subscription was confirmed, and the stream reported authenticated.
     Authenticated,
+}
+
+/// What the current epoch's [`BALANCES`] subscription came to (decision 0179).
+#[derive(Copy, Clone, Default, Debug)]
+struct Balances {
+    /// It was sent.
+    asked: bool,
+    /// Then a frame was read as its refusal.
+    refused: bool,
+    /// Then a `balance_response` came, readable or not.
+    answered: bool,
 }
 
 /// Every channel confirmed.
@@ -785,6 +820,12 @@ pub struct QfexExec {
     resync: Option<resync::Resync>,
     /// What the last resync showed, finished or not.
     last_resync: Option<ResyncEvidence>,
+    /// What the current epoch's [`BALANCES`] subscription came to.
+    balances: Balances,
+    /// How many epochs in a row, of those of this codec that sent that subscription, ended before
+    /// both a `balance_response` had come and their resync had ended: from [`BALANCES_TRIES`] on
+    /// it is sent no more (decision 0179 item 3).
+    balances_missed: u8,
     /// With no probe mode and both of decision 0174's keys set, the orders it watches and the
     /// reads that may end them (`resync.rs`); `None` otherwise.
     history: Option<resync::History>,
@@ -929,6 +970,8 @@ impl QfexExec {
             places: 0,
             resync: None,
             last_resync: None,
+            balances: Balances::default(),
+            balances_missed: 0,
             history: None,
         }
     }
@@ -1357,12 +1400,18 @@ impl QfexExec {
             Some(code) => self.counts.errs[code.index()] += 1,
             None => self.counts.undocumented_errs += 1,
         }
+        let balances = self.refuses_balances(&err);
+        if balances {
+            self.balances_refused();
+        }
         match err.code {
             Some(ErrCode::RateLimited) => self.hold(
                 err.echo_type.and_then(rate::operation),
                 err.message.and_then(rate::hint),
                 fx,
             ),
+            // Decision 0179 item 3: the balance's refusal ends nothing.
+            _ if balances => {}
             _ if self.phase != Phase::Authenticated => {
                 self.end(fx, "a QFEX err before the stream was authenticated");
             }
@@ -1372,15 +1421,85 @@ impl QfexExec {
         }
     }
 
+    /// Whether `err` is, or may be, QFEX refusing the epoch's [`BALANCES`] subscription (decision
+    /// 0179 item 3): one echoing a `subscribe`, the only one QFEX has left to answer once the
+    /// three are confirmed; or, where [`Self::may_refuse_balances`], one that names no request
+    /// type and is no RateLimited err, which holds the budgets and ends nothing as it is.
+    fn refuses_balances(&self, err: &echo::Err<'_>) -> bool {
+        match err.echo_type {
+            Some("subscribe") => self.balances.asked,
+            Some(_) => false,
+            None => self.may_refuse_balances() && err.code != Some(ErrCode::RateLimited),
+        }
+    }
+
+    /// Whether a frame that does not say what it answers is taken for the refusal of the epoch's
+    /// [`BALANCES`] subscription: it was sent, nothing was read as its refusal yet, and the
+    /// epoch's resync has not ended. So no place is in flight, since the session sends none before
+    /// (decision 0058), and what may be has its own deadline: the arm and the resync, whose end
+    /// the epoch, and a cancel. Neither a confirmation nor a balance closes it, since no page says
+    /// that QFEX refuses before it answers.
+    fn may_refuse_balances(&self) -> bool {
+        let Balances { asked, refused, .. } = self.balances;
+        self.phase == Phase::Authenticated && asked && !refused && !self.resynced
+    }
+
+    /// A frame the codec cannot read, or does not recognise and which names no private state:
+    /// taken for the balance's refusal where one may be (decision 0179 item 3), and `false`, for
+    /// its caller to refuse it, everywhere else.
+    fn taken_for_balances_refusal(&mut self) -> bool {
+        let taken = self.may_refuse_balances();
+        if taken {
+            self.balances_refused();
+        }
+        taken
+    }
+
+    /// QFEX refused the [`BALANCES`] subscription, or may have: counted, and nothing else.
+    fn balances_refused(&mut self) {
+        self.counts.balance_refusals += 1;
+        self.balances.refused = true;
+    }
+
+    /// A `balance_response` not as documented: counted alone (decision 0179 item 4).
+    fn balances_unread(&mut self) {
+        self.balances.answered = true;
+        self.counts.balances_unread += 1;
+    }
+
+    /// Whether the codec reads the account's balance now: under `production_reconnecting` alone,
+    /// on an epoch whose authentication QFEX has answered and which has not ended.
+    fn reads_balances(&self) -> bool {
+        matches!(self.mode, Mode::Reconnecting(_))
+            && matches!(self.phase, Phase::Subscribing(_) | Phase::Authenticated)
+    }
+
+    /// Asks for the account's balance on an epoch whose three channels are confirmed, under
+    /// `production_reconnecting` alone, unless [`BALANCES_TRIES`] epochs in a row asked and came
+    /// to nothing (decision 0179 items 1 and 3). Normal traffic: it never uses the safety
+    /// reserve, and one the buckets have no room for is dropped unwritten, the epoch open.
+    fn ask_balances(&mut self, fx: &mut Effects) {
+        if !matches!(self.mode, Mode::Reconnecting(_)) || self.balances_missed >= BALANCES_TRIES {
+            return;
+        }
+        self.balances.asked = true;
+        let (frame, charge, _) = subscription(BALANCES);
+        fx.push(Effect::Send {
+            stream: TRADE,
+            frame,
+            rpc: None,
+            class: TrafficClass::Normal,
+            charge,
+        });
+    }
+
     fn on_auth_reply(&mut self, top: &[Member<'_>], fx: &mut Effects) {
         if !auth_success(top) {
             return self.end(fx, "QFEX did not authenticate the stream");
         }
         // Not yet reported: that waits for the last confirmation.
         self.phase = Phase::Subscribing(0);
-        // Decision 0179 item 1: the balances channel last, under production_reconnecting alone.
-        let balances = matches!(self.mode, Mode::Reconnecting(_)).then_some(BALANCES);
-        for channel in CHANNELS.into_iter().chain(balances) {
+        for channel in CHANNELS {
             let (frame, charge, class) = subscription(channel);
             fx.push(Effect::Send {
                 stream: TRADE,
@@ -1393,9 +1512,10 @@ impl QfexExec {
     }
 
     /// QFEX confirmed the subscription of `CHANNELS[at]`. The confirmation that completes the
-    /// epoch's three reports the stream authenticated, and then tells each refusal held until it
-    /// was ([`Self::refused_unmatched`]); a repeat, or one once reported, changes nothing.
-    fn confirmed(&mut self, at: usize, sink: &mut dyn ExecSink) {
+    /// epoch's three reports the stream authenticated, tells each refusal held until it was
+    /// ([`Self::refused_unmatched`]), and asks for the balance ([`Self::ask_balances`]); a repeat,
+    /// or one once reported, changes nothing.
+    fn confirmed(&mut self, at: usize, sink: &mut dyn ExecSink, fx: &mut Effects) {
         self.counts.subscribed += 1;
         let Phase::Subscribing(mask) = self.phase else {
             return;
@@ -1416,6 +1536,7 @@ impl QfexExec {
         for reject in self.refused_early.drain(..) {
             sink.push(VenueMeta::NONE, ExecEvent::UncorrelatedError(reject));
         }
+        self.ask_balances(fx);
     }
 
     /// A frame past the auth reply, whether or not every subscription is confirmed yet.
@@ -1427,15 +1548,13 @@ impl QfexExec {
         sink: &mut dyn ExecSink,
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
-        if matches!(self.mode, Mode::Reconnecting(_))
-            && let Some(read) = self.on_balances(top, sink)
-        {
-            return read;
+        if self.reads_balances() && self.on_balances(top, sink) {
+            return Ok(());
         }
         if let Some((name, at)) = channel_reply(top) {
             match name {
                 "subscribed" => {
-                    self.confirmed(at, sink);
+                    self.confirmed(at, sink, fx);
                     return Ok(());
                 }
                 "unsubscribed" => {
@@ -1481,33 +1600,33 @@ impl QfexExec {
         Ok(())
     }
 
-    /// Under `production_reconnecting`, a reply about [`BALANCES`], counted and changing nothing
-    /// else, or a `balance_response`, pushed as the account's balance (decision 0179 items 2 and
-    /// 3): `None` for any other frame. One not as documented is a decode error with the epoch kept
-    /// open, as a private frame's is in this mode.
-    fn on_balances(
-        &mut self,
-        top: &[Member<'_>],
-        sink: &mut dyn ExecSink,
-    ) -> Option<Result<(), DecodeError>> {
-        let [(name, value)] = top else {
-            return None;
-        };
-        if matches!(name.as_ref(), "subscribed" | "unsubscribed") && value.str() == Some(BALANCES) {
+    /// Under `production_reconnecting`, whether the frame is about the balance, and then read
+    /// (decision 0179 items 2 and 4): a reply about [`BALANCES`], counted and ending nothing, or
+    /// a `balance_response`, pushed as the account's balance, one not as documented counted
+    /// alone. A member QFEX adds beside a `balance_response` changes nothing, but private state
+    /// beside one is never passed over: that frame is read as any other.
+    fn on_balances(&mut self, top: &[Member<'_>], sink: &mut dyn ExecSink) -> bool {
+        if let [(name, value)] = top
+            && matches!(name.as_ref(), "subscribed" | "unsubscribed")
+            && value.str() == Some(BALANCES)
+        {
             self.counts.balance_replies += 1;
-            return Some(Ok(()));
+            return true;
         }
-        if name != private::BALANCE {
-            return None;
-        }
-        Some(match private::balance(value) {
-            Ok((equity, available)) => {
+        let state = |name: &str| private::ENVELOPES.contains(&name);
+        let body = json::get(top, private::BALANCE);
+        let Some(body) = body.filter(|_| !top.iter().any(|(name, _)| state(name))) else {
+            return false;
+        };
+        match private::balance(body) {
+            Some((equity, available)) => {
+                self.balances.answered = true;
                 self.counts.balances += 1;
                 sink.push(VenueMeta::NONE, ExecEvent::Balance { equity, available });
-                Ok(())
             }
-            Err(_) => Err(DecodeError::Malformed("invalid QFEX balance")),
-        })
+            None => self.balances_unread(),
+        }
+        true
     }
 
     /// A private state frame in a probe mode or with none (FBC-jxau, decision 0132 items 5 and
@@ -1531,6 +1650,9 @@ impl QfexExec {
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
         let Some(read) = private::decode(top, scope, specs) else {
+            if self.taken_for_balances_refusal() {
+                return Ok(());
+            }
             self.end(fx, "an unrecognised QFEX trade frame");
             return Err(DecodeError::Malformed("unrecognised QFEX trade frame"));
         };
@@ -1678,11 +1800,12 @@ pub(crate) fn frame_spans(account: &[Range<u32>], frame: RawFrame<'_>) -> Vec<Ra
     }
 }
 
-/// The frame subscribing `channel`, one of [`CHANNELS`], as the AsyncAPI's `subscribe_orders`,
-/// `subscribe_fills` and `subscribe_positions` show it, and what it is charged and sent as: the
-/// rate page's 0.1 under `Subscribe`, Safety traffic. The codec sends one per channel on a
-/// successful auth reply, and the probe's liveness hold the same three
-/// (`account_reads::subscriptions`, decision 0146).
+/// The frame subscribing `channel`, one of [`CHANNELS`] or [`BALANCES`], as the AsyncAPI's
+/// `subscribe_orders`, `subscribe_fills`, `subscribe_positions` and `subscribe_balance` show it,
+/// and what it is charged and sent as: the rate page's 0.1 under `Subscribe`, Safety traffic (the
+/// balance's is sent as Normal). The codec sends one per channel of [`CHANNELS`] on a successful
+/// auth reply, and the probe's liveness hold the same three (`account_reads::subscriptions`,
+/// decision 0146).
 pub(crate) fn subscription(channel: &str) -> (WireSlice, RateCharge, TrafficClass) {
     let body = format!(r#"{{"type":"subscribe","params":{{"channels":["{channel}"]}}}}"#);
     (
@@ -1742,6 +1865,14 @@ impl ExecCodec for QfexExec {
         // resync; the orders placed, those kept ended and the latest fill time span epochs, as
         // the history's watch does, its reads and pending timer cleared (decision 0174 item 9).
         self.drop_resync();
+        // Decision 0179 item 3: what the epoch before came to, if it asked for the balance.
+        let Balances {
+            asked, answered, ..
+        } = std::mem::take(&mut self.balances);
+        if asked {
+            let served = answered && self.resynced;
+            self.balances_missed = if served { 0 } else { self.balances_missed + 1 };
+        }
         self.resynced = false;
         self.armed = None;
         self.arm_rate_refused = false;
@@ -1856,13 +1987,19 @@ impl ExecCodec for QfexExec {
             (TRADE, RawFrame::Text(_)) => String::from_utf8(clear).ok(),
             _ => None,
         };
-        let Some(root) = text.as_deref().and_then(json::parse) else {
-            return self.undecodable(fx, NOT_AN_OBJECT);
-        };
-        let Some(top) = root.members() else {
+        let root = text.as_deref().and_then(json::parse);
+        let Some((root, top)) = root.as_ref().and_then(|root| Some((root, root.members()?))) else {
+            if self.taken_for_balances_refusal() {
+                return Ok(());
+            }
             return self.undecodable(fx, NOT_AN_OBJECT);
         };
         if root.repeats() {
+            // Decision 0179 item 4: a balance alone, which no member it repeats makes state.
+            if self.reads_balances() && matches!(top, [(name, _)] if name == private::BALANCE) {
+                self.balances_unread();
+                return Ok(());
+            }
             return self.undecodable(fx, "QFEX trade frame repeats a member");
         }
         // Whether the frame is the arm's own echo, the arm in flight (decision 0132 item 1).

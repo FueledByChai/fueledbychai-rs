@@ -2,7 +2,7 @@
 //! (<https://docs.qfex.com/websocket/trade.yaml>): `order_response` (`OrderResponse`),
 //! `fill_response` (`FillResponse`), `all_orders_response`, the trade history pages and
 //! `position_response` (`PositionPayload`). Every number is read from its own text, exactly,
-//! never through `f64` (FBC-zeb0 (c)).
+//! never through `f64` (FBC-zeb0 (c)); a balance's alone is cut to the nano ([`balance`]).
 //!
 //! The recording-only codec only inspects them ([`inspect`], [`PrivateState`]), and each still ends
 //! its epoch there (FBC-zeb0). Under either probe mode (decision 0143 item 4), and with none
@@ -61,30 +61,53 @@ pub(crate) const ORDER_ANSWER: &str = "get_order_response";
 /// mode leaves it unrecognised.
 pub(crate) const BALANCE: &str = "balance_response";
 
-/// A `balance_response`'s body as the account's equity and available balance, in USD nanos,
-/// each rounded toward zero to the nano (decision 0179 item 3): `available` is its
-/// `available_balance`, and `equity` that plus its `order_margin` and `position_margin`. Its other
-/// members may be anything. The error names the member, never a value.
-pub(crate) fn balance(body: &Node<'_>) -> Result<(Money, Money), &'static str> {
-    let row = object(body)?;
-    let available = number(row, "available_balance")?;
-    let equity = available
-        .checked_add(number(row, "order_margin")?)
-        .and_then(|sum| sum.checked_add(number(row, "position_margin").ok()?))
-        .ok_or("position_margin")?;
-    let usd = AssetSym::new("USD").ok_or("USD")?;
-    let money = |value: Decimal, what| {
-        value
-            .checked_mul(Decimal::from(1_000_000_000_u32))
-            .map(|n| n.trunc())
-            .and_then(|n| n.to_i128())
-            .map(|nanos| Money::new(nanos, usd))
-            .ok_or(what)
+/// A `balance_response`'s body as the account's equity and available balance, in USD nanos
+/// (decision 0179 item 4): `available` is its `available_balance`, and `equity` that plus its
+/// `order_margin` and `position_margin`, each of the three cut to the nano ([`billionths`]).
+/// Its other members may be anything. `None` when one of the three is missing or no number, or
+/// an amount is past what its type holds.
+pub(crate) fn balance(body: &Node<'_>) -> Option<(Money, Money)> {
+    let row = body.members()?;
+    let read = |name| match &json::get(row, name)?.kind {
+        Kind::Num(raw) => billionths(raw),
+        _ => None,
     };
-    Ok((
-        money(equity, "equity")?,
-        money(available, "available_balance")?,
-    ))
+    let available = read("available_balance")?;
+    let held = read("order_margin")?.checked_add(read("position_margin")?)?;
+    let usd = AssetSym::new("USD")?;
+    let equity = available.checked_add(held)?;
+    Some((Money::new(equity, usd), Money::new(available, usd)))
+}
+
+/// A JSON number's text in billionths, its finer digits dropped. Unlike [`exact`], which refuses
+/// what it cannot hold, it reads the remainder a venue's floating-point sums leave near zero
+/// (`1.4210854715202004e-14`): a balance is shown, and prices and sizes nothing. `None` past an
+/// `i128`.
+fn billionths(raw: &str) -> Option<i128> {
+    let (mantissa, exponent) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+    let unsigned = mantissa.strip_prefix('-');
+    let (int, frac) = match unsigned.unwrap_or(mantissa).split_once('.') {
+        Some(parts) => parts,
+        None => (unsigned.unwrap_or(mantissa), ""),
+    };
+    let all = format!("{int}{frac}");
+    let digits = all.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    // How many of `digits` stand at or above the nano.
+    let lead = i64::try_from(all.len() - digits.len()).ok()?;
+    let point = i64::try_from(int.len()).ok()?;
+    let exponent: i64 = exponent.parse().ok()?;
+    let kept = exponent.checked_add(point - lead + 9)?;
+    if kept <= 0 {
+        return Some(0);
+    }
+    // An i128 holds 39 digits at most.
+    let kept = usize::try_from(kept).ok().filter(|kept| *kept <= 39)?;
+    let cut = &digits[..kept.min(digits.len())];
+    let value: i128 = format!("{cut:0<kept$}").parse().ok()?;
+    Some(if unsigned.is_some() { -value } else { value })
 }
 
 /// The private-state envelopes the codec recognises, each the frame's only top-level member:
