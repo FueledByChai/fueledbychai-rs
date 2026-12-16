@@ -3,6 +3,386 @@
 What shipped, by release: the commits that carry a ticket id between two tags, with the
 ticket text read from Beads (scripts/release-notes.sh --archive).
 
+## v0.0.14 — 2026-12-15 (v0.0.13..fe86a5e3)
+
+5 tickets, PRs #356, #357, #358, #360 and #362, decision records 0177 and 0178. No crate is new. For
+a consumer that trades QFEX: a refused post-only quote and a second cancel of one order no longer
+read as faults, a cancel QFEX makes by itself is no longer hidden as a refusal, and a session says
+why each connection ended. A market's trading status can be read again while the consumer runs, off
+unless two keys are set. v0.0.14 is the first tag that holds v0.0.13's entry, which landed after
+that tag was cut. Agents never push a tag or create a GitHub release.
+
+### Pin bump from v0.0.13
+
+What a consumer meets when it moves its pin from v0.0.13 to v0.0.14. Nothing public is removed, no
+signature changed, no trait method is newly required, and no dependency version or Cargo feature
+moved, so nothing here stops a build. A consumer on an earlier pin applies each earlier entry's pin
+bump first; this section does not repeat them.
+
+Three things need a look even so:
+
+- **If you trade QFEX, your rules on refusals and on a cancel nobody asked for.** What reaches them
+  changed: read "Refusals and cancels" under fbc-venue-qfex before you move the pin.
+- **A handler of your own that wraps `LinkHandler`, or calls the `Link` itself, must hand on
+  `on_epoch_cause`.** It compiles without, and the link is then never told why a connection ended.
+- **Code that compares `Note::EpochEnd`'s `why`** with `CODEC_CLOSED` or `ENDED_UNSAID` no longer
+  matches on a live session.
+
+#### fbc-runtime
+
+FBC-dmlw, PR #356.
+
+- **New: `ExecHandler::on_epoch_cause(key, &EndCause)`**, empty by default. A live session calls it
+  once right before each `on_epoch_end`, on every order-entry connection. `EndCause` says which of
+  these ended it: the codec asking to connect again, with its reason; the venue's close frame, with
+  its code; a lost connection; a failed or stalled write; silence; rotation; a failed
+  cancel-on-disconnect arm; a resync past its deadline; no room in the rate limits for its first
+  frames; a stop; a drain; the run's error; a dropped run.
+- **A stop or a drain is told over anything the connection had heard before it**, and an error or a
+  dropped run over both. Otherwise the first cause is told. One exception: a reconnect the codec
+  asked of the order connection before the session read the drain call is told as that reconnect.
+- **A venue's close reason is free text and may quote a credential.** `EndCause`'s `Debug` and
+  `Display` give its code and length. `VenueClose::raw_reason()` gives the text: pass it through
+  fbc-live's `shown` before printing it.
+- **A refused QFEX start can now be told.** v0.0.12's entry says that it looks like any other lost
+  connection. It is now an `EndCause::Reconnect` whose reason says, for one, that the start-up page
+  listed an open order. Put it in your alert, since such a start goes on being refused until that
+  order is gone. Match the variant, never the reason's text. Decision 0175 item 6 still holds: the
+  end of a connection is never itself a stop.
+- **A replay tells no cause.** `ExecReplay` calls `on_epoch_end` alone, since the journal does not
+  hold the cause (FBC-a733). Make no order decision on a cause that a replay must repeat.
+
+#### fbc-live
+
+FBC-dmlw, PR #356.
+
+- **`Note::EpochEnd`'s `why` now says why**, in `EndCause`'s words, a venue's close reason shown
+  through `shown`. A refused login, and a venue error the codec closed the connection on, are named
+  as before. On QFEX, where `why` was always `ENDED_UNSAID`, it now gives the cause too.
+- **It equals `CODEC_CLOSED` or `ENDED_UNSAID` only where the link was told no cause**: in a replay,
+  or behind a handler that does not hand `on_epoch_cause` on. v0.0.10's entry said to compare `why`
+  with those constants: match `EndCause` in your own `on_epoch_cause` in their place, and hand the
+  call on. `ENDED_UNSAID`'s text changed.
+- **New: `Link::on_epoch_cause`**, which `LinkHandler` calls. It notes nothing, and `LinkHandler`
+  does not call the wake for it, since the end follows at once.
+
+#### fbc-core
+
+FBC-zvaz, PR #357. Two docs changed, no code: `AckLevel::Final` says that a venue's codec may still
+report a refusal of the place afterwards, as QFEX's now does, and `AckModel::TwoPhase` that its
+window is how long to wait for a refusal, not a promise that none comes later.
+
+#### fbc-venue-qfex
+
+**Refusals and cancels: FBC-zvaz, PR #357, decision 0177.** In every mode that decodes.
+
+- **A post-only quote refused for crossing is the pair** v0.0.12's entry describes whenever its
+  `CANCELLED` carries its acknowledgement's `request_id`: an `AsyncReject` of kind
+  `PostOnlyWouldCross`, then the update `Canceled(CancelReason::Venue)`. Another order's position
+  update between the two no longer loses the `AsyncReject`. That closes FBC-zvaz in v0.0.12's "What
+  is not known".
+- **A cancel QFEX makes by itself is never shown as a refusal**, however soon after the
+  acknowledgement it comes: it is the update with no `AsyncReject`. Before, one that came before any
+  position update read as a refusal. So decision 0166 item 10's rule (c), as 0175 item 6 has it, now
+  sees it. Expect it after a disconnect: in the owner's journals each came about 40 s after an
+  earlier connection had dropped, long after 0175's 6 s floor. Bear that in mind for the time within
+  which a second one is a stop.
+- **A place a cancel ends before any position update is now accepted at Final first**, before that
+  update, whether the cancel was ours or not; a cancel of ours is answered between the two.
+- **One `CANCELLED` accepts every cancel of its order in flight**, so a second cancel of an order
+  QFEX cancels no longer ends `Unknown`, an order query in flight or not. A `NO_SUCH_ORDER` rejects
+  one, the earliest sent, and still settles nothing while a query of that order is in flight. So a
+  cancel can still end `Unknown`: keep your rule for it, and v0.0.11's advice on `Link::ladder`'s
+  intent timeout.
+- **An `AsyncReject` may follow `Accepted { ack: AckLevel::Final }`** for the same place. fbc-oms
+  and fbc-live need nothing for it; a consumer that stops watching for a refusal once a place is
+  final must not.
+- **A reject status that comes after a position update, with nothing of the order filled,** is now
+  an `AsyncReject`, where it was an `ExecEvent::UncorrelatedError`. Through the link it is a
+  `Note::AsyncReject`, no longer a `Note::Problem`, so **a consumer that stops on every problem no
+  longer stops on it**. Its `venue_code` holds QFEX's status; a refused post-only's holds none. No
+  order update follows it: the order still counts as resting, and keeps its level, until an update
+  ends it. Judge it as v0.0.10's entry says of a refusal after the `ACK`.
+- **`QfexExecCounts`:** `replies_naming_several` counts only a `NO_SUCH_ORDER` that met both a
+  cancel and a query of its order, so it reads lower, and so does `rejects_unmatched`.
+  `places_final` also counts a place that a cancel ended before any position update, and may count
+  one that `places_refused` counts too.
+- **What this rests on:** the owner's live journals. QFEX documents no meaning for the `request_id`
+  that tells the two apart, and where a frame has none, the codec reads a cancel.
+
+**Trading status: FBC-64hq, PR #358, decision 0178.** Off with neither key set. One key without the
+other is refused as a configuration error.
+
+- **New keys `qfex.status_interval` and `qfex.status_max_age`** (`KEY_STATUS_INTERVAL`,
+  `KEY_STATUS_MAX_AGE`), in every mode. With neither, the plan, the caps and the refusals are as in
+  v0.0.13, and a market's status is the one discovery read. With both, each subscribed market is
+  read again from `GET /refdata` every interval, `MdEvent::Status` is reported each time it changes,
+  and the caps declare `FeedSource::Poll`.
+- **To turn it on:**
+  - set both, beside `qfex.rest_url` and `qfex.rest_timeout`. The interval must be longer than the
+    timeout, and the maximum age at least three intervals; take more, since at three, two lost reads
+    in a row halt a market. A short interval costs the thread that trades a connection and its TLS
+    handshake for each market each time: read 0178's Consequences before you choose;
+  - give `MdVenueConfig::conns` room for two connections each time the desired set goes from empty
+    to not. With too little the venue's run ends with `NoConnectionLeft`, and on a shard host that
+    ends the whole run, its order-entry session dropped without a drain or a cancel of its own;
+  - let `MdVenueConfig::http_max_body` take an answer, 1 to 2 kB for one market when 0178 was
+    written, with room to spare. A longer one counts as a lost read;
+  - hand each `MdEvent::Status` on as `PlanVenue::status`. Only fbc-oms's planner reads it: an order
+    you authorize through the registry yourself is not held back;
+  - keep each market's last status apart from what you rebuild when an order-entry connection ends
+    (0175 item 6). A change is reported once, and not again when order entry reconnects.
+- **A halt cancels nothing by itself.** The planner refuses every place, so a quote you still want
+  as it rests stays on QFEX's book, but one you move is cancelled and not placed again until the
+  halt lifts (0178's Context). To take quotes down on a halt, leave them out of the desired book:
+  the planner still plans cancels on a halted market.
+- **A halt holds back a Flatten too.** fbc-oms plans no place on a halted market, reducing ones
+  included; each is in `Plan::refused` as `PlanRefusal::Status`. A lost read halts nothing, but once
+  QFEX's REST has shown a market nothing for the maximum age, the market is reported halted until a
+  read is answered, though it may trade. Count a halted market as unable to place for the alert 0175
+  item 6 asks for. Before closing by hand, do what that item's "By hand" says: a process left
+  running places again by itself once a read is answered.
+- **Repeated refusals are still a stop** (0166 item 10 (i), 0175 item 7). The poll sees a suspension
+  late, so places sent meanwhile are refused.
+- **New public item:** `STATUS_STREAM`, the poll endpoint's stream.
+
+**An order query's answer: FBC-5694, PR #360.** A `FILLED` or `IOC_PARTIALLY_FILLED` answer that
+leaves more than had traded is read, where it was a decode error. Nothing it holds is reported, as
+before.
+
+##### What is not known
+
+- No capture shows a `request_id` on QFEX's refusals and cancels, only the owner's journals do; nor
+  what QFEX puts in the answer to an order query.
+- What QFEX's status shows while it suspends a market for a stock split, and whether resting orders
+  survive a suspension.
+- A 429 or 418 QFEX gives a status read is counted nowhere (FBC-ofnw): only the journal shows it,
+  and then the halt after the maximum age.
+- The "What is not known" of v0.0.12 stands but for FBC-zvaz.
+
+#### fbc-examples (owner-run samples, never run by CI against a venue)
+
+`testnet_trade`, `testnet_quote` and `mainnet_smoke` now print why a connection ended (FBC-dmlw).
+
+#### The crates with no source change
+
+- **fbc-oms, fbc-journal, fbc-book, fbc-sim, fbc-conformance, fbc-venue-paradex, fbc-venue-hibachi
+  and fbc-venue-binance-usdm.** fbc-journal's format version stays 10, and its reader still reads 2
+  to 10.
+
+### By crate
+
+| Crate | Ticket | PR | What | Decision |
+| --- | --- | --- | --- | --- |
+| fbc-runtime, fbc-live, fbc-examples | FBC-dmlw | #356 | An order-entry session tells its handler why each connection ended | |
+| fbc-venue-qfex, fbc-core | FBC-zvaz | #357 | A refusal is told by its `request_id`; one `CANCELLED` accepts every cancel of its order | 0177 |
+| fbc-venue-qfex | FBC-64hq | #358 | Trading status re-read by a poll, with both keys set | 0178 |
+| fbc-venue-qfex | FBC-5694 | #360 | An order query's answer reads a partial fill as 0176 does | |
+| docs, fixtures | FBC-rbqw | #362 | Two READMEs say the deployment box where they named a server | |
+
+### Every ticket, in landing order (scripts/release-notes.sh)
+
+The generated list: each ticket's first commit, date and title.
+
+- **FBC-dmlw** fbc-runtime: an order-entry session tells its ExecHandler why each connection epoch ended (the codec's reconnect reason, the venue's close code and reason, the transport error, a stalled write, a stop, a drain) — 2026-12-15 · 155c99d2 (an order-entry session tells its handler why each connection epoch ended)
+- **FBC-zvaz** QFEX: a refused post-only reads as a cancel nobody asked for, and two cancels of one order both end Unknown — 2026-12-15 · 47ccd300 (a QFEX refusal is told by its request_id, and one CANCELLED accepts every cancel of its order (0177))
+- **FBC-64hq** QFEX trading status re-read after discovery: a GET /refdata status poll reporting MdEvent::Status (0130) — 2026-12-15 · 284dd85d (QFEX's adapter re-reads each market's trading status, with both status keys set (0178))
+- **FBC-5694** QFEX: an order query's answer still reads a partial fill's quantity as the order's, and 0176's owing is unpinned — 2026-12-15 · e4dad60c (a QFEX order query's answer reads a partial fill as decision 0176 does)
+- **FBC-rbqw** Two READMEs say the deployment box where they named the owner's trading server — 2026-12-15 · fe86a5e3
+
+### Archived tickets: the text of each ticket, from Beads
+
+The ticket's text as Beads holds it, the owner named by role.
+
+#### FBC-dmlw fbc-runtime: an order-entry session tells its ExecHandler why each connection epoch ended (the codec's reconnect reason, the venue's close code and reason, the transport error, a stalled write, a stop, a drain) — 2026-12-15 · 155c99d2
+
+Discovered from FBC-x69b (PR #114, the owner's first testnet runs, 2026-10-09). ExecHandler::on_epoch_end(key) carries only the ConnKey: the reason the codec gives in Effect::Reconnect { reason } is consumed by exec_session.rs (execute_together/run_epochs) and never reported, and a socket the venue closed (close frame code and reason), a transport error, a write stall (WriteStall) or a stop are told apart nowhere the consumer can see. testnet_trade can only say 'the session closed it' (the codec pushed ConnState::Closed, after a venue error when there was one) or 'the socket ended and the runtime does not say why'. Add the end's cause to on_epoch_end (or an ExecEvent before it), with no payload, token or credential in it (a close frame's reason text goes through the same withholding as a login refusal), and have testnet_trade print it.
+
+**Done when:** Done when fbc-runtime tests show on_epoch_end (or the event before it) naming, for each of: the codec's Effect::Reconnect, a venue close frame (its code and reason), a transport error, a write stall, a stop and a drain (decision 0169: an epoch the drain ends, on the order connection and on another endpoint, told apart from a stop), which one ended the epoch, with no secret in it (the rehearsal's secret search), testnet_trade prints it on its connection-ended line, and scripts/check.sh passes.
+
+#### FBC-zvaz QFEX: a refused post-only reads as a cancel nobody asked for, and two cancels of one order both end Unknown — 2026-12-15 · 47ccd300
+
+Two rules of the QFEX codec make an ordinary event read as a fault, and each ends or restarts a consumer's session though no order and no position is wrong.
+
+1. A refused post-only reads as a cancel nobody asked for. The codec gives a place its second phase from its instrument's next position_response (0162 item 3). QFEX answers a post-only place that would cross with an ACK and then a CANCELLED. When another order's position_response comes between the two, the place is accepted at Final, and its CANCELLED is then pushed as Canceled(Venue), not as an AsyncReject. Under 0166 rule (c) that is a stop; under 0175 item 6 it starts the session over, and again within the consumer's time it is a stop. Found by the author of FBC-qbrz.
+
+2. Two cancels of one order in flight both end Unknown. 0132 item 8 has a reply that names more than one request in flight settle none of them (QfexExec::settle_cancel), so an order's CANCELLED ends the order and leaves both cancels Unknown at their deadline, which 0166 rule (c) and 0175 item 6 read as a fault.
+
+Decide how the codec tells a refusal from a venue's own cancel, and what a CANCELLED and a NO_SUCH_ORDER naming several cancels in flight settle, in a record amending 0132 item 8 and 0162. The codec has no clock: a timer of its own can end what it holds, and pushes nothing. Decisions: 0132, 0162, 0166, 0175.
+
+**Done when:** Tests in crates/venues/fbc-venue-qfex/tests, under every mode that decodes:
+- a post-only place driven through ACK, another order's position_response and then a CANCELLED carrying its ACK's request_id, with nothing filled, is reported as a refused post-only (AsyncReject, PostOnlyWouldCross) before its order's update;
+- a CANCELLED carrying another request_id, or none, is Canceled(Venue) with no AsyncReject, however soon after the ACK and whether or not a position came first;
+- one filled in part is no refusal;
+- one CANCELLED accepts at Final each of two cancels in flight naming its order, a query of it in flight or not, and no other order's; two NO_SUCH_ORDERs reject the two, one each;
+- decoder replay of a session's journal gives the same events.
+The record amending 0132 item 8 and 0162 lands with the code, with the owner's approval of its text. scripts/check.sh passes.
+
+#### FBC-64hq QFEX trading status re-read after discovery: a GET /refdata status poll reporting MdEvent::Status (0130) — 2026-12-15 · 284dd85d
+
+Intent: fbc-venue-qfex reads each market's trading status once, from discovery's GET /refdata answer, and never again. So a market QFEX suspends or reopens afterwards is never reported to the consumer.
+
+What is wrong:
+- crates/venues/fbc-venue-qfex/src/discover.rs:158-163 maps refdata `status` inline in `draft`:
+  - ACTIVE to Trading, INACTIVE to Halted, DELISTED to Delisted;
+  - any other value refuses the whole answer.
+- src/caps.rs:59-61 declares `MdCaps::status: FeedSource::None`, which tests/md.rs:250-251 pins.
+- Under 0130 item 2 (0130:52-55), the `PlanVenue::status` the consumer passes the planner (crates/fbc-oms/src/gates.rs:146-150) therefore stays the discovery snapshot until the consumer runs discovery again.
+- So a market QFEX makes INACTIVE after discovery is never reported Halted. The enums page's SymbolStatus defines INACTIVE as 'Symbol is temporarily suspended' (https://docs.qfex.com/api-reference/enums). The planner keeps building places for that market (0111 item 2, 0111:31-37).
+- And a market that was INACTIVE at discovery stays Halted after it is ACTIVE again.
+- QFEX documents two ways trading can stop after discovery:
+  - A stock split suspends trading at the close of the post-market session on the day before its effective date (https://docs.qfex.com/qfex/corporate-actions).
+  - An Emergency Exit can disable new order entry (https://docs.qfex.com/qfex/architecture).
+  - Neither page says which refdata status the symbol shows.
+
+Sources:
+- GET /refdata (https://docs.qfex.com/api-reference/rest/market-data/refdata):
+  - `status` is a required string of every symbol. That page gives no enum for it; the enums page lists ACTIVE, INACTIVE and DELISTED.
+  - The schema has no maintenance window and no advertised open or close.
+  - The 200 answer declares a Cache-Control header, whose value the page does not give.
+  - The page states no rate limit, and src/caps.rs:68-70 declares no public limit.
+- There is no calendar to halt on:
+  - Every product trades 24/7, and `market_hours` are reference-price hours, when funding accrues (https://docs.qfex.com/qfex/specification-index). That page also points to reference data for the latest market status.
+  - The reference-market holidays are 'not QFEX trading halts' (https://docs.qfex.com/api-reference/rest/market-data/reference-market-holidays).
+- The refdata WebSocket channel cannot be declared `Stream` on today's docs:
+  - Its page (https://docs.qfex.com/websocket/channels/mds/refdata) says the payloads mirror the REST fields. But its only example has no `status`, and the page gives no subscribe message and no cadence.
+  - The MDS AsyncAPI (https://docs.qfex.com/websocket/mds.yaml) has no refdata channel at all.
+  - A public capture showing the channel pushes status on change would be needed first (0130:302-303).
+
+What to build: a status poll modelled on Hibachi's (0130 item 4; crates/venues/fbc-venue-hibachi/src/status.rs).
+- The endpoint:
+  - plan_md plans a poll endpoint (0027) on its own stream, on the `qfex.rest_url` origin, carrying the same subscriptions.
+  - It plans one for every set; the empty set gets the poll alone, carrying none.
+  - Today plan_md plans nothing for an empty set (src/lib.rs:164-166). 0130 rejected that for a poll (0130:237-243), because a new endpoint's codec starts afresh and forgets halts.
+  - `qfex.rest_url` is already covered by FBC-mfey's host guard (0132 item 6), so the poll adds no new origin key.
+- Reads: the codec sends GET /refdata from its own timer every `qfex.status_interval` (required, no default, zero refused; 0009). Each read is charged `OpKind::Rest`, as discovery's is (src/discover.rs:51).
+- Mapping: factor the status mapping out of discover.rs:158-163 into one function that discovery and the poll both call, so the two cannot drift. If FBC-3r61's duplicate-key refusal lands, it applies to both. If the per-symbol order-list ticket (FBC-99w5) lands first, discovery then requires both order lists on every entry; the poll refuses an answer without them, as it refuses every answer discovery refuses, and the status fixtures carry them.
+- Events: the codec reports `MdEvent::Status` once per change (0130 item 1).
+- Rules for each read:
+  - A market is Trading only on a read that lists it ACTIVE and was sent after its subscription and after every halt of it.
+  - A read that leaves a subscribed market out halts that market.
+  - A read that fails, or whose answer is refused as discovery refuses it (malformed, or any symbol's status absent or undocumented), halts every subscribed market, as 0130 item 4 does for Hibachi.
+- Caps: `MdCaps::status: FeedSource::Poll`.
+
+Decision needed: 0130 items 4 and 5 are written for Hibachi. QFEX differs in three ways:
+- There is no schedule for the codec to halt on between reads.
+- 0130's read-span reasoning holds that an answer shows the venue at some instant between its read's send and its judged time (0130:94-95). A cached /refdata answer may not.
+- No QFEX page says whether a market made ACTIVE again reopens through an auction. That uncertainty is why 0130 item 5 holds a Hibachi market for `hibachi.auction_halt`.
+A new decision record, augmenting 0130, states:
+- QFEX's status source;
+- its read rules;
+- how a possibly cached answer is judged;
+- whether a reopening window applies, with its required key if so.
+
+Ordering and priority:
+- Public data only: no credential, no account, no src/sign or src/auth path. It is independent of the order-entry chain (FBC-77aa through FBC-cnyh) and of FBC-xzsw, which covers the MDS stream.
+- No record makes it a gate: 0130 lets a venue declare None (0130:52-55, 0130:154-162), as Paradex and Binance USD-M do (0130:270-271).
+- What a stale snapshot costs:
+  - Until FBC-jdj7 settles places from captures, every place ends Unknown at its deadline (0132:486-490). A place sent to a suspended market then sits on the Unknown ladder.
+  - After FBC-jdj7, a status the enums page describes as refusing a new order is a reject (0132:481-482). REJECTED_MARKET_CLOSED, 'QFEX is currently not accepting orders for this symbol', is one.
+  - Either way, each place is charged to the shared provider-user budget (0123).
+  - A market reactivated after discovery is not quoted until the consumer rediscovers.
+- It does not block FBC-cnyh. If it has not landed when cnyh's record is written, that record can state that QFEX's status on production is the discovery snapshot.
+- It edits src/caps.rs, src/lib.rs and src/discover.rs, which FBC-xzsw, FBC-77aa, FBC-mfey and the per-symbol order-list ticket (FBC-99w5) also edit. Whichever lands later rebases.
+
+Who acts: an agent writes the code and drafts the record, which lands with the code as 0130 did with FBC-1632; the owner accepts the record by merging by hand. No owner-review path is touched.
+
+**Done when:** - crates/venues/fbc-venue-qfex/tests/status.rs drives hand-built GET /refdata?ticker= answers under fixtures/qfex/rest/status/ as the runtime drives a poll endpoint; the fixtures' README cites the REST schema and the enums page. It proves, by the record that lands with this:
+  - with neither status key no endpoint is planned and the caps declare FeedSource::None, as before; with both, plan_md adds the poll endpoint beside the socket for every set but the empty one and the caps declare Poll; one key alone, a zero, an interval no longer than qfex.rest_timeout and a maximum age under three intervals are each refused naming the key;
+  - each subscribed market is read at once and then every interval, one read of it in flight at a time, charged as discovery's;
+  - a status is reported once per change: ACTIVE to INACTIVE gives Halted, back to ACTIVE gives Trading at the next answer, DELISTED gives Delisted, an unchanged one nothing, an unknown one Halted for that market alone;
+  - one lost read, one refused answer or one empty list changes nothing; a market no read has shown for the maximum age is Halted, that market alone, and the next read that shows it ACTIVE lifts it;
+  - discovery and the poll call one status-mapping function.
+- tests/status_stub.rs runs the poll in the runtime against the conformance stub on a paused clock: a suspension and a resumption reach fbc-oms's planner and a lost read does not, an outage past the bound halts until an answer comes, and decoder replay gives the same events.
+- The decision record augmenting 0130 lands with the owner's approval of its text.
+- AGENTS.md's Layout entry for fbc-venue-qfex and README.md name the status poll. scripts/check.sh passes.
+
+#### FBC-5694 QFEX: an order query's answer still reads a partial fill's quantity as the order's, and 0176's owing is unpinned — 2026-12-15 · e4dad60c
+
+An independent review of e22a6b35 (FBC-p4rt, decision 0176) found it sound for a resting order's fills, and these left over.
+
+1. The answer to an order query keeps the old reading. answer() in crates/venues/fbc-venue-qfex/src/exec/private.rs reads a get_order_response with read_row for every status, so one of status FILLED or IOC_PARTIALLY_FILLED whose quantity is the trade's, as 0176 has it on an order_response, with more left than traded, is refused as malformed. A consumer that stops on a frame it cannot read then stops, as before 0176. The caps declare an order query by venue id, and fbc-live's Link::ladder sends one for an Unknown order. No capture shows what QFEX puts in this answer. Nothing it holds is pushed, so reading the two fill statuses as 0176 reads them loses nothing.
+
+2. Two behaviours no test pins: the crate's tests pass with each broken. What makes an order owing (0164 item 3, 0173 item 3) computed from the order's filled part, not the trade's quantity; and read_fill_part looking at the orders held as ended too. Nor does a test show fbc-oms keeping the order's total through a partial fill in a production mode, as 0176's Consequences say.
+
+3. Docs that still say the old thing: private.rs on the query's answer and on Row's remainder, and 'read as an order_response is, but for its status' there and in resync.rs, which no longer says which reading. The test added with 0176 says every mode that decodes and runs four.
+
+Left as it is, for a capture (FBC-89z4): an IOC that trades more than once, whose last part 0176 item 2 understates. fbc-oms keeps the larger part stated before, and its fills still count by fill_response. Decisions: 0132, 0164, 0173, 0176.
+
+**Done when:** In crates/venues/fbc-venue-qfex/tests, under every mode that decodes:
+- a get_order_response FILLED with a quantity of 0.2 and 0.8 left, of an order placed for 1, is counted and pushes nothing, with no decode error and the epoch open, as is an IOC_PARTIALLY_FILLED one; one not as documented is still a decode error;
+- two partial fills whose frames state their trade's quantity, one fill_response unheard, then a CANCELLED, leave the order owing until the missing fill comes, in the modes that keep one owing;
+- a partial fill through an fbc-oms registry in a production mode keeps the order's total and its resting size, and ends nothing;
+- each of these fails with the behaviour it names broken.
+The docs the description names are true. scripts/check.sh passes.
+
+#### FBC-rbqw Two READMEs say the deployment box where they named the owner's trading server — 2026-12-15 · fe86a5e3
+
+Intent: this repository is public, and two READMEs name the owner's deployment host in three lines: crates/fbc-examples/README.md (two) and fixtures/paradex/exec-recorded/README.md (one). Nothing a reader does depends on the name. The owner decided on 2026-12-15 to replace it with "the deployment box", the words the other documents use.
+
+Scope: those three lines. Older tags and the history keep the text as it was. The second file is under fixtures/*/exec-recorded/, so the pull request waits for the owner.
+
+Serves BT-402. Decisions: 0001, 0009, 0149.
+
+**Done when:** Done when the three lines say the deployment box, git grep for the host's name over the branch's files finds nothing, and scripts/check.sh passes.
+
+## v0.0.13 — 2026-12-15 (v0.0.12..e22a6b35)
+
+1 ticket, PR #355, decision record 0176. No crate is new. A QFEX partial fill of a resting order is
+read right: before, a partial fill of less than half an order stopped a consumer that stops on a
+frame it cannot read. This entry landed after the tag was cut, so v0.0.14 is the first tag that
+holds it.
+
+### Pin bump from v0.0.12
+
+What a consumer meets when it moves its pin from v0.0.12 to v0.0.13. Nothing can stop a build: no
+public item is added, removed or changed, and no dependency version or Cargo feature moved. A
+consumer that trades no QFEX has nothing to do.
+
+#### fbc-venue-qfex
+
+Everything here is FBC-p4rt, PR #355, decision 0176.
+
+- **A `FILLED` that fills part of an order no longer fails to decode.** QFEX states the trade's
+  quantity there, not the order's. Where more was left than had traded, the codec refused the frame
+  (`ExecHandler::on_decode_error`); otherwise it stated too small a filled part, and too small a
+  total.
+- **What the update states now**, for an order the codec holds: `OrderUpdate::qty` is the quantity
+  placed, and `cum_filled` that less what QFEX says is left, but on an `IOC_PARTIALLY_FILLED` never
+  more than its trade's.
+- **For an order it does not hold**, one placed by another client or, under
+  `production_reconnecting`, one of ours from an earlier connection, `OrderUpdate::qty` is now
+  `None` on a `FILLED` or an `IOC_PARTIALLY_FILLED`, where it was the frame's quantity, and
+  `cum_filled` is that trade's alone, the least that has filled.
+- **Refused still:** one of these that leaves more than the quantity placed.
+- **Not covered:** the answer to an order query, which read the old way until FBC-5694, in v0.0.14.
+
+#### The crates with no source change
+
+- **Every other crate.** fbc-journal's format version stays 10, and its reader still reads 2 to 10.
+
+### By crate
+
+| Crate | Ticket | PR | What | Decision |
+| --- | --- | --- | --- | --- |
+| fbc-venue-qfex | FBC-p4rt | #355 | A partial fill states its trade's quantity, and is read by the order's | 0176 |
+
+### Every ticket, in landing order (scripts/release-notes.sh)
+
+The generated list: each ticket's first commit, date and title.
+
+- **FBC-p4rt** QFEX: a partial fill's order_response is read by the order's quantity, not the trade's — 2026-12-15 · e22a6b35 (a QFEX partial fill states its trade's quantity, and is read by the order's (0176))
+
+### Archived tickets: the text of each ticket, from Beads
+
+The ticket's text as Beads holds it, the owner named by role.
+
+#### FBC-p4rt QFEX: a partial fill's order_response is read by the order's quantity, not the trade's — 2026-12-15 · e22a6b35
+
+On QFEX production a resting order's partial fill arrives as an order_response FILLED whose quantity is that trade's while quantity_remaining is the order's. The codec takes quantity as the order's: where less than half the order filled it refuses the frame as malformed (a consumer that stops on a decode error stops), and otherwise it states a wrong filled part and a wrong total. Seen in the owner's journals of 2026-12 (six partial fills) and not in any committed capture.
+
+**Done when:** tests/supervised_session.rs shows, in every mode that decodes, partial fills of an order we placed, the first for less than half of it, stating the order's quantity and the part filled so far, through to filled whole or cancelled; tests/probe_settle.rs shows one of an order the codec does not hold.
+
 ## v0.0.12 — 2026-12-13 (e805f8cc..873dac85)
 
 1 ticket, PR #353, decision record 0175. No crate is new. QFEX order entry gains a second production
@@ -99,8 +479,9 @@ keeps item 6 (0175 item 4). What follows is how this library behaves where item 
 - **An `Unknown` can come late.** The session reports a request whose connection has ended at that
   request's deadline all the same, while it waits to reconnect or on the next connection. Both times
   the event carries the next connection's number, not that of the connection the request was sent
-  on. Item 6 treats the two cases apart, so keep which connection each request was sent on. A link
-  built since then notes such a one as `Note::Outcome` with `ours` false.
+  on. Item 6 treats an `Unknown` whose connection has ended apart from one whose connection is open,
+  so keep which connection each request was sent on. A link built since then notes such a one as
+  `Note::Outcome` with `ours` false.
 - **A post-only quote refused for crossing comes as two events**: an `ExecEvent::AsyncReject` of
   kind `PostOnlyWouldCross`, then an order update `Canceled(CancelReason::Venue)` for the same
   order. Item 6 excepts that pair, not an update `Canceled(CancelReason::Venue)` with no such
