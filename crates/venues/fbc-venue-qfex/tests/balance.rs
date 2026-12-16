@@ -1,6 +1,6 @@
 //! FBC-b4l1, decision 0179: under `production_reconnecting` QFEX's trade codec subscribes the
-//! `balances` channel and pushes each `balance_response` as the account's balance, and a refused,
-//! missing or odd balance does not stop trading.
+//! `balances` channel and pushes each `balance_response` as the account's balance, and a balance
+//! refused, missing or not as documented does not stop trading but in the cases the record lists.
 //!
 //! - **The subscription.** The third of `CHANNELS`' confirmations, the one that reports the stream
 //!   authenticated, sends `balances`' subscription, as Normal traffic; `production_supervised`, the
@@ -15,9 +15,8 @@
 //!   codec asks no more (item 3).
 //! - **The balance.** A `balance_response` pushes `ExecEvent::Balance` in USD nanos: `available`
 //!   its `available_balance`, `equity` that plus `order_margin` and `position_margin`, each cut to
-//!   the nano. One not as documented, or alone in its frame and repeating a member, pushes
-//!   nothing, counted, and is no decode error; past the resync one that is no JSON still is one
-//!   (item 4).
+//!   the nano. One not as documented, or repeating a member, pushes nothing, counted, and is no
+//!   decode error; past the resync one that is no JSON still is one (item 4).
 //! - **The journal** keeps a `balance_response`'s numbers in clear and blanks its `id` and
 //!   `user_id`, so replay pushes the balance the live run pushed (item 5); `tests/signing.rs` holds
 //!   the fixture's redacted paths through the journal.
@@ -184,6 +183,19 @@ fn the_balances_replies_end_nothing() {
     let counts = codec.counts();
     assert_eq!((counts.subscribed, counts.unsubscribed), (3, 0));
     assert_eq!((counts.balance_replies, counts.balance_refusals), (2, 0));
+    // Alone in its frame: private state beside one is never passed over.
+    for name in ["subscribed", "unsubscribed"] {
+        for state in STATE {
+            let mut codec = reconnecting();
+            authenticate(&mut codec, 1);
+            let out = text(
+                &mut codec,
+                &format!(r#"{{"{name}":"balances","{state}":{{}}}}"#),
+            );
+            assert!(out.result.is_err(), "{name} {state}: {out:?}");
+            assert_eq!(codec.counts().balance_replies, 0);
+        }
+    }
 
     // Every other mode: the confirmation is not recognised and ends the epoch, as before.
     for (mode, mut codec) in others() {
@@ -222,7 +234,12 @@ fn a_refused_balances_subscription_ends_nothing_whatever_its_code_or_shape() {
             authenticate(&mut codec, 1);
             let out = text(&mut codec, &frame);
             assert!(quiet(&out), "{frame}: {out:?}");
-            assert_eq!(codec.counts().balance_refusals, 1, "{frame}");
+            let counts = codec.counts();
+            assert_eq!(counts.balance_refusals, 1, "{frame}");
+            // Its code is counted as any err's is, but of one kept whole, which shows none.
+            let known = ErrCode::ALL.into_iter().find(|known| known.wire() == code);
+            let counted = known.map_or(counts.undocumented_errs, |code| counts.errs(code));
+            assert_eq!(counted, u64::from(!frame.contains('\\')), "{frame}");
             // The epoch is open: a balance is still read, and a session's err still ends it.
             let out = text(&mut codec, &snapshot("1", "0", "0"));
             assert_eq!(out.events, balance(1_000_000_000, 1_000_000_000), "{frame}");
@@ -281,11 +298,15 @@ const BARE: &str = r#"{"err":{"error_code":"PermissionDenied"}}"#;
 const WHOLE: &str = r#"{"err":{"error_code":"ServerError","message":"a \"b\"","incoming_message":{"type":"add_order"}}}"#;
 
 /// Frames that are decode errors to every other mode, and to this one past the resync: one kept
-/// whole; shapes QFEX documents no refusal in, the `"type":"error"` its errors page's sample
-/// client reads among them; plain text; a frame of nothing; and balances that are no JSON, which
+/// whole; ones that repeat a member or are two envelopes; shapes QFEX's errors page does not give,
+/// the `"type":"error"` its sample client reads among them; plain text; a frame of nothing; and balances that are no JSON, which
 /// the journal blanks all but the first character of, so nothing tells one from a garbled fill.
-const ODD: [&str; 10] = [
+const ODD: [&str; 14] = [
     WHOLE,
+    r#"{"error":"no","error":"no"}"#,
+    r#"{"err":{"error_code":"PermissionDenied","message":"a","message":"b"}}"#,
+    r#"{"type":"Err","err":{"error_code":"PermissionDenied"}}"#,
+    r#"{"err":"no"}"#,
     r#"{"type":"error","error_code":"PermissionDenied","message":"no"}"#,
     r#"{"error":"permission denied"}"#,
     r#"{"error":"balances"}"#,
@@ -297,14 +318,20 @@ const ODD: [&str; 10] = [
     r#"{"balance_response":{"available_balance":1,"#,
 ];
 
-/// No page says how QFEX refuses the subscription, nor whether it confirms it or sends a balance
-/// first. So until the resync ends one frame that does not say what it answers is taken for the
+/// QFEX's errors page has an err quote the request only "when available", and no page says whether
+/// QFEX confirms the subscription or sends a balance before it refuses it. So until the resync ends one frame that does not say what it answers is taken for the
 /// refusal, whatever came before it, and no second.
 #[test]
 fn one_frame_that_does_not_say_what_it_answers_is_the_refusal_until_the_resync_ends() {
     let served = snapshot("1", "0", "0");
     let confirmed = confirm(BALANCES);
-    let before: [&[&str]; 4] = [&[], &[&confirmed], &[&confirmed, &served], &[TWICE]];
+    let before: [&[&str]; 5] = [
+        &[],
+        &[&confirmed],
+        &[r#"{"unsubscribed":"balances"}"#],
+        &[&confirmed, &served],
+        &[TWICE],
+    ];
     for before in before {
         for first in ODD.into_iter().chain([BARE]) {
             for second in ODD.into_iter().chain([BARE]) {
@@ -345,7 +372,8 @@ fn one_frame_that_does_not_say_what_it_answers_is_the_refusal_until_the_resync_e
     assert_eq!(codec.counts().balance_refusals, 1);
 }
 
-/// Private state is never taken for the refusal, however odd: a decode error as ever.
+/// Private state is never taken for the refusal, however odd: a decode error as ever, and beside
+/// an err, one that ends the epoch as ever.
 #[test]
 fn private_state_not_as_documented_is_a_decode_error_while_a_refusal_may_come() {
     for state in STATE {
@@ -364,6 +392,19 @@ fn private_state_not_as_documented_is_a_decode_error_while_a_refusal_may_come() 
                 (0, 0),
                 "{frame}"
             );
+        }
+        let echoed = format!(r#"{{"error_code":"PermissionDenied","incoming_message":{ASKED}}}"#);
+        for err in [r#"{"error_code":"PermissionDenied"}"#, &echoed] {
+            for flat in ["", r#""type":"Err","error_code":"PermissionDenied","#] {
+                let mut codec = reconnecting();
+                authenticate(&mut codec, 1);
+                let out = text(
+                    &mut codec,
+                    &format!(r#"{{{flat}"err":{err},"{state}":{{}}}}"#),
+                );
+                assert!(ends(&out), "{state}: {out:?}");
+                assert_eq!(codec.counts().balance_refusals, 0, "{state}");
+            }
         }
     }
 }
@@ -583,12 +624,29 @@ fn two_epochs_in_a_row_that_came_to_nothing_are_the_last_to_ask() {
         // One that comes all the same is read, and asks for nothing more.
         assert_eq!(text(&mut codec, &served).events.len(), 1);
     }
-    // An epoch that never asked, its authentication unanswered, counts for nothing.
+    // An epoch that never asked, its authentication or its confirmations unanswered, counts for
+    // nothing, and does not break the row.
     let mut codec = reconnecting();
     for n in 1..=5 {
         open(&mut codec, n);
     }
     assert_eq!(authenticate(&mut codec, 6), asked);
+    for n in 7..=9 {
+        opened(&mut codec, n);
+    }
+    assert_eq!(authenticate(&mut codec, 10), asked);
+    assert_eq!(authenticate(&mut codec, 11), []);
+    // A balance that comes before it is asked for is one that came.
+    let mut codec = reconnecting();
+    for n in 1..=4 {
+        opened(&mut codec, n);
+        text(&mut codec, &served);
+        for channel in &CHANNELS[..2] {
+            text(&mut codec, &confirm(channel));
+        }
+        assert_eq!(text(&mut codec, &confirm(CHANNELS[2])).effects, asked);
+        finish_resync(&mut codec, 100);
+    }
 }
 
 #[test]
@@ -695,7 +753,9 @@ fn a_balance_response_not_as_documented_pushes_nothing_and_is_no_decode_error() 
         r#"{"balance_response":{"available_balance":1e40,"order_margin":1,"position_margin":1}}"#,
         r#"{"balance_response":{"available_balance":1e300,"order_margin":1,"position_margin":1}}"#,
         r#"{"balance_response":{"available_balance":1e-99999999999999999999,"order_margin":1,"position_margin":1}}"#,
+        r#"{"balance_response":{"available_balance":0.000000000001e-9223372036854775808,"order_margin":1,"position_margin":1}}"#,
         TWICE,
+        r#"{"sent_at":5,"balance_response":{"available_balance":1,"fees":1,"fees":1}}"#,
         r#"{"balance_response":[]}"#,
         r#"{"balance_response":"x"}"#,
         r#"{"balance_response":null}"#,

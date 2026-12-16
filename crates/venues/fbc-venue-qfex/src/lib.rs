@@ -30,7 +30,9 @@
 //!
 //! Decision 0175's `production_reconnecting` is `production_supervised` but for the codec's first
 //! fence and the flatness of its second: every connection is served, each start with no order open
-//! and the position the account holds on the symbols the spec table holds.
+//! and the position the account holds on the symbols the spec table holds. By decision 0179 it also
+//! subscribes the `balances` channel and reports the account's balance, whose refusal ends nothing
+//! but in the cases that record lists.
 //!
 //! Under `production_supervised` (decision 0166 items 2 to 5) the factory guards the origins as
 //! `production_probe` does (QFEX's three production origins exactly, or all three loopback for a

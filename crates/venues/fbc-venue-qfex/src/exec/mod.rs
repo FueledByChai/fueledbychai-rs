@@ -191,19 +191,19 @@
 //!   are confirmed, with the stream's report, as Normal traffic. Its confirmation and its
 //!   `{"unsubscribed":…}` are counted and end nothing. Each `balance_response` is pushed as
 //!   `ExecEvent::Balance` (`available_balance`, and that plus `order_margin` and
-//!   `position_margin` as the equity, in USD); one not as documented, or alone in its frame and
-//!   repeating a member, is counted and pushes nothing, and is no decode error, on which a
-//!   consumer stops trading. The journal keeps a balance's numbers in clear, so replay reads the
-//!   same one.
+//!   `position_margin` as the equity, in USD); one not as documented, or repeating a member, is
+//!   counted and pushes nothing, and is no decode error, on which a consumer stops trading. The
+//!   journal keeps a balance's numbers in clear, so replay reads the same one.
 //!
 //!   QFEX refusing the subscription ends nothing either. An err echoing a `subscribe` once the
 //!   stream is authenticated is that refusal, whatever its code. Until the epoch's resync has
 //!   ended, so with no place in flight, one frame that does not say what it answers is taken for
-//!   it too, since no page gives a refusal's shape: an err naming no request type, or a frame the
-//!   codec cannot read or does not recognise and which names no private state. What else it could
-//!   answer, the arm, the resync or a cancel, has its own deadline, and a fill lost so leaves the
-//!   streamed position other than the inventory, which a consumer checks before it places (0175
-//!   item 6). After [`BALANCES_TRIES`] epochs in a row that asked and ended before both a
+//!   it too: an err naming no request type, or a frame the codec cannot read or does not
+//!   recognise, never one that names private state. QFEX's errors page gives the err and has it
+//!   quote the request only "when available", its sample client reads another shape, and no capture
+//!   shows this refusal. What else such a frame could answer, the arm, the resync or a cancel, has
+//!   its own deadline, and a fill garbled so is in the position the resync states, or leaves the
+//!   streamed one other than it, which a consumer checks before it places (0175 item 6). After [`BALANCES_TRIES`] epochs in a row that asked and ended before both a
 //!   `balance_response` had come and their resync had ended, the codec asks no more. Every other
 //!   mode sends the three alone and recognises neither frame.
 //! - **Errs and acks (decision 0134).** The journal keeps an err or an ack that echoes a request
@@ -434,7 +434,7 @@ pub struct QfexExecCounts {
     /// `unsubscribed` replies naming one of [`CHANNELS`]; each ended its epoch.
     pub unsubscribed: u64,
     /// Under `production_reconnecting`, `subscribed` and `unsubscribed` replies naming
-    /// [`BALANCES`]: each ended nothing (decision 0179 item 2).
+    /// [`BALANCES`], each alone in its frame: each ended nothing (decision 0179 item 2).
     pub balance_replies: u64,
     /// Under `production_reconnecting`, frames read as QFEX refusing [`BALANCES`]'s subscription:
     /// each ended nothing, an err among them counted by its code too (decision 0179 item 3).
@@ -1373,11 +1373,13 @@ impl QfexExec {
     /// before the err is read as every err is, which may end the epoch. The rejection carries
     /// the documented code alone: the message is a span (0132 item 3), which the codec reads
     /// as absent (0134 item 5). A `RateLimited` one settles nothing, and leaves the arm to fail
-    /// at its deadline (0132 item 1): no later echo answers it.
+    /// at its deadline (0132 item 1): no later echo answers it. `balances` is whether it is read
+    /// as the balance's refusal ([`Self::refuses_balances`]).
     fn on_err_frame(
         &mut self,
         err: echo::Err<'_>,
         arm: Option<RpcId>,
+        balances: bool,
         sink: &mut dyn ExecSink,
         fx: &mut Effects,
     ) {
@@ -1392,15 +1394,15 @@ impl QfexExec {
             };
             self.answer(rpc, None, SubmitOutcome::Rejected(reject), sink);
         }
-        self.on_err(err, fx);
+        self.on_err(err, balances, fx);
     }
 
-    fn on_err(&mut self, err: echo::Err<'_>, fx: &mut Effects) {
+    /// An err, `balances` whether it is read as the balance's refusal.
+    fn on_err(&mut self, err: echo::Err<'_>, balances: bool, fx: &mut Effects) {
         match err.code {
             Some(code) => self.counts.errs[code.index()] += 1,
             None => self.counts.undocumented_errs += 1,
         }
-        let balances = self.refuses_balances(&err);
         if balances {
             self.balances_refused();
         }
@@ -1444,9 +1446,9 @@ impl QfexExec {
         self.phase == Phase::Authenticated && asked && !refused && !self.resynced
     }
 
-    /// A frame the codec cannot read, or does not recognise and which names no private state:
-    /// taken for the balance's refusal where one may be (decision 0179 item 3), and `false`, for
-    /// its caller to refuse it, everywhere else.
+    /// A frame the codec cannot read or does not recognise, its caller having seen that it names no
+    /// private state: taken for the balance's refusal where one may be (decision 0179 item 3), and
+    /// `false`, for the caller to refuse it, everywhere else.
     fn taken_for_balances_refusal(&mut self) -> bool {
         let taken = self.may_refuse_balances();
         if taken {
@@ -1613,9 +1615,8 @@ impl QfexExec {
             self.counts.balance_replies += 1;
             return true;
         }
-        let state = |name: &str| private::ENVELOPES.contains(&name);
         let body = json::get(top, private::BALANCE);
-        let Some(body) = body.filter(|_| !top.iter().any(|(name, _)| state(name))) else {
+        let Some(body) = body.filter(|_| !private::names_state(top)) else {
             return false;
         };
         match private::balance(body) {
@@ -1995,19 +1996,31 @@ impl ExecCodec for QfexExec {
             return self.undecodable(fx, NOT_AN_OBJECT);
         };
         if root.repeats() {
-            // Decision 0179 item 4: a balance alone, which no member it repeats makes state.
-            if self.reads_balances() && matches!(top, [(name, _)] if name == private::BALANCE) {
-                self.balances_unread();
-                return Ok(());
+            // Decision 0179 items 4 and 3: a balance, or what may be its refusal.
+            if !private::names_state(top) {
+                if self.reads_balances() && json::get(top, private::BALANCE).is_some() {
+                    self.balances_unread();
+                    return Ok(());
+                }
+                if self.taken_for_balances_refusal() {
+                    return Ok(());
+                }
             }
             return self.undecodable(fx, "QFEX trade frame repeats a member");
         }
         // Whether the frame is the arm's own echo, the arm in flight (decision 0132 item 1).
         let arm = self.arm_echoed(top);
         match echo::envelope(top) {
-            Envelope::Ambiguous => self.undecodable(fx, "QFEX trade frame is two envelopes"),
+            Envelope::Ambiguous => {
+                if !private::names_state(top) && self.taken_for_balances_refusal() {
+                    return Ok(());
+                }
+                self.undecodable(fx, "QFEX trade frame is two envelopes")
+            }
             Envelope::FlatErr(body) | Envelope::NestedErr(body) => {
-                self.on_err_frame(echo::err(body), arm, sink, fx);
+                let err = echo::err(body);
+                let balances = !private::names_state(top) && self.refuses_balances(&err);
+                self.on_err_frame(err, arm, balances, sink, fx);
                 Ok(())
             }
             Envelope::Ack(_) => {

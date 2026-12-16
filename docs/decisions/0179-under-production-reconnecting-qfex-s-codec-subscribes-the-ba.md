@@ -1,4 +1,4 @@
-# 0179 — Under production_reconnecting, QFEX's codec subscribes the balances channel and pushes each balance_response as the account's balance, and a refused, missing or odd balance does not stop trading, augmenting 0175, amending 0134 items 5 and 6 for this mode and 0166 items 10 (h) and 16
+# 0179 — Under production_reconnecting, QFEX's codec subscribes the balances channel and pushes each balance_response as the account's balance, and a balance refused, missing or not as documented does not stop trading but in the cases listed, augmenting 0175, amending 0134 items 5 and 6 for this mode and 0166 items 10 (h) and 16
 
 Status: accepted
 Date: 2026-12-15
@@ -15,10 +15,14 @@ Date: 2026-12-15
   - Its definitions page (https://docs.qfex.com/qfex/definitions) gives the equity: available
     balance is equity less margin, and margin is position margin plus order margin. Equity counts
     unrealised profit and loss.
-  - An API key needs the `view_balance` permission to read balances. The page does not name this
-    channel, but the live key may lack the permission, and the channel may then be refused.
-  - No page or capture shows what a refusal looks like, whether QFEX confirms the channel or sends a
-    balance before it refuses, or whether it then closes the connection.
+  - Its API keys page (https://docs.qfex.com/api-reference/api-keys) says a key needs the View
+    balance (`view_balance`) permission to read balances. It does not name this channel. The live
+    key may lack the permission, and the channel may then be refused.
+  - Its errors page (https://docs.qfex.com/websocket/errors) gives one error message for every
+    channel, with the code `PermissionDenied` for a missing permission. It quotes the request only
+    "when available", and the page's own sample program reads another shape. No capture shows this
+    refusal, and no page says whether a confirmation or a balance may come before it, or whether
+    QFEX then closes the connection.
 - Two rules made to protect trading would let this display stop it:
   - **Errors from QFEX (0134 item 5).** Before the connection is ready, almost any error ends it.
     After, `PermissionDenied` and any undocumented code still do. A balance refused on every
@@ -35,15 +39,16 @@ Date: 2026-12-15
    codec subscribes `balances` only once QFEX has confirmed the order, fill and position channels.
    It is Normal traffic: when the rate budget has no room it is not sent. Every other mode is
    unchanged.
-2. **Trading never waits for it**, neither for the confirmation nor for a balance.
+2. **Trading never waits for it**, neither for the confirmation nor for a balance. QFEX confirming
+   the channel, or saying that it has ended it, is counted and ends nothing.
 3. **A refusal does not end the connection**, and is no decode error. The codec takes as a refusal:
    - an error from QFEX that quotes our subscribe request back, whatever its code. No other
      subscription is left to refuse by then;
    - one message per connection that does not say what it answers: an error quoting no request, or a
      message the codec cannot read or does not know, plain text for one. This holds only until the
      opening check of positions and open orders has finished. No order can be sent before that
-     (0058), and what else can be waiting for an answer has a deadline of its own. A message that
-     says it is an order, a fill or a position is never taken for a refusal.
+     (0058), and what else can be waiting for an answer has a deadline of its own. A readable
+     message that names an order, a fill or a position is never taken for a refusal.
 
    An error that says RateLimited is the exception. It is QFEX's word that the request budget is
    spent, so it holds back every place, and it is a stop, as from any request (0166 item 10 (c)).
@@ -51,16 +56,18 @@ Date: 2026-12-15
    **At most two connections in a row.** A connection that asked has come to nothing unless it both
    brought a balance and finished its opening check. After two such connections in a row the codec
    stops asking. That lasts through every reconnect, until the consumer opens a new order-entry
-   session: at a process start, or for a reason 0175 item 6 lists under "What else starts over".
-   Each new session may lose two connections again.
+   session: at a process start, for a reason 0175 item 6 lists under "What else starts over", or
+   after a stop, when the owner asks for a connection. Each new session may lose two connections
+   again.
 4. **Each `balance_response` is the account's balance**, in USD:
    - `available` is QFEX's `available_balance`;
    - `equity` is `available_balance + order_margin + position_margin`, by QFEX's definitions page.
 
    Digits past the ninth decimal are dropped. A `balance_response` that lacks one of the three,
    gives one that is no number, or repeats a member is counted and pushes nothing, and is no decode
-   error. One that is not readable JSON still is, once the opening check has finished: the journal
-   blanks it, so it cannot be told from a garbled fill.
+   error, unless an order, a fill or a position is in the same message. One that is not readable
+   JSON still is, once the opening check has finished: the journal blanks it, so it cannot be told
+   from a garbled fill.
 5. **The journal keeps the balance's amounts readable**, or the codec would read every amount as a
    run of 2s and show a false balance. So the owner drops FBC-iqmf, and the unattended admission of
    0166 item 16 no longer waits for it. FBC-i6v1 no longer waits for it either. The journal stays on
@@ -83,17 +90,21 @@ Date: 2026-12-15
 
 ## Consequences
 
-- With no balance the dashboard shows none, and nothing tells the consumer why. The session's
-  journal shows at most the error's code: QFEX's own words are blanked, and there may be no answer
-  at all. The first thing to check is the key's `view_balance` permission.
+- With no balance the dashboard shows none, and nothing tells the consumer why. The first thing to
+  check is the key's `view_balance` permission. The session's journal may show QFEX's answer: only
+  the code of an error that quotes our request; QFEX's own words in one that quotes nothing, or in
+  readable JSON of another shape; nothing of plain text. There may be no answer at all.
 - A balance shown earlier is not withdrawn when a later connection brings none, so the consumer
   marks one as old by its own clock.
 - The first balance of a connection may be all zeros, which nothing tells from an empty account.
-- Two connections in a row that drop before their opening check has finished, or whose request had
-  no room, also stop the asking.
-- The one message taken for a refusal may have been something else, a garbled fill of an earlier
-  connection's order included. The streamed position would then differ from the one stated, and the
-  consumer places nothing on that market and starts over (0175 item 6).
+- Two connections in a row that asked and then dropped before their opening check had finished, or
+  whose request had no room, also stop the asking. One that drops before it asks counts for nothing.
+- The one message taken for a refusal may have been something else:
+  - a garbled fill of an earlier connection's order. If QFEX's answer on positions already counted
+    it, the position is right, but the fill is never seen and the consumer does not start over for
+    it, as 0175 item 6 would have it. Otherwise the streamed position differs from the one stated,
+    and the consumer places nothing on that market and starts over;
+  - a RateLimited error that the journal blanks. Nothing is then held back until QFEX says it again.
 - A refusal that does not quote our request, or that the journal blanks, can still end a connection
   or stop trading as a decode error: when it comes after the opening check, or is a connection's
   second such message.
