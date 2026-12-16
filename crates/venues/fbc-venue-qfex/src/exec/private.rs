@@ -122,6 +122,12 @@ pub(crate) const ENVELOPES: [&str; 7] = [
     ORDER_ANSWER,
 ];
 
+/// Whether `top`, a frame's top-level members, names any of [`ENVELOPES`].
+pub(crate) fn names_state(top: &[Member<'_>]) -> bool {
+    top.iter()
+        .any(|(name, _)| ENVELOPES.contains(&name.as_ref()))
+}
+
 /// An order status the codec has seen QFEX send and reads; no other is read until private
 /// conformance establishes what it means.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
