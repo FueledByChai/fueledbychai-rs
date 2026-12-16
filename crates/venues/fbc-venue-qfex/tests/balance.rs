@@ -393,18 +393,18 @@ fn private_state_not_as_documented_is_a_decode_error_while_a_refusal_may_come() 
                 "{frame}"
             );
         }
-        let echoed = format!(r#"{{"error_code":"PermissionDenied","incoming_message":{ASKED}}}"#);
-        for err in [r#"{"error_code":"PermissionDenied"}"#, &echoed] {
-            for flat in ["", r#""type":"Err","error_code":"PermissionDenied","#] {
-                let mut codec = reconnecting();
-                authenticate(&mut codec, 1);
-                let out = text(
-                    &mut codec,
-                    &format!(r#"{{{flat}"err":{err},"{state}":{{}}}}"#),
-                );
-                assert!(ends(&out), "{state}: {out:?}");
-                assert_eq!(codec.counts().balance_refusals, 0, "{state}");
-            }
+        // Bare, echoing the subscription, and in two envelopes (one that echoes too is kept whole,
+        // so the codec cannot see what it names).
+        let bare = r#""err":{"error_code":"PermissionDenied"}"#;
+        let echoed =
+            format!(r#""err":{{"error_code":"PermissionDenied","incoming_message":{ASKED}}}"#);
+        let both = format!(r#""type":"Err",{bare}"#);
+        for err in [bare, &echoed, &both] {
+            let mut codec = reconnecting();
+            authenticate(&mut codec, 1);
+            let out = text(&mut codec, &format!(r#"{{{err},"{state}":{{}}}}"#));
+            assert!(ends(&out), "{err} {state}: {out:?}");
+            assert_eq!(codec.counts().balance_refusals, 0, "{err} {state}");
         }
     }
 }
