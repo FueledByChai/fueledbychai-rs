@@ -1,10 +1,11 @@
 # Product backlog
 
-The stories fueledbychai-rs builds first, in the venue order of decision 0117 (which
-supersedes 0016), with Monaco added by 0180. Stories are intent with acceptance criteria; the tickets that build them live
-in Beads and name the story they serve (`story:BT-nnn`). The decisions they rest on are in
-`docs/decisions/`; "design §n" is a section of the approved architecture design (0001). The
-user throughout is a trading program built on this library, written and run by the owner.
+The stories fueledbychai-rs builds first, in the venue order of decision 0117 (which supersedes
+0016), with Monaco added by 0180. Stories are intent with acceptance criteria; the tickets that
+build them live in Beads and name the story they serve (`story:BT-nnn`). The decisions they rest
+on are in `docs/decisions/`; "design §n" is a section of the approved architecture design
+(0001). The user throughout is a trading program built on this library, written and run by the
+owner.
 
 Build order follows design D9 (recorder, then shadow, then the first live order): Epic E
 (simulation and conformance) comes before Paradex order entry (BT-402), and BT-201's
@@ -465,12 +466,17 @@ running, so that no order goes out unprotected or is sent twice.
 **Acceptance criteria:**
 
 - A place or cancel carried by an HTTP request ends as answered, as `NotSent` with nothing written, or as
-  `Unknown` once at its deadline. A stub server counts each request at most once (0181).
-- On a dead-man venue no place is written before the resync has ended and the timer is accepted, nor when
+  `Unknown` once at its deadline. A stub server counts each request at most once. No place goes over HTTP on
+  a venue whose protection would not cover it (0181).
+- On a dead-man venue no place is written before the resync has ended and every timer is accepted, nor when
   it could still be in flight as the protection runs out. A cancel is written in every one of those
   states (0182).
+- A place whose connection is still opening when its market's protection, its epoch or its own deadline
+  ends is never written, the shard stalled past all three included (0181).
 - With refreshes refused, the shard stalled past the timer, or a connection that keeps dropping before its
   resync ends, the stub's timer fires, and the session resyncs and refreshes again before its next place.
+- A session on a dead-man venue is refused without the consumer's explicit authority for each market, since
+  the timer cancels every order the account has there, ours or not (0182).
 - Back-to-back HTTP requests to one host share a connection, and a request whose bytes were written is
   never repeated on another.
 
@@ -501,18 +507,18 @@ Depends on BT-801, BT-802 and BT-502's conformance suite.
 
 **Acceptance criteria:**
 
-- The agent wallet's key, the session keys and their signatures appear in no log line, error or journal
-  record in clear (0009, 0043).
+- The agent wallet's key, the session keys and a request's signature appear in no log line, error or journal
+  record in clear (0009, 0043, 0180).
 - Every place and cancel goes through an fbc-oms authorization (0013), and a place whose fate is not known
   is never sent again (0005).
 - A fill counts once, whether heard live, read again after a reconnect, or both, including a taker order
   filled by several trades.
 - The named conformance suite passes on the Monaco factory (0025), and every `ExecCaps` value cites a
   Monaco page or a captured fixture.
-- The owner's testnet run reports, with scrubbed evidence, each of: whether the timer cancels on time and
-  protects again once set after it fired; how far the order snapshot, the positions and the trade history
-  lag; how soon a place and a cancel are answered; and what a reconnect shows. Each item not shown is
-  named as not shown.
+- The owner's testnet run reports, with scrubbed evidence, each of: whether the timer cancels on time,
+  reaches an order placed from another sign-in, and protects again once set after it fired; how far the
+  order snapshot, the positions and the trade history lag; how soon a place and a cancel are answered; and
+  what a reconnect shows. Each item not shown is named as not shown.
 - Mainnet order entry stays refused until a merged record admits it on that evidence (0180).
 
 ### BT-804 — A supervised Monaco mainnet session
