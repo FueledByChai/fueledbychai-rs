@@ -1,7 +1,7 @@
 # Product backlog
 
 The stories fueledbychai-rs builds first, in the venue order of decision 0117 (which
-supersedes 0016). Stories are intent with acceptance criteria; the tickets that build them live
+supersedes 0016), with Monaco added by 0180. Stories are intent with acceptance criteria; the tickets that build them live
 in Beads and name the story they serve (`story:BT-nnn`). The decisions they rest on are in
 `docs/decisions/`; "design §n" is a section of the approved architecture design (0001). The
 user throughout is a trading program built on this library, written and run by the owner.
@@ -446,3 +446,86 @@ instruments, and BT-502's conformance suite runs on its factory.
   entry under 0117 on this evidence, for the accounts the evidence covered (0132 item 4). That
   record also makes the resync trustworthy with a measured `snapshot_lag_bound` (0109; 0132
   items 4 and 5 and its Consequences).
+
+## Epic H: Monaco
+
+The owner asked for Monaco on 2026-12-17. Decision 0180 adds it beside QFEX, keeps its first version
+small, and has the library sign in as a delegated agent that cannot withdraw. Monaco takes orders over
+HTTP (0181), and the protection it offers is a timer (0182), so BT-801 gives the runtime both, under no
+venue's name. Order entry opens on Monaco's testnet first. The facts each ticket rests on are cited there
+from Monaco's public pages. Fixtures are hand-built and SYNTHETIC until the owner's testnet run.
+
+### BT-801 — Order entry over HTTP, protected by a dead-man timer
+
+**Status:** Proposed  
+**User story:** As a trading program on a venue that takes orders over HTTP and has no
+cancel-on-disconnect, I want the one runtime to send those orders and keep the venue's dead-man timer
+running, so that no order goes out unprotected or is sent twice.
+
+**Acceptance criteria:**
+
+- A place or cancel carried by an HTTP request ends as answered, as `NotSent` with nothing written, or as
+  `Unknown` once at its deadline. A stub server counts each request at most once (0181).
+- On a dead-man venue no place is written before the resync has ended and the timer is accepted, nor when
+  it could still be in flight as the protection runs out. A cancel is written in every one of those
+  states (0182).
+- With refreshes refused, the shard stalled past the timer, or a connection that keeps dropping before its
+  resync ends, the stub's timer fires, and the session resyncs and refreshes again before its next place.
+- Back-to-back HTTP requests to one host share a connection, and a request whose bytes were written is
+  never repeated on another.
+
+### BT-802 — Monaco public market data, recorded and replayed
+
+**Status:** Proposed  
+**User story:** As the owner evaluating Monaco, I want its book, touch, trades, funding and trading status
+through the same runtime, so that I can record the venue before any order path exists.
+
+**Acceptance criteria:**
+
+- Discovery lists each active Monaco perpetual with its exact tick, size step, minimum and maximum size,
+  and never takes a spot market for the perpetual that shares its symbol.
+- The book built from the `depth` channel equals the book each later snapshot states. A broken link gaps
+  that book until its next snapshot.
+- A halted, post-only or delisted market is reported as such each time it changes (0130).
+- `md_watch` prints a Monaco market's touch, trades and book with no credential.
+- Decoder replay of a recorded journal gives the same events (0006).
+
+### BT-803 — Monaco order entry, proven on its testnet
+
+**Status:** Proposed  
+**User story:** As the owner, I want to place and cancel Monaco orders through fbc-oms with a key that
+cannot withdraw, and to see on Monaco's testnet what its answers, timer and snapshots actually do, so that
+no mainnet order rests on behaviour I only read about.
+
+Depends on BT-801, BT-802 and BT-502's conformance suite.
+
+**Acceptance criteria:**
+
+- The agent wallet's key, the session keys and their signatures appear in no log line, error or journal
+  record in clear (0009, 0043).
+- Every place and cancel goes through an fbc-oms authorization (0013), and a place whose fate is not known
+  is never sent again (0005).
+- A fill counts once, whether heard live, read again after a reconnect, or both, including a taker order
+  filled by several trades.
+- The named conformance suite passes on the Monaco factory (0025), and every `ExecCaps` value cites a
+  Monaco page or a captured fixture.
+- The owner's testnet run reports, with scrubbed evidence, each of: whether the timer cancels on time and
+  protects again once set after it fired; how far the order snapshot, the positions and the trade history
+  lag; how soon a place and a cancel are answered; and what a reconnect shows. Each item not shown is
+  named as not shown.
+- Mainnet order entry stays refused until a merged record admits it on that evidence (0180).
+
+### BT-804 — A supervised Monaco mainnet session
+
+**Status:** Proposed  
+**User story:** As the owner, I want one short supervised session on Monaco mainnet under my own caps, so
+that I can decide whether the venue goes to the private consumer.
+
+Depends on BT-803.
+
+**Acceptance criteria:**
+
+- The session refuses to start without the mainnet flag, the sole-trader flag, both caps, a timer length
+  and a duration, naming what is missing (0113).
+- Stop cancels every order of ours, and a read of the account afterwards shows none resting.
+- A position that disagrees with the fills after one re-read stops the session (0094).
