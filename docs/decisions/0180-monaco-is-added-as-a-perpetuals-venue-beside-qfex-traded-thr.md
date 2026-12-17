@@ -22,7 +22,9 @@ What Monaco's pages say, read 2026-12-17, that shapes the work:
 - No page describes cancel-on-disconnect. A timer cancels resting orders unless it is set again in
   time (`POST /api/v1/orders/cancel-all-after`), from 5 to 900 seconds.
 - A cancel names an order by Monaco's order id only.
-- It has a testnet with the same API. Its pages also say that reads can lag, without saying how long.
+- It has a testnet with the same API. Its pages also say that reads can lag, without a firm bound.
+- A signed request is accepted again, unchanged, for 30 seconds
+  (https://docs.0xmonaco.com/reference/http-message-signatures.md).
 
 ## Decision
 
@@ -49,6 +51,10 @@ What Monaco's pages say, read 2026-12-17, that shapes the work:
 7. **Order entry is gated.** The factory declares `exec: None` and `Readiness::Record` until its order
    entry is built, and then opens it on Monaco's testnet or a loopback address only. Mainnet order entry
    needs a later record, based on an owner-run testnet session (BT-803).
+8. **A request's signature is kept as a credential.** 0006 keeps order signatures in clear because they are
+   not secret. Monaco's can be used again for 30 seconds, as a bearer header can, so the journal keeps it
+   only as a keyed hash, as 0006 has it for authorization headers. An exact replay does not compare it
+   (0142).
 
 ## Alternatives
 
@@ -71,6 +77,11 @@ What Monaco's pages say, read 2026-12-17, that shapes the work:
   its policy, testnet funds, and renewing the policy before it expires (at most 180 days).
 - A session never outlives the delegation. Monaco says open orders are not cancelled when the owner
   shortens or revokes it, and does not say what happens to them when it expires. The timer covers both.
+- The timer cancels every order the account has resting on the session's market, one the owner placed by
+  hand included (0182 item 12).
+- It leaves two kinds resting: untriggered take-profit and stop-loss orders on an open position, and
+  reduce-only TWAPs (https://docs.0xmonaco.com/build/manage-orders.md). The first version places neither.
+  A ticket that adds one says what protects it.
 - With cancel-all undeclared, stopping costs one request an order. The first version holds few orders.
 - A place that was never answered has no Monaco id until an order event or a resync shows it. No cancel
   can name it before then. What ends it is the session stopping, so that the timer fires.
