@@ -24,12 +24,13 @@ says in what order the pairs come.
    number read, and never more. A stated number past the limit the venue documents refuses the
    answer, so no answer can keep the plan reading.
 3. **A list that shows it changed is refused whole.** The answer is refused, and nothing from it
-   is kept, when a later page states another number of pages or another total, states a page
-   other than the one asked for, holds more rows than the page size asked for, or repeats an
-   instrument already read. A stated page size other than the one asked for refuses it too, since
-   the pages would not line up. So do counts that cannot fix how many pages to read: counts the
-   venue marks as capped, or a first page that states no pages and still holds rows. The caller
-   runs discovery again.
+   is kept, when a later page states another number of pages or another total than an earlier
+   page stated, or when any page, the first included, states a page other than the one asked
+   for, holds more rows than the page size asked for, or repeats an instrument read on it or on
+   an earlier page. A stated page size other than the one asked for refuses it too, since the
+   pages would not line up. So do counts that cannot fix how many pages to read: counts the venue
+   marks as capped, or a first page that states no pages and still holds rows. The caller runs
+   discovery again.
 4. **What the reading cannot see is a missed pair, never a wrong one.** A list that changes
    between two pages, or comes back in another order, can move a pair onto a page already read,
    where it is missed. It can also bring a row of another kind, one the reader leaves unread, back
@@ -48,7 +49,8 @@ says in what order the pairs come.
   either way. The pair it protects is one that would not be traded anyway.
 - **Refuse a repeated row of any kind.** It would catch a few more changes, but the reader would
   have to read rows it otherwise leaves unread, so a row of a kind the venue adds later could
-  refuse the list. A change of order would still show nothing.
+  refuse the list. A change of order that moves rows onto pages already read would still show
+  nothing.
 - **Retry inside the plan when the list changes.** It would hide a venue that keeps changing its
   list. The caller already runs discovery again.
 - **Ask the venue to filter the list to perpetuals.** Fewer pages, but the venue would decide what
