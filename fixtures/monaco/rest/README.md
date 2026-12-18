@@ -43,8 +43,8 @@ pair id Monaco's other calls take), `symbol` (`BASE/QUOTE`, SPEC's and SDK's `BT
 (UUIDs), `baseTokenContract` and `quoteTokenContract` (made-up addresses, `0x` then `fbc0` nine
 times and a four-digit number; see `SYNTHETIC`), `baseDecimals` and `quoteDecimals`
 (integers), `baseIconUrl` and `quoteIconUrl` (`null`), `marketType` (`SPOT` or `MARGIN`, the
-perpetual), `category` (`crypto`, `equities`, `commodities`, `fx`), `isActive` ("Whether the pair
-is live"), `isolatedOnly`, `tickSize`, `quantityStepSize`, `minOrderSize` and `maxOrderSize`
+perpetual), `category` (`crypto`, `equities`, `commodities`, `fx`), `isActive` ("Pair active", SPEC;
+"Whether the pair is active", SDK), `isolatedOnly`, `tickSize`, `quantityStepSize`, `minOrderSize` and `maxOrderSize`
 (decimal strings, REST; SPEC's examples `"0.01"`, `"0.00001"`, `"0.0001"`, `"100.0"`), and
 `minLeverage` and `maxLeverage` (strings, or `null` for a spot pair: "Leverage bounds for perp
 pairs"). No field states a minimum notional, a status beyond `isActive`, or trading hours, and
