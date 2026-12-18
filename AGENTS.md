@@ -672,9 +672,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     `NotSent(Disconnected)`, counted (`ExecCounters::unready_refusals`, `margin_refusals`;
     `ExecOrders::may_place` and `may_place_on` read the same), one on a market the authority
     does not name or whose own request deadline may outlast the margin `NotSent(Unencodable)`,
-    and a cancel never held; a first refresh refused, unanswered or held by the buckets ends the
-    epoch as a failed arm does, while a later one the buckets hold delays no reconnect; a
-    refresh whose deadline may outlast the interval ends the session
+    each judged as its turn comes, before its nonce is reserved, and again once encoded, so one
+    whose nonce source or codec took until the margin is refused and counted the same way,
+    charged nothing and not written, its nonce left reserved, and a cancel never held; a first
+    refresh refused, unanswered or held by the buckets ends the epoch as a failed arm does,
+    while a later one the buckets hold delays no reconnect; a refresh whose deadline may outlast
+    the interval ends the session
     (`ExecSessionError::RefreshOutlastsInterval`); an order of ours an earlier epoch placed
     holds no market the authority names, and one a resync shows on a market it does not name,
     which no refresh covers, is told as unprotected (0080); once a market's protection ends, the

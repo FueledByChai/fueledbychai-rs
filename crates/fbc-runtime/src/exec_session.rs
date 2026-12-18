@@ -231,12 +231,15 @@
 //! every place, batch and amend on every market is so refused, and the epoch, once the cancels
 //! waiting have gone out, ends as a drop, counted ([`ExecCounters::dead_man_lapses`],
 //! [`EndCause::DeadManLapsed`]), the next authenticating, resyncing and refreshing before any
-//! place; once the drain is asked a lapse ends nothing. A place, a batch item or an amend on a
-//! market the authority does not name, or whose own request deadline may be longer than the
-//! margin, is `NotSent(Unencodable)`. Cancels are never held. An accepted refresh covers every
-//! order on its market, so an order resting from an earlier epoch on a market the authority names
-//! holds nothing; one on a market it does not name is covered by no timer, and the handler is told
-//! it as unprotected (FBC-nvxn's quarantine, below).
+//! place; once the drain is asked a lapse ends nothing. Each place, batch and amend is judged so
+//! as its turn comes, before any nonce is reserved, and again once the codec has encoded it, since
+//! the nonce source and the codec may take their time: one held only then is refused and counted
+//! the same way, charged nothing and not written, its nonces left reserved. A place, a batch item
+//! or an amend on a market the authority does not name, or whose own request deadline may be
+//! longer than the margin, is `NotSent(Unencodable)`. Cancels are never held. An accepted refresh
+//! covers every order on its market, so an order resting from an earlier epoch on a market the
+//! authority names holds nothing; one on a market it does not name is covered by no timer, and the
+//! handler is told it as unprotected (FBC-nvxn's quarantine, below).
 //!
 //! **The resync's deadline (FBC-nwpr, decisions 0013, 0053, 0058).** The resync an epoch asks
 //! must end within the consumer's [`ExecSessionConfig::resync_deadline`], which has no default
@@ -1020,7 +1023,8 @@ pub struct ExecCounters {
     pub unprotected_refusals: u64,
     /// Places, batches of places and amends refused because a market they name was within the
     /// margin of the end of the protection its dead-man timer was given on the epoch, or because
-    /// any market's protection on it had ended (decision 0182 items 5 and 9).
+    /// any market's protection on it had ended (decision 0182 items 5 and 9), as their turn came,
+    /// with no nonce reserved, or once they were encoded, with their nonces reserved.
     pub margin_refusals: u64,
     /// Epochs ended because the protection a market's dead-man timer was given on them ended
     /// (decision 0182 item 9).
@@ -2314,31 +2318,14 @@ impl<H: ExecHandler> ExecSession<H> {
         // market's first refresh is accepted, from a market's margin on, or on any market once
         // one's protection has ended (decision 0182 items 4, 5 and 9): counted, no nonce
         // reserved, nothing written. One on a market the consumer's dead-man authority does not
-        // name is `NotSent(Unencodable)` (item 12).
-        let held = if current {
-            let clock = &self.clock;
-            let gate = self.orders.gate.borrow();
-            gate.admits(cmd, key.epoch, || clock.now()).err()
+        // name is `NotSent(Unencodable)` (item 12). Behind such a timer `encode` asks again once
+        // the command is encoded, since the nonce source and the codec may take their time.
+        let refused = if current {
+            self.hold(cmd, key.epoch).map(|hold| self.count_held(hold))
         } else {
-            None
+            Some(NotSentReason::Disconnected)
         };
-        let reason = match held {
-            Some(Hold::Unready) => {
-                self.unready_refusals += 1;
-                NotSentReason::Disconnected
-            }
-            Some(Hold::Unprotected) => {
-                self.unprotected_refusals += 1;
-                NotSentReason::Disconnected
-            }
-            Some(Hold::Margin) => {
-                self.margin_refusals += 1;
-                NotSentReason::Disconnected
-            }
-            Some(Hold::Unnamed) => NotSentReason::Unencodable,
-            None => NotSentReason::Disconnected,
-        };
-        if !current || held.is_some() {
+        if let Some(reason) = refused {
             self.handler.on_submitted(not_sent(reason));
             return Ok(true);
         }
@@ -2410,6 +2397,24 @@ impl<H: ExecHandler> ExecSession<H> {
         }
     }
 
+    /// Why the gate holds `cmd` on `epoch` now, if it does (`Gate::admits`): the session's clocks
+    /// are read for it only behind a dead-man timer, and only for a place, a batch or an amend.
+    fn hold(&self, cmd: &VenueCommand, epoch: u32) -> Option<Hold> {
+        let gate = self.orders.gate.borrow();
+        gate.admits(cmd, epoch, || self.clock.now()).err()
+    }
+
+    /// Counts a command `hold` keeps from being sent: the reason its submitter is told.
+    fn count_held(&mut self, hold: Hold) -> NotSentReason {
+        match hold {
+            Hold::Unready => self.unready_refusals += 1,
+            Hold::Unprotected => self.unprotected_refusals += 1,
+            Hold::Margin => self.margin_refusals += 1,
+            Hold::Unnamed => return NotSentReason::Unencodable,
+        }
+        NotSentReason::Disconnected
+    }
+
     /// Encodes `cmd` as request `rpc` for epoch `key`, with an [`EncodeCtx`] holding exactly
     /// its items' nonces, carried as one HTTP request only when `http` allows it (decision
     /// 0081), and charges its frames, or its HTTP request with the connection it opens,
@@ -2421,7 +2426,9 @@ impl<H: ExecHandler> ExecSession<H> {
     /// `bounds` holds it, behind a dead-man timer, to the instant its context is to hold, where
     /// the session decided it then, and to the longest its own request deadline may be, which
     /// one longer passes (`Unsent::Outlasts`, `NotSent(Unencodable)`, decision 0182 items 5 and
-    /// 7).
+    /// 7). A place, a batch or an amend there is judged by the gate again once encoded, on the
+    /// session's clocks read then: one whose nonces or encode took until the margin is held and
+    /// counted as at its turn (`Unsent::Held`, item 5), its nonces left reserved.
     fn encode(
         &mut self,
         cmd: &VenueCommand,
@@ -2471,6 +2478,13 @@ impl<H: ExecHandler> ExecSession<H> {
             requests.map(|rs| rs.into_iter().map(|r| Request { class, ..r }))
         };
         let charged: Vec<_> = fx.as_slice().iter().filter_map(own).flatten().collect();
+        // The nonce source and the codec, which may take their time, have returned: nothing is
+        // charged, reported sent or written of a command held now (Codex P1 on PR #368).
+        if self.dead_man.is_some()
+            && let Some(hold) = self.hold(cmd, key.epoch)
+        {
+            return Ok(Err(Unsent::Held(self.count_held(hold))));
+        }
         if let Err(refused) = self.core.rates.charge(Instant::now(), key, &charged) {
             return Ok(Err(Unsent::Budget(refused)));
         }
@@ -3335,11 +3349,13 @@ impl Recorder {
     }
 }
 
-/// Why a request was not sent, nothing of it written: the codec's reason, or the buckets'
-/// refusal of its frames.
+/// Why a request was not sent, nothing of it written: the codec's reason, the buckets' refusal
+/// of its frames, or a dead-man timer's hold on it.
 enum Unsent {
     Codec(NotSentReason),
     Budget(Refused),
+    /// The gate held it once it was encoded, counted, for this reason (decision 0182 item 5).
+    Held(NotSentReason),
     /// Its own request deadline may be longer than its encode's bounds allow (decision 0182
     /// items 5 and 7).
     Outlasts,
@@ -3349,7 +3365,7 @@ impl Unsent {
     /// The reason the submitter is told.
     fn reason(&self) -> NotSentReason {
         match self {
-            Unsent::Codec(reason) => *reason,
+            Unsent::Codec(reason) | Unsent::Held(reason) => *reason,
             Unsent::Budget(_) => NotSentReason::RateBudget,
             Unsent::Outlasts => NotSentReason::Unencodable,
         }
