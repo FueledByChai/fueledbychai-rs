@@ -172,6 +172,8 @@ pub fn session_config(venue: &'static dyn VenueFactory, cfg: &VenueConfig) -> Ex
         creds: setup::secrets(),
         acct,
         account_wide_cod_authority: Some(AccountWideCodAuthority::new(acct)),
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: NS,
         specs: setup::specs(),

@@ -127,7 +127,7 @@ impl Answers {
             }
             VenueCommand::CancelAll(_)
             | VenueCommand::ArmCancelOnDisconnect(_)
-            | VenueCommand::RefreshDeadMan => Waiting::Items(vec![item(None)]),
+            | VenueCommand::RefreshDeadMan { .. } => Waiting::Items(vec![item(None)]),
         };
         self.waiting.insert(rpc, waiting);
     }

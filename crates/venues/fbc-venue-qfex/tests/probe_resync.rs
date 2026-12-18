@@ -2512,6 +2512,8 @@ async fn session(
         creds: secrets(),
         acct,
         account_wide_cod_authority: Some(AccountWideCodAuthority::new(acct)),
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: NS,
         specs: specs(),
@@ -2561,6 +2563,8 @@ fn replayed(cfg: &VenueConfig, ran: &Ran, stop: StopAt) -> (Vec<Heard>, bool) {
         specs: specs(),
         conn: 0,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, control) = ExecReplay::new(config, log.clone()).unwrap();
     *log.control.borrow_mut() = Some(control);

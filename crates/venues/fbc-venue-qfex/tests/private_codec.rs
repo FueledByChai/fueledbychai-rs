@@ -1496,7 +1496,10 @@ fn no_session_command_is_encoded_and_the_factory_still_offers_no_order_entry() {
     for cmd in [
         VenueCommand::ArmCancelOnDisconnect(true),
         VenueCommand::ArmCancelOnDisconnect(false),
-        VenueCommand::RefreshDeadMan,
+        VenueCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        },
         VenueCommand::FeeQuery,
     ] {
         let mut fx = Effects::new();

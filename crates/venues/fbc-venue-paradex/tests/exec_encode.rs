@@ -678,7 +678,13 @@ fn an_undeclared_time_in_force_reference_or_command_is_unsupported_with_no_effec
         NotSentReason::Unsupported,
     );
     // No dead-man timer and no fee query on the socket; the query is the codec's REST request.
-    refused(&VenueCommand::RefreshDeadMan, NotSentReason::Unsupported);
+    refused(
+        &VenueCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        },
+        NotSentReason::Unsupported,
+    );
     refused(&VenueCommand::FeeQuery, NotSentReason::Unsupported);
     let query = QueryOrder {
         target: OrderRef::Client(cid(17)),

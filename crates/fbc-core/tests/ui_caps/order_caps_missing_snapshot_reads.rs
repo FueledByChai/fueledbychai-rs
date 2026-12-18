@@ -26,8 +26,8 @@ fn main() {
         cancel_all_account: Support::Unsupported,
         cancel_all_instrument: Support::Unsupported,
         cancel_on_disconnect: CancelOnDisconnect::DeadMan {
+            min_ttl: Duration::from_secs(5),
             max_ttl: Duration::from_secs(10),
-            offers_disarm: true,
         },
         ack: AckModel::SinglePhase,
         client_id: ClientIdFormat::Uuid,

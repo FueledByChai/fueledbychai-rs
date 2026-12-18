@@ -240,6 +240,10 @@ impl<'s> Live<'s> {
                     CancelOnDisconnect::AccountWide { .. }
                 )
                 .then(|| AccountWideCodAuthority::new(ACCT)),
+                // The suite's order-entry checks give no dead-man settings: a venue whose
+                // protection is a dead-man timer is refused here (decision 0182 item 3).
+                dead_man: None,
+                dead_man_authority: None,
                 rpc_ids: RpcIds::default(),
                 ns: NAMESPACE,
                 specs: self.h.specs().clone(),

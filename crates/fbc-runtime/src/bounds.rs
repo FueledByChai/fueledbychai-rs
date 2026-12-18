@@ -88,8 +88,13 @@ impl ReservedBound {
 /// venue bounds the venue's requests together, and one that builds one per session bounds each
 /// connection apart. A session admits a submitted command only while the table has room for its
 /// class, and otherwise reports it `NotSent(RateBudget)` with nothing written; every other
-/// request it writes (its own cancel-on-disconnect arm) is counted without being refused. A
-/// session that ends gives back what it held.
+/// request it writes (its own cancel-on-disconnect arm or dead-man refreshes) is counted without
+/// being refused. A session that ends gives back what it held.
+///
+/// Behind a venue's dead-man timer (decision 0182) each market the session refreshes takes one
+/// place every refresh interval, held until that refresh is answered or times out, and each may
+/// hold one at once. They take it from what the consumer's own requests may fill, so its reserve
+/// must leave room for one for each market beside its cancels.
 #[derive(Clone, Debug)]
 pub struct InFlight {
     bound: ReservedBound,

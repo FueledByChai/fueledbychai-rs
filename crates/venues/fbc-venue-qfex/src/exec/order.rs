@@ -116,7 +116,7 @@ pub(crate) fn request(cmd: &VenueCommand, specs: &SpecTable) -> Result<Request, 
         | VenueCommand::CancelMany(_)
         | VenueCommand::CancelAll(_)
         | VenueCommand::ArmCancelOnDisconnect(_)
-        | VenueCommand::RefreshDeadMan
+        | VenueCommand::RefreshDeadMan { .. }
         | VenueCommand::FeeQuery => Err(Unsupported),
     }
 }

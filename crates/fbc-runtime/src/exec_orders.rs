@@ -47,7 +47,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::bounds::{InFlight, ReservedBound};
-use crate::exec_gate::Gate;
+use crate::exec_gate::{DeadManPlan, Gate};
 use crate::journal::Journal;
 use crate::session_core::IngestClock;
 
@@ -98,7 +98,8 @@ pub enum ResyncRefusal {
     Unsupported,
     /// The current epoch does not place ([`ExecOrders::may_place`] is false): not
     /// authenticated, its arm not accepted, its own resync not ended, or its rotation due
-    /// (decisions 0058, 0160).
+    /// (decisions 0058, 0160); or, behind a venue's dead-man timer, a market's first refresh not
+    /// accepted, or the protection of one ended (decision 0182 items 4 and 9).
     NotReady,
     /// A request taken on this epoch has not ended: one resync in flight at a time (item 5).
     InFlight,
@@ -207,9 +208,10 @@ impl Submitted {
     /// ([`VenueCommand::traffic_class`]), so cancels and reducing orders may use the safety
     /// reserves; every control command normal traffic, whatever its label. The consumer submits
     /// control commands without authorization or count (the Unknown ladder's order queries, an
-    /// arm, a dead-man refresh, the fee query), so they stop at each Normal bound and never
-    /// take what cancels and reducing orders need (design §4.10 step 7; Reviewer B RB-e8i-1 on
-    /// PR #113). The session's own arm, one per epoch, is charged its label.
+    /// arm, the fee query), so they stop at each Normal bound and never take what cancels and
+    /// reducing orders need (design §4.10 step 7; Reviewer B RB-e8i-1 on PR #113); a dead-man
+    /// refresh it submits waits as they do and is never sent (decision 0182 item 7). The
+    /// session's own arm, one per epoch, and its own dead-man refreshes are charged their label.
     pub(crate) fn class(&self) -> TrafficClass {
         match self {
             Submitted::Authorized(auth) => auth.command().traffic_class(),
@@ -337,6 +339,12 @@ impl Shared {
         })
     }
 
+    /// The venue's protection is a dead-man timer for each instrument, refreshed by `plan`
+    /// (decision 0182; [`Gate::set_dead_man`]).
+    pub(crate) fn set_dead_man(&self, plan: DeadManPlan) {
+        self.gate.borrow_mut().set_dead_man(plan);
+    }
+
     /// The venue's caps declare an on-demand resync, which [`ExecOrders::resync`] then takes
     /// (decision 0171 item 2).
     pub(crate) fn serve_on_demand(&self) {
@@ -367,7 +375,8 @@ impl Shared {
         shared
     }
 
-    /// The next request id, for a request the session sends of its own (its arm).
+    /// The next request id, for a request the session sends of its own (its arm, a dead-man
+    /// refresh).
     pub(crate) fn next_rpc(&self) -> RpcId {
         self.ids.next()
     }
@@ -633,6 +642,9 @@ impl ExecOrders {
     }
 
     /// Submits a command that affects no order: its request id, or [`SubmitRefusal::Ended`].
+    /// The session reports a dead-man refresh `NotSent(Unsupported)`, since it alone refreshes
+    /// the timers it is given authority for, and so too an arm on a venue whose protection is a
+    /// dead-man timer, which takes none (decision 0182 items 2 and 7).
     pub fn submit_control(&self, cmd: ControlCommand) -> Result<RpcId, SubmitRefusal> {
         self.shared.push(Submitted::Control(cmd.into_command()))
     }
@@ -642,15 +654,21 @@ impl ExecOrders {
     /// cancel-on-disconnect arm the session sent then (or, where the protection outlives a
     /// connection, one on an earlier epoch), and the resync the session asked for then has
     /// pushed its `ResyncEnd` to the handler. It is true already while the handler is handed the
-    /// last of those two, and a place submitted then goes out once the handler returns. Until then a place, a batch of places or an amend is
-    /// `NotSent(Disconnected)`, with no nonce reserved and nothing written; a cancel, a
-    /// cancel-many, an instrument cancel-all and a control command are not held. False once the
-    /// session has ended or its drain has begun (decision 0169 item 5). An on-demand resync
-    /// ([`ExecOrders::resync`]) changes nothing of it (decision 0171 item 4).
+    /// last of those two, and a place submitted then goes out once the handler returns. Until then
+    /// a place, a batch of places or an amend is `NotSent(Disconnected)`, with no nonce reserved
+    /// and nothing written; a cancel, a cancel-many, an instrument cancel-all and a control
+    /// command are not held. False once the session has ended or its drain has begun (decision
+    /// 0169 item 5). An on-demand resync ([`ExecOrders::resync`]) changes nothing of it (decision
+    /// 0171 item 4). Behind a venue's dead-man timer, which takes no arm, it waits in place of the
+    /// arm for every market's first refresh on the epoch, sent once the resync has ended, to be
+    /// accepted (decision 0182 item 4), and is false again on every market once one market's
+    /// protection on the epoch has ended, read now on the session's shard clock and wall time
+    /// ([`ExecOrders::now`]), since that ends the epoch (item 9); [`ExecOrders::may_place_on`]
+    /// says where a market's margin holds it alone.
     pub fn may_place(&self) -> bool {
         let gate = self.shared.gate.borrow();
-        let ready = self.shared.ready().is_some_and(|epoch| gate.placing(epoch));
-        ready && !self.shared.ended.get()
+        let places = |epoch| gate.places(epoch, || self.shared.clock.now());
+        self.shared.ready().is_some_and(places) && !self.shared.ended.get()
     }
 
     /// Asks the session for a resync on its current epoch (decision 0171): `Ok` once the request
@@ -678,7 +696,8 @@ impl ExecOrders {
             return Err(ResyncRefusal::Unsupported);
         }
         let mut gate = shared.gate.borrow_mut();
-        let Some(epoch) = shared.ready().filter(|&epoch| gate.placing(epoch)) else {
+        let places = |epoch: &u32| gate.places(*epoch, || shared.clock.now());
+        let Some(epoch) = shared.ready().filter(places) else {
             return Err(ResyncRefusal::NotReady);
         };
         if gate.on_demand_held(epoch) {
@@ -701,17 +720,27 @@ impl ExecOrders {
     /// showed resting rests still unprotected (FBC-nvxn, decision 0080). Until then a place, a
     /// batch with an item on `inst`, or an amend on `inst` is `NotSent(Disconnected)`, counted
     /// ([`ExecCounters::unprotected_refusals`](crate::ExecCounters::unprotected_refusals)).
+    /// Behind a venue's dead-man timer (decision 0182) it is false too on a market the
+    /// consumer's authority does not name, where such a command is `NotSent(Unencodable)` (item
+    /// 12), and from the margin before the end of the protection `inst` was given on the epoch,
+    /// read now on the session's shard clock and wall time ([`ExecOrders::now`]), where it is
+    /// `NotSent(Disconnected)`, counted
+    /// ([`ExecCounters::margin_refusals`](crate::ExecCounters::margin_refusals), item 5).
     pub fn may_place_on(&self, inst: InstrumentId) -> bool {
-        self.may_place() && !self.shared.gate.borrow().unprotected_on(inst)
+        let gate = self.shared.gate.borrow();
+        let open = !gate.dead_man() || gate.market_open(inst, self.shared.clock.now());
+        self.may_place() && !gate.unprotected_on(inst) && open
     }
 
     /// The orders of ours this or an earlier epoch's resync showed resting that rest still
     /// unprotected: placed on an earlier epoch, so the epoch's cancel-on-disconnect arm may not
-    /// cover them, on a venue that does not declare that it does (`covers_open_orders`). Each
-    /// holds its market until an order event or an order query's answer shows it ended; the
-    /// consumer cancels them through fbc-oms ([`ExecHandler::on_unprotected`]
-    /// (crate::ExecHandler::on_unprotected)). Empty before the resync has ended, and once the
-    /// session has ended or its drain has begun (decision 0169 item 5).
+    /// cover them, on a venue that does not declare that it does (`covers_open_orders`); behind
+    /// a venue's dead-man timer, only those on a market the consumer's authority does not name,
+    /// which no refresh covers (decision 0182 items 10 and 12). Each holds its market until an
+    /// order event or an order query's answer shows it ended; the consumer cancels them through
+    /// fbc-oms ([`ExecHandler::on_unprotected`](crate::ExecHandler::on_unprotected)). Empty
+    /// before the resync has ended, and once the session has ended or its drain has begun
+    /// (decision 0169 item 5).
     pub fn unprotected(&self) -> Vec<VenueOrderSnapshot> {
         if self.may_place() {
             self.shared.gate.borrow().unprotected()
@@ -1372,7 +1401,10 @@ mod tests {
         assert!(orders.unprotected().is_empty());
         shared.set_ready(Some(3));
         let first = orders.submit_control(ControlCommand::FeeQuery);
-        let second = orders.submit_control(ControlCommand::RefreshDeadMan);
+        let second = orders.submit_control(ControlCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        });
         assert_eq!((first, second), (Ok(RpcId(1)), Ok(RpcId(2))));
         assert!(shared.waiting());
         let first = queued(shared.pop());

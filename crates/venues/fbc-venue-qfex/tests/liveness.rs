@@ -315,6 +315,8 @@ async fn holds_on_server_pings(mode: &str) {
         creds: secrets(),
         acct: ACCT,
         account_wide_cod_authority: Some(AccountWideCodAuthority::new(ACCT)),
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: Namespace::new(7),
         specs: SpecTable::new(),

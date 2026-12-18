@@ -27,10 +27,11 @@
 //!   (0041), so its record reaches none here;
 //! - a request deadline's firing (0090) calls `on_rpc_timeout` at its recorded stamp: on the
 //!   order connection's open epoch as the connected session does, the request failing that
-//!   epoch's arm when it is the arm, and otherwise, the session waiting to reconnect then, as the
+//!   epoch's arm when it is the arm, or the epoch when it is a market's first dead-man refresh on
+//!   it (decision 0182 item 8), and otherwise, the session waiting to reconnect then, as the
 //!   waiting session does; an epoch the session ended at its resync deadline (FBC-nwpr) ends at
-//!   its `Closed`, as every drop does, since that firing called no codec and took no stamp, so
-//!   the journal holds no record of it and the replay is given no deadline;
+//!   its `Closed`, as every drop does, since that firing called no codec and took no stamp, so the
+//!   journal holds no record of it and the replay is given no deadline;
 //! - a context journaled with no request id that follows no opening and no timer firing is the
 //!   resync's, asked on the order connection's open epoch (0058, 0138 item 3): an on-demand
 //!   resync's when that epoch places then, as the gate the replay moves says (decision 0171 item
@@ -66,7 +67,14 @@
 //!   the record after its context is its frame written on that epoch: live, the session journals
 //!   the frame as it writes it, straight after the context, and writes none of an arm whose effects
 //!   do not carry it or the buckets refused, which fails the epoch's arm (0058, 0073, 0081); an arm
-//!   the codec refused fails it at once, as live;
+//!   the codec refused fails it at once, as live. Behind a venue's dead-man timer, which takes no
+//!   arm, a context whose command the caller does not supply is the session's own refresh of the
+//!   market whose refresh is due at the context's instant, as the gate says, the live session
+//!   giving a refresh's context the instant it found it due; it counts as sent, its start that
+//!   instant, only where the record after its context is its frame written on that epoch, and
+//!   one not sent leaves the earlier end standing, failing the epoch when it was its market's
+//!   first (decision 0182 item 8). The caller gives the dead-man settings and authority the
+//!   session ran with ([`ExecReplayConfig::dead_man`]);
 //! - every event the codec pushes is stamped with its input's stamp and handed to the consumer's
 //!   [`ExecHandler`] through the function the live session hands it through: the order
 //!   connection's authentication, the arm's answer, the resync's end and what the event shows of
@@ -123,21 +131,25 @@
 //!   show of the orders held unprotected.
 //!
 //! The caller supplies what the session ran with: the [`VenueConfig`], the credentials its codec
-//! is built from, its engine namespace, the [`SpecTable`] and its connection number. A venue the
-//! live session would refuse (no order entry, no endpoint, a cancel-on-disconnect protection it
-//! takes none of) is refused here with the session's own error.
+//! is built from, its engine namespace, the [`SpecTable`], its connection number and, behind a
+//! venue's dead-man timer, its [`DeadManSettings`] and [`DeadManAuthority`]. A venue the live
+//! session would refuse (no order entry, no endpoint, a cancel-on-disconnect protection it takes
+//! none of), or dead-man settings or an authority it would (but for the authority's account, a
+//! replay naming none), is refused here with the session's own error.
 
 use std::rc::Rc;
 
 use fbc_core::{
-    ConnKey, Effects, EncodeCtx, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpTag, MonoNs,
-    Namespace, PathStamps, RawFrame, RpcId, Secrets, SpecTable, Stamp, StreamId, TimerTag,
-    VenueCaps, VenueCommand, VenueConfig, VenueFactory, VenueMeta, WallNs,
+    ConnKey, Effects, EncodeCtx, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpTag,
+    InstrumentId, MonoNs, Namespace, PathStamps, RawFrame, RpcId, Secrets, SpecTable, Stamp,
+    StreamId, TimerTag, VenueCaps, VenueCommand, VenueConfig, VenueFactory, VenueMeta, WallNs,
 };
 use fbc_journal::{ControlEvent, HttpResponseRec, JournalError, Marker, Opcode, Record};
 use tokio::sync::watch;
 
+use crate::dead_man::{self, DeadManAuthority, DeadManSettings};
 use crate::exact::{Exact, ExactReport};
+use crate::exec_gate::At;
 use crate::exec_orders::Shared;
 use crate::exec_session::{
     Decoding, ExecControl, ExecHandler, ExecSessionError, Late, OnDemandResync, OrderConn,
@@ -167,6 +179,13 @@ pub struct ExecReplayConfig {
     /// session's events, a decoder replay supplying no commands for one, leaves it off and keeps
     /// nothing of them.
     pub compare_outbound: bool,
+    /// The dead-man settings the session ran with, where the venue's protection is a dead-man
+    /// timer (decision 0182 item 3), and refused as the session refuses them.
+    pub dead_man: Option<DeadManSettings>,
+    /// The dead-man authority the session ran with: its markets, in its order, are the ones the
+    /// replay refreshes (decision 0182 item 12). Its account is not checked, a replay naming
+    /// none.
+    pub dead_man_authority: Option<DeadManAuthority>,
 }
 
 /// What a replay counted.
@@ -187,8 +206,8 @@ pub struct ExecReplayCounters {
     /// On-demand resyncs asked of the codec (decision 0171 item 8), those whose reads the live
     /// session left unwritten included.
     pub on_demand_resyncs: u64,
-    /// Calls of the codec's `encode`, the session's own arms included, whether the codec
-    /// encoded the command or refused it.
+    /// Calls of the codec's `encode`, the session's own arms and dead-man refreshes included,
+    /// whether the codec encoded the command or refused it.
     pub encodes: u64,
     /// Encode contexts of a request whose command the caller did not supply: no encode was made.
     pub unsupplied: u64,
@@ -221,6 +240,16 @@ enum Call {
     Timer { key: ConnKey, tag: TimerTag },
 }
 
+/// A dead-man refresh the replay's codec encoded (decision 0182 item 8): its epoch, market,
+/// request and start, the instant its context holds.
+#[derive(Copy, Clone, Debug)]
+struct Refreshing {
+    key: ConnKey,
+    inst: InstrumentId,
+    rpc: RpcId,
+    at: At,
+}
+
 /// Where a replay finds a consumer's command by its request id.
 type Commands = Box<dyn FnMut(RpcId) -> Option<VenueCommand>>;
 
@@ -242,6 +271,10 @@ pub struct ExecReplay<H> {
     /// The session's own arm the codec just encoded, with the epoch it was encoded on, until the
     /// next record says whether the session wrote it.
     arm: Option<(ConnKey, RpcId)>,
+    /// The session's own dead-man refresh the codec just encoded, with the epoch, the market and
+    /// the start it was encoded with, until the next record says whether the session wrote it
+    /// (decision 0182 item 8).
+    refresh: Option<Refreshing>,
     /// The on-demand resync the codec was just asked, with the epoch it was asked on and its
     /// context's `mono` and `wall`, until the next record says whether the session journaled a
     /// read of it (decision 0171 item 8).
@@ -295,11 +328,17 @@ impl<H: ExecHandler> ExecReplay<H> {
             specs,
             conn,
             compare_outbound,
+            dead_man,
+            dead_man_authority,
         } = config;
         let caps = venue.caps(&cfg).map_err(SessionError::Config)?;
         let exec = caps.exec.as_ref().ok_or(ExecSessionError::NoOrderEntry)?;
         let (rearm, covers_open, one_id) =
             gate_flags(&exec.order).map_err(ExecSessionError::CancelOnDisconnect)?;
+        let cod = exec.order.cancel_on_disconnect;
+        let (authority, listed) = (dead_man_authority.as_ref(), |id| specs.get(id).is_some());
+        let dead_man = dead_man::plan(cod, dead_man, authority, None, listed)
+            .map_err(ExecSessionError::DeadMan)?;
         let plan = venue.plan_exec(&cfg).map_err(ExecSessionError::Venue)?;
         if plan.is_empty() {
             return Err(ExecSessionError::Endpoints(0));
@@ -313,6 +352,9 @@ impl<H: ExecHandler> ExecReplay<H> {
         // item 8).
         let (control, stop, _drain) = ExecControl::pair();
         let orders = Shared::replaying(rearm, covers_open, one_id, IngestClock::new());
+        if let Some(plan) = dead_man {
+            orders.set_dead_man(plan);
+        }
         let replay = ExecReplay {
             codec,
             caps,
@@ -323,6 +365,7 @@ impl<H: ExecHandler> ExecReplay<H> {
             streams,
             next: None,
             arm: None,
+            refresh: None,
             on_demand: None,
             orders,
             stop,
@@ -337,7 +380,9 @@ impl<H: ExecHandler> ExecReplay<H> {
     /// Supplies each command the consumer submitted by the request id it was given: an encode
     /// context of a request that is not the session's own arm is encoded with the command
     /// `commands` returns for its id, and with none is counted and encodes nothing (decision
-    /// 0138).
+    /// 0138). Behind a venue's dead-man timer it is asked too for the request id of each refresh
+    /// the session sent of its own, which the journal does not tell from a consumer's request, and
+    /// must return `None` for it: the replay then encodes the refresh (decision 0182 item 8).
     pub fn set_commands(&mut self, commands: impl FnMut(RpcId) -> Option<VenueCommand> + 'static) {
         self.commands = Some(Box::new(commands));
     }
@@ -377,6 +422,9 @@ impl<H: ExecHandler> ExecReplay<H> {
         }
         if let Some(arm) = self.arm.take() {
             self.written(arm, record);
+        }
+        if let Some(refresh) = self.refresh.take() {
+            self.refresh_written(refresh, record);
         }
         if let Some(asked) = self.on_demand.take() {
             self.read_written(asked, record);
@@ -522,6 +570,24 @@ impl<H: ExecHandler> ExecReplay<H> {
         }
     }
 
+    /// The dead-man refresh `refresh` was sent where `record`, the one after its context, is its
+    /// frame written on its epoch; otherwise the session wrote nothing of it, which leaves the
+    /// earlier end standing and fails the epoch when it was its market's first (decision 0182
+    /// items 4 and 7).
+    fn refresh_written(&mut self, refresh: Refreshing, record: &Record) {
+        let Refreshing { key, inst, rpc, at } = refresh;
+        let written = matches!(
+            record,
+            Record::Outbound { conn, rpc: Some(id), .. } if *conn == key && *id == rpc
+        );
+        let mut gate = self.orders.gate.borrow_mut();
+        if written {
+            gate.refresh_sent(key.epoch, inst, rpc, at);
+        } else {
+            gate.refresh_not_sent(key.epoch, inst);
+        }
+    }
+
     /// The on-demand resync asked on epoch `key` with a context of `at` and `wall` had a read
     /// journaled where `record`, the one straight after its context, is a frame written or an HTTP
     /// request asked on that epoch with no request id: its first, live telling the handler `Asked`
@@ -656,23 +722,42 @@ impl<H: ExecHandler> ExecReplay<H> {
     }
 
     /// Encodes request `rpc` with `ctx` on the order connection's open epoch: the session's own
-    /// arm where it sends one, as its gate says, or the consumer's command the caller supplies.
+    /// arm where it sends one, as its gate says, or the consumer's command the caller supplies,
+    /// or else, behind a dead-man timer, the session's own refresh of the market whose refresh
+    /// is due at the context's instant, as its gate says: the live session gives a refresh's
+    /// context the instant it found it due (decision 0182 item 8).
     fn encode(&mut self, rpc: RpcId, ctx: &EncodeCtx) {
         let Some(key) = self.open[0] else {
             self.counters.unplaced += 1;
             return;
         };
         let epoch = key.epoch;
-        let arm = self.orders.ready() == Some(epoch) && self.orders.gate.borrow().arm_due(epoch);
+        let ready = self.orders.ready() == Some(epoch);
+        let arm = ready && self.orders.gate.borrow().arm_due(epoch);
+        let mut refresh = None;
         let cmd = if arm {
             Some(VenueCommand::ArmCancelOnDisconnect(true))
         } else {
-            self.commands.as_mut().and_then(|commands| commands(rpc))
+            let supplied = self.commands.as_mut().and_then(|commands| commands(rpc));
+            supplied.or_else(|| {
+                let at = (ctx.mono, ctx.wall);
+                let gate = self.orders.gate.borrow();
+                let inst = gate.refresh_due(epoch, at).filter(|_| ready)?;
+                let ttl = gate.refresh_length()?;
+                refresh = Some(Refreshing { key, inst, rpc, at });
+                Some(VenueCommand::RefreshDeadMan { inst, ttl })
+            })
         };
         let Some(cmd) = cmd else {
             self.counters.unsupplied += 1;
             return;
         };
+        if let Some(r) = &refresh {
+            self.orders
+                .gate
+                .borrow_mut()
+                .refresh_tried(epoch, r.inst, r.at);
+        }
         let mut t = PathStamps::off();
         let mut fx = Effects::new();
         let encoded = self
@@ -685,6 +770,15 @@ impl<H: ExecHandler> ExecReplay<H> {
             match encoded {
                 Ok(_) => self.arm = Some((key, rpc)),
                 Err(_) => self.orders.gate.borrow_mut().arm_not_sent(epoch),
+            }
+        } else if let Some(r) = refresh {
+            // So for a refresh (decision 0182 item 8).
+            match encoded {
+                Ok(_) => self.refresh = Some(r),
+                Err(_) => {
+                    let mut gate = self.orders.gate.borrow_mut();
+                    gate.refresh_not_sent(epoch, r.inst);
+                }
             }
         }
     }

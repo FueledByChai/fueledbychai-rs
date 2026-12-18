@@ -203,6 +203,8 @@ fn session<H: ExecHandler>(
         creds: Secrets::new(),
         acct: ACCT,
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: fbc_conformance::toy::specs(),
@@ -605,6 +607,8 @@ fn a_decoder_replay_of_the_sessions_journal_applies_the_same_snapshot_at_the_sam
         specs: fbc_conformance::toy::specs(),
         conn: 0,
         compare_outbound: false,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, handler).unwrap();
     replay

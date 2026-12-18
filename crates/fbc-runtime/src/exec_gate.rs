@@ -53,13 +53,112 @@
 //! authorizations, or queries one its registry holds ended. A later epoch keeps every order an
 //! earlier one found unprotected, since no later arm covers it and a later snapshot may omit an
 //! order still resting, and adds what its own resync shows.
+//!
+//! **A dead-man timer (decision 0182).** On a venue whose protection is a timer for each
+//! instrument ([`CancelOnDisconnect::DeadMan`](fbc_core::CancelOnDisconnect::DeadMan)) the gate
+//! is given the consumer's plan ([`Gate::set_dead_man`]): the markets its authority names, the
+//! timer's length, the refresh interval and the margin. No arm is sent (item 2): each epoch
+//! counts as armed from its authentication, and once its resync has ended a refresh of each
+//! market is [due](Gate::refresh_due), one in flight a market at a time, the next the interval
+//! after the last one's start, on either clock (item 7). The epoch [places](Gate::placing) only
+//! once every market's first refresh on it is accepted (item 4); a first refresh that is refused,
+//! not sent or unanswered at its deadline [fails](Gate::failed) the epoch as a failed arm does,
+//! and a later one leaves the earlier end standing. A market's protection on the epoch ends at
+//! the start of its last accepted refresh plus the length, on either clock (item 5): from the
+//! margin before that end [`Gate::admits`] holds a place, a batch with an item there or an amend
+//! there ([`Hold::Margin`]); at the end the epoch has [lapsed](Gate::lapsed), which holds every
+//! place, batch and amend on every market, and the session ends it (item 9). A place, a batch
+//! with an item or an amend on a market the plan does not name is held for good
+//! ([`Hold::Unnamed`], item 12). An accepted refresh covers every order resting on its market, so
+//! the resync marks none of ours unprotected on a market the plan names (item 10); on one it does
+//! not name no refresh covers it, and it is unprotected as above. Cancels are never held (item 6).
 
+use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 
 use fbc_core::{
-    AckLevel, CidMatch, ClientOrderId, ExecEvent, InstrumentId, RpcId, SubmitOutcome, VenueCommand,
-    VenueOrderId, VenueOrderSnapshot, VenueOrderState,
+    AckLevel, CidMatch, ClientOrderId, ExecEvent, InstrumentId, MonoNs, RpcId, SubmitOutcome,
+    VenueCommand, VenueOrderId, VenueOrderSnapshot, VenueOrderState, WallNs,
 };
+
+/// An instant on both of the session's clocks: the shard clock's monotonic time and the wall
+/// time, as an encode context holds them (decision 0182 item 5).
+pub(crate) type At = (MonoNs, WallNs);
+
+/// `at` moved on by `by` on both clocks, saturating at the end of each.
+fn after(at: At, by: Duration) -> At {
+    let nanos = i64::try_from(by.as_nanos()).unwrap_or(i64::MAX);
+    (at.0 + by, WallNs(at.1.0.saturating_add(nanos)))
+}
+
+/// Whether `now` is at or past `due` on either clock (decision 0182 item 5).
+fn reached(now: At, due: At) -> bool {
+    now.0 >= due.0 || now.1 >= due.1
+}
+
+/// A dead-man venue's plan, from the consumer's settings and authority (decision 0182 items 3
+/// and 12): the markets the session refreshes and trades, in the authority's order, the length
+/// each refresh asks for, the interval between a market's refreshes, and the margin before a
+/// protection's end from which its market takes no place, batch or amend.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DeadManPlan {
+    pub(crate) markets: Vec<InstrumentId>,
+    pub(crate) length: Duration,
+    pub(crate) interval: Duration,
+    pub(crate) margin: Duration,
+}
+
+/// One market's dead-man timer on the latest authenticated epoch (decision 0182).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+struct Timer {
+    /// The refresh in flight: its request, and the instant just before it was written.
+    pending: Option<(RpcId, At)>,
+    /// The start of the last refresh tried on the epoch, written or not, which the next one's
+    /// interval runs from.
+    tried: Option<At>,
+    /// The start of the last refresh accepted on the epoch, which its protection runs from.
+    accepted: Option<At>,
+}
+
+/// The dead-man plan and each market's timer on the latest authenticated epoch.
+#[derive(Clone, Debug)]
+struct DeadMan {
+    plan: DeadManPlan,
+    /// One per market of the plan, in its order.
+    timers: Vec<Timer>,
+}
+
+impl DeadMan {
+    /// The timer of `inst`, a market of the plan.
+    fn timer(&mut self, inst: InstrumentId) -> Option<&mut Timer> {
+        let at = self.plan.markets.iter().position(|m| *m == inst)?;
+        self.timers.get_mut(at)
+    }
+
+    /// When the protection `timer` was given on the epoch ends: its last accepted refresh's
+    /// start plus the length.
+    fn end(&self, timer: &Timer) -> Option<At> {
+        timer.accepted.map(|at| after(at, self.plan.length))
+    }
+
+    /// Whether the protection any market was given on the epoch has ended by `now`.
+    fn lapsed(&self, now: At) -> bool {
+        self.timers
+            .iter()
+            .filter_map(|t| self.end(t))
+            .any(|end| reached(now, end))
+    }
+
+    /// Whether `inst`'s protection on the epoch is within the margin of its end, or past it, at
+    /// `now`; a market with none accepted yet is not, since the epoch does not place.
+    fn in_margin(&self, inst: InstrumentId, now: At) -> bool {
+        let at = self.plan.markets.iter().position(|m| *m == inst);
+        let timer = at.and_then(|at| self.timers.get(at));
+        let end = timer.and_then(|t| t.accepted);
+        let margin = self.plan.length.saturating_sub(self.plan.margin);
+        end.is_some_and(|start| reached(now, after(start, margin)))
+    }
+}
 
 /// What an event settles for its epoch once it reaches the handler.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -71,6 +170,9 @@ pub(crate) enum Settled {
     /// The on-demand resync asked ended: its `ResyncEnd` or its `ResyncFailed` (decision 0171
     /// item 5).
     OnDemand,
+    /// The venue answered the dead-man refresh in flight as request `rpc`: accepted, or not
+    /// (decision 0182 items 4 and 7).
+    Refresh { rpc: RpcId, accepted: bool },
 }
 
 /// Where an epoch's arm stands.
@@ -114,7 +216,8 @@ struct Epoch {
     /// Its on-demand resync (decision 0171).
     on_demand: OnDemand,
     /// Its arm is sent on it and covers only what is placed after it, so the orders of ours
-    /// its resync shows resting are unprotected.
+    /// its resync shows resting are unprotected. False behind a dead-man timer, where only those
+    /// on a market the plan does not name are.
     checks: bool,
     /// The consumer was told the unprotected orders.
     told: bool,
@@ -129,6 +232,13 @@ pub(crate) enum Hold {
     Unready,
     /// An order of ours on its market rests unprotected from an earlier epoch.
     Unprotected,
+    /// On a dead-man venue, a market it names is within the margin of its protection's end, or
+    /// past it, or any market's protection on the epoch has ended, which ends the epoch
+    /// (decision 0182 items 5 and 9).
+    Margin,
+    /// On a dead-man venue, a market it names is one the consumer's authority does not name,
+    /// so no timer protects it (decision 0182 item 12). Waiting would not help.
+    Unnamed,
 }
 
 /// The arm and resync of the latest authenticated epoch.
@@ -152,6 +262,8 @@ pub(crate) struct Gate {
     /// in which it was heard only for the markets an order is held on (Reviewer B RB-nvxn-5 on
     /// PR #127).
     facts: HashMap<InstrumentId, Facts>,
+    /// The venue's dead-man timers, where its protection is one (decision 0182).
+    dead_man: Option<DeadMan>,
 }
 
 /// An order of ours resting unprotected.
@@ -246,7 +358,22 @@ impl Gate {
             current: None,
             unprotected: Vec::new(),
             facts: HashMap::new(),
+            dead_man: None,
         }
+    }
+
+    /// The venue's protection is a dead-man timer for each instrument, refreshed by `plan`
+    /// (decision 0182): no epoch sends an arm, each places once every market's first refresh on
+    /// it is accepted, and an accepted refresh covers the orders already open on its market; an
+    /// order of ours open on a market `plan` does not name is unprotected ([`Gate::observe`]).
+    pub(crate) fn set_dead_man(&mut self, plan: DeadManPlan) {
+        let timers = vec![Timer::default(); plan.markets.len()];
+        self.dead_man = Some(DeadMan { plan, timers });
+    }
+
+    /// Whether the venue's protection is a dead-man timer (decision 0182).
+    pub(crate) fn dead_man(&self) -> bool {
+        self.dead_man.is_some()
     }
 
     /// The state of `epoch`, if it is the latest authenticated one.
@@ -269,7 +396,12 @@ impl Gate {
         // What the epoch it replaces heard while its resync ran is kept: if it dropped before
         // its resync ended, this epoch's snapshot may still need it (Reviewer B RB-48j7-1 on
         // PR #140). It is dropped when a resync ends.
-        let arm = if self.rearm || !self.armed_once {
+        // A dead-man timer takes no arm (decision 0182 item 2): each market's timers start
+        // afresh, refreshed once the epoch's resync has ended (item 4).
+        let arm = if let Some(d) = self.dead_man.as_mut() {
+            d.timers.iter_mut().for_each(|t| *t = Timer::default());
+            Arm::Accepted
+        } else if self.rearm || !self.armed_once {
             Arm::Due
         } else {
             Arm::Accepted
@@ -394,6 +526,21 @@ impl Gate {
                 };
                 Some(Settled::Arm { accepted })
             }
+            ExecEvent::Outcome { rpc, outcome, .. } if self.refreshing(*rpc) => {
+                let accepted = match outcome {
+                    SubmitOutcome::Accepted {
+                        ack: AckLevel::Provisional,
+                    } => return None,
+                    SubmitOutcome::Accepted {
+                        ack: AckLevel::Final,
+                    } => true,
+                    _ => false,
+                };
+                Some(Settled::Refresh {
+                    rpc: *rpc,
+                    accepted,
+                })
+            }
             ExecEvent::ResyncEnd if e.resync == Resync::Asked => Some(Settled::Resync),
             ExecEvent::ResyncEnd | ExecEvent::ResyncFailed { .. }
                 if e.on_demand == OnDemand::Asked =>
@@ -404,18 +551,142 @@ impl Gate {
         }
     }
 
-    /// Whether `ev` provisionally accepts the pending arm: it does not answer the arm, whose
-    /// deadline still stands until the venue's final answer (PR #90 Reviewer A A2).
+    /// Whether `ev` provisionally accepts the pending arm, or a dead-man refresh in flight: it
+    /// does not answer it, whose deadline still stands until the venue's final answer (PR #90
+    /// Reviewer A A2; decision 0182 item 7).
     pub(crate) fn provisional_arm(&self, ev: &ExecEvent) -> bool {
         let provisional = SubmitOutcome::Accepted {
             ack: AckLevel::Provisional,
         };
         match (ev, self.current) {
             (ExecEvent::Outcome { rpc, outcome, .. }, Some(e)) => {
-                e.arm == Arm::Pending(*rpc) && *outcome == provisional
+                (e.arm == Arm::Pending(*rpc) || self.refreshing(*rpc)) && *outcome == provisional
             }
             _ => false,
         }
+    }
+
+    /// Whether `rpc` is a dead-man refresh in flight on the latest authenticated epoch.
+    fn refreshing(&self, rpc: RpcId) -> bool {
+        self.dead_man.as_ref().is_some_and(|d| {
+            d.timers
+                .iter()
+                .any(|t| t.pending.is_some_and(|(id, _)| id == rpc))
+        })
+    }
+
+    /// The market whose dead-man refresh is due on `epoch` at `now`, the first of the plan's
+    /// that is (decision 0182 items 4, 7 and 8): the epoch is the latest authenticated one, its
+    /// resync has ended, no first refresh of it failed and no market's protection on it has
+    /// ended, and the market has no refresh in flight and none tried on the epoch, or the
+    /// interval has passed since the last one's start on either clock. `None` on a venue with no
+    /// dead-man timer. It reads and changes nothing, so a decoder replay asking it at an encode
+    /// context's instant finds the market the live session refreshed there.
+    pub(crate) fn refresh_due(&self, epoch: u32, now: At) -> Option<InstrumentId> {
+        let d = self.dead_man.as_ref()?;
+        let e = self.of(epoch)?;
+        if e.resync != Resync::Ended || e.arm == Arm::Failed || d.lapsed(now) {
+            return None;
+        }
+        let interval = d.plan.interval;
+        let due = |t: &Timer| {
+            t.pending.is_none() && t.tried.is_none_or(|at| reached(now, after(at, interval)))
+        };
+        let at = d.timers.iter().position(due)?;
+        d.plan.markets.get(at).copied()
+    }
+
+    /// The length each dead-man refresh asks for, on a venue with a dead-man timer.
+    pub(crate) fn refresh_length(&self) -> Option<Duration> {
+        self.dead_man.as_ref().map(|d| d.plan.length)
+    }
+
+    /// `inst`'s dead-man refresh on `epoch` was tried at `at`, the instant just before it is
+    /// written: the next one's interval runs from it, whatever becomes of it (decision 0182 item
+    /// 7).
+    pub(crate) fn refresh_tried(&mut self, epoch: u32, inst: InstrumentId, at: At) {
+        if self.of(epoch).is_none() {
+            return;
+        }
+        if let Some(t) = self.dead_man.as_mut().and_then(|d| d.timer(inst)) {
+            t.tried = Some(at);
+        }
+    }
+
+    /// `inst`'s dead-man refresh on `epoch`, tried at `at`, was written as request `rpc`: it is
+    /// in flight until answered or its deadline falls due.
+    pub(crate) fn refresh_sent(&mut self, epoch: u32, inst: InstrumentId, rpc: RpcId, at: At) {
+        if self.of(epoch).is_none() {
+            return;
+        }
+        if let Some(t) = self.dead_man.as_mut().and_then(|d| d.timer(inst)) {
+            t.pending = Some((rpc, at));
+        }
+    }
+
+    /// `inst`'s dead-man refresh on `epoch` was not written: the earlier end stands, and the
+    /// epoch fails when it was the market's first on it (decision 0182 items 4 and 7), which it
+    /// returns.
+    pub(crate) fn refresh_not_sent(&mut self, epoch: u32, inst: InstrumentId) -> bool {
+        if self.of(epoch).is_none() {
+            return false;
+        }
+        let first = self
+            .dead_man
+            .as_mut()
+            .and_then(|d| d.timer(inst))
+            .is_some_and(|t| t.accepted.is_none());
+        if first {
+            self.update(epoch, |e| e.arm = Arm::Failed);
+        }
+        first
+    }
+
+    /// The dead-man refresh in flight as `rpc` was answered, `accepted` or not, or its deadline
+    /// fell due (not accepted): accepted, its start is when its market's protection runs from;
+    /// otherwise the earlier end stands, and the epoch fails when its market had none accepted
+    /// on it (decision 0182 items 4, 5 and 7).
+    fn refreshed(&mut self, rpc: RpcId, accepted: bool) {
+        let Some(d) = self.dead_man.as_mut() else {
+            return;
+        };
+        let pending = |t: &&mut Timer| t.pending.is_some_and(|(id, _)| id == rpc);
+        let Some(t) = d.timers.iter_mut().find(pending) else {
+            return;
+        };
+        let start = t.pending.take().map(|(_, at)| at);
+        if accepted {
+            t.accepted = start;
+        } else if t.accepted.is_none()
+            && let Some(e) = self.current.as_mut()
+        {
+            e.arm = Arm::Failed;
+        }
+    }
+
+    /// Whether the protection a market was given on `epoch` has ended by `now`, on either clock
+    /// (decision 0182 items 5 and 9).
+    pub(crate) fn lapsed(&self, epoch: u32, now: At) -> bool {
+        self.of(epoch).is_some() && self.dead_man.as_ref().is_some_and(|d| d.lapsed(now))
+    }
+
+    /// The earliest monotonic instant at which `epoch`'s dead-man timers next call for the
+    /// session's turn: a refresh falling due while the codec holds the epoch's stream
+    /// authenticated (`ready`), without which none is written, or a market's protection ending,
+    /// whether it does or not; `None` when neither will (decision 0182 items 7 and 9). A market
+    /// none of whose refreshes was tried on the epoch once its resync ended is due at once.
+    pub(crate) fn dead_man_due(&self, epoch: u32, ready: bool) -> Option<MonoNs> {
+        let d = self.dead_man.as_ref()?;
+        let e = self.of(epoch)?;
+        let refreshing = ready && e.resync == Resync::Ended && e.arm != Arm::Failed;
+        let interval = d.plan.interval;
+        let refresh = d
+            .timers
+            .iter()
+            .filter(|t| refreshing && t.pending.is_none());
+        let refresh = refresh.map(|t| t.tried.map_or(MonoNs(0), |at| after(at, interval).0));
+        let ends = d.timers.iter().filter_map(|t| d.end(t)).map(|end| end.0);
+        refresh.chain(ends).min()
     }
 
     /// What an event of `epoch` settled is being handed to the handler.
@@ -431,16 +702,21 @@ impl Gate {
                 self.prune();
             }
             Settled::OnDemand => self.update(epoch, |e| e.on_demand = OnDemand::Idle),
+            Settled::Refresh { rpc, accepted } => self.refreshed(rpc, accepted),
         }
     }
 
     /// Request `rpc`'s deadline fell due unanswered: when it is the latest epoch's arm, that
-    /// arm failed, whatever the codec reports for it.
+    /// arm failed, whatever the codec reports for it; when it is a dead-man refresh in flight,
+    /// it was not accepted (decision 0182 item 7).
     pub(crate) fn timed_out(&mut self, rpc: RpcId) {
         if let Some(e) = self.current.as_mut()
             && e.arm == Arm::Pending(rpc)
         {
             e.arm = Arm::Failed;
+        }
+        if self.refreshing(rpc) {
+            self.refreshed(rpc, false);
         }
     }
 
@@ -450,10 +726,48 @@ impl Gate {
     }
 
     /// Whether `epoch` takes places and amends: its arm accepted and its resync ended, and its
-    /// rotation not yet due (decision 0160 item 6).
+    /// rotation not yet due (decision 0160 item 6); on a dead-man venue, every market's first
+    /// refresh on it accepted too (decision 0182 item 4).
     pub(crate) fn placing(&self, epoch: u32) -> bool {
-        self.of(epoch)
-            .is_some_and(|e| e.arm == Arm::Accepted && e.resync == Resync::Ended && !e.closing)
+        let refreshed = self
+            .dead_man
+            .as_ref()
+            .is_none_or(|d| d.timers.iter().all(|t| t.accepted.is_some()));
+        refreshed
+            && self
+                .of(epoch)
+                .is_some_and(|e| e.arm == Arm::Accepted && e.resync == Resync::Ended && !e.closing)
+    }
+
+    /// Whether `epoch` takes places and amends at `now`: it is [placing](Gate::placing), and, on
+    /// a dead-man venue, no market's protection on it has ended, since the session then ends it
+    /// (decision 0182 items 5 and 9). `now` is read only on such a venue, once the epoch is
+    /// placing.
+    pub(crate) fn places(&self, epoch: u32, now: impl FnOnce() -> At) -> bool {
+        self.placing(epoch) && self.dead_man.as_ref().is_none_or(|d| !d.lapsed(now()))
+    }
+
+    /// Whether a place, a batch item or an amend on `inst` may go at `now` as far as a dead-man
+    /// timer says (decision 0182 items 5, 9 and 12): the market is one the plan names, and not
+    /// within the margin of its protection's end, and no market's protection has ended; always
+    /// on a venue with no such timer.
+    pub(crate) fn market_open(&self, inst: InstrumentId, now: At) -> bool {
+        self.market_hold(inst, now).is_none()
+    }
+
+    /// Why a dead-man timer holds a place, a batch item or an amend on `inst` at `now`, if it
+    /// does: [`Hold::Unnamed`] on a market the plan does not name, [`Hold::Margin`] within the
+    /// margin of its protection's end, or on every market once any market's has ended: the
+    /// session ends the epoch at that turn's end, so nothing new goes out on it first.
+    fn market_hold(&self, inst: InstrumentId, now: At) -> Option<Hold> {
+        let d = self.dead_man.as_ref()?;
+        if !d.plan.markets.contains(&inst) {
+            Some(Hold::Unnamed)
+        } else if d.in_margin(inst, now) || d.lapsed(now) {
+            Some(Hold::Margin)
+        } else {
+            None
+        }
     }
 
     /// Whether an order of ours on `inst` rests unprotected from an earlier epoch.
@@ -468,42 +782,94 @@ impl Gate {
         self.unprotected.iter().map(Held::told).collect()
     }
 
-    /// Whether `cmd` may be sent on `epoch`, or why it is held: a place, a batch of places or
-    /// an amend only once the epoch is [placing](Gate::placing) and no order of ours on its
-    /// market (on any item's, for a batch) rests unprotected; anything else always.
-    /// It allocates nothing, and with nothing unprotected looks at no item (Reviewer B
-    /// RB-nvxn-3 on PR #127): it runs on the send path of every place and amend.
-    pub(crate) fn admits(&self, cmd: &VenueCommand, epoch: u32) -> Result<(), Hold> {
+    /// Whether `cmd` may be sent on `epoch` at `now`, or why it is held: a place, a batch of
+    /// places or an amend only once the epoch is [placing](Gate::placing) and no order of ours on
+    /// its market (on any item's, for a batch) rests unprotected; anything else always. On a
+    /// dead-man venue such a command on a market the plan does not name is held for good, before
+    /// anything else ([`Hold::Unnamed`]), and one on a market within the margin of its
+    /// protection's end, or on any market once one market's has ended, is held once the epoch
+    /// places ([`Hold::Margin`]); a batch is held when any item is (decision 0182 items 4, 5, 9
+    /// and 12). It allocates nothing, and with nothing unprotected and no dead-man timer looks at
+    /// no item (Reviewer B RB-nvxn-3 on PR #127): it runs on the send path of every place and
+    /// amend.
+    ///
+    /// `now` is read only on a dead-man venue, and only for such a command, once.
+    pub(crate) fn admits(
+        &self,
+        cmd: &VenueCommand,
+        epoch: u32,
+        now: impl FnOnce() -> At,
+    ) -> Result<(), Hold> {
         let held = |inst| self.unprotected_on(inst);
-        let unprotected = match cmd {
-            VenueCommand::Place(o) => held(o.inst),
-            VenueCommand::PlaceBatch(orders) => {
-                !self.unprotected.is_empty() && orders.iter().any(|o| held(o.inst))
+        let now = match (cmd, &self.dead_man) {
+            (
+                VenueCommand::Place(_) | VenueCommand::PlaceBatch(_) | VenueCommand::Amend(_),
+                Some(_),
+            ) => Some(now()),
+            _ => None,
+        };
+        let timer = |inst| now.and_then(|now| self.market_hold(inst, now));
+        let (unprotected, unnamed, margin) = match cmd {
+            VenueCommand::Place(o) => {
+                let hold = timer(o.inst);
+                (held(o.inst), hold == Some(Hold::Unnamed), hold.is_some())
             }
-            VenueCommand::Amend(a) => held(a.inst),
+            VenueCommand::PlaceBatch(orders) => {
+                let unprotected =
+                    !self.unprotected.is_empty() && orders.iter().any(|o| held(o.inst));
+                let (unnamed, margin) = match self.dead_man {
+                    None => (false, false),
+                    Some(_) => {
+                        let holds = || orders.iter().filter_map(|o| timer(o.inst));
+                        (
+                            holds().any(|h| h == Hold::Unnamed),
+                            holds().next().is_some(),
+                        )
+                    }
+                };
+                (unprotected, unnamed, margin)
+            }
+            VenueCommand::Amend(a) => {
+                let hold = timer(a.inst);
+                (held(a.inst), hold == Some(Hold::Unnamed), hold.is_some())
+            }
             _ => return Ok(()),
         };
-        if !self.placing(epoch) {
+        if unnamed {
+            Err(Hold::Unnamed)
+        } else if !self.placing(epoch) {
             Err(Hold::Unready)
         } else if unprotected {
             Err(Hold::Unprotected)
+        } else if margin {
+            Err(Hold::Margin)
         } else {
             Ok(())
         }
     }
 
+    /// Whether `inst` is a market the dead-man plan does not name, so no refresh ever covers an
+    /// order resting there (decision 0182 items 10 and 12); never on a venue with no such timer.
+    fn unnamed(&self, inst: InstrumentId) -> bool {
+        self.dead_man
+            .as_ref()
+            .is_some_and(|d| !d.plan.markets.contains(&inst))
+    }
+
     /// What `ev`, of `epoch`, shows of the orders resting from an earlier epoch, as it is
-    /// handed to the handler: an order of ours the resync asked for on an epoch that checks
-    /// shows resting is unprotected; an order event or an order query's answer adds what it
-    /// shows of venue ids, and an order no longer resting under any id it was seen under
-    /// releases its market.
+    /// handed to the handler: an order of ours the resync asked for shows resting is unprotected
+    /// on an epoch that checks, and, behind a dead-man timer, on a market the plan does not
+    /// name; an order event or an order query's answer adds what it shows of venue ids, and an
+    /// order no longer resting under any id it was seen under releases its market.
     pub(crate) fn observe(&mut self, epoch: u32, ev: &ExecEvent) {
         let Some(e) = self.of(epoch) else {
             return;
         };
         let early = e.resync != Resync::Ended;
         match ev {
-            ExecEvent::ResyncOrder(snap) if e.checks && e.resync == Resync::Asked => {
+            ExecEvent::ResyncOrder(snap)
+                if e.resync == Resync::Asked && (e.checks || self.unnamed(snap.inst)) =>
+            {
                 let (VenueOrderState::Open, Some(CidMatch::Ours(cid))) = (&snap.state, snap.cid)
                 else {
                     return;
@@ -633,10 +999,15 @@ mod tests {
         AccountKey, AckLevel, AmendOrder, CancelOrder, CancelReason, CancelScope, Channel, CidMint,
         ClientOrderId, ItemRef, Lots, Namespace, NamespaceLease, NewOrder, OrderKind, OrderRef,
         OrderUpdate, QueryAnswer, QueryOrder, Reject, RejectKind, Side, TerminalReject, Ticks, Tif,
-        WallNs,
     };
 
     const INST: InstrumentId = InstrumentId::new(7);
+
+    /// The time a gate with no dead-man timer never reads (decision 0182: only such a timer
+    /// reads the clock to admit a command).
+    fn untimed() -> At {
+        unreachable!("a gate with no dead-man timer reads no time")
+    }
 
     /// Our client ids, one per order, minted once under a namespace lease held in a directory
     /// of its own.
@@ -674,6 +1045,22 @@ mod tests {
         }
     }
 
+    fn amend(inst: InstrumentId) -> AmendOrder {
+        AmendOrder {
+            target: OrderRef::Client(cid()),
+            inst,
+            side: Side::Buy,
+            tif: Tif::Gtc,
+            channel: Channel::Public,
+            post_only: true,
+            reduce_only: false,
+            reducing: false,
+            px: Ticks(11),
+            qty: Lots::new(1).unwrap(),
+            cum_filled: Lots::ZERO,
+        }
+    }
+
     fn cancel(cid: ClientOrderId) -> CancelOrder {
         CancelOrder {
             target: OrderRef::Client(cid),
@@ -686,19 +1073,7 @@ mod tests {
     /// Every command kind, with whether it adds an order: a place, a batch or an amend.
     fn commands() -> Vec<(VenueCommand, bool)> {
         let cid = cid();
-        let amend = AmendOrder {
-            target: OrderRef::Client(cid),
-            inst: INST,
-            side: Side::Buy,
-            tif: Tif::Gtc,
-            channel: Channel::Public,
-            post_only: true,
-            reduce_only: false,
-            reducing: false,
-            px: Ticks(11),
-            qty: Lots::new(1).unwrap(),
-            cum_filled: Lots::ZERO,
-        };
+        let amend = amend(INST);
         let query = QueryOrder {
             target: OrderRef::Client(cid),
             inst: INST,
@@ -718,7 +1093,13 @@ mod tests {
                 false,
             ),
             (VenueCommand::ArmCancelOnDisconnect(true), false),
-            (VenueCommand::RefreshDeadMan, false),
+            (
+                VenueCommand::RefreshDeadMan {
+                    inst: fbc_core::InstrumentId::new(1),
+                    ttl: std::time::Duration::from_secs(30),
+                },
+                false,
+            ),
             (VenueCommand::Query(query), false),
             (VenueCommand::FeeQuery, false),
         ]
@@ -728,7 +1109,7 @@ mod tests {
     fn admits_all(gate: &Gate, epoch: u32) -> Option<bool> {
         let admitted: Vec<_> = commands()
             .into_iter()
-            .map(|(cmd, adds)| (gate.admits(&cmd, epoch).is_ok(), adds))
+            .map(|(cmd, adds)| (gate.admits(&cmd, epoch, untimed).is_ok(), adds))
             .collect();
         if admitted.iter().all(|(admits, _)| *admits) {
             Some(true)
@@ -1111,8 +1492,11 @@ mod tests {
         assert_eq!(gate.notice(1), None);
         // Its market takes no place, batch with an item on it, or amend; another market does,
         // and every command that adds no order goes.
-        assert_eq!(gate.admits(&place_on(INST), 0), Err(Hold::Unprotected));
-        assert_eq!(gate.admits(&place_on(OTHER), 0), Ok(()));
+        assert_eq!(
+            gate.admits(&place_on(INST), 0, untimed),
+            Err(Hold::Unprotected)
+        );
+        assert_eq!(gate.admits(&place_on(OTHER), 0, untimed), Ok(()));
         let batch = VenueCommand::PlaceBatch(vec![
             order(cid()),
             NewOrder {
@@ -1120,13 +1504,13 @@ mod tests {
                 ..order(cid())
             },
         ]);
-        assert_eq!(gate.admits(&batch, 0), Err(Hold::Unprotected));
+        assert_eq!(gate.admits(&batch, 0, untimed), Err(Hold::Unprotected));
         for (cmd, adds) in commands() {
-            let held = gate.admits(&cmd, 0).is_err();
+            let held = gate.admits(&cmd, 0, untimed).is_err();
             assert_eq!(held, adds, "{cmd:?}");
         }
         // On another epoch, the epoch is not ready first.
-        assert_eq!(gate.admits(&place_on(INST), 1), Err(Hold::Unready));
+        assert_eq!(gate.admits(&place_on(INST), 1, untimed), Err(Hold::Unready));
         // An amend under a new venue id moves it there: an end shown under the old id, an event
         // still showing it open, an amend naming no new id, or an event of another epoch,
         // releases nothing.
@@ -1151,7 +1535,7 @@ mod tests {
         let answer = QueryAnswer::new(RpcId(7), OrderRef::Venue(vid("V-9")), Some(filled));
         gate.observe(0, &ExecEvent::QueryResult(answer.unwrap()));
         assert!(gate.unprotected().is_empty());
-        assert_eq!(gate.admits(&place_on(INST), 0), Ok(()));
+        assert_eq!(gate.admits(&place_on(INST), 0, untimed), Ok(()));
         // Told once, and nothing is left to tell.
         assert_eq!(gate.notice(0), None);
     }
@@ -1224,11 +1608,14 @@ mod tests {
         gate.observe(1, &ExecEvent::ResyncOrder(ours("V-2")));
         gate.heard(1, &ExecEvent::ResyncEnd);
         assert!(gate.placing(1));
-        assert_eq!(gate.admits(&place_on(INST), 1), Err(Hold::Unprotected));
+        assert_eq!(
+            gate.admits(&place_on(INST), 1, untimed),
+            Err(Hold::Unprotected)
+        );
         assert_eq!(gate.notice(1), Some(vec![ours("V-1")]));
         let cancelled = VenueOrderState::Canceled(CancelReason::Requested);
         gate.observe(1, &update(None, Some("V-1"), cancelled));
-        assert_eq!(gate.admits(&place_on(INST), 1), Ok(()));
+        assert_eq!(gate.admits(&place_on(INST), 1, untimed), Ok(()));
     }
 
     /// Codex P1 r4219106981 on PR #127: an order event of the epoch that ends an order, or moves
@@ -1332,7 +1719,7 @@ mod tests {
         gate.resync_asked(1);
         gate.observe(1, &ExecEvent::ResyncOrder(ours_as(1, "V-2")));
         // Not placing yet: the place waits for the arm, and the consumer is told nothing.
-        assert_eq!(gate.admits(&place_on(INST), 1), Err(Hold::Unready));
+        assert_eq!(gate.admits(&place_on(INST), 1, untimed), Err(Hold::Unready));
         assert_eq!(gate.notice(1), None);
         gate.heard(1, &ExecEvent::ResyncEnd);
         gate.heard(1, &accepted(2));
@@ -1903,13 +2290,13 @@ mod tests {
         resynced(&mut gate, &[]);
         assert_eq!(admits_all(&gate, 0), Some(true));
         let batch = VenueCommand::PlaceBatch((0..64).map(|_| order(cid())).collect());
-        assert_eq!(gate.admits(&batch, 0), Ok(()));
+        assert_eq!(gate.admits(&batch, 0, untimed), Ok(()));
         assert_eq!(
-            gate.admits(&VenueCommand::PlaceBatch(Vec::new()), 0),
+            gate.admits(&VenueCommand::PlaceBatch(Vec::new()), 0, untimed),
             Ok(())
         );
         assert_eq!(
-            gate.admits(&VenueCommand::PlaceBatch(Vec::new()), 1),
+            gate.admits(&VenueCommand::PlaceBatch(Vec::new()), 1, untimed),
             Err(Hold::Unready)
         );
     }
@@ -1936,5 +2323,257 @@ mod tests {
         gate.resync_asked(2);
         gate.heard(2, &ExecEvent::ResyncEnd);
         assert!(gate.placing(2));
+    }
+
+    /// A dead-man gate (decision 0182) keeps its latest epoch's timers alone: a refresh tried,
+    /// written or not written on another epoch, for a market the plan does not name, or under a
+    /// request that is none in flight changes nothing; a provisional answer leaves one in flight
+    /// until its final answer; a batch with one item off the plan is held for good, before the
+    /// epoch places; and a gate with no such timer has none due, lapsed or in flight.
+    #[test]
+    fn a_dead_man_gate_hears_only_its_latest_epochs_refreshes_of_the_plans_markets() {
+        let secs = Duration::from_secs;
+        let t = |n: u64| after((MonoNs(0), WallNs(0)), secs(n));
+        let other = InstrumentId::new(8);
+        let mut gate = Gate::new(false, true, false);
+        gate.refreshed(RpcId(1), true);
+        gate.refresh_tried(0, INST, t(0));
+        assert_eq!(gate.refresh_due(0, t(0)), None);
+        assert_eq!(
+            (gate.dead_man_due(0, true), gate.refresh_length()),
+            (None, None)
+        );
+        assert!(!gate.dead_man() && !gate.lapsed(0, t(99)) && gate.market_open(INST, t(99)));
+        gate.set_dead_man(DeadManPlan {
+            markets: vec![INST],
+            length: secs(30),
+            interval: secs(10),
+            margin: secs(5),
+        });
+        assert!(gate.dead_man());
+        gate.authenticated(1);
+        assert!(!gate.arm_due(1));
+        gate.resync_asked(1);
+        assert_eq!(
+            (gate.refresh_due(1, t(0)), gate.dead_man_due(1, true)),
+            (None, None)
+        );
+        gate.heard(1, &ExecEvent::ResyncEnd);
+        assert_eq!(gate.dead_man_due(1, true), Some(MonoNs(0)));
+        // Another epoch's, and a market the plan does not name.
+        for (epoch, inst) in [(0, INST), (1, other)] {
+            gate.refresh_tried(epoch, inst, t(1));
+            gate.refresh_sent(epoch, inst, RpcId(1), t(1));
+            gate.refresh_not_sent(epoch, inst);
+        }
+        assert!(!gate.failed(1));
+        assert_eq!(gate.refresh_due(0, t(1)), None);
+        assert_eq!(gate.refresh_due(1, t(1)), Some(INST));
+        gate.refresh_tried(1, INST, t(1));
+        gate.refresh_sent(1, INST, RpcId(2), t(1));
+        assert_eq!(
+            (gate.refresh_due(1, t(20)), gate.dead_man_due(1, true)),
+            (None, None)
+        );
+        // Another request's answer, and a provisional one.
+        gate.refreshed(RpcId(9), false);
+        let provisional = SubmitOutcome::Accepted {
+            ack: AckLevel::Provisional,
+        };
+        gate.heard(1, &outcome(2, provisional));
+        assert!(!gate.placing(1) && !gate.failed(1));
+        gate.heard(1, &accepted(2));
+        assert!(gate.placing(1) && gate.market_open(INST, t(25)));
+        assert!(!gate.market_open(INST, t(26)) && !gate.market_open(other, t(2)));
+        assert_eq!(gate.dead_man_due(1, true), Some(t(11).0));
+        let off = NewOrder {
+            inst: other,
+            ..order(cid())
+        };
+        let batch = VenueCommand::PlaceBatch(vec![order(cid()), off]);
+        assert_eq!(gate.admits(&batch, 1, || t(2)), Err(Hold::Unnamed));
+        assert_eq!(gate.admits(&batch, 2, || t(2)), Err(Hold::Unnamed));
+        let on = VenueCommand::PlaceBatch(vec![order(cid()), order(cid())]);
+        assert_eq!(gate.admits(&on, 1, || t(25)), Ok(()));
+        assert_eq!(gate.admits(&on, 1, || t(26)), Err(Hold::Margin));
+        // A later refresh not written leaves the earlier end standing.
+        gate.refresh_tried(1, INST, t(11));
+        gate.refresh_not_sent(1, INST);
+        assert!(gate.placing(1) && !gate.lapsed(1, t(30)) && gate.lapsed(1, t(31)));
+        assert_eq!(gate.refresh_due(1, t(31)), None);
+        // The next epoch starts afresh.
+        gate.authenticated(2);
+        assert!(!gate.placing(2) && !gate.lapsed(2, t(31)) && !gate.lapsed(1, t(31)));
+    }
+
+    /// A dead-man gate over `markets` (a 30 s timer, refreshed every 10 s, its margin 5 s) on
+    /// epoch 0, authenticated, its resync ended, none of its markets refreshed yet.
+    fn dead_man_gate(markets: Vec<InstrumentId>) -> Gate {
+        let secs = Duration::from_secs;
+        let mut gate = Gate::new(false, true, false);
+        gate.set_dead_man(DeadManPlan {
+            markets,
+            length: secs(30),
+            interval: secs(10),
+            margin: secs(5),
+        });
+        gate.authenticated(0);
+        gate.resync_asked(0);
+        gate.heard(0, &ExecEvent::ResyncEnd);
+        gate
+    }
+
+    /// Writes `inst`'s refresh on epoch 0 as request `rpc`, started at `at`.
+    fn refresh_at(gate: &mut Gate, inst: InstrumentId, rpc: u64, at: At) {
+        gate.refresh_tried(0, inst, at);
+        gate.refresh_sent(0, inst, RpcId(rpc), at);
+    }
+
+    /// Decision 0182 items 5 and 9, over two markets, the first's protection running from 0 s
+    /// and the second's from 4 s. Within the first's margin, from 25 s, a place, an amend and a
+    /// batch there are each held and the second market still takes its own; a batch is held when
+    /// any one of its items is on the first, in either order. Once the first's protection has
+    /// ended, at 30 s, every market holds, the second's to 34 s notwithstanding, and the epoch
+    /// takes no place.
+    #[test]
+    fn one_markets_margin_holds_its_own_orders_and_its_protections_end_holds_every_markets() {
+        let t = |n: u64| after((MonoNs(0), WallNs(0)), Duration::from_secs(n));
+        let mut gate = dead_man_gate(vec![INST, OTHER]);
+        refresh_at(&mut gate, INST, 1, t(0));
+        refresh_at(&mut gate, OTHER, 2, t(4));
+        gate.heard(0, &accepted(1));
+        assert!(!gate.placing(0));
+        gate.heard(0, &accepted(2));
+        assert!(gate.placing(0));
+        let on = |inst| NewOrder {
+            inst,
+            ..order(cid())
+        };
+        let amend = |inst| VenueCommand::Amend(amend(inst));
+        let batch = |markets: [InstrumentId; 2]| VenueCommand::PlaceBatch(markets.map(on).to_vec());
+        for at in [25, 28] {
+            assert!(!gate.market_open(INST, t(at)) && gate.market_open(OTHER, t(at)));
+            for held in [
+                VenueCommand::Place(on(INST)),
+                amend(INST),
+                batch([INST, INST]),
+                batch([INST, OTHER]),
+                batch([OTHER, INST]),
+            ] {
+                assert_eq!(gate.admits(&held, 0, || t(at)), Err(Hold::Margin), "{at}");
+            }
+            for goes in [
+                VenueCommand::Place(on(OTHER)),
+                amend(OTHER),
+                batch([OTHER, OTHER]),
+            ] {
+                assert_eq!(gate.admits(&goes, 0, || t(at)), Ok(()), "{at}");
+            }
+            assert!(gate.places(0, || t(at)));
+        }
+        // The second's protection refreshed, its own end is far off as the first's comes.
+        refresh_at(&mut gate, OTHER, 3, t(24));
+        gate.heard(0, &accepted(3));
+        for held in [
+            VenueCommand::Place(on(OTHER)),
+            amend(OTHER),
+            batch([OTHER, OTHER]),
+        ] {
+            assert_eq!(gate.admits(&held, 0, || t(29)), Ok(()));
+            assert_eq!(gate.admits(&held, 0, || t(30)), Err(Hold::Margin));
+        }
+        assert!(gate.market_open(OTHER, t(29)) && !gate.market_open(OTHER, t(30)));
+        assert!(gate.places(0, || t(29)) && !gate.places(0, || t(30)));
+        assert!(gate.lapsed(0, t(30)));
+    }
+
+    /// Decision 0182 items 4 and 7, with no event from the codec at the deadline: a provisional
+    /// acceptance of a refresh does not count as its answer (its request deadline stands, its
+    /// market's earlier end stands, and no other refresh of it is due meanwhile); the gate's own
+    /// timeout takes it out of flight, so the next is due once the interval has passed, the
+    /// earlier end standing still. A first refresh timed out fails its epoch, and a request that
+    /// is no refresh in flight changes nothing.
+    #[test]
+    fn a_refresh_in_flight_outlives_a_provisional_answer_and_is_cleared_by_its_timeout() {
+        let t = |n: u64| after((MonoNs(0), WallNs(0)), Duration::from_secs(n));
+        let provisional = |rpc| {
+            let ack = AckLevel::Provisional;
+            outcome(rpc, SubmitOutcome::Accepted { ack })
+        };
+        let mut gate = dead_man_gate(vec![INST]);
+        refresh_at(&mut gate, INST, 1, t(0));
+        gate.heard(0, &accepted(1));
+        refresh_at(&mut gate, INST, 2, t(10));
+        for _ in 0..2 {
+            assert!(gate.provisional_arm(&provisional(2)));
+            assert!(gate.settles(0, &provisional(2)).is_none());
+            gate.heard(0, &provisional(2));
+        }
+        assert!(!gate.provisional_arm(&provisional(1)) && !gate.provisional_arm(&accepted(2)));
+        // Neither answered nor out of flight: the first's end stands, and nothing more is due.
+        assert!(gate.market_open(INST, t(24)) && !gate.market_open(INST, t(25)));
+        assert_eq!(gate.refresh_due(0, t(25)), None);
+        gate.timed_out(RpcId(1));
+        assert_eq!(gate.refresh_due(0, t(25)), None);
+        gate.timed_out(RpcId(2));
+        assert!(!gate.provisional_arm(&provisional(2)));
+        assert_eq!(gate.refresh_due(0, t(19)), None);
+        assert_eq!(gate.refresh_due(0, t(20)), Some(INST));
+        assert_eq!(gate.dead_man_due(0, true), Some(t(20).0));
+        assert!(gate.placing(0) && !gate.failed(0));
+        assert!(!gate.lapsed(0, t(29)) && gate.lapsed(0, t(30)));
+
+        let mut first = dead_man_gate(vec![INST]);
+        refresh_at(&mut first, INST, 1, t(0));
+        first.heard(0, &provisional(1));
+        assert!(!first.placing(0) && !first.failed(0));
+        first.timed_out(RpcId(1));
+        assert!(first.failed(0) && !first.placing(0));
+    }
+
+    /// Decision 0182 item 7: with the epoch's stream not authenticated no refresh wakes the
+    /// session, since it would write none, and a protection's end still does.
+    #[test]
+    fn off_an_authenticated_stream_only_a_protections_end_is_due() {
+        let t = |n: u64| after((MonoNs(0), WallNs(0)), Duration::from_secs(n));
+        let mut gate = dead_man_gate(vec![INST, OTHER]);
+        assert_eq!(gate.dead_man_due(0, true), Some(MonoNs(0)));
+        assert_eq!(gate.dead_man_due(0, false), None);
+        refresh_at(&mut gate, INST, 1, t(2));
+        gate.heard(0, &accepted(1));
+        assert_eq!(gate.dead_man_due(0, false), Some(t(32).0));
+    }
+
+    /// Decision 0182 items 10 and 12, and 0080: on a dead-man epoch an order of ours its resync
+    /// shows open is unprotected on a market the plan does not name, and on one it names is not,
+    /// the timer cancelling it; on a venue with no such timer whose arm covers the orders already
+    /// open, neither is.
+    #[test]
+    fn a_resting_order_is_unprotected_on_a_market_the_dead_man_plan_does_not_name() {
+        let t = |n: u64| after((MonoNs(0), WallNs(0)), Duration::from_secs(n));
+        let on =
+            |inst, wire: &str| ExecEvent::ResyncOrder(VenueOrderSnapshot { inst, ..ours(wire) });
+        let shown = |gate: &mut Gate| {
+            gate.authenticated(0);
+            gate.resync_asked(0);
+            gate.observe(0, &on(INST, "V-1"));
+            gate.observe(0, &on(OTHER, "V-2"));
+            gate.heard(0, &ExecEvent::ResyncEnd);
+        };
+        let mut gate = Gate::new(false, true, false);
+        gate.set_dead_man(DeadManPlan {
+            markets: vec![INST],
+            length: Duration::from_secs(30),
+            interval: Duration::from_secs(10),
+            margin: Duration::from_secs(5),
+        });
+        shown(&mut gate);
+        refresh_at(&mut gate, INST, 1, t(0));
+        gate.heard(0, &accepted(1));
+        assert!(gate.placing(0) && gate.market_open(INST, t(1)));
+        assert!(gate.unprotected_on(OTHER) && !gate.unprotected_on(INST));
+        let mut covered = Gate::new(false, true, false);
+        shown(&mut covered);
+        assert!(!covered.unprotected_on(OTHER) && !covered.unprotected_on(INST));
     }
 }

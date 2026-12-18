@@ -177,25 +177,35 @@ pub enum CancelOnDisconnect {
         /// (decision 0141).
         offers_disarm: bool,
     },
-    /// Everything, unless a dead-man timer of at most `max_ttl` is refreshed in time.
+    /// Not the drop: a timer for each instrument, which cancels every order the account rests
+    /// on it once its length has passed since the last refresh the venue received, whatever the
+    /// connection does (decision 0182 item 1). `RefreshDeadMan` names the instrument and the
+    /// length, and both starts and restarts that instrument's timer; the venue takes a length
+    /// from `min_ttl` to `max_ttl`, both included. It takes no arm, and offers no disarm by
+    /// definition ([`CancelOnDisconnect::offers_disarm`]). A consumer must explicitly authorize
+    /// this effect, which reaches every order on the market whoever placed it, for each market
+    /// before an execution session starts (item 12). A venue whose only timer covers the whole
+    /// account is not this, and needs a record of its own.
     DeadMan {
+        /// The shortest timer the venue accepts.
+        min_ttl: Duration,
         /// The longest timer the venue accepts.
         max_ttl: Duration,
-        /// The venue offers a request that stops the timer (decision 0141).
-        offers_disarm: bool,
     },
 }
 
 impl CancelOnDisconnect {
     /// Whether the venue takes a disarm, `ArmCancelOnDisconnect(false)`: the variant's
-    /// `offers_disarm`, and `false` for [`CancelOnDisconnect::None`], which takes no arm
-    /// (decision 0141).
+    /// `offers_disarm`; `false` for [`CancelOnDisconnect::None`], which takes no arm (decision
+    /// 0141), and `false` for [`CancelOnDisconnect::DeadMan`] by definition, as 0141 item 1 asks
+    /// the record that adds a variant to say: a session never stops a dead-man timer, since a
+    /// refresh still in flight could reach the venue after the stop and start it again, so it
+    /// takes no arm and no disarm (decision 0182 item 2).
     pub const fn offers_disarm(self) -> bool {
         match self {
-            CancelOnDisconnect::None => false,
+            CancelOnDisconnect::None | CancelOnDisconnect::DeadMan { .. } => false,
             CancelOnDisconnect::PerConnection { offers_disarm, .. }
-            | CancelOnDisconnect::AccountWide { offers_disarm }
-            | CancelOnDisconnect::DeadMan { offers_disarm, .. } => offers_disarm,
+            | CancelOnDisconnect::AccountWide { offers_disarm } => offers_disarm,
         }
     }
 }
@@ -886,7 +896,6 @@ mod tests {
 
     #[test]
     fn a_disarm_is_offered_only_where_the_variant_says_so() {
-        let ttl = Duration::from_secs(10);
         for offers_disarm in [false, true] {
             for cod in [
                 CancelOnDisconnect::PerConnection {
@@ -895,16 +904,26 @@ mod tests {
                     offers_disarm,
                 },
                 CancelOnDisconnect::AccountWide { offers_disarm },
-                CancelOnDisconnect::DeadMan {
-                    max_ttl: ttl,
-                    offers_disarm,
-                },
             ] {
                 assert_eq!(cod.offers_disarm(), offers_disarm, "{cod:?}");
             }
         }
         // `None` takes no arm, so no disarm.
         assert!(!CancelOnDisconnect::None.offers_disarm());
+        // A dead-man timer is never stopped, whatever its range (decision 0182 item 2).
+        let dead_man = CancelOnDisconnect::DeadMan {
+            min_ttl: Duration::from_secs(5),
+            max_ttl: Duration::from_secs(900),
+        };
+        assert!(!dead_man.offers_disarm());
+        // Two ranges are two capabilities.
+        assert_ne!(
+            dead_man,
+            CancelOnDisconnect::DeadMan {
+                min_ttl: Duration::from_secs(5),
+                max_ttl: Duration::from_secs(60),
+            }
+        );
         // The same protection with and without a disarm are different capabilities.
         assert_ne!(
             CancelOnDisconnect::AccountWide {

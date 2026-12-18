@@ -902,7 +902,10 @@ fn every_command() -> Vec<VenueCommand> {
         VenueCommand::CancelAll(CancelScope::Account),
         VenueCommand::ArmCancelOnDisconnect(true),
         VenueCommand::ArmCancelOnDisconnect(false),
-        VenueCommand::RefreshDeadMan,
+        VenueCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        },
         VenueCommand::Query(query),
         VenueCommand::FeeQuery,
     ]

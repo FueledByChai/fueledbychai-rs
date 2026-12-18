@@ -1106,7 +1106,8 @@ pub trait ExecCodec: Send {
         sink: &mut dyn ExecSink,
         fx: &mut Effects,
     ) -> Result<(), DecodeError>;
-    /// A timer the codec set fired (token refresh, keepalive, dead-man refresh).
+    /// A timer the codec set fired (token refresh, keepalive). A venue's dead-man timer is the
+    /// session's to refresh, not a codec's (decision 0182 item 7).
     fn on_timer(&mut self, tag: TimerTag, ctx: &EncodeCtx, fx: &mut Effects);
     /// Request `rpc`, sent as a frame ([`Effect::Send`]), or asked as an HTTP request
     /// ([`Effect::Http`]) whose result never reached `on_http` because its connection epoch

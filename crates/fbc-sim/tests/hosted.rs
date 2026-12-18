@@ -331,6 +331,8 @@ fn exec_config(i: usize, url: &str, clock: &IngestClock, conn: u16) -> ExecSessi
         creds: Secrets::new(),
         acct: account(i),
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: NS,
         specs: toy::specs(),

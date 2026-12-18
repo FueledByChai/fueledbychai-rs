@@ -19,6 +19,7 @@
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -43,6 +44,7 @@ use crate::epoch::{Admit, Epochs, Input};
 use crate::error::Cause;
 use crate::http::{self, Bytes, Response, StatusCode};
 use crate::journal::Journal;
+use crate::nonce::WallClock;
 use crate::pacing::{Pacer, ReconnectPacing};
 use crate::ratelimit::{RateLimiter, Request};
 use crate::session::SessionError;
@@ -104,6 +106,18 @@ pub struct IngestClock {
     decided: Rc<Cell<u64>>,
     /// A closed-loop replay's clock reads no wall clock ([`IngestClock::replayed`]).
     replayed: Option<Rc<Cell<Replayed>>>,
+    /// The consumer's wall clock, read in place of the system's ([`IngestClock::with_wall`]).
+    wall: Option<Wall>,
+}
+
+/// The consumer's wall clock an [`IngestClock`] reads ([`IngestClock::with_wall`]).
+#[derive(Clone)]
+struct Wall(Rc<dyn WallClock>);
+
+impl fmt::Debug for Wall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Wall")
+    }
 }
 
 /// What a closed-loop replay's clock reads its wall time from (FBC-066n): the instant of the
@@ -141,6 +155,18 @@ impl IngestClock {
             handling: Rc::new(Cell::new(None)),
             decided: Rc::new(Cell::new(0)),
             replayed: None,
+            wall: None,
+        }
+    }
+
+    /// A clock as [`IngestClock::new`] builds it whose wall time is read from `wall` in place
+    /// of the system's clock: what every stamp and context on it holds as its wall time, and
+    /// what a dead-man timer's protection is judged by beside the monotonic time (decision
+    /// 0182 item 5), so a test can move the wall time alone.
+    pub fn with_wall(wall: impl WallClock + 'static) -> IngestClock {
+        IngestClock {
+            wall: Some(Wall(Rc::new(wall))),
+            ..IngestClock::new()
         }
     }
 
@@ -303,6 +329,9 @@ impl IngestClock {
             let anchor = replayed.get();
             let mono = mono.max(anchor.last);
             return (mono, anchor.wall_at(mono));
+        }
+        if let Some(Wall(clock)) = &self.wall {
+            return (mono, clock.now());
         }
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1601,6 +1630,23 @@ mod tests {
         let timer = tick_to_wire(own, safety, Some(clock.stamp(conn, None)), WallNs(1_250));
         let unattributed = tick_to_wire(own, safety, None, WallNs(1_250));
         assert_eq!((normal, timer, unattributed), (None, None, None));
+    }
+
+    /// A clock's `Debug` names the consumer's wall clock it reads and shows nothing of it.
+    #[test]
+    fn a_consumers_wall_clock_is_shown_by_name_alone() {
+        struct Fixed;
+        impl WallClock for Fixed {
+            fn now(&self) -> WallNs {
+                WallNs(7)
+            }
+        }
+        let clock = IngestClock::with_wall(Fixed);
+        assert_eq!(clock.now().1, WallNs(7));
+        assert_eq!(format!("{:?}", Wall(Rc::new(Fixed))), "Wall");
+        let shown = format!("{clock:?}");
+        assert!(shown.contains("wall: Some(Wall)"), "{shown}");
+        assert!(!format!("{:?}", IngestClock::new()).contains("Wall)"));
     }
 
     #[test]

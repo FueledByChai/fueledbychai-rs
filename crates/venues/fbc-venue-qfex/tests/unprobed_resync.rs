@@ -3344,6 +3344,8 @@ fn replay_of(
         specs: setup::specs(),
         conn: 0,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let heard = Recorder::default();
     let (mut replay, control) = ExecReplay::new(config, heard.clone()).unwrap();

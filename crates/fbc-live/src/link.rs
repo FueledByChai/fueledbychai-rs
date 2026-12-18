@@ -34,7 +34,7 @@
 //!   problem ([`Note::Problem`]) naming the order and the refusal's kind, never the nonce.
 //! - **Events.** A request's outcome goes to the order each of its items names
 //!   ([`Registry::on_outcome`]); an outcome naming a request not submitted here is the session's
-//!   own (its cancel-on-disconnect arm, or a shard host's ladder command the link left unrecorded)
+//!   own (its arm or a dead-man refresh, or a shard host's ladder command the link left unrecorded)
 //!   and is only noted. An order event is applied under the venue's sequence with the ingest order
 //!   as tiebreak, at its envelope's receive time ([`Registry::apply_update_at`], decision 0156,
 //!   so fbc-oms records when a place was acknowledged); a fill goes through the [`FillLedger`] and,
@@ -252,8 +252,8 @@
 //!   it is left: a consumer that never forgets its notes keeps them, and the requests they name,
 //!   until it releases them. A later answer to a dropped request is noted as the session's own, as
 //!   after a release ([`Note::Outcome`] with `ours` false, which a consumer tells from its
-//!   session's cancel-on-disconnect arm by the request ids [`Link::submit`] gave it and
-//!   [`Link::host_submitted`] recorded).
+//!   session's cancel-on-disconnect arm and dead-man refreshes by the request ids
+//!   [`Link::submit`] gave it and [`Link::host_submitted`] recorded).
 //! - **Cancels.** [`Link::is_cancel_on`] says whether a request submitted here or recorded from a
 //!   shard host's ladder ([`Link::host_submitted`]), and not yet released ([`Link::release`],
 //!   [`Link::host_withdrew`]) or dropped ([`Link::forget`]), is a cancel on a market: a cancel or a
@@ -354,10 +354,10 @@ pub enum Note {
     Conn(ConnState),
     /// The outcome of a request: `ours` when submitted through [`Link::submit`] or recorded by
     /// [`Link::host_submitted`] and still held ([`Link::release`], [`Link::host_withdrew`],
-    /// [`Link::forget`]), otherwise the session's own request (its cancel-on-disconnect arm, or
-    /// a ladder command the link left unrecorded) or a later answer to one of ours the link no
-    /// longer holds, which a consumer tells apart by the request ids [`Link::submit`] gave it
-    /// and [`Link::host_submitted`] recorded, not by its releases.
+    /// [`Link::forget`]), otherwise the session's own request (its cancel-on-disconnect arm or a
+    /// dead-man refresh, or a ladder command the link left unrecorded) or a later answer to one
+    /// of ours the link no longer holds, which a consumer tells apart by the request ids
+    /// [`Link::submit`] gave it and [`Link::host_submitted`] recorded, not by its releases.
     Outcome {
         rpc: RpcId,
         /// The item it answers, `None` for the whole request.
@@ -2759,7 +2759,7 @@ fn is_control(cmd: &VenueCommand) -> bool {
         | VenueCommand::CancelMany(_)
         | VenueCommand::CancelAll(_) => false,
         VenueCommand::ArmCancelOnDisconnect(_)
-        | VenueCommand::RefreshDeadMan
+        | VenueCommand::RefreshDeadMan { .. }
         | VenueCommand::Query(_)
         | VenueCommand::FeeQuery => true,
     }
@@ -2776,7 +2776,7 @@ fn kind(cmd: &VenueCommand) -> &'static str {
         VenueCommand::CancelMany(_) => "cancel-many",
         VenueCommand::CancelAll(_) => "cancel-all",
         VenueCommand::ArmCancelOnDisconnect(_) => "cancel-on-disconnect",
-        VenueCommand::RefreshDeadMan => "dead-man refresh",
+        VenueCommand::RefreshDeadMan { .. } => "dead-man refresh",
         VenueCommand::Query(_) => "query",
         VenueCommand::FeeQuery => "fee query",
     }
@@ -2896,6 +2896,8 @@ mod tests {
             creds: Secrets::new(),
             acct: AccountKey::new(1),
             account_wide_cod_authority: None,
+            dead_man: None,
+            dead_man_authority: None,
             rpc_ids: RpcIds::default(),
             ns: OWN_NS,
             specs: fbc_conformance::toy::specs(),
@@ -3046,7 +3048,10 @@ mod tests {
             VenueCommand::CancelMany(vec![cancel]),
             VenueCommand::CancelAll(CancelScope::Instrument(inst)),
             VenueCommand::ArmCancelOnDisconnect(true),
-            VenueCommand::RefreshDeadMan,
+            VenueCommand::RefreshDeadMan {
+                inst: fbc_core::InstrumentId::new(1),
+                ttl: std::time::Duration::from_secs(30),
+            },
             VenueCommand::Query(query.clone()),
             VenueCommand::FeeQuery,
         ]
@@ -3076,7 +3081,13 @@ mod tests {
                 VenueCommand::ArmCancelOnDisconnect(false),
                 "cancel-on-disconnect",
             ),
-            (VenueCommand::RefreshDeadMan, "dead-man refresh"),
+            (
+                VenueCommand::RefreshDeadMan {
+                    inst: fbc_core::InstrumentId::new(1),
+                    ttl: std::time::Duration::from_secs(30),
+                },
+                "dead-man refresh",
+            ),
             (VenueCommand::Query(query), "query"),
             (VenueCommand::FeeQuery, "fee query"),
         ] {

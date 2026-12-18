@@ -11,9 +11,11 @@
 //! an amend or cancel whose only references are undeclared for it (a batch cancel's
 //! references are narrower than a single cancel's), a batch longer than its `max_items`, an
 //! account-wide cancel-all, and a dead-man refresh (its cancel-on-disconnect is per
-//! connection). What cannot be written is `Unencodable`: an instrument missing from the spec
-//! table, a missing nonce, an empty batch, and an amend to its filled quantity or below, which
-//! leaves nothing to rest. A signer that fails is `SignFailed`.
+//! connection). Built for the toy's dead-man form ([`ToyExec::dead_man`], decision 0182) it
+//! writes a dead-man refresh instead and refuses an arm and a disarm. What cannot be written is
+//! `Unencodable`: an instrument missing from the spec table, a missing nonce, an empty batch, an
+//! amend to its filled quantity or below, which leaves nothing to rest, and a dead-man refresh
+//! for a length outside the declared range. A signer that fails is `SignFailed`.
 //!
 //! As [`ToyExec::new`] builds it, it resyncs in frames on its stream and sets no timer; its
 //! factory builds it [`pinging`](ToyExec::pinging), a `ping|ts=<wall>` sent on each opened
@@ -22,13 +24,13 @@
 //! [over REST](ToyExec::rest_resync) (`session.rs`, Codex r4172917335).
 
 use fbc_core::{
-    AmendOrder, AmendRef, AmendWire, CancelOrder, CancelRef, CancelScope, CancelWire, Channel,
-    ChosenRef, ClientOrderId, CtxCall, DecodeError, DecodeScope, Effect, Effects, EncodeCtx,
-    EncodeReceipt, ExecCodec, ExecEvent, ExecSink, Feature, FillCaps, HttpFailure, HttpResponse,
-    HttpTag, Inbound, InboundSpans, InstrumentId, NewOrder, NotSentReason, OpKind, OrderCaps,
-    OrderKindTag, OrderSigner, PathStage, PathStamps, PlaceWire, RateCharge, RawFrame, RefKind,
-    RpcCall, RpcId, Side, SpecTable, StreamId, TagSet, Tif, TimerTag, TrafficClass, VenueCommand,
-    VenueOrderId, WireCid, WireSlice, WireUrl, encode_cid,
+    AmendOrder, AmendRef, AmendWire, CancelOnDisconnect, CancelOrder, CancelRef, CancelScope,
+    CancelWire, Channel, ChosenRef, ClientOrderId, CtxCall, DecodeError, DecodeScope, Effect,
+    Effects, EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, Feature, FillCaps,
+    HttpFailure, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, NewOrder,
+    NotSentReason, OpKind, OrderCaps, OrderKindTag, OrderSigner, PathStage, PathStamps, PlaceWire,
+    RateCharge, RawFrame, RefKind, RpcCall, RpcId, Side, SpecTable, StreamId, TagSet, Tif,
+    TimerTag, TrafficClass, VenueCommand, VenueOrderId, WireCid, WireSlice, WireUrl, encode_cid,
 };
 
 use super::session::{self, Answers};
@@ -80,6 +82,21 @@ impl ToyExec {
             ping: false,
             opened: Vec::new(),
             secrets: Vec::new(),
+        }
+    }
+
+    /// A codec for the toy's dead-man form ([`dead_man_caps`](super::dead_man_caps), decision
+    /// 0182), signing with `signer`: it writes each `RefreshDeadMan` as
+    /// `deadman|rpc=<n>|sym=<symbol>|ttl=<ms>` (one `Control` unit on the instrument, safety
+    /// traffic, answered by an `item` frame as any request is), refusing a length outside the
+    /// declared range, or that is no whole number of milliseconds, `Unencodable`, and refuses
+    /// `ArmCancelOnDisconnect`, on or off, `NotSent(Unsupported)`. Everything else it writes as
+    /// [`ToyExec::new`]'s codec does.
+    pub fn dead_man(signer: Box<dyn OrderSigner>) -> ToyExec {
+        let exec = super::dead_man_caps().exec.expect("the toy takes orders");
+        ToyExec {
+            order: exec.order,
+            ..ToyExec::new(signer)
         }
     }
 
@@ -343,12 +360,36 @@ impl ToyExec {
                 (format!("cancelall|rpc={n}|sym={sym}"), charge)
             }
             // Cancel-on-disconnect protects the orders of the connection it is asked on, until it
-            // drops; the toy has no dead-man timer, so it refreshes none.
+            // drops; the toy has no dead-man timer, so it refreshes none. Its dead-man form takes
+            // no arm and no disarm, only a refresh (decision 0182 item 2).
             VenueCommand::ArmCancelOnDisconnect(on) => {
+                if matches!(
+                    self.order.cancel_on_disconnect,
+                    CancelOnDisconnect::DeadMan { .. }
+                ) {
+                    return Err(Unsupported);
+                }
                 let charge = RateCharge::one(OpKind::Control, None);
                 (format!("cod|rpc={n}|on={}", u8::from(*on)), charge)
             }
-            VenueCommand::RefreshDeadMan => return Err(Unsupported),
+            VenueCommand::RefreshDeadMan { inst, ttl } => {
+                let CancelOnDisconnect::DeadMan { min_ttl, max_ttl } =
+                    self.order.cancel_on_disconnect
+                else {
+                    return Err(Unsupported);
+                };
+                // The frame states whole milliseconds, and a length is never rounded: the session
+                // counts the market's protection from the length it named.
+                let ms = ttl.as_millis();
+                let exact = ttl.subsec_nanos().is_multiple_of(1_000_000);
+                if !exact || !(min_ttl..=max_ttl).contains(ttl) {
+                    return Err(Unencodable);
+                }
+                let spec = specs.get(*inst).ok_or(Unencodable)?;
+                let sym = spec.venue_symbol.as_wire();
+                let charge = RateCharge::one(OpKind::Control, Some(*inst));
+                (format!("deadman|rpc={n}|sym={sym}|ttl={ms}"), charge)
+            }
             VenueCommand::Query(q) => {
                 let chosen = q.reference(self.order.query_refs).ok_or(Unsupported)?;
                 let spec = specs.get(q.inst).ok_or(Unencodable)?;

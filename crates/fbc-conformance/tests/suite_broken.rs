@@ -140,6 +140,8 @@ enum Twist {
     /// A cancel, batch cancel, amend or query naming a venue order id that is not a UUID's
     /// 8-4-4-4-12 hex form is refused `Unencodable`, as QFEX's encoder refuses it (FBC-s8wq).
     UuidVenueIds,
+    /// The toy's dead-man codec, [`ToyExec::dead_man`], untwisted (decision 0182).
+    DeadMan,
 }
 
 /// What a broken toy's factory builds for order entry.
@@ -268,8 +270,12 @@ struct Twisted {
 
 impl Twisted {
     fn new(twist: Twist) -> Twisted {
+        let inner = match twist {
+            Twist::DeadMan => ToyExec::dead_man(Box::new(ToySigner)),
+            _ => ToyExec::new(Box::new(ToySigner)),
+        };
         Twisted {
-            inner: ToyExec::new(Box::new(ToySigner)),
+            inner,
             twist,
             placed: false,
         }
@@ -1068,18 +1074,28 @@ fn operations_the_caps_declare_are_controls_the_codec_must_send() {
         let o = order(caps);
         o.cancel_all_account = Support::Native;
         o.cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+            min_ttl: std::time::Duration::from_secs(5),
             max_ttl: std::time::Duration::from_secs(10),
-            offers_disarm: true,
         };
     });
     let failure = failed(declared.caps_truthful());
     let refused = "refused as NotSent(Unsupported) though the caps declare it";
     let account = said(&failure, "control: an account cancel-all");
     assert!(account.starts_with(refused), "{failure}");
-    let refresh = said(&failure, "control: dead-man timer (refresh)");
-    assert!(refresh.starts_with(refused), "{failure}");
-    // The toy arms and disarms its protection, and refuses nothing else declared.
-    assert_eq!(failure.breaches.len(), 2, "{failure}");
+    for end in ["min_ttl", "max_ttl"] {
+        let refresh = said(
+            &failure,
+            &format!("control: dead-man timer (refresh at {end})"),
+        );
+        assert!(refresh.starts_with(refused), "{failure}");
+    }
+    // The toy still arms and disarms its protection, which a dead-man timer takes neither of
+    // (decision 0182 item 2), and refuses nothing else declared.
+    for absent in [DEAD_MAN_NO_ARM, DEAD_MAN_NO_DISARM] {
+        let sent = "sent (1 effect(s)) where the caps make it NotSent(Unsupported)";
+        assert_eq!(said(&failure, absent), sent, "{failure}");
+    }
+    assert_eq!(failure.breaches.len(), 5, "{failure}");
 }
 
 #[test]
@@ -1179,27 +1195,118 @@ fn a_toy_declaring_a_disarm_yet_refusing_it_fails_its_control() {
     assert_eq!(failure.breaches.len(), 1, "{failure}");
 }
 
+/// The probe an arm meets on a dead-man timer, which takes none (decision 0182 item 2).
+const DEAD_MAN_NO_ARM: &str = "OrderCaps.cancel_on_disconnect is DeadMan, which takes no arm";
+
+/// The probe a disarm meets on a dead-man timer, which takes none (decision 0182 item 2).
+const DEAD_MAN_NO_DISARM: &str = "OrderCaps.cancel_on_disconnect is DeadMan, which takes no disarm";
+
 #[test]
-fn a_dead_man_timer_offering_no_disarm_has_its_disarm_probed_as_an_absence() {
-    // The toy refreshes no timer, so the refresh control fails too; the disarm the toy still
-    // writes is named as the absence the caps declare, and the arm is a control it sends.
+fn a_dead_man_timer_has_its_arm_and_disarm_probed_as_absences() {
+    // The toy refreshes no timer, so both refresh controls fail too; the arm and the disarm the
+    // toy still writes are named as the absences a dead-man timer declares (decision 0182
+    // item 2).
     let broken = Broken::declaring(|caps| {
         order(caps).cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+            min_ttl: std::time::Duration::from_secs(5),
             max_ttl: std::time::Duration::from_secs(10),
-            offers_disarm: false,
         };
     });
     let failure = failed(broken.caps_truthful());
     let sent = "sent (1 effect(s)) where the caps make it NotSent(Unsupported)";
-    assert_eq!(said(&failure, NO_DISARM), sent, "{failure}");
-    assert!(
-        failure.names("control: dead-man timer (refresh)"),
-        "{failure}"
-    );
+    assert_eq!(said(&failure, DEAD_MAN_NO_ARM), sent, "{failure}");
+    assert_eq!(said(&failure, DEAD_MAN_NO_DISARM), sent, "{failure}");
+    for end in ["min_ttl", "max_ttl"] {
+        let control = format!("control: dead-man timer (refresh at {end})");
+        assert!(failure.names(&control), "{failure}");
+    }
     assert!(!failure.names("control: protection (arm)"), "{failure}");
-    assert_eq!(failure.breaches.len(), 2, "{failure}");
-    // `None` takes no arm, so it offers no disarm either.
+    assert!(!failure.names(NO_DISARM), "{failure}");
+    assert_eq!(failure.breaches.len(), 4, "{failure}");
+    // Neither `None` nor a dead-man timer offers a disarm.
     assert!(!CancelOnDisconnect::None.offers_disarm());
+    assert!(
+        !toy::dead_man_caps()
+            .exec
+            .unwrap()
+            .order
+            .cancel_on_disconnect
+            .offers_disarm()
+    );
+}
+
+#[test]
+fn the_dead_man_toy_refreshes_its_timer_takes_no_arm_and_passes() {
+    // The toy's dead-man codec under the toy's dead-man caps (decision 0182 items 1 and 2): a
+    // refresh at each end of the declared range sent, the arm and the disarm refused.
+    let dead_man = Broken {
+        caps: Some(|caps| *caps = toy::dead_man_caps()),
+        builds: Builds::Codec(Twist::DeadMan),
+    };
+    let probed = probed(dead_man.caps_truthful());
+    for name in [
+        "control: dead-man timer (refresh at min_ttl)",
+        "control: dead-man timer (refresh at max_ttl)",
+        DEAD_MAN_NO_ARM,
+        DEAD_MAN_NO_DISARM,
+    ] {
+        assert!(probed.iter().any(|p| p == name), "{name}: {probed:?}");
+    }
+    for absent in [
+        "control: protection (arm)",
+        "control: protection (disarm)",
+        "OrderCaps.cancel_on_disconnect has no dead-man timer (refresh)",
+    ] {
+        assert!(!probed.iter().any(|p| p == absent), "{absent}: {probed:?}");
+    }
+}
+
+#[test]
+fn a_dead_man_lie_about_either_end_of_the_range_or_the_timer_itself_is_named() {
+    // The toy's dead-man codec takes lengths of 5 s to 900 s and takes no arm (decision 0182
+    // items 1 and 2). Caps naming a shortest or a longest length it refuses, and caps that
+    // declare no dead-man timer at all, each make exactly one breach, named for what they say.
+    const REFUSED: &str = "refused as NotSent(Unencodable) though the caps declare it";
+    const SENT: &str = "sent (1 effect(s)) where the caps make it NotSent(Unsupported)";
+    type Declare = fn(&mut VenueCaps);
+    let lies: [(Declare, &str, &str); 3] = [
+        (
+            |caps| {
+                *caps = toy::dead_man_caps();
+                order(caps).cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+                    min_ttl: toy::DEAD_MAN_MIN_TTL - std::time::Duration::from_secs(1),
+                    max_ttl: toy::DEAD_MAN_MAX_TTL,
+                };
+            },
+            "control: dead-man timer (refresh at min_ttl)",
+            REFUSED,
+        ),
+        (
+            |caps| {
+                *caps = toy::dead_man_caps();
+                order(caps).cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+                    min_ttl: toy::DEAD_MAN_MIN_TTL,
+                    max_ttl: toy::DEAD_MAN_MAX_TTL + std::time::Duration::from_secs(1),
+                };
+            },
+            "control: dead-man timer (refresh at max_ttl)",
+            REFUSED,
+        ),
+        (
+            |caps| order(caps).cancel_on_disconnect = CancelOnDisconnect::None,
+            "OrderCaps.cancel_on_disconnect has no dead-man timer (refresh)",
+            SENT,
+        ),
+    ];
+    for (caps, capability, what) in lies {
+        let lie = Broken {
+            caps: Some(caps),
+            builds: Builds::Codec(Twist::DeadMan),
+        };
+        let failure = failed(lie.caps_truthful());
+        assert!(said(&failure, capability).starts_with(what), "{failure}");
+        assert_eq!(failure.breaches.len(), 1, "{failure}");
+    }
 }
 
 #[test]

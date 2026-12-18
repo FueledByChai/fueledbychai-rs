@@ -155,6 +155,8 @@ fn session<H: ExecHandler>(
         creds: Secrets::new(),
         acct: ACCT,
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: fbc_conformance::toy::specs(),

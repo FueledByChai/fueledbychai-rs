@@ -553,6 +553,8 @@ fn setup(
         creds: Secrets::new(),
         acct: fbc_core::AccountKey::new(1),
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: fbc_runtime::RpcIds::default(),
         ns: OWN_NS,
         specs: exec_toy::specs(),
@@ -2838,6 +2840,8 @@ fn replayed(
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, Keep::new(&log)).unwrap();
     for record in records {

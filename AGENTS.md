@@ -446,8 +446,13 @@ holds two of them for one pull request. The rules after the three roles bind all
     such a codec pushes `ExecEvent::ResyncFailed { watermark }` once for one whose HTTP read
     failed or was refused, answering no request (0171 item 6).
     Each `CancelOnDisconnect` variant that takes an arm (`PerConnection`,
-    `AccountWide { offers_disarm }`, `DeadMan`) states `offers_disarm`, whether the venue
-    offers a disarm, `ArmCancelOnDisconnect(false)`; `None` takes neither (0141).
+    `AccountWide { offers_disarm }`) states `offers_disarm`, whether the venue offers a disarm,
+    `ArmCancelOnDisconnect(false)`; `None` takes neither (0141), and neither does
+    `DeadMan { min_ttl, max_ttl }`, a timer the venue keeps for each instrument and the shortest
+    and longest length it takes. `VenueCommand::RefreshDeadMan { inst, ttl }`, safety traffic,
+    starts and restarts that instrument's timer for `ttl`, a codec refusing `Unencodable` a
+    length its frame cannot state exactly and never rounding it; fbc-oms's
+    `ControlCommand::RefreshDeadMan { inst, ttl }` carries the same two fields (0182).
     Every codec names the credentials in what it receives (`redact_inbound`, `InboundSpans`;
     0028) so the journal keeps them only as keyed hashes. Credentials reach `exec_codec` and
     `test_connection` only as `Secrets` (`src/auth.rs`, a review path): no `Clone`, a `Debug`
@@ -512,8 +517,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     does, not closed-loop (FBC-tgt, 0138): one codec of its venue across the journal's epochs,
     each `on_open`, codec timer, resync and encode given the context the journal holds where it
     places it, the session's own cancel-on-disconnect arm where the live session's gate sends it
-    (sent where its frame is journaled next) and a consumer's command as the caller supplies it
-    by request id, frames, HTTP results and request deadlines at their recorded stamps, each
+    (sent where its frame is journaled next), its dead-man refreshes, each whose context the
+    journal holds encoded and only one followed by its frame counted as sent (0182), and a
+    consumer's command as the caller supplies it by request id, frames, HTTP results and request
+    deadlines at their recorded stamps, each
     event handed on through the live session's own call, effects not executed, and a control the
     replayed handler drops where it dropped its session's, after which it is handed nothing, its
     `drain_then_stop` doing nothing (0169 item 8); a
@@ -579,8 +586,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     HTTP request and no frame, its request and the connection it opens charged with the encode,
     0081) or give it a deadline past the end of the clock, the buckets: every
     control command, like a place or amend, stops at the safety reserve, while cancels,
-    reducing orders, the session's own cancel-on-disconnect arm and the resync may use it,
-    0073; the commands waiting for the connection past the consumer's `outbound`
+    reducing orders, the session's own cancel-on-disconnect arm and dead-man refreshes and the
+    resync may use it, 0073; the commands waiting for the connection past the consumer's `outbound`
     `ReservedBound` (a Normal bound plus a reserve only cancels and reducing orders use)
     refused at once, `SubmitRefusal::Backpressure { rpc }`, nothing kept, the refusal journaled
     as its write result under `rpc` and settled by the consumer as a not-sent receipt for it,
@@ -633,8 +640,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     why each epoch of each of its connections ended is told once, right before its
     `ExecHandler::on_epoch_end` (`ExecHandler::on_epoch_cause`, `EndCause`, `src/end_cause.rs`):
     the first thing that ended it (the codec's reconnect and its reason, the venue's close frame,
-    a connection lost, a write failed or stalled, a silence, a rotation, its arm, a resync's
-    deadline, its first frames refused by the buckets), a stop or a drain that ended it told over
+    a connection lost, a write failed or stalled, a silence, a rotation, its arm or first
+    dead-man refresh, a dead-man protection ended, a resync's deadline, its first frames refused
+    by the buckets), a stop or a drain that ended it told over
     that, and a run's error or a dropped run over both; a close frame's reason shown by its
     length alone, its text read by `VenueClose::raw_reason` (0041), and no cause journaled, so
     decoder replay tells none (FBC-dmlw; `tests/exec_session.rs`, `tests/exec_endpoints.rs`,
@@ -643,6 +651,40 @@ holds two of them for one pull request. The rules after the three roles bind all
     before a session plans or opens its endpoints; once armed, a disconnect cancels that
     account's orders across connections, including orders placed after the arm, and each new
     epoch must arm again (0121);
+    on a venue whose protection is a dead-man timer (0182, `src/dead_man.rs`), the consumer's
+    `DeadManSettings` (its length, refresh interval and margin, no default) and its
+    `DeadManAuthority` (for the session's account and the markets it names) are required before
+    a session plans or opens its endpoints, each refused naming itself
+    (`ExecSessionError::DeadMan`, `DeadManRefusal`: either missing, a zero, another account, no
+    market, a market the spec table does not hold, a length outside the venue's range, or an
+    interval leaving no room for one failed refresh before the margin), and refused too on any
+    other venue; it takes no arm there, the consumer's `ArmCancelOnDisconnect` and, on every
+    venue, its `RefreshDeadMan` refused `NotSent(Unsupported)`; on each epoch, once its resync
+    has ended and while its stream is authenticated, the session alone refreshes each market the
+    authority names on its own turn, one in flight a market, each at the interval from the last
+    one's start on either clock, by the safety reserve if need be, none once a stop or a drain
+    has begun, each taking a place in the `InFlight` table beside the cancels; a market's
+    protection ends its last accepted refresh's length after that refresh's start on the shard
+    clock or the encode context's wall, whichever comes first, so a refused or unanswered
+    refresh leaves the earlier end standing; until every market's first refresh on the epoch is
+    accepted, from a market's end less the margin on that market, and on every market once one
+    market's protection has ended, a place, a batch with an item there or an amend is
+    `NotSent(Disconnected)`, counted (`ExecCounters::unready_refusals`, `margin_refusals`;
+    `ExecOrders::may_place` and `may_place_on` read the same), one on a market the authority
+    does not name or whose own request deadline may outlast the margin `NotSent(Unencodable)`,
+    and a cancel never held; a first refresh refused, unanswered or held by the buckets ends the
+    epoch as a failed arm does, while a later one the buckets hold delays no reconnect; a
+    refresh whose deadline may outlast the interval ends the session
+    (`ExecSessionError::RefreshOutlastsInterval`); an order of ours an earlier epoch placed
+    holds no market the authority names, and one a resync shows on a market it does not name,
+    which no refresh covers, is told as unprotected (0080); once a market's protection ends, the
+    cancels waiting go out and the epoch ends as a drop, counted
+    (`ExecCounters::dead_man_lapses`, `EndCause::DeadManLapsed`), but never once a drain has
+    begun; each refresh is journaled as the arm is, and `ExecReplay`, given the same settings
+    and authority, encodes every refresh whose context the journal holds and counts as sent only
+    those followed by their frame (`tests/exec_dead_man.rs`, on the conformance toy's dead-man
+    form against a stub that keeps each market's timer and cancels its orders when it fires;
+    `IngestClock::with_wall` the wall clock its test sets);
     a venue whose configuration names the consumer account it is bound to
     (`VenueFactory::exec_account_key`, `Ok(None)` by default) refuses a session for any other
     account, `ExecSessionError::AccountBinding`, before caps or planning (0122);
@@ -920,6 +962,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     positions the fills imply, 0049, answers ordered by the stood-in venue's key with realized
     P&L and funding on fills where it declares them and derived fills as order updates, 0050, a
     resync asked as it holds one unanswered replacing it, whose answer it ignores, 0171 item 2;
+    on a stood-in venue whose protection is a dead-man timer, an arm refused and a timer kept
+    for each instrument, started and restarted by each refresh in the declared range for its
+    length, whose lapse cancels that instrument's orders alone, the earliest lapse due first,
+    and a length its frame cannot state `Unencodable`, 0182 (`tests/sim_venue.rs`);
     a prune or a clear of one side moving no simulated order in its queue under any bracket, and
     an order to rest on a side the book shows no level of refused like unknown depth, 0124;
     crossing orders meeting SimVenue's own resting orders under the stood-in venue's
@@ -970,7 +1016,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     resync answered in frames and pushed whole at its end (an on-demand one served, the late answer
     of one it replaced skipped and never an error, and a failed or refused read of its REST variant
     pushing `ResyncFailed` and asking no retry, 0171 item 2), and an authentication whose token
-    `redact_inbound` names; and its factory, `ToyFactory`; and its market data, `ToyMd`: two
+    `redact_inbound` names; and its dead-man form (`ToyExec::dead_man`, `dead_man_caps`, 0182):
+    a timer for each instrument of `DEAD_MAN_MIN_TTL` to `DEAD_MAN_MAX_TTL`, each refresh one
+    `deadman` frame answered by one item, a length outside that range or of no whole number of
+    milliseconds `Unencodable`, and an arm or a disarm `Unsupported`, every other frame the
+    toy's byte for byte (`tests/toy_order_entry.rs`, `tests/toy_answers.rs`); and its factory,
+    `ToyFactory`; and its market data, `ToyMd`: two
     book channels on one connection kept apart, a snapshot frame decoded whole or not at all, a
     book id outside its declared channels refused with nothing sent, a `rest_anchor` channel
     anchored on an HTTP snapshot, a gap reported as the health of the channel that broke, a
@@ -985,7 +1036,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     every breach by capability; so far `caps_truthful` (every absence the caps declare refused
     `NotSent(Unsupported)` with no effect, a disarm where the protection offers none included,
     every flag conflict `NotSent(FlagConflict)`, an instrument cancel-all never widened, a
-    control per operation sent, a disarm only where one is offered, 0141) and
+    control per operation sent, a disarm only where one is offered, 0141; on a dead-man timer
+    the arm and the disarm both refused and a refresh at each end of its range sent, and on any
+    other protection a refresh refused, 0182) and
     `commands_selfcontained` (every amend, cancel and query by each declared reference encoded
     by a fresh codec, alike after it saw the placement), `signing_golden` (each golden command
     the setup lists, encoded under its own `EncodeCtx` by a fresh codec, is one frame equal to

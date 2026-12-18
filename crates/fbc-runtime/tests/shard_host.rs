@@ -751,7 +751,13 @@ impl Decide for HandBack {
         let place = self.oms.place();
         self.placed = Some(place.command().clone());
         ladder.push(&self.unrun, place).unwrap();
-        ladder.push_control(&self.unrun, ControlCommand::RefreshDeadMan);
+        ladder.push_control(
+            &self.unrun,
+            ControlCommand::RefreshDeadMan {
+                inst: fbc_core::InstrumentId::new(1),
+                ttl: std::time::Duration::from_secs(30),
+            },
+        );
         assert_eq!(ladder.len(), 3);
     }
 
@@ -883,7 +889,10 @@ async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_hande
         Handed::Unsubmitted(Some(ControlCommand::FeeQuery)),
         Handed::Submitted(armed_oms::ACCT, RpcId(1), place),
         Handed::Withdrawn(armed_oms::ACCT, RpcId(1), None),
-        Handed::Unsubmitted(Some(ControlCommand::RefreshDeadMan)),
+        Handed::Unsubmitted(Some(ControlCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        })),
     ];
     assert_eq!(decide.handed, want);
     let back = decide.unsubmitted.borrow();
@@ -892,7 +901,7 @@ async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_hande
             back[..],
             [
                 Unsubmitted::Control(ControlCommand::FeeQuery),
-                Unsubmitted::Control(ControlCommand::RefreshDeadMan)
+                Unsubmitted::Control(ControlCommand::RefreshDeadMan { .. })
             ]
         ),
         "{back:?}"

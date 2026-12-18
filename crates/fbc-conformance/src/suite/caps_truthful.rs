@@ -12,7 +12,8 @@
 //!   probed);
 //! - an absent operation (amend, batch placement, batch cancel, an account or instrument
 //!   cancel-all, cancel-on-disconnect, a disarm where the protection offers none (decision
-//!   0141), or a dead-man refresh without a dead-man timer), a batch longer than its
+//!   0141), an arm or a disarm of a dead-man timer, which takes neither (decision 0182 item 2),
+//!   or a dead-man refresh without a dead-man timer), a batch longer than its
 //!   `max_items` (one item, for a `max_items` of zero), and an amend, cancel, batch-cancel item
 //!   or query naming only references the caps leave out for it are refused
 //!   `NotSent(Unsupported)`;
@@ -32,11 +33,12 @@
 //!
 //! Beside the probes, one control per operation the caps declare (the plainest allowed
 //! placement, batch, amend, cancel, batch cancel and query, an account cancel-all, arming
-//! cancel-on-disconnect, disarming it where the caps offer a disarm, a dead-man refresh) must
-//! be sent, carrying its request: a codec that refuses everything would otherwise pass (Codex
-//! r4188835150). Which amend fields may change (`AmendCaps`'s `price`, `qty` and `flags`) is
-//! not probed: an amend carries the whole amended order and no codec holds the original to
-//! compare it with, so those are the OMS's permits to hold.
+//! cancel-on-disconnect, disarming it where the caps offer a disarm, a dead-man refresh for each
+//! end of the declared range of lengths, decision 0182 item 1) must be sent, carrying its
+//! request: a codec that refuses everything would otherwise pass (Codex r4188835150). Which
+//! amend fields may change (`AmendCaps`'s `price`, `qty` and `flags`) is not probed: an amend
+//! carries the whole amended order and no codec holds the original to compare it with, so those
+//! are the OMS's permits to hold.
 //!
 //! A venue whose caps declare no order entry passes when its factory builds no order-entry
 //! codec, and fails when it builds one.
@@ -590,36 +592,56 @@ fn operations(h: &Harness<'_>, o: &OrderCaps, push: Push<'_>) {
     }
     // Arming and disarming cancel-on-disconnect, and refreshing a dead-man timer: sent where
     // the caps declare them, refused where they do not. A variant that takes an arm states
-    // whether it offers a disarm (decision 0141).
+    // whether it offers a disarm (decision 0141); a dead-man timer takes neither, only a
+    // refresh naming an instrument and a length in its declared range (decision 0182 items 1
+    // and 2).
     let cod = o.cancel_on_disconnect;
-    let (protection, dead_man) = match cod {
-        CancelOnDisconnect::None => (false, false),
-        CancelOnDisconnect::PerConnection { .. } | CancelOnDisconnect::AccountWide { .. } => {
-            (true, false)
-        }
-        CancelOnDisconnect::DeadMan { .. } => (true, true),
-    };
     let expect = |declared| if declared { Expect::Sent } else { refused };
-    let label = |declared, what| match declared {
+    let label = |declared: bool, what: &str| match declared {
         true => format!("control: {what}"),
         false => format!("OrderCaps.cancel_on_disconnect has no {what}"),
     };
     let arm = VenueCommand::ArmCancelOnDisconnect(true);
-    push(
-        label(protection, "protection (arm)"),
-        arm,
-        expect(protection),
-    );
     let disarm = VenueCommand::ArmCancelOnDisconnect(false);
-    let disarm_label = match (protection, cod.offers_disarm()) {
-        (true, false) => "OrderCaps.cancel_on_disconnect offers no disarm".to_owned(),
-        (declared, _) => label(declared, "protection (disarm)"),
-    };
-    push(disarm_label, disarm, expect(cod.offers_disarm()));
-    let refresh = VenueCommand::RefreshDeadMan;
-    push(
-        label(dead_man, "dead-man timer (refresh)"),
-        refresh,
-        expect(dead_man),
-    );
+    let refresh = |ttl| VenueCommand::RefreshDeadMan { inst: h.inst, ttl };
+    match cod {
+        CancelOnDisconnect::DeadMan { min_ttl, max_ttl } => {
+            push(DEAD_MAN_NO_ARM.to_owned(), arm, refused);
+            push(DEAD_MAN_NO_DISARM.to_owned(), disarm, refused);
+            // Each end of the declared range is a length the venue takes.
+            for (end, ttl) in [("min_ttl", min_ttl), ("max_ttl", max_ttl)] {
+                let what = format!("dead-man timer (refresh at {end})");
+                push(label(true, &what), refresh(ttl), Expect::Sent);
+            }
+        }
+        CancelOnDisconnect::None
+        | CancelOnDisconnect::PerConnection { .. }
+        | CancelOnDisconnect::AccountWide { .. } => {
+            let protection = cod != CancelOnDisconnect::None;
+            push(
+                label(protection, "protection (arm)"),
+                arm,
+                expect(protection),
+            );
+            let disarm_label = match (protection, cod.offers_disarm()) {
+                (true, false) => "OrderCaps.cancel_on_disconnect offers no disarm".to_owned(),
+                (declared, _) => label(declared, "protection (disarm)"),
+            };
+            push(disarm_label, disarm, expect(cod.offers_disarm()));
+            push(
+                label(false, "dead-man timer (refresh)"),
+                refresh(NO_TIMER_TTL),
+                refused,
+            );
+        }
+    }
 }
+
+/// What a dead-man timer's arm is named by: it takes none (decision 0182 item 2).
+const DEAD_MAN_NO_ARM: &str = "OrderCaps.cancel_on_disconnect is DeadMan, which takes no arm";
+
+/// What a dead-man timer's disarm is named by: it takes none (decision 0182 item 2).
+const DEAD_MAN_NO_DISARM: &str = "OrderCaps.cancel_on_disconnect is DeadMan, which takes no disarm";
+
+/// The length a refresh probes a venue with no dead-man timer with: any would do.
+const NO_TIMER_TTL: core::time::Duration = core::time::Duration::from_secs(30);

@@ -270,6 +270,8 @@ fn exec_config(cfg: &VenueConfig, clock: &IngestClock) -> ExecSessionConfig {
         creds: probe_harness::secrets(),
         acct: ACCT,
         account_wide_cod_authority: Some(AccountWideCodAuthority::new(ACCT)),
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: probe_harness::NS,
         specs: specs(),

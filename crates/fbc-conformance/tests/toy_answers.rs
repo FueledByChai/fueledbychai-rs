@@ -446,6 +446,34 @@ fn a_single_request_is_answered_by_its_one_item_at_once() {
     );
 }
 
+/// The dead-man form answers each refresh as any request: one item accepted or refused, each
+/// at once, and one left unanswered `Unknown` at its deadline (decision 0182 item 4).
+#[test]
+fn a_dead_man_refresh_is_answered_by_its_one_item_or_is_unknown_at_its_deadline() {
+    let mut s = Session {
+        codec: ToyExec::dead_man(Box::new(ToySigner)),
+    };
+    let ttl = toy::DEAD_MAN_MIN_TTL;
+    s.send(VenueCommand::RefreshDeadMan { inst: INST_A, ttl }, 43);
+    s.pushes(
+        "item|rpc=43|i=0|res=ok",
+        vec![none(outcome(43, item(0, None, None), accepted()))],
+    );
+    s.send(VenueCommand::RefreshDeadMan { inst: INST_B, ttl }, 44);
+    s.pushes(
+        "item|rpc=44|i=0|res=rej|code=1005",
+        vec![none(outcome(
+            44,
+            item(0, None, None),
+            rejected("1005", RejectKind::Margin, ""),
+        ))],
+    );
+    s.send(VenueCommand::RefreshDeadMan { inst: INST_A, ttl }, 45);
+    let unknown = [none(outcome(45, None, SubmitOutcome::Unknown))];
+    assert_eq!(s.timeout(45), unknown);
+    s.refuses("item|rpc=45|i=0|res=ok", "rpc");
+}
+
 #[test]
 fn on_rpc_timeout_reports_unknown_only_for_the_items_still_unanswered() {
     let mut s = Session::new();

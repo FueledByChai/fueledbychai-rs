@@ -1164,6 +1164,8 @@ impl Account {
             creds: secrets(),
             acct: self.acct,
             account_wide_cod_authority: Some(AccountWideCodAuthority::new(self.acct)),
+            dead_man: None,
+            dead_man_authority: None,
             rpc_ids: RpcIds::default(),
             ns: NS,
             specs: specs(),
@@ -1811,6 +1813,8 @@ fn check_replay(account: &Account, driven: &Driven) {
         specs: specs(),
         conn: account.conn,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let watch = Watch::default();
     let (mut replay, control): (ExecReplay<Watch>, ExecControl) =

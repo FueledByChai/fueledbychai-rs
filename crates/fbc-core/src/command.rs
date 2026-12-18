@@ -229,8 +229,20 @@ pub enum VenueCommand {
     /// later final `Outcome` for the same request, since an order-entry session takes no place
     /// until a final acceptance (decision 0058).
     ArmCancelOnDisconnect(bool),
-    /// Refresh the venue's dead-man timer.
-    RefreshDeadMan,
+    /// Start or restart the venue's dead-man timer on `inst`, to cancel every order the
+    /// account rests there `ttl` after the venue receives it (decision 0182 item 1). A codec
+    /// answers it as it answers an arm: one `ExecEvent::Outcome` naming its request, `Accepted`
+    /// at `AckLevel::Final` once the venue has set the timer, `Rejected` or `Unknown`. Only an
+    /// order-entry session sends it, from its own turn; one a consumer submits is
+    /// `NotSent(Unsupported)` (decision 0182 item 7).
+    RefreshDeadMan {
+        /// The instrument whose timer it sets.
+        inst: InstrumentId,
+        /// The timer's length, within the venue's declared `min_ttl..=max_ttl`. A codec whose
+        /// request cannot state it exactly refuses it, `NotSent(Unencodable)`, and never rounds
+        /// it: the session counts the market's protection from the length it named.
+        ttl: Duration,
+    },
     Query(QueryOrder),
     /// Ask for the account's fee rates.
     FeeQuery,
@@ -254,7 +266,7 @@ impl VenueCommand {
             | VenueCommand::CancelMany(_)
             | VenueCommand::CancelAll(_)
             | VenueCommand::ArmCancelOnDisconnect(true)
-            | VenueCommand::RefreshDeadMan
+            | VenueCommand::RefreshDeadMan { .. }
             | VenueCommand::Query(_) => true,
             VenueCommand::ArmCancelOnDisconnect(false) | VenueCommand::FeeQuery => false,
         };
@@ -765,10 +777,15 @@ mod tests {
             VenueCommand::CancelMany(vec![cancel]),
             VenueCommand::CancelAll(CancelScope::Instrument(InstrumentId::new(1))),
             VenueCommand::ArmCancelOnDisconnect(true),
-            VenueCommand::RefreshDeadMan,
+            VenueCommand::RefreshDeadMan {
+                inst: InstrumentId::new(1),
+                ttl: Duration::from_secs(30),
+            },
             VenueCommand::Query(query),
         ] {
             assert_eq!(cmd.traffic_class(), safety, "{cmd:?}");
+            // Each carries one item, so the runtime reserves one nonce for it.
+            assert_eq!(cmd.items(), Some(1), "{cmd:?}");
         }
         assert_eq!(class(VenueCommand::FeeQuery), normal);
         // Turning cancel-on-disconnect off removes protection, so it does not ride the safety

@@ -231,6 +231,8 @@ fn session<H: ExecHandler>(
         creds: Secrets::new(),
         acct,
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids,
         ns: OWN_NS,
         specs: fbc_conformance::toy::specs(),
@@ -574,7 +576,7 @@ impl Consumer {
             VenueCommand::Cancel(_) => {
                 format!("cancel {}", script.name(self.cancels(cmd).unwrap()))
             }
-            VenueCommand::RefreshDeadMan => "dead-man refresh".to_owned(),
+            VenueCommand::RefreshDeadMan { .. } => "dead-man refresh".to_owned(),
             other => panic!("the test pushes no {other:?}"),
         }
     }
@@ -662,7 +664,13 @@ impl Decide for Consumer {
                         ladder.push(&self.unrun, f).unwrap();
                         self.tail(1);
                     } else {
-                        ladder.push_control(&self.orders, fbc_oms::ControlCommand::RefreshDeadMan);
+                        ladder.push_control(
+                            &self.orders,
+                            fbc_oms::ControlCommand::RefreshDeadMan {
+                                inst: fbc_core::InstrumentId::new(1),
+                                ttl: std::time::Duration::from_secs(30),
+                            },
+                        );
                         let cid = self.other.mint.mint().unwrap();
                         self.script.borrow_mut().cids.push(("other", cid));
                         let reg = &mut self.other.reg;
@@ -676,7 +684,13 @@ impl Decide for Consumer {
                     if !(self.ended("E") && self.state("D") == OrdState::Open) {
                         return;
                     }
-                    ladder.push_control(&self.unrun, fbc_oms::ControlCommand::RefreshDeadMan);
+                    ladder.push_control(
+                        &self.unrun,
+                        fbc_oms::ControlCommand::RefreshDeadMan {
+                            inst: fbc_core::InstrumentId::new(1),
+                            ttl: std::time::Duration::from_secs(30),
+                        },
+                    );
                     self.tail(1);
                 }
                 Plan::Exit => {

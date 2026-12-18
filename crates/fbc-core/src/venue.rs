@@ -576,8 +576,8 @@ pub trait VenueFactory: Sync + 'static {
     fn md_codec(&self, cfg: &VenueConfig, ep: &EndpointPlan) -> Box<dyn MdCodec>;
     /// The order-entry connections to open under `cfg`; empty for a venue whose order entry is
     /// HTTP only, or that has none. The first carries the orders (commands, the
-    /// cancel-on-disconnect arm, the resync); any others carry what the venue sends apart, such
-    /// as an account stream, each on a stream of its own (decision 0115).
+    /// cancel-on-disconnect arm or the dead-man refreshes, the resync); any others carry what the
+    /// venue sends apart, such as an account stream, each on a stream of its own (decision 0115).
     fn plan_exec(&self, cfg: &VenueConfig) -> Result<Vec<ExecEndpoint>, VenueError>;
     /// An order-entry codec for the account `creds` reach, or `None` for a market-data-only
     /// venue, which drops them unread. It writes client ids in the format its capabilities

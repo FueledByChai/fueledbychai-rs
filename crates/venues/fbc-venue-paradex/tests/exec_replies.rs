@@ -811,7 +811,10 @@ fn a_command_the_encoder_refuses_is_never_held() {
             cancel(OrderRef::Client(cid(1))),
         ]),
         VenueCommand::Query(query),
-        VenueCommand::RefreshDeadMan,
+        VenueCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        },
         VenueCommand::FeeQuery,
     ];
     for (rpc, cmd) in (50..).zip(refused_cmds) {

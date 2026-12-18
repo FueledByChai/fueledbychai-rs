@@ -1553,7 +1553,13 @@ fn the_probe_caps_declare_exactly_what_the_codec_sends() {
             VenueCommand::CancelAll(CancelScope::Instrument(AAPL)),
             unsupported,
         ),
-        (VenueCommand::RefreshDeadMan, unsupported),
+        (
+            VenueCommand::RefreshDeadMan {
+                inst: fbc_core::InstrumentId::new(1),
+                ttl: std::time::Duration::from_secs(30),
+            },
+            unsupported,
+        ),
     ];
     assert_eq!(o.amend, None);
     for (cmd, why) in cases {
@@ -1828,7 +1834,10 @@ fn the_rest() -> Vec<VenueCommand> {
         VenueCommand::CancelMany(vec![cancel(both)]),
         VenueCommand::CancelAll(CancelScope::Account),
         VenueCommand::CancelAll(CancelScope::Instrument(AAPL)),
-        VenueCommand::RefreshDeadMan,
+        VenueCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        },
         VenueCommand::FeeQuery,
         ARM_ON,
         ARM_ON,

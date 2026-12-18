@@ -343,7 +343,7 @@ fn charge_of(cmd: &VenueCommand) -> RateCharge {
         VenueCommand::CancelMany(_) => weighted(OpKind::Cancel, Some(INST_A), 2),
         VenueCommand::CancelAll(_) => RateCharge::one(OpKind::CancelAll, Some(INST_B)),
         VenueCommand::ArmCancelOnDisconnect(_) => RateCharge::one(OpKind::Control, None),
-        VenueCommand::RefreshDeadMan => unreachable!("the toy refreshes no dead-man timer"),
+        VenueCommand::RefreshDeadMan { .. } => unreachable!("the toy refreshes no dead-man timer"),
         VenueCommand::Query(q) => RateCharge::one(OpKind::Query, Some(q.inst)),
         VenueCommand::FeeQuery => RateCharge::one(OpKind::Query, None),
     }
@@ -376,7 +376,10 @@ fn every_command_kind_encodes_through_the_toy_with_a_fixed_encode_ctx() {
     // toy does not declare (its cancel-on-disconnect is per connection).
     for undeclared in [
         VenueCommand::CancelAll(CancelScope::Account),
-        VenueCommand::RefreshDeadMan,
+        VenueCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        },
     ] {
         let refused = encode(&undeclared);
         assert_eq!(
@@ -876,4 +879,117 @@ fn outside_encode_the_toy_signs_nothing_refuses_an_unknown_kind_and_times_a_requ
         outcome: SubmitOutcome::Unknown,
     };
     assert_eq!(sink.0, [(VenueMeta::NONE, unknown)]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The dead-man form (decision 0182).
+// ---------------------------------------------------------------------------------------------
+
+/// A refresh of `inst`'s dead-man timer for `ttl`.
+fn refresh(inst: InstrumentId, ttl: std::time::Duration) -> VenueCommand {
+    VenueCommand::RefreshDeadMan { inst, ttl }
+}
+
+/// The toy's dead-man form writes each refresh as one safety frame carrying its request and
+/// deadline, charged one control unit on its instrument, at each end of the declared range,
+/// with no signer call and nothing from the encode context; it refuses a length outside that
+/// range, one its milliseconds cannot state exactly and an instrument it does not list
+/// `Unencodable`, and an arm or a disarm
+/// `Unsupported`, each with no effect; every other command it writes byte for byte as
+/// the toy does.
+#[test]
+fn the_dead_man_form_refreshes_each_market_takes_no_arm_and_writes_the_rest_as_the_toy() {
+    let (min, max) = (toy::DEAD_MAN_MIN_TTL, toy::DEAD_MAN_MAX_TTL);
+    for (cmd, golden) in [
+        (
+            refresh(INST_A, min),
+            "deadman|rpc=11|sym=TOYA-PERP|ttl=5000",
+        ),
+        (
+            refresh(INST_B, max),
+            "deadman|rpc=11|sym=TOYB-PERP|ttl=900000",
+        ),
+    ] {
+        let recorder = Recorder::default();
+        let mut codec = ToyExec::dead_man(Box::new(recorder.clone()));
+        let encoded = encode_on(&mut codec, &cmd, &ctx());
+        assert!(encoded.result.is_ok(), "{cmd:?}: {:?}", encoded.result);
+        assert_eq!(encoded.text(), golden);
+        let VenueCommand::RefreshDeadMan { inst, .. } = cmd else {
+            unreachable!()
+        };
+        let [
+            Effect::Send {
+                stream,
+                rpc,
+                class,
+                charge,
+                ..
+            },
+        ] = encoded.fx.as_slice()
+        else {
+            panic!("{:?}", encoded.fx);
+        };
+        assert_eq!(*stream, EXEC_STREAM);
+        let deadline = RpcCall {
+            id: RPC,
+            timeout: RPC_TIMEOUT,
+        };
+        assert_eq!(*rpc, Some(deadline));
+        assert_eq!(*class, TrafficClass::Safety);
+        assert_eq!(cmd.traffic_class(), TrafficClass::Safety);
+        assert_eq!(*charge, RateCharge::one(OpKind::Control, Some(inst)));
+        let counted = toy::dead_man_caps()
+            .limits
+            .iter()
+            .any(|l| l.counts(charge, Via::Frame));
+        assert!(counted, "no declared limit counts {cmd:?}");
+        assert!(recorder.seen().is_empty() && encoded.marks.is_empty());
+        // Another context writes the same bytes: a refresh carries no time and no nonce.
+        let again = encode_on(&mut codec, &cmd, &ctx_with(WALL + 1, &[7]));
+        assert_eq!(again.fx, encoded.fx);
+    }
+    let unlisted = InstrumentId::new(99);
+    let refused = [
+        (
+            refresh(INST_A, min - std::time::Duration::from_millis(1)),
+            NotSentReason::Unencodable,
+        ),
+        (
+            refresh(INST_A, max + std::time::Duration::from_millis(1)),
+            NotSentReason::Unencodable,
+        ),
+        // In range, but no whole number of milliseconds, which is what its frame states: never
+        // rounded, since the session counts the length it named.
+        (
+            refresh(INST_A, min + std::time::Duration::from_nanos(1)),
+            NotSentReason::Unencodable,
+        ),
+        (
+            refresh(INST_A, max - std::time::Duration::from_micros(500)),
+            NotSentReason::Unencodable,
+        ),
+        (refresh(unlisted, min), NotSentReason::Unencodable),
+        (
+            VenueCommand::ArmCancelOnDisconnect(true),
+            NotSentReason::Unsupported,
+        ),
+        (
+            VenueCommand::ArmCancelOnDisconnect(false),
+            NotSentReason::Unsupported,
+        ),
+    ];
+    for (cmd, why) in refused {
+        let mut codec = ToyExec::dead_man(Box::new(ToySigner));
+        let encoded = encode_on(&mut codec, &cmd, &ctx());
+        assert_eq!(encoded.result, Err(why), "{cmd:?}");
+        assert!(encoded.fx.is_empty(), "{cmd:?}");
+    }
+    let armless =
+        |(cmd, _): &(VenueCommand, String)| !matches!(cmd, VenueCommand::ArmCancelOnDisconnect(_));
+    for (cmd, golden) in sent().into_iter().filter(armless) {
+        let encoded = encode_on(&mut ToyExec::dead_man(Box::new(ToySigner)), &cmd, &ctx());
+        assert!(encoded.result.is_ok(), "{cmd:?}: {:?}", encoded.result);
+        assert_eq!(encoded.text(), golden, "{cmd:?}");
+    }
 }
