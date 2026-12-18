@@ -1,25 +1,33 @@
 //! FBC-0b29's factory half: Monaco is declared with no order entry (`exec: None`,
-//! `Readiness::Record`, no order-entry codec, endpoint or credential; decision 0180 item 7) and no
-//! feed decoded yet, its matching values as Monaco documents them; both configuration keys are
-//! required with no default and checked; and until the market-data codec lands (FBC-e25h) no feed
-//! is planned and the codec decodes nothing.
+//! `Readiness::Record`, no order-entry codec, endpoint or credential; decision 0180 item 7), its
+//! matching values as Monaco documents them; every configuration key is required with no default
+//! and checked. FBC-e25h's: the market-data feeds and limits its WebSocket has, and `plan_md`
+//! planning connections to `/ws` on the configured origin, each within the 1,024 channels a
+//! connection may hold, the codec it gives writing to the endpoint's stream.
+
+mod common;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use fbc_core::{
-    BookId, ConfigError, ConfigScope, ConnTopology, DecodeError, Effects, Encoding, EndpointPlan,
-    Feed, FeedSource, FieldUnit, FundingCaps, HttpFailure, HttpResponse, HttpTag, Inbound,
-    InboundSpans, InstrumentId, MatchingCaps, MdCaps, MdEvent, MdSink, MdTransport, MonoNs,
-    RawFrame, Readiness, Secrets, SpecTable, SpeedBump, SpeedBumpScope, StpScope, StreamId,
-    Subscription, SymbolError, TimerTag, TouchSourceId, TradeCaps, VenueCaps, VenueConfig,
-    VenueError, VenueFactory, VenueMeta, WallNs, WireUrl, dispatch_market_data,
+    BookCaps, BookId, Cadence, Channel, ConfigError, ConfigScope, ConnTopology, Continuity, Effect,
+    Effects, Encoding, EndpointPlan, ExchTsKind, Feed, FeedSource, FieldUnit, FundingCaps,
+    HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, LimitScope, MatchingCaps, MdCaps,
+    MdTransport, OpKind, QueueModelQuality, RateLimit, RawFrame, Readiness, Secrets, SeqDomain,
+    SpecTable, SpeedBump, SpeedBumpScope, StpScope, StreamId, Subscription, SymbolError, TagSet,
+    TouchSourceCaps, TouchSourceId, TradeCaps, VenueCaps, VenueConfig, VenueError, VenueFactory,
+    WireUrl,
 };
-use fbc_venue_monaco::{KEY_REST_TIMEOUT, KEY_REST_URL, Monaco};
+use fbc_venue_monaco::{
+    BOOK_DEPTH, KEY_REST_TIMEOUT, KEY_REST_URL, KEY_RESUBSCRIBE_WAIT, KEY_WS_URL, Monaco, TOUCH_BBO,
+};
 
-const CONFIG: [(&str, &str); 2] = [
+const CONFIG: [(&str, &str); 4] = [
     (KEY_REST_URL, "https://staging.apimonaco.xyz"),
     (KEY_REST_TIMEOUT, "5000ms"),
+    (KEY_WS_URL, "wss://ws-staging.apimonaco.xyz"),
+    (KEY_RESUBSCRIBE_WAIT, "2000ms"),
 ];
 
 const BTC: InstrumentId = InstrumentId::new(1);
@@ -67,7 +75,7 @@ fn the_factory_declares_no_order_entry_at_record_readiness() {
 }
 
 #[test]
-fn the_caps_declare_no_feed_yet_and_monacos_matching() {
+fn the_caps_declare_the_public_feeds_and_monacos_matching() {
     let expected = VenueCaps {
         exec: None,
         matching: MatchingCaps {
@@ -83,46 +91,104 @@ fn the_caps_declare_no_feed_yet_and_monacos_matching() {
         },
         md: MdCaps {
             encoding: Encoding::Json,
-            touch_sources: Vec::new(),
-            books: Vec::new(),
+            touch_sources: vec![TouchSourceCaps {
+                channel: "bbo",
+                cadence: Cadence::Unknown,
+                seq_domain: SeqDomain::Own,
+                // The exchange's time of the book's step at `book_seq`.
+                ts_kind: ExchTsKind::MatchingEngine,
+                includes_channels: TagSet::of(&[Channel::Public]),
+            }],
+            books: vec![BookCaps {
+                channel: "depth",
+                max_depth: 1_000,
+                cadence: Cadence::Capped(Duration::from_millis(100)),
+                continuity: Continuity::PrevId,
+                windowed: false,
+                rest_anchor: false,
+                includes_channels: TagSet::of(&[Channel::Public]),
+                queue_model: QueueModelQuality::BracketOnly,
+            }],
             trades: TradeCaps {
-                source: FeedSource::None,
-                aggressor: false,
-                trade_id: false,
+                source: FeedSource::Stream,
+                aggressor: true,
+                trade_id: true,
             },
             funding: FundingCaps {
-                source: FeedSource::None,
-                interval_reported: false,
-                next_time_reported: false,
+                source: FeedSource::Stream,
+                interval_reported: true,
+                next_time_reported: true,
             },
-            stats: FeedSource::None,
-            mark: FeedSource::None,
-            index: FeedSource::None,
-            status: FeedSource::None,
+            stats: FeedSource::Stream,
+            mark: FeedSource::Stream,
+            index: FeedSource::Stream,
+            status: FeedSource::Stream,
             ts_precision: Duration::from_millis(1),
+            // 1,024 channels a connection, a subscription taking up to three.
             topology: ConnTopology::Shared {
-                max_subscriptions: Some(1_024),
+                max_subscriptions: Some(341),
             },
             max_conn_lifetime: None,
         },
-        limits: Vec::new(),
+        limits: vec![
+            RateLimit {
+                scope: LimitScope::Connection,
+                ops: TagSet::of(&[OpKind::Subscribe, OpKind::Control]),
+                per: Duration::from_secs(60),
+                units: 1_200,
+            },
+            RateLimit {
+                scope: LimitScope::Ip,
+                ops: TagSet::of(&[OpKind::Connect]),
+                per: Duration::from_secs(60),
+                units: 6,
+            },
+        ],
         exec_limits: None,
         readiness_ceiling: Readiness::Record,
     };
     assert_eq!(Monaco.caps(&config()), Ok(expected));
+    // The touch and the book the codec decodes are the ones the caps declare.
+    assert_eq!((BOOK_DEPTH, TOUCH_BBO), (BookId(0), TouchSourceId(0)));
 }
 
 #[test]
 fn the_schema_names_every_key_the_venue_reads() {
     let schema = Monaco.config_schema();
     let keys: Vec<_> = schema.iter().map(|f| f.key).collect();
-    assert_eq!(keys, [KEY_REST_URL, KEY_REST_TIMEOUT]);
     assert_eq!(
-        (KEY_REST_URL, KEY_REST_TIMEOUT),
-        ("monaco.rest_url", "monaco.rest_timeout")
+        keys,
+        [
+            KEY_REST_URL,
+            KEY_REST_TIMEOUT,
+            KEY_WS_URL,
+            KEY_RESUBSCRIBE_WAIT
+        ]
+    );
+    assert_eq!(
+        (
+            KEY_REST_URL,
+            KEY_REST_TIMEOUT,
+            KEY_WS_URL,
+            KEY_RESUBSCRIBE_WAIT
+        ),
+        (
+            "monaco.rest_url",
+            "monaco.rest_timeout",
+            "monaco.ws_url",
+            "monaco.resubscribe_wait"
+        )
     );
     let units: Vec<_> = schema.iter().map(|f| f.unit).collect();
-    assert_eq!(units, [FieldUnit::Dimensionless, FieldUnit::Duration]);
+    assert_eq!(
+        units,
+        [
+            FieldUnit::Dimensionless,
+            FieldUnit::Duration,
+            FieldUnit::Dimensionless,
+            FieldUnit::Duration
+        ]
+    );
     assert!(schema.iter().all(|f| f.scope == ConfigScope::Process));
     assert!(schema.iter().all(|f| !f.doc.is_empty()));
     // No host is written into the schema's text: the consumer configures it.
@@ -173,12 +239,29 @@ fn an_invalid_origin_or_timeout_is_refused() {
         (KEY_REST_URL, "http://staging.apimonaco.xyz"),
         (KEY_REST_URL, "http://10.0.0.1:8080"),
         (KEY_REST_URL, "http://[2001:db8::1]"),
+        (KEY_WS_URL, "https://ws-staging.apimonaco.xyz"),
+        (KEY_WS_URL, "ws-staging.apimonaco.xyz"),
+        (KEY_WS_URL, "wss://"),
+        (KEY_WS_URL, "wss://ws-staging.apimonaco.xyz/ws"),
+        (KEY_WS_URL, "wss://ws-staging.apimonaco.xyz?x=1"),
+        (KEY_WS_URL, "wss://user@ws-staging.apimonaco.xyz"),
+        (KEY_WS_URL, "wss://ws-staging.apimonaco.xyz:0"),
+        (KEY_WS_URL, "wss://[::1"),
+        // Plain WebSocket only to a loopback test stub.
+        (KEY_WS_URL, "ws://ws-staging.apimonaco.xyz"),
+        (KEY_WS_URL, "ws://10.0.0.1:8080"),
         (KEY_REST_TIMEOUT, "5s"),
         (KEY_REST_TIMEOUT, "5000"),
         (KEY_REST_TIMEOUT, "ms"),
         (KEY_REST_TIMEOUT, "0ms"),
         (KEY_REST_TIMEOUT, "+5ms"),
         (KEY_REST_TIMEOUT, "99999999999999999999ms"),
+        (KEY_RESUBSCRIBE_WAIT, "2s"),
+        (KEY_RESUBSCRIBE_WAIT, "2000"),
+        (KEY_RESUBSCRIBE_WAIT, "ms"),
+        (KEY_RESUBSCRIBE_WAIT, "0ms"),
+        (KEY_RESUBSCRIBE_WAIT, "-5ms"),
+        (KEY_RESUBSCRIBE_WAIT, "99999999999999999999ms"),
     ] {
         let mut cfg = config();
         cfg.insert(key, value);
@@ -208,46 +291,150 @@ fn an_invalid_origin_or_timeout_is_refused() {
         assert!(Monaco.caps(&cfg).is_ok(), "{origin}");
         assert!(Monaco.discover(&cfg).is_ok(), "{origin}");
     }
+    for origin in [
+        "wss://ws.apimonaco.xyz",
+        "wss://ws-staging.apimonaco.xyz/",
+        "wss://[2001:db8::1]:443",
+        "ws://127.0.0.1:9000",
+        "ws://localhost",
+        "ws://[::1]:3456",
+    ] {
+        let mut cfg = config();
+        cfg.insert(KEY_WS_URL, origin);
+        assert!(Monaco.caps(&cfg).is_ok(), "{origin}");
+    }
+}
+
+fn ws_url(plan: &EndpointPlan) -> &str {
+    match &plan.transport {
+        MdTransport::Socket { url } => url.as_str(),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
-fn plan_md_plans_nothing_and_refuses_every_feed_until_the_codec_lands() {
+fn plan_md_plans_one_connection_to_ws_on_the_origin() {
     let cfg = config();
-    let specs = SpecTable::new();
+    let specs = common::specs();
     assert_eq!(
         Monaco.plan_md(&cfg, &specs, &BTreeSet::new()),
         Ok(Vec::new())
     );
-    for feed in [
-        Feed::Book(BookId(0)),
-        Feed::Touch(TouchSourceId(0)),
-        Feed::Trades,
-        Feed::Mark,
-        Feed::Index,
-        Feed::Funding,
-        Feed::Stats,
+    let subs: BTreeSet<_> = common::every_feed(BTC)
+        .into_iter()
+        .chain(common::every_feed(common::ETH))
+        .collect();
+    let plans = Monaco.plan_md(&cfg, &specs, &subs).unwrap();
+    let [plan] = plans.as_slice() else {
+        panic!("{plans:?}")
+    };
+    assert_eq!(plan.stream, StreamId(0));
+    assert_eq!(ws_url(plan), "wss://ws-staging.apimonaco.xyz/ws");
+    assert_eq!(plan.subs, subs.iter().copied().collect::<Vec<_>>());
+    // A trailing slash on the origin, and a loopback stub.
+    for (origin, url) in [
+        (
+            "wss://ws-staging.apimonaco.xyz/",
+            "wss://ws-staging.apimonaco.xyz/ws",
+        ),
+        ("ws://127.0.0.1:9000", "ws://127.0.0.1:9000/ws"),
     ] {
-        let s = sub(feed);
-        assert_eq!(
-            Monaco.plan_md(&cfg, &specs, &BTreeSet::from([s])),
-            Err(VenueError::UnsupportedFeed(s)),
-            "{feed:?}"
-        );
+        let mut cfg = config();
+        cfg.insert(KEY_WS_URL, origin);
+        let plans = Monaco.plan_md(&cfg, &specs, &subs).unwrap();
+        assert_eq!(ws_url(&plans[0]), url, "{origin}");
     }
-}
-
-/// A sink that keeps what it is handed.
-#[derive(Default)]
-struct Kept(Vec<MdEvent>);
-
-impl MdSink for Kept {
-    fn push(&mut self, _meta: VenueMeta, event: MdEvent) {
-        self.0.push(event);
+    // The codec it gives writes to the endpoint's stream.
+    let mut codec = Monaco.md_codec(&cfg, plan);
+    let mut fx = Effects::new();
+    codec
+        .subscribe(&[sub(Feed::Trades)], &[], &specs, &mut fx)
+        .unwrap();
+    match fx.take().as_slice() {
+        [Effect::Send { stream, .. }] => assert_eq!(*stream, StreamId(0)),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
-fn the_codec_refuses_every_subscription_and_decodes_nothing() {
+fn plan_md_refuses_a_feed_it_cannot_decode_or_an_instrument_it_cannot_name() {
+    let cfg = config();
+    let specs = common::specs();
+    for bad in [
+        sub(Feed::Book(BookId(1))),
+        sub(Feed::Touch(TouchSourceId(1))),
+    ] {
+        assert_eq!(
+            Monaco.plan_md(&cfg, &specs, &BTreeSet::from([sub(Feed::Trades), bad])),
+            Err(VenueError::UnsupportedFeed(bad))
+        );
+    }
+    let unknown = Subscription {
+        inst: InstrumentId::new(99),
+        feed: Feed::Trades,
+    };
+    assert_eq!(
+        Monaco.plan_md(&cfg, &specs, &BTreeSet::from([unknown])),
+        Err(VenueError::UnknownInstrument(unknown.inst))
+    );
+    assert_eq!(
+        Monaco.plan_md(&cfg, &SpecTable::new(), &BTreeSet::from([sub(Feed::Mark)])),
+        Err(VenueError::UnknownInstrument(BTC))
+    );
+}
+
+#[test]
+fn plan_md_splits_a_set_past_341_subscriptions_or_1024_channels_keeping_each_market_whole() {
+    let cfg = config();
+    let specs = common::many_specs(400);
+    // Each market's book takes three channels (its depth and the two its status comes from):
+    // 341 markets are 341 subscriptions and 1,023 channels, and the 342nd starts a second
+    // connection.
+    let subs: BTreeSet<_> = specs.iter().map(|s| common::book_sub(s.id)).collect();
+    let plans = Monaco.plan_md(&cfg, &specs, &subs).unwrap();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(
+        plans.iter().map(|p| p.stream).collect::<Vec<_>>(),
+        [StreamId(0), StreamId(1)]
+    );
+    assert_eq!(plans[0].subs.len(), 341);
+    assert_eq!(plans[1].subs.len(), 59);
+    assert!(
+        plans
+            .iter()
+            .all(|p| ws_url(p) == "wss://ws-staging.apimonaco.xyz/ws")
+    );
+    // Every feed of a market: five channels, seven subscriptions. The caps declare at most 341
+    // subscriptions a connection, so 48 markets (336 subscriptions, 240 channels) fill one.
+    let subs: BTreeSet<_> = specs
+        .iter()
+        .take(205)
+        .flat_map(|s| common::every_feed(s.id))
+        .collect();
+    let plans = Monaco.plan_md(&cfg, &specs, &subs).unwrap();
+    assert_eq!(
+        plans.iter().map(|p| p.subs.len()).collect::<Vec<_>>(),
+        [48 * 7, 48 * 7, 48 * 7, 48 * 7, 13 * 7]
+    );
+    let caps = Monaco.caps(&cfg).unwrap();
+    let ConnTopology::Shared {
+        max_subscriptions: Some(most),
+    } = caps.md.topology
+    else {
+        panic!("{:?}", caps.md.topology)
+    };
+    assert!(plans.iter().all(|p| p.subs.len() <= most as usize));
+    // A market's subscriptions are never split across connections.
+    for (i, plan) in plans.iter().enumerate() {
+        let here: BTreeSet<_> = plan.subs.iter().map(|s| s.inst).collect();
+        for other in &plans[i + 1..] {
+            assert!(other.subs.iter().all(|s| !here.contains(&s.inst)));
+        }
+    }
+}
+
+#[test]
+fn the_codec_holds_no_credential() {
     let cfg = config();
     let ep = EndpointPlan {
         stream: StreamId(0),
@@ -256,58 +443,13 @@ fn the_codec_refuses_every_subscription_and_decodes_nothing() {
         },
         subs: Vec::new(),
     };
-    let mut codec = Monaco.md_codec(&cfg, &ep);
-    let specs = SpecTable::new();
-    let mut fx = Effects::new();
-    codec.on_open(&mut fx);
-    assert!(fx.is_empty());
-    assert_eq!(codec.subscribe(&[], &[], &specs, &mut fx), Ok(()));
-    let trades = sub(Feed::Trades);
-    let mark = sub(Feed::Mark);
-    assert_eq!(
-        codec.subscribe(&[trades, mark], &[], &specs, &mut fx),
-        Err(VenueError::UnsupportedFeed(trades))
-    );
-    assert_eq!(
-        codec.subscribe(&[], &[mark], &specs, &mut fx),
-        Err(VenueError::UnsupportedFeed(mark))
-    );
-    assert!(fx.is_empty());
-    let caps = Monaco.caps(&cfg).unwrap();
-    let mut sink = Kept::default();
-    let frame = r#"{"type":"Snapshot"}"#;
-    let decoded = dispatch_market_data(&caps, |scope| {
-        codec.on_frame(RawFrame::Text(frame), scope, &specs, &mut sink, &mut fx)
-    });
-    assert_eq!(
-        decoded,
-        Err(DecodeError::Malformed("no Monaco feed is decoded yet"))
-    );
-    let answered = dispatch_market_data(&caps, |scope| {
-        codec.on_http(
-            HttpTag(1),
-            Err(HttpFailure::NotSent),
-            scope,
-            &specs,
-            &mut sink,
-            &mut fx,
-        )
-    });
-    assert_eq!(
-        answered,
-        Err(DecodeError::Malformed(
-            "no Monaco market-data request is made"
-        ))
-    );
-    codec.on_timer(TimerTag(1), MonoNs(1), WallNs(1), &mut sink, &mut fx);
-    assert!(sink.0.is_empty());
-    assert!(fx.is_empty());
-    assert_eq!(codec.keepalive(), None);
+    let codec = Monaco.md_codec(&cfg, &ep);
     let response = HttpResponse {
         status: 200,
         headers: &[],
         body: b"{}",
     };
+    let frame = r#"{"type":"Pong"}"#;
     assert_eq!(
         codec.redact_inbound(Inbound::Frame(RawFrame::Text(frame))),
         InboundSpans::NONE

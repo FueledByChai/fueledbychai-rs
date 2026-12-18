@@ -395,11 +395,12 @@ holds two of them for one pull request. The rules after the three roles bind all
   ingest stamp to write done, off Linux read from the session's journal and labelled so),
   `crates/venues/fbc-venue-hibachi` with its market-data-only factory, discovery, caps,
   `/ws/market` codec (0129) and status poll (0130) and its offline signer (`src/sign`, built
-  from `Secrets` by `src/auth`), `crates/venues/fbc-venue-monaco` with its discovery-only
-  factory (0180), `crates/fbc-live` with its link, its classifier of cancels not
-  ours, its sizing, its sweep, its positions comparison and its stream check (`src/link.rs`,
-  `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`, `src/reconcile.rs`, the
-  samples' glue moved there, 0155) and its Exit path (`src/exit.rs`, 0172), and
+  from `Secrets` by `src/auth`), `crates/venues/fbc-venue-monaco` with its market-data-only
+  factory, discovery and public `/ws` codec (0180), `crates/fbc-live` with its link, its
+  classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
+  check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
+  `src/reconcile.rs`, the samples' glue moved there, 0155) and its Exit path (`src/exit.rs`,
+  0172), and
   `crates/fbc-examples` with the owner-run samples; the rest are planned.
   Members are the `crates/fbc-*` and `crates/venues/fbc-*` globs, and `fixtures/` is excluded
   from the workspace:
@@ -1267,7 +1268,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     book, a Binance USD-M symbol's `bookTicker` and diff-depth book, and a Hibachi contract's
     `ask_bid_price` touch, trades and `orderbook` book (FBC-9o7e: the contract read first
     through the venue's discovery, its open or closed state, each trading status its status poll
-    reports (FBC-1632) and its socket codec's counts printed, `examples/md_watch/hibachi.rs`) through `MdVenue`, one `MdBooks` per venue, a line per
+    reports (FBC-1632) and its socket codec's counts printed, `examples/md_watch/hibachi.rs`),
+    and a Monaco perpetual's `bbo` touch, trades, `depth` book and trading status (FBC-e25h: the
+    pair read first through the venue's paged discovery, its `User-Agent` sent in clear,
+    `examples/md_watch/monaco.rs`) through `MdVenue`, one `MdBooks` per venue, a line per
     update; no order, no credential (`tests/md_watch.rs`); and
     `examples/testnet_trade/` (FBC-x69b): Paradex TESTNET only (the URLs, exactly the testnet's
     or a loopback stub's at `/v1`, and the chain id checked before anything connects), an
@@ -2209,38 +2213,87 @@ holds two of them for one pull request. The rules after the three roles bind all
     and hands over an initialized `HibachiSigner` (`auth::order_signer`), which no codec calls
     yet (FBC-x7bi); held to the Java oracle's vectors and the docs' worked examples in
     `fixtures/hibachi/signing/`, with no key or signed payload in a log line or error
-    (`tests/no_leak.rs`)), and `crates/venues/fbc-venue-monaco` (discovery only so far,
-    FBC-0b29, decision 0180: `exec: None` and `Readiness::Record` caps in `src/caps.rs` citing
-    Monaco's pages, every feed `None` or empty, JSON, millisecond timestamps, 1,024 channels a
-    connection and no lifetime stated; the hold on every order and replace that is not
-    post-only declared at the deployment maximum, 100 ms (50 ms today, set per deployment and
-    reported by no endpoint), as `SpeedBumpScope::AllButCancels`, which overstates it since
-    post-only orders, RFQ and the operator's closes are not held either; self-trade prevention
-    across a wallet's accounts (`StpScope::Owner`); no rate limit for its public reads; its two
-    keys in `src/config.rs`, `monaco.rest_url` (`https://`, or `http://` to a loopback host
-    only, then `host[:port]` and nothing more) and `monaco.rest_timeout` (whole milliseconds,
-    zero refused), each required with no default and no host in its source; `plan_md` planning
-    nothing for an empty set and refusing every feed, and a codec in `src/md.rs` that decodes
-    nothing, until FBC-e25h; no Java-era ticker rule (`SymbolError::NoRule`); and discovery in
-    `src/discover.rs` from `GET /api/v1/market/pairs`, 100 a page from page 1, each page a round
-    the one before names (0048) read as 0183 says, every request carrying a fixed `User-Agent`
-    and no filter: page 1's `totalPages` (required, at most 10000) the pages read and no more;
-    the answer refused when a later page states another `totalPages` or `total`, a page states
-    a `page` other than the one asked or a `pageSize` other than 100 or `totalCapped` `true`, a
-    page holds more than 100 pairs, a page past `totalPages` holds any, or a perpetual's `id` is
-    one already read, in any case; a short page or a `total` above the pairs read read; a row
-    whose `marketType` is not exactly `MARGIN` left out unread, a `SPOT` row sharing a
-    perpetual's symbol and a row of a type Monaco adds later included; of each perpetual, its
-    UUID (8-4-4-4-12) the native id, `BASE/QUOTE` the venue symbol and asset key, the quote
-    the settlement currency, `tickSize` and `quantityStepSize` the exact price grid and size
-    step, a missing one refusing the answer as missing and a malformed, zero or negative one as
-    malformed, by its field's name, the order sizes whole steps a `Lots` holds, `isActive`
-    `true` trading and `false`, absent or `null` not (the `marketStatus` that can halt a live
-    pair is FBC-e25h's), of perpetuals sharing a symbol the live one, none when none is live
-    and two live refusing the answer, `max_open_orders` 500 a market (Monaco's current default,
-    set per deployment and reported by no endpoint), and no minimum notional, signing
-    parameters, funding schedule or session calendar; held to the hand-built
-    `fixtures/monaco/rest/` in `tests/discover.rs`, and its factory in `tests/factory.rs`).
+    (`tests/no_leak.rs`)), and `crates/venues/fbc-venue-monaco` (market data only, FBC-0b29 and
+    FBC-e25h, decision 0180: `exec: None` and `Readiness::Record` caps in `src/caps.rs` citing
+    Monaco's pages: the `depth` book (1,000 levels a side, `Capped` at its 100 ms batches, `PrevId`
+    continuity, not windowed, no REST anchor, bracket-only), the `bbo` touch (`Cadence::Unknown`,
+    its own sequence, `ExchTsKind::MatchingEngine`, its `timestamp_ms` the exchange's time of the
+    book's step at `book_seq`), trades with aggressor and id, funding with its interval and next
+    time, stats, mark, index and status all `FeedSource::Stream`, JSON, millisecond timestamps, one
+    shared connection of at most 341 subscriptions (1,024 channels, three a subscription at most)
+    and no lifetime stated, the client's frames 1,200 a minute a connection and connections 6 a
+    minute an IP; the hold on every order and replace that is not post-only declared at the
+    deployment maximum, 100 ms (50 ms today, set per deployment and reported by no endpoint), as
+    `SpeedBumpScope::AllButCancels`, which overstates it since post-only orders, RFQ and the
+    operator's closes are not held either; self-trade prevention across a wallet's accounts
+    (`StpScope::Owner`); no rate limit for its public reads; its four keys in `src/config.rs`,
+    `monaco.rest_url` (`https://`, or `http://` to a loopback host only, then `host[:port]` and
+    nothing more), `monaco.rest_timeout` (whole milliseconds, zero refused), `monaco.ws_url`
+    (`wss://`, or `ws://` to a loopback host only, the same shape) and `monaco.resubscribe_wait`
+    (whole milliseconds, zero refused), each required with no default and no host in its source;
+    `plan_md` (`src/md/`, FBC-e25h) one connection to `/ws` on that origin, nothing for an empty
+    set, a set past 341 subscriptions or 1,024 channels split by whole markets, every subscription
+    checked first; and the codec `MonacoMd`, each market named by its pair's UUID:
+    `depth:{id}:MARGIN`, `bbo:{id}:MARGIN`, `trades:{id}`, and `market_stats:{id}` and
+    `instrument:{id}` for every market with any subscription, the two its trading status comes from,
+    each channel subscribed with the first subscription needing it and unsubscribed with the last,
+    one frame of at most 1,024 channels, charged; each frame read whole before anything is pushed or
+    held, one not as documented refused and changing nothing, but a `market_stats` or `instrument`
+    frame refused only when it names no market; `depth` each Snapshot replacing the book, a live
+    frame at or below the held `book_seq` passed over, one whose `prev_book_seq` is at or below it
+    applied and one above it gapping that book alone, then the codec's own unsubscribe and
+    subscribe, the next Snapshot healing it, a live frame in sequence that would leave the book
+    crossed taken as one lost, a live frame's levels as many as changed (the 1,000-level cap a
+    Snapshot's), a level beyond an incomplete side's deepest dropped and counted and a side so
+    emptied gapped and resubscribed, a `stale` frame applied and counted; `bbo` a Touch only past
+    the held `book_seq` or from a Snapshot, a crossed or half-sized one pushing none and gapping a
+    Touch in force; trades live only (a Snapshot's past trades pushed none of, its cursor the key
+    held), keyed `(seq, match_index)`, a broken link gapping the feed and resubscribing it, the
+    aggressor the side opposite `maker_side`; each of its own resubscribes waiting
+    `monaco.resubscribe_wait` on a timer for that channel's Snapshot or a `SNAPSHOT_UNAVAILABLE`
+    naming it, then asking one reconnect an epoch, counted; `market_stats` its `market_status` read
+    first and on its own, then each value of a feed the market subscribes on its own, one that
+    cannot be read leaving out its own feed's event alone, counted: mark, index, funding (`rate_e12`
+    exact per its interval, a unit read by inference as `src/md/stats.rs` says, one finer left out
+    unrounded and counted, the rest of the frame taken; 0131) and stats; the trading status once per
+    change, the more restrictive of `market_status` and the `instrument` row, halted while either
+    source cannot be read (a `market_stats` frame of the market whose status is absent, not a string
+    or unlisted, or whose stats cannot be told the market's; a row of it that cannot be read; an
+    unlisted `Error` code on either channel) until that channel's next good frame, halted when a
+    status channel is refused, and halted on a row whose tick, size step or smallest order, or
+    largest order where the spec states one, differs from the spec in force (its book, touch and
+    trades gapped and their frames passed over) until a row matches the spec in force again, the
+    next row or the row kept judged by the spec passed with a book, touch or trades frame, its book,
+    touch and trades channels then subscribed again; an `Error` refusing its channel's subscriptions
+    (0042), a market left with none having its `market_stats` and `instrument` channels unsubscribed
+    and nothing more reported, or, for `SNAPSHOT_UNAVAILABLE` and a code the pages do not list,
+    gapping its feed, one naming a market this connection asked for and let go counted and one
+    naming a market it never asked for refused; `{"type":"Ping"}` every 10 s; its counts on
+    `MonacoMd::counts` and its own copy of each book, which the book built from its events equals,
+    on `MonacoMd::book_copy`; no Java-era ticker rule (`SymbolError::NoRule`); and discovery in
+    `src/discover.rs` from `GET /api/v1/market/pairs`, 100 a page from page 1, each page a round the
+    one before names (0048) read as 0183 says, every request carrying a fixed `User-Agent` and no
+    filter: page 1's `totalPages` (required, at most 10000) the pages read and no more; the answer
+    refused when a later page states another `totalPages` or `total`, a page states a `page` other
+    than the one asked or a `pageSize` other than 100 or `totalCapped` `true`, a page holds more
+    than 100 pairs, a page past `totalPages` holds any, or a perpetual's `id` is one already read,
+    in any case; a short page or a `total` above the pairs read read; a row whose `marketType` is
+    not exactly `MARGIN` left out unread, a `SPOT` row sharing a perpetual's symbol and a row of a
+    type Monaco adds later included; of each perpetual, its UUID (8-4-4-4-12) the native id,
+    `BASE/QUOTE` the venue symbol and asset key, the quote the settlement currency, `tickSize` and
+    `quantityStepSize` the exact price grid and size step, a missing one refusing the answer as
+    missing and a malformed, zero or negative one as malformed, by its field's name, the order sizes
+    whole steps a `Lots` holds, `isActive` `true` trading and `false`, absent or `null` not (the
+    `marketStatus` that can halt a live pair is the codec's), of perpetuals sharing a symbol the
+    live one, none when none is live and two live refusing the answer, `max_open_orders` 500 a
+    market (Monaco's current default, set per deployment and reported by no endpoint), and no
+    minimum notional, signing parameters, funding schedule or session calendar; held to the
+    hand-built `fixtures/monaco/rest/` in `tests/discover.rs`, its factory in `tests/factory.rs`,
+    and its codec to the hand-built `fixtures/monaco/md/` (`tests/md_book.rs`,
+    `tests/md_topics.rs`), the named conformance suite on `fixtures/monaco/conformance/`
+    (`tests/conformance.rs`), and a stub test on a paused clock with decoder replay of its journal
+    (`tests/md_stub.rs`, `fbc-runtime`, `fbc-conformance`, `fbc-journal`, `fbc-book` and tokio as
+    dev-dependencies)).
   - Dependency direction (design §3): `fbc-core`, `fbc-book`, `fbc-oms`, `fbc-journal` and
     `fbc-sim` never depend on a venue crate; a venue crate depends on `fbc-core` and protocol
     crates only. Nothing here depends on the private consumer. `scripts/check-deps.sh` holds
@@ -2281,6 +2334,10 @@ holds two of them for one pull request. The rules after the three roles bind all
   `GET /api/v1/market/pairs` in the shape Monaco's OpenAPI document gives, every id and token
   contract made up and patterned, its README citing each field's page and saying what each pair
   pins.
+  `fixtures/monaco/md/` (marked `SYNTHETIC`) holds hand-built `/ws` frames, one per file, in the
+  shapes Monaco's WebSocket and market-data channel pages give, on the pairs of
+  `fixtures/monaco/rest/`, its README citing each shape; and `fixtures/monaco/conformance/`
+  (marked `SYNTHETIC`) the conformance suite's cases built from them.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
   balance, a stop order and the `get_order_response` that answers an order query, which no

@@ -1,0 +1,1 @@
+{"type":"Event","channel":"depth:5f0e0000-0000-4000-8000-000000000003:MARGIN","data":{"trading_pair_id":"5f0e0000-0000-4000-8000-000000000003","trading_mode":"MARGIN","book_seq":51,"prev_book_seq":50,"timestamp_ms":1760013297200,"bids":[],"asks":[{"price":"3000.15","quantity":"1","order_count":1}],"stale":false}}
