@@ -171,7 +171,8 @@ comes from, and prints:
   order's). A trade lost prints `HEALTH monaco <symbol> trades gap`, and the channel is
   subscribed again.
 - `STATUS monaco <symbol> <status>`: the pair's trading status, once each time it changes, the
-  more restrictive of `market_stats`' and `instrument`'s; halted while either cannot be read.
+  more restrictive of `market_stats`' and `instrument`'s, either alone as soon as it is more
+  restrictive than trading and trading only once both agree; halted while either cannot be read.
 
 The codec pings every 10 s and a stream silent for 30 s is reported stale and reconnected.
 The defaults are `--monaco-rest https://apimonaco.xyz`, `--monaco-ws wss://ws.apimonaco.xyz`

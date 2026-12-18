@@ -36,7 +36,9 @@
 //!   `FeedHealth::Stale` says nothing arrived, and the runtime's silence alarm says that
 //!   (decision 0033). The REST book is never a base for it [WS].
 //! - `bbo` ([`bbo`]): a [`MdEvent::Touch`] from each frame whose `book_seq` is past the one
-//!   held, and from every Snapshot, a side `null` being empty. A frame whose bid is at or above
+//!   held, and from every Snapshot, a side whose price and size are both `null` being empty
+//!   (each of the four keys must be present, so a frame that leaves a side out is refused and
+//!   never erases the touch or advances the `book_seq` held). A frame whose bid is at or above
 //!   its ask, or with a side's price or size alone, pushes no Touch and is counted, and while a
 //!   Touch is in force it is invalidated with `Health { feed: Touch, h: Gap }` until the next
 //!   frame that gives one, as Hibachi's touch is.
@@ -51,31 +53,41 @@
 //! - `market_stats` ([`stats`]): each frame replaces the last. Its `market_status` is read first
 //!   and on its own; then each value of the feeds the market subscribes (the channel is held for
 //!   the status whatever is subscribed), each on its own, so a value that cannot be read leaves
-//!   out only its own feed's event, counted, and never the status. [`MdEvent::Mark`] and
-//!   [`MdEvent::Index`] when present; [`MdEvent::Funding`] from `funding_rate` exactly, in units
+//!   out only its own feed's event, counted, and never the status. A value a perpetual's frame
+//!   always carries is one that cannot be read when absent or `null`; only `open_interest` may
+//!   be left out ("until known"), and it is never `null` either [MKT]. [`MdEvent::Mark`] and
+//!   [`MdEvent::Index`]; [`MdEvent::Funding`] from `funding_rate` exactly, in units
 //!   of 1e-12 per `funding_interval_seconds` (a unit the page does not state: [`stats`] says how
 //!   it is inferred), its `next` from `funding_timestamp`; a rate finer than 1e-12 is never
 //!   rounded: that Funding is left out and counted, the rest of the frame still taken.
 //!   [`MdEvent::Stats`] from `daily_quote_token_volume` and `open_interest`, each exactly or not
 //!   at all.
-//! - The trading status ([`status`]): [`MdEvent::Status`] once per change, the more restrictive
-//!   of `market_stats`' `market_status` and `instrument`'s row. A source that cannot be read is
-//!   halted: a `market_stats` frame of the market whose status is absent, not a string or not
-//!   one the pages list, or whose stats cannot be told to be the market's, and an `instrument`
-//!   row of it that cannot be read, each until that channel's next good frame. A market whose
-//!   status channel the venue refuses is reported halted, since its status can no longer be read;
-//!   a row whose grids or sizes differ from the spec in force is reported halted, its book,
-//!   touch and trades gapped and their frames passed over, until a row matches the spec in force
-//!   again: the next row the venue sends, or the row kept, judged by the spec passed with a book,
-//!   touch or trades frame (one the consumer discovered afresh). Then the codec subscribes the
-//!   book, touch and trades channels it holds again, so that their snapshots rebuild them.
+//! - The trading status ([`status`]): [`MdEvent::Status`] once per change, the more restrictive of
+//!   `market_stats`' `market_status` and `instrument`'s row, either alone as soon as it is more
+//!   restrictive than trading (post-only included) and trading only once both have been read and
+//!   agree (decision 0130 item 1). A source that cannot be read is halted: a `market_stats` frame
+//!   of the market whose status is absent, not a string or not one the pages list, or whose stats
+//!   cannot be told to be the market's, and an `instrument` row of it that cannot be read, each
+//!   until that channel's next good frame. A market whose status channel the venue refuses is
+//!   reported halted, since its status can no longer be read; a row whose grids or sizes differ
+//!   from the spec in force is reported halted, its book, touch and trades gapped and their frames
+//!   passed over, until a row matches the spec in force again: the next row the venue sends, or the
+//!   row kept, judged by the spec passed with a book, touch or trades frame (one the consumer
+//!   discovered afresh). Then the codec subscribes the book, touch and trades channels it holds
+//!   again, so that their snapshots rebuild them.
 //!
 //! A frame is read whole before anything is pushed or held, and one that is not as documented is
 //! refused (`DecodeError`), changing nothing: a depth frame refused leaves the `book_seq` held as
-//! it was, so the next frame finds the gap. A `market_stats` or `instrument` frame is refused
-//! only when it names no market (its `data` not the documented envelope, or no `trading_pair_id`
-//! the codec can read); one that names the market is taken as the status rules above say.
-//! `Subscribed`, `Unsubscribed` and `Pong` push nothing.
+//! it was, so the next frame finds the gap. A key is never read as `null`, nor `null` as a key left
+//! out ([`json`]): a field the pages type as "or `null`" (a bbo side's price and size, the trades
+//! cursor and `prev_match_index`) must be present, `null` meaning what the page says; one the pages
+//! say may be omitted (`open_interest`, an `Error`'s `channel`) is never `null`; and every other
+//! field read must be present and not `null`, a live `depth` or `bbo` frame's `timestamp_ms` and
+//! `stale`, a live bbo frame's `prev_book_seq`, a trade's `prev_seq` and an `instrument` row's
+//! `max_order_size` among them. A `market_stats` or `instrument` frame is refused only when it
+//! names no market (its `data` not the documented envelope, or no `trading_pair_id` the codec can
+//! read); one that names the market is taken as the status rules above say. `Subscribed`,
+//! `Unsubscribed` and `Pong` push nothing.
 //!
 //! An `Error` naming a channel held refuses its subscriptions as the venue refused them
 //! (`Health { h: Refused }`, decision 0042, nothing retried) for `AUTH_REQUIRED`,
@@ -87,7 +99,8 @@
 //! channel halts the market until that channel's next good frame. An `Error` naming a channel of
 //! a market this connection asked for and no longer holds is an answer in flight, counted; one
 //! naming a market it never asked for answers no request it sent and is refused. An `Error`
-//! naming no channel, and a frame `type` the codec does not know, are counted and change nothing.
+//! with no `channel` key (a connection-wide failure [WS]), and a frame `type` the codec does not
+//! know, are counted and change nothing; a `channel` that is `null` is refused.
 //!
 //! Each resubscribe of the codec's own arms a timer of `monaco.resubscribe_wait`
 //! ([`crate::KEY_RESUBSCRIBE_WAIT`]). If it fires before that channel's Snapshot, or a
@@ -246,15 +259,16 @@ pub struct MonacoMdCounts {
     pub trade_gaps: u64,
     /// Mark or index prices too precise for an exact price: not pushed.
     pub inexact_prices: u64,
-    /// Mark or index prices of a subscribed feed not as the pages state them (absent, empty, not
-    /// a plain decimal string, negative): not pushed.
+    /// Mark or index prices of a subscribed feed not as the pages state them (absent, `null`,
+    /// empty, not a plain decimal string, negative): not pushed.
     pub unreadable_prices: u64,
-    /// Funding values of a subscribed feed not as the pages state them (a rate not a plain
-    /// decimal string, an interval absent, zero or not a whole number, a next settlement time not
-    /// one): no funding pushed.
+    /// Funding values of a subscribed feed not as the pages state them (a rate, an interval or a
+    /// next settlement time absent or `null`, a rate not a plain decimal string, an interval zero
+    /// or not a whole number, a next settlement time not one): no funding pushed.
     pub unreadable_funding: u64,
-    /// Volumes and open interests of a subscribed feed not as the pages state them: each left out
-    /// of the stats.
+    /// Volumes and open interests of a subscribed feed not as the pages state them (a volume absent
+    /// or `null`, an open interest `null`, either not a plain decimal string): each left out of the
+    /// stats. An open interest left out, as the pages say it is until known, is none known.
     pub unreadable_stats: u64,
     /// `market_stats` frames of a market held from which its stats cannot be told (a snapshot
     /// listing it twice, a live frame whose inner stats are absent, not an object or of no or
@@ -948,25 +962,23 @@ fn on_stats(
         if !wanted(feed) {
             continue;
         }
-        match stats::unsigned(stats, key).map(|px| px.map(PxExact::from_decimal)) {
+        match stats::unsigned(stats, key).map(PxExact::from_decimal) {
             Err(_) => counts.unreadable_prices += 1,
-            Ok(None) => {}
-            Ok(Some(None)) => counts.inexact_prices += 1,
-            Ok(Some(Some(px))) if feed == Feed::Mark => sink.push(none, MdEvent::Mark { inst, px }),
-            Ok(Some(Some(px))) => sink.push(none, MdEvent::Index { inst, px }),
+            Ok(None) => counts.inexact_prices += 1,
+            Ok(Some(px)) if feed == Feed::Mark => sink.push(none, MdEvent::Mark { inst, px }),
+            Ok(Some(px)) => sink.push(none, MdEvent::Index { inst, px }),
         }
     }
     if wanted(Feed::Funding) {
         match stats::funding(stats) {
             Err(_) => counts.unreadable_funding += 1,
-            Ok(None) => {}
-            Ok(Some(f)) => match stats::rate_e12(f.rate) {
+            Ok(f) => match stats::rate_e12(f.rate) {
                 Some(rate_e12) => {
                     let funding = MdEvent::Funding {
                         inst,
                         rate_e12,
-                        interval: f.interval,
-                        next: f.next,
+                        interval: Some(f.interval),
+                        next: Some(f.next),
                     };
                     sink.push(none, funding);
                 }
@@ -980,16 +992,15 @@ fn on_stats(
                 counts.unreadable_stats += 1;
                 None
             }
-            Ok(volume) => match volume.map(stats::nanos) {
-                Some(Some(nanos)) => Some(Money::new(nanos, spec.quote_ccy)),
-                Some(None) => {
+            Ok(volume) => match stats::nanos(volume) {
+                Some(nanos) => Some(Money::new(nanos, spec.quote_ccy)),
+                None => {
                     counts.volume_too_fine += 1;
                     None
                 }
-                None => None,
             },
         };
-        let oi = match stats::unsigned(stats, "open_interest") {
+        let oi = match stats::open_interest(stats) {
             Err(_) => {
                 counts.unreadable_stats += 1;
                 None

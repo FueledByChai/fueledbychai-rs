@@ -2239,54 +2239,62 @@ holds two of them for one pull request. The rules after the three roles bind all
     each channel subscribed with the first subscription needing it and unsubscribed with the last,
     one frame of at most 1,024 channels, charged; each frame read whole before anything is pushed or
     held, one not as documented refused and changing nothing, but a `market_stats` or `instrument`
-    frame refused only when it names no market; `depth` each Snapshot replacing the book, a live
+    frame refused only when it names no market, a key never read as `null` nor `null` as a key
+    left out (a field the pages type "or `null`" present, `null` meaning what they say; one they say
+    may be omitted never `null`; every other field read present and not `null`, a live frame's
+    `timestamp_ms` and `stale` among them); `depth` each Snapshot replacing the book, a live
     frame at or below the held `book_seq` passed over, one whose `prev_book_seq` is at or below it
     applied and one above it gapping that book alone, then the codec's own unsubscribe and
     subscribe, the next Snapshot healing it, a live frame in sequence that would leave the book
     crossed taken as one lost, a live frame's levels as many as changed (the 1,000-level cap a
     Snapshot's), a level beyond an incomplete side's deepest dropped and counted and a side so
     emptied gapped and resubscribed, a `stale` frame applied and counted; `bbo` a Touch only past
-    the held `book_seq` or from a Snapshot, a crossed or half-sized one pushing none and gapping a
-    Touch in force; trades live only (a Snapshot's past trades pushed none of, its cursor the key
-    held), keyed `(seq, match_index)`, a broken link gapping the feed and resubscribing it, the
-    aggressor the side opposite `maker_side`; each of its own resubscribes waiting
+    the held `book_seq` or from a Snapshot, a side empty only when its price and size are both
+    `null`, a frame leaving either key of a side out refused, so it erases no touch and advances no
+    `book_seq`, a crossed or half-sized one pushing none and gapping a Touch in force; trades live
+    only (a Snapshot's past trades pushed none of, its cursor the key held), keyed
+    `(seq, match_index)`, a broken link gapping the feed and resubscribing it, the aggressor the
+    side opposite `maker_side`; each of its own resubscribes waiting
     `monaco.resubscribe_wait` on a timer for that channel's Snapshot or a `SNAPSHOT_UNAVAILABLE`
     naming it, then asking one reconnect an epoch, counted; `market_stats` its `market_status` read
     first and on its own, then each value of a feed the market subscribes on its own, one that
-    cannot be read leaving out its own feed's event alone, counted: mark, index, funding (`rate_e12`
-    exact per its interval, a unit read by inference as `src/md/stats.rs` says, one finer left out
-    unrounded and counted, the rest of the frame taken; 0131) and stats; the trading status once per
-    change, the more restrictive of `market_status` and the `instrument` row, halted while either
-    source cannot be read (a `market_stats` frame of the market whose status is absent, not a string
-    or unlisted, or whose stats cannot be told the market's; a row of it that cannot be read; an
-    unlisted `Error` code on either channel) until that channel's next good frame, halted when a
-    status channel is refused, and halted on a row whose tick, size step or smallest order, or
-    largest order where the spec states one, differs from the spec in force (its book, touch and
-    trades gapped and their frames passed over) until a row matches the spec in force again, the
-    next row or the row kept judged by the spec passed with a book, touch or trades frame, its book,
-    touch and trades channels then subscribed again; an `Error` refusing its channel's subscriptions
-    (0042), a market left with none having its `market_stats` and `instrument` channels unsubscribed
-    and nothing more reported, or, for `SNAPSHOT_UNAVAILABLE` and a code the pages do not list,
-    gapping its feed, one naming a market this connection asked for and let go counted and one
-    naming a market it never asked for refused; `{"type":"Ping"}` every 10 s; its counts on
-    `MonacoMd::counts` and its own copy of each book, which the book built from its events equals,
-    on `MonacoMd::book_copy`; no Java-era ticker rule (`SymbolError::NoRule`); and discovery in
-    `src/discover.rs` from `GET /api/v1/market/pairs`, 100 a page from page 1, each page a round the
-    one before names (0048) read as 0183 says, every request carrying a fixed `User-Agent` and no
-    filter: page 1's `totalPages` (required, at most 10000) the pages read and no more; the answer
-    refused when a later page states another `totalPages` or `total`, a page states a `page` other
-    than the one asked or a `pageSize` other than 100 or `totalCapped` `true`, a page holds more
-    than 100 pairs, a page past `totalPages` holds any, or a perpetual's `id` is one already read,
-    in any case; a short page or a `total` above the pairs read read; a row whose `marketType` is
-    not exactly `MARGIN` left out unread, a `SPOT` row sharing a perpetual's symbol and a row of a
-    type Monaco adds later included; of each perpetual, its UUID (8-4-4-4-12) the native id,
-    `BASE/QUOTE` the venue symbol and asset key, the quote the settlement currency, `tickSize` and
-    `quantityStepSize` the exact price grid and size step, a missing one refusing the answer as
-    missing and a malformed, zero or negative one as malformed, by its field's name, the order sizes
-    whole steps a `Lots` holds, `isActive` `true` trading and `false`, absent or `null` not (the
-    `marketStatus` that can halt a live pair is the codec's), of perpetuals sharing a symbol the
-    live one, none when none is live and two live refusing the answer, `max_open_orders` 500 a
-    market (Monaco's current default, set per deployment and reported by no endpoint), and no
+    cannot be read leaving out its own feed's event alone, counted, a value a perpetual's frame
+    always carries absent or `null` one that cannot be read, `open_interest` alone left out until
+    known: mark, index, funding (`rate_e12` exact per its interval, a unit read by inference as
+    `src/md/stats.rs` says, one finer left out unrounded and counted, the rest of the frame taken;
+    0131) and stats; the trading status once per change, the more restrictive of `market_status` and
+    the `instrument` row, either alone as soon as it is more restrictive than trading (post-only
+    included), trading only once both have been read and agree, halted while either source cannot be
+    read (a `market_stats` frame of the market whose status is absent, not a string or unlisted, or
+    whose stats cannot be told the market's; a row of it that cannot be read, its `max_order_size`
+    absent or `null` included; an unlisted `Error` code on either channel) until that channel's next
+    good frame, halted when a status channel is refused, and halted on a row whose tick, size step
+    or smallest order, or largest order where the spec states one, differs from the spec in force
+    (its book, touch and trades gapped and their frames passed over) until a row matches the spec in
+    force again, the next row or the row kept judged by the spec passed with a book, touch or trades
+    frame, its book, touch and trades channels then subscribed again; an `Error` refusing its
+    channel's subscriptions (0042), a market left with none having its `market_stats` and
+    `instrument` channels unsubscribed and nothing more reported, or, for `SNAPSHOT_UNAVAILABLE` and
+    a code the pages do not list, gapping its feed, one naming a market this connection asked for
+    and let go counted and one naming a market it never asked for refused; `{"type":"Ping"}` every
+    10 s; its counts on `MonacoMd::counts` and its own copy of each book, which the book built from
+    its events equals, on `MonacoMd::book_copy`; no Java-era ticker rule (`SymbolError::NoRule`);
+    and discovery in `src/discover.rs` from `GET /api/v1/market/pairs`, 100 a page from page 1, each
+    page a round the one before names (0048) read as 0183 says, every request carrying a fixed
+    `User-Agent` and no filter: page 1's `totalPages` (required, at most 10000) the pages read and
+    no more; the answer refused when a later page states another `totalPages` or `total`, a page
+    states a `page` other than the one asked or a `pageSize` other than 100 or `totalCapped` `true`,
+    a page holds more than 100 pairs, a page past `totalPages` holds any, or a perpetual's `id` is
+    one already read, in any case; a short page or a `total` above the pairs read read; a row whose
+    `marketType` is not exactly `MARGIN` left out unread, a `SPOT` row sharing a perpetual's symbol
+    and a row of a type Monaco adds later included; of each perpetual, its UUID (8-4-4-4-12) the
+    native id, `BASE/QUOTE` the venue symbol and asset key, the quote the settlement currency,
+    `tickSize` and `quantityStepSize` the exact price grid and size step, a missing one refusing the
+    answer as missing and a malformed, zero or negative one as malformed, by its field's name, the
+    order sizes whole steps a `Lots` holds, `isActive` `true` trading and `false`, absent or `null`
+    not (the `marketStatus` that can halt a live pair is the codec's), of perpetuals sharing a
+    symbol the live one, none when none is live and two live refusing the answer, `max_open_orders`
+    500 a market (Monaco's current default, set per deployment and reported by no endpoint), and no
     minimum notional, signing parameters, funding schedule or session calendar; held to the
     hand-built `fixtures/monaco/rest/` in `tests/discover.rs`, its factory in `tests/factory.rs`,
     and its codec to the hand-built `fixtures/monaco/md/` (`tests/md_book.rs`,

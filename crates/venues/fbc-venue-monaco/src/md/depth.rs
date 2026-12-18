@@ -292,16 +292,14 @@ pub(crate) fn snapshot(
 /// A live frame's `data`, read whole.
 pub(crate) fn update(data: &Obj, spec: &InstrumentSpec, uuid: &str) -> Result<Update, DecodeError> {
     market(data, uuid)?;
-    let ts = json::opt_uint(data, "timestamp_ms")?
-        .map(|ms| json::exch_millis(ms, "timestamp_ms"))
-        .transpose()?;
+    let ts = json::exch_millis(json::uint(data, "timestamp_ms")?, "timestamp_ms")?;
     Ok(Update {
         seq: json::uint(data, "book_seq")?,
         prev: json::uint(data, "prev_book_seq")?,
-        ts,
+        ts: Some(ts),
         bids: levels(data, "bids", BookSide::Bid, spec, false)?,
         asks: levels(data, "asks", BookSide::Ask, spec, false)?,
-        stale: json::opt_bool(data, "stale")?.unwrap_or(false),
+        stale: json::boolean(data, "stale")?,
     })
 }
 

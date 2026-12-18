@@ -3,7 +3,11 @@
 //! market's whole state, replacing the last: a live frame's `data` is `trading_pair_id` and the
 //! stats under `data`, and, as the page says, "A per-market subscription gets one element: that
 //! market's latest complete frame, in the live per-market `data.data` shape." Every decimal is a
-//! string, and a field not yet known (`open_interest`, `last_funding_time`) is omitted.
+//! string. "Optional fields are omitted, not `null`", and of those read here only
+//! `open_interest` is optional on a perpetual: it is "Omitted, never zero, until known, while
+//! every other field still arrives." So each other value read here must be present and none may
+//! be `null`; absent or `null`, it is a value that cannot be read, as one not as documented is.
+//! An `open_interest` left out is none known, and a `null` one cannot be read.
 //!
 //! Read here: `market_status` first and on its own, then, only for the feeds the market
 //! subscribes, each value on its own: `mark_price` and `index_price` (the oracle's mark and
@@ -38,8 +42,8 @@ const E9: i64 = 1_000_000_000;
 pub(crate) struct Funding {
     /// The rate, a fraction per interval.
     pub rate: Decimal,
-    pub interval: Option<Duration>,
-    pub next: Option<WallNs>,
+    pub interval: Duration,
+    pub next: WallNs,
 }
 
 /// `market_status` as a trading status: `TRADABLE` trading, `POST_ONLY` post-only, and
@@ -60,35 +64,35 @@ pub(crate) fn status(stats: &Obj) -> (TradingStatus, bool) {
     market_status(stats.get("market_status").and_then(Value::as_str))
 }
 
-/// The plain, non-negative decimal string `key` states, `None` when absent.
-pub(crate) fn unsigned(stats: &Obj, key: &'static str) -> Result<Option<Decimal>, DecodeError> {
-    json::opt_text(stats, key)?
-        .map(|t| json::unsigned(t, key))
+/// The plain, non-negative decimal string `key` states, a field every frame of a perpetual
+/// carries.
+pub(crate) fn unsigned(stats: &Obj, key: &'static str) -> Result<Decimal, DecodeError> {
+    json::unsigned(json::text(stats, key)?, key)
+}
+
+/// `open_interest`, the plain, non-negative decimal string, `None` when it is left out as the
+/// page says it is until known.
+pub(crate) fn open_interest(stats: &Obj) -> Result<Option<Decimal>, DecodeError> {
+    json::opt_text(stats, "open_interest")?
+        .map(|t| json::unsigned(t, "open_interest"))
         .transpose()
 }
 
-/// The funding `stats` states, `None` when it states no `funding_rate`: the rate a signed plain
-/// decimal string, the interval a whole number of seconds above zero and the next settlement
-/// epoch milliseconds, each when present.
-pub(crate) fn funding(stats: &Obj) -> Result<Option<Funding>, DecodeError> {
-    let Some(rate) = json::opt_text(stats, "funding_rate")? else {
-        return Ok(None);
+/// The funding `stats` states, every frame of a perpetual carrying all three of its fields: the
+/// rate a signed plain decimal string, the interval a whole number of seconds above zero and the
+/// next settlement epoch milliseconds.
+pub(crate) fn funding(stats: &Obj) -> Result<Funding, DecodeError> {
+    let rate = json::signed(json::text(stats, "funding_rate")?, "funding_rate")?;
+    let interval = match json::uint(stats, "funding_interval_seconds")? {
+        0 => return Err(malformed("funding_interval_seconds")),
+        s => Duration::from_secs(s),
     };
-    let rate = json::signed(rate, "funding_rate")?;
-    let interval = json::opt_uint(stats, "funding_interval_seconds")?
-        .map(|s| match s {
-            0 => Err(malformed("funding_interval_seconds")),
-            s => Ok(Duration::from_secs(s)),
-        })
-        .transpose()?;
-    let next = json::opt_uint(stats, "funding_timestamp")?
-        .map(|ms| json::wall_millis(ms, "funding_timestamp"))
-        .transpose()?;
-    Ok(Some(Funding {
+    let next = json::wall_millis(json::uint(stats, "funding_timestamp")?, "funding_timestamp")?;
+    Ok(Funding {
         rate,
         interval,
         next,
-    }))
+    })
 }
 
 /// `rate` in units of 1e-12, `None` when it is finer than that or too large: never rounded.

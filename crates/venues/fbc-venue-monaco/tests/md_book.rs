@@ -9,7 +9,9 @@ mod common;
 
 use common::*;
 use fbc_book::BookState;
-use fbc_core::{BookSide, Effect, ExchNs, ExchTsKind, MdEvent, OpKind, RateCharge, Ticks};
+use fbc_core::{
+    BookSide, DecodeError, Effect, ExchNs, ExchTsKind, MdEvent, OpKind, RateCharge, Ticks,
+};
 use fbc_venue_monaco::BOOK_DEPTH;
 use serde_json::{Value, json};
 
@@ -444,14 +446,42 @@ fn a_stale_frame_is_applied_and_counted() {
 }
 
 #[test]
-fn a_live_frame_without_its_time_carries_none() {
-    let mut d = btc_book();
-    d.feed("depth_snapshot_2");
-    d.feed("depth_121");
-    let events = d.try_text(&frame("depth_no_time")).unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].0.exch_ts, None);
-    assert_eq!(events[0].0.venue_seq, Some(122));
+fn a_live_frame_without_its_time_or_staleness_is_refused() {
+    // MKT, Depth: a live frame's `timestamp_ms` is an integer and its `stale` a boolean, each on
+    // every frame and neither `null`. Absent or `null`, each refuses the frame, which changes
+    // nothing: no time is made up and no frame is taken as fresh that does not say so.
+    let mut variants = vec![("no timestamp_ms", json("depth_no_time"))];
+    for key in ["timestamp_ms", "stale"] {
+        let mut absent = json("depth_stale");
+        absent["data"].as_object_mut().unwrap().remove(key);
+        variants.push((key, absent));
+        let mut null = json("depth_stale");
+        null["data"][key] = Value::Null;
+        variants.push((key, null));
+    }
+    for (what, variant) in variants {
+        let mut d = btc_book();
+        d.feed("depth_snapshot_2");
+        d.feed("depth_121");
+        let before = d.book(BTC).canonical_bytes();
+        let counts = d.counts();
+        assert_eq!(
+            d.try_text(&variant.to_string()).unwrap_err(),
+            DecodeError::Malformed(if what == "stale" {
+                "stale"
+            } else {
+                "timestamp_ms"
+            }),
+            "{what} {variant}"
+        );
+        assert_eq!(d.book(BTC).canonical_bytes(), before, "{what}");
+        assert_eq!(d.counts(), counts, "{what}");
+        // The `book_seq` held is 121 still: the frame in sequence after it is taken, its time
+        // the venue's.
+        let events = d.try_text(&frame("depth_stale")).unwrap();
+        assert_eq!(events.len(), 1, "{what}");
+        assert!(events[0].0.exch_ts.is_some(), "{what}");
+    }
 }
 
 /// Variants of `depth_121`, and frames in sequence after it, each malformed.
