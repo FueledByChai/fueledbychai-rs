@@ -7,7 +7,7 @@ program's flags.
 
 | Program | What it does |
 | --- | --- |
-| `md_watch` | Prints live Paradex, Binance USD-M and Hibachi touches and books through fbc-runtime. No orders, no credentials. See below. |
+| `md_watch` | Prints live Paradex, Binance USD-M, Hibachi and Monaco touches and books through fbc-runtime. No orders, no credentials. See below. |
 | `testnet_trade` | Paradex TESTNET only: places one post-only order well away from the touch through fbc-oms, cancels it, Stops, drains its session and audits after it (FBC-x69b; FBC-s3p2, decision 0169). |
 | `testnet_quote` | A plumbing test, not a strategy: keeps one post-only order a side a fixed offset behind the touch through fbc-oms's execution planner, cancel-and-replace only, until Ctrl-C, `--duration` or `--cycles`, then Stops (FBC-elg7). Paradex TESTNET, or with `--mainnet` a supervised short session on Paradex MAINNET (FBC-tyft). See below. |
 | `paradex_testnet_acceptance` | Paradex TESTNET only: FBC-8xr's acceptance run. It writes the evidence report that the snapshot-trust decision (FBC-2f7w) cites (FBC-xji8). |
@@ -29,6 +29,7 @@ drives each venue's wiring against the conformance stub on 127.0.0.1 with hand-b
 ```text
 cargo run -p fbc-examples --example md_watch -- --paradex BTC-USD-PERP --binance BTCUSDT
 cargo run -p fbc-examples --example md_watch -- --hibachi ETH/USDT-P --binance ETHUSDT
+cargo run -p fbc-examples --example md_watch -- --monaco BTC/USDC --top 5
 ```
 
 **Hibachi** (FBC-9o7e). `--hibachi <SYMBOL>` first reads the contract from
@@ -148,6 +149,37 @@ ticket of its own.
 
 Record only the conclusion in the queue. The run's lines, prices, sizes, counts and timings stay
 in the owner's private notes, as the 2026-10-22 capture's did (decisions 0001, 0009).
+
+**Monaco** (FBC-e25h). `--monaco <SYMBOL>` first reads the pair from
+`GET /api/v1/market/pairs` on `--monaco-rest`, every page of it, through `fbc-venue-monaco`'s
+discovery, each request carrying its fixed `User-Agent`: the perpetual listed under the symbol
+(the live one, where several share it), its pair id, tick and step, so nothing is decoded on a
+grid of md_watch's own. A symbol the read keeps no perpetual under (none listed, or several and
+none live) is refused before anything connects; one whose one perpetual is inactive is read,
+and its status shows it halted. Then it subscribes the pair's `bbo`, `trades` and `depth` channels on `/ws` of
+`--monaco-ws`, the codec adding the `market_stats` and `instrument` channels its trading status
+comes from, and prints:
+
+- `TOUCH monaco <symbol> bbo`: the venue's own touch, from each frame past the one it holds.
+  One whose bid is at or above its ask, or that sizes one side alone, prints no line; one that
+  follows a touch in force prints `HEALTH monaco <symbol> bbo gap` instead.
+- `BOOK monaco <symbol> depth`: the book's touch and, with `--top`, its best levels. A lost
+  frame, or one that would leave the book crossed, prints `HEALTH monaco <symbol> depth gap`;
+  the codec subscribes the channel again and the next snapshot heals the book. md_watch sets
+  `monaco.resubscribe_wait` to 2 s: a resubscribe no snapshot answers by then reconnects.
+- `TRADE monaco <symbol>`: each live trade, the side the taker's (the one opposite the resting
+  order's). A trade lost prints `HEALTH monaco <symbol> trades gap`, and the channel is
+  subscribed again.
+- `STATUS monaco <symbol> <status>`: the pair's trading status, once each time it changes, the
+  more restrictive of `market_stats`' and `instrument`'s; halted while either cannot be read.
+
+The codec pings every 10 s and a stream silent for 30 s is reported stale and reconnected.
+The defaults are `--monaco-rest https://apimonaco.xyz`, `--monaco-ws wss://ws.apimonaco.xyz`
+(Monaco's mainnet; its testnet is `https://staging.apimonaco.xyz` and
+`wss://ws-staging.apimonaco.xyz`) and `--monaco-timeout 5000`, each page's wait. Nothing has run
+it against Monaco yet: its test drives the wiring against the conformance stub with the
+hand-built frames of `fixtures/monaco/md/`, so the owner's first run is its first against the
+venue, and what it shows stays in the owner's private notes (decisions 0001, 0009).
 
 ## mainnet_smoke
 

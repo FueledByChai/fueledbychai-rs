@@ -6,14 +6,15 @@ use rust_decimal::Decimal;
 
 /// The help text `--help` prints.
 pub const USAGE: &str = "\
-md_watch: prints live Paradex, Binance USD-M and Hibachi touches and top-of-book through
-fbc-runtime. It never sends an order and never reads a credential.
+md_watch: prints live Paradex, Binance USD-M, Hibachi and Monaco touches and top-of-book
+through fbc-runtime. It never sends an order and never reads a credential.
 
 Usage: cargo run -p fbc-examples --example md_watch -- [OPTIONS]
 
 Examples:
   cargo run -p fbc-examples --example md_watch -- --paradex BTC-USD-PERP --binance BTCUSDT
   cargo run -p fbc-examples --example md_watch -- --hibachi ETH/USDT-P --binance ETHUSDT
+  cargo run -p fbc-examples --example md_watch -- --monaco BTC/USDC --top 5
 
 Markets (at least one):
   --paradex <MARKET>      Paradex market, e.g. BTC-USD-PERP: its bbo, trades and deltas book
@@ -22,6 +23,10 @@ Markets (at least one):
                           orderbook book from the anonymous /ws/market feed; its tick, step,
                           book granularity, status and session calendar are read first from
                           GET /market/exchange-info on --hibachi-rest
+  --monaco <SYMBOL>       Monaco perpetual, e.g. BTC/USDC: its bbo touch, trades and depth book
+                          from the public /ws feed, and its trading status; its pair id, tick
+                          and step are read first from GET /api/v1/market/pairs on
+                          --monaco-rest
 
 Options:
   --socks5 <HOST:PORT>    connect through this SOCKS5 proxy, which resolves the venues' names
@@ -67,17 +72,28 @@ Options:
                           reopening it knows of, for the call auction Hibachi may run then, in
                           seconds (default 900, the 15 minutes the call-auction docs' example
                           runs)
+  --monaco-rest <URL>     Monaco REST origin, read first for the pair
+                          (default https://apimonaco.xyz;
+                          testnet: https://staging.apimonaco.xyz)
+  --monaco-ws <URL>       Monaco WebSocket origin; md_watch connects to /ws on it
+                          (default wss://ws.apimonaco.xyz;
+                          testnet: wss://ws-staging.apimonaco.xyz)
+  --monaco-timeout <MS>   how long each page of the pair read waits, in milliseconds
+                          (default 5000)
   -h, --help              print this help
 
-A market is spelled as the venue spells it: a Paradex market in ASCII letters, digits and
-'-', as typed (BTC-USD-PERP, kBONK-USD-PERP), a Binance symbol in capitals, digits and '-'
-(BTCUSDT), a Hibachi contract in ASCII letters, digits, '/' and '-', as typed (ETH/USDT-P); a
-frame for any other spelling would be refused, so md_watch refuses the spelling instead. A
-price or size off its grid is refused as a decode error, and its frame prints nothing. The
-default Paradex and Binance grids are the finest either venue publishes (8 decimal places), so
-every market decodes without looking its grid up; giving the market's own tick and step only
-makes the refusal stricter. A Hibachi contract's grids are its own, as Hibachi lists it, and a
-contract it does not list is refused before anything connects.
+A market is spelled as the venue spells it: a Paradex market in ASCII letters, digits and '-',
+as typed (BTC-USD-PERP, kBONK-USD-PERP), a Binance symbol in capitals, digits and '-'
+(BTCUSDT), a Hibachi contract or a Monaco pair in ASCII letters, digits, '/' and '-', as typed
+(ETH/USDT-P, BTC/USDC); a frame for any other spelling would be refused, so md_watch refuses
+the spelling instead. A price or size off its grid is refused as a decode error, and its frame
+prints nothing. The default Paradex and Binance grids are the finest either venue publishes (8
+decimal places), so every market decodes without looking its grid up; giving the market's own
+tick and step only makes the refusal stricter. A Hibachi contract's grids are its own, as
+Hibachi lists it, and a contract it does not list is refused before anything connects, and so
+is a Monaco symbol the pair read keeps no perpetual under (none listed, or several and none
+live): Monaco names its pairs on the wire by id, read first. A symbol whose one perpetual is
+inactive is read, and its status shows it halted.
 
 Lines:
   TOUCH <venue> <market> <channel> bid <px> x <size> ask <px> x <size> mid <px> spread <bps>bps
@@ -103,7 +119,9 @@ Lines:
                                                connection (none when nothing was counted)
   STATUS <venue> <market> <trading|post-only|reduce-only|cancel-only|halted|delisted>
                                                the market's trading status, once each time
-                                               it changes: for Hibachi, as the status poll
+                                               it changes: for Monaco, from its market_stats
+                                               and instrument channels; for Hibachi, as the
+                                               status poll
                                                reports it from its reads every
                                                --hibachi-status, halted between reads at a
                                                published maintenance window's begin, a
@@ -149,6 +167,17 @@ pub const HIBACHI_STATUS_S: u64 = 60;
 /// says which status a contract shows during one (FBC-vg2n).
 pub const HIBACHI_AUCTION_HALT_S: u64 = 900;
 
+/// Monaco's origins on mainnet, as its testnet page lists them beside the staging ones
+/// (`fbc-venue-monaco`'s `monaco.rest_url` and `monaco.ws_url`, which take an origin: discovery
+/// reads `/api/v1/market/pairs` on the first, and the feed is `/ws` on the second).
+pub const MONACO_REST: &str = "https://apimonaco.xyz";
+pub const MONACO_WS: &str = "wss://ws.apimonaco.xyz";
+/// How long each page of the pair read waits, as the Hibachi contract read does.
+pub const MONACO_TIMEOUT_MS: u64 = 5_000;
+/// How long the codec waits for the snapshot a resubscribe of its own asks for before it asks
+/// for a reconnect (`monaco.resubscribe_wait`): 2 s, as `--hibachi-retry`'s default.
+pub const MONACO_RESUBSCRIBE_WAIT_MS: u64 = 2_000;
+
 /// The deepest `--top`: Paradex's book channel carries 15 levels per side.
 pub const MAX_TOP: usize = 15;
 
@@ -187,6 +216,16 @@ pub struct HibachiOpts {
     pub auction_halt_s: u64,
 }
 
+/// A Monaco perpetual and how its market data is read: every key `fbc-venue-monaco`'s
+/// configuration requires.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonacoOpts {
+    pub symbol: String,
+    pub rest: String,
+    pub ws: String,
+    pub timeout_ms: u64,
+}
+
 /// What to watch and how.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -194,6 +233,7 @@ pub struct Options {
     pub paradex_touch: ParadexTouch,
     pub binance: Option<Market>,
     pub hibachi: Option<HibachiOpts>,
+    pub monaco: Option<MonacoOpts>,
     pub proxy: ProxyConfig,
     pub seconds: Option<u64>,
     pub top: usize,
@@ -229,6 +269,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let mut hibachi_retry_ms = HIBACHI_RETRY_MS;
     let mut hibachi_status_s = HIBACHI_STATUS_S;
     let mut hibachi_auction_halt_s = HIBACHI_AUCTION_HALT_S;
+    let mut monaco = None;
+    let mut monaco_rest = MONACO_REST.to_owned();
+    let mut monaco_ws = MONACO_WS.to_owned();
+    let mut monaco_timeout_ms = MONACO_TIMEOUT_MS;
     let finest: Decimal = FINEST.parse().expect("a decimal");
     let mut grids = [finest; 4];
     let mut args = args.into_iter();
@@ -246,6 +290,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--paradex" => paradex = Some(symbol(&flag, value()?, Spelling::Paradex)?),
             "--binance" => binance = Some(symbol(&flag, value()?, Spelling::Binance)?),
             "--hibachi" => hibachi = Some(symbol(&flag, value()?, Spelling::Hibachi)?),
+            "--monaco" => monaco = Some(symbol(&flag, value()?, Spelling::Monaco)?),
             "--paradex-touch" => {
                 paradex_touch = match value()?.as_str() {
                     "bbo" => ParadexTouch::Bbo,
@@ -298,13 +343,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--hibachi-retry" => hibachi_retry_ms = millis(&flag, &value()?)?,
             "--hibachi-status" => hibachi_status_s = secs(&flag, &value()?)?,
             "--hibachi-auction-halt" => hibachi_auction_halt_s = secs(&flag, &value()?)?,
+            "--monaco-rest" => monaco_rest = value()?,
+            "--monaco-ws" => monaco_ws = value()?,
+            "--monaco-timeout" => monaco_timeout_ms = millis(&flag, &value()?)?,
             _ => return Err(format!("unknown argument {flag}; --help lists them")),
         }
     }
-    if paradex.is_none() && binance.is_none() && hibachi.is_none() {
+    if paradex.is_none() && binance.is_none() && hibachi.is_none() && monaco.is_none() {
         return Err(
-            "name a market: --paradex <MARKET>, --binance <SYMBOL>, --hibachi <SYMBOL>, or more \
-             than one"
+            "name a market: --paradex <MARKET>, --binance <SYMBOL>, --hibachi <SYMBOL>, \
+             --monaco <SYMBOL>, or more than one"
                 .to_owned(),
         );
     }
@@ -321,11 +369,18 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         status_s: hibachi_status_s,
         auction_halt_s: hibachi_auction_halt_s,
     });
+    let monaco = monaco.map(|symbol| MonacoOpts {
+        symbol,
+        rest: monaco_rest,
+        ws: monaco_ws,
+        timeout_ms: monaco_timeout_ms,
+    });
     Ok(Parsed::Watch(Box::new(Options {
         paradex: market(paradex, grids[0], grids[1]),
         paradex_touch,
         binance: market(binance, grids[2], grids[3]),
         hibachi,
+        monaco,
         proxy,
         seconds,
         top,
@@ -349,6 +404,11 @@ enum Spelling {
     /// perpetual `<underlying>/<quote>-P` (`ETH/USDT-P`), and the contract's read refuses a
     /// spelling it does not list before anything subscribes.
     Hibachi,
+    /// ASCII letters, digits, `/` and `-`, passed through as typed: Monaco names a pair
+    /// `<base>/<quote>` (`BTC/USDC`), and the pair read refuses, before anything subscribes, a
+    /// symbol it keeps no perpetual under (none listed, or several and none live); one whose one
+    /// perpetual is inactive is read, and shows halted.
+    Monaco,
 }
 
 /// A market as its venue spells it on the wire, or why it is not.
@@ -365,6 +425,10 @@ fn symbol(flag: &str, value: String, spelling: Spelling) -> Result<String, Strin
         Spelling::Hibachi => (
             |b: &u8| b.is_ascii_alphabetic() || *b == b'/',
             "letters, digits, '/' and '-', e.g. ETH/USDT-P",
+        ),
+        Spelling::Monaco => (
+            |b: &u8| b.is_ascii_alphabetic() || *b == b'/',
+            "letters, digits, '/' and '-', e.g. BTC/USDC",
         ),
     };
     if value

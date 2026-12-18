@@ -1,9 +1,9 @@
 //! md_watch's wiring: one fbc-runtime `MdVenue` per venue asked for, each with the venue's
-//! factory, a configuration and spec table built from the command line (Hibachi's spec read from
-//! the venue first, `hibachi.rs`), and explicit reconnect pacing, liveness and write-stall
-//! settings; a handler per venue that keeps the books (`MdBooks`, one fbc-book book per channel)
-//! and prints a line per update. No order is built or sent, and no credential is read: every
-//! venue's market data here is public.
+//! factory, a configuration and spec table built from the command line (Hibachi's and Monaco's
+//! specs read from the venue first, `hibachi.rs` and `monaco.rs`), and explicit reconnect
+//! pacing, liveness and write-stall settings; a handler per venue that keeps the books
+//! (`MdBooks`, one fbc-book book per channel) and prints a line per update. No order is built or
+//! sent, and no credential is read: every venue's market data here is public.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -28,14 +28,16 @@ use fbc_venue_binance_usdm::{
     TOUCH_BOOK_TICKER,
 };
 use fbc_venue_hibachi::{BOOK_ORDERBOOK, HibachiMdCounts, TOUCH_ASK_BID_PRICE};
+use fbc_venue_monaco::{BOOK_DEPTH, Monaco, TOUCH_BBO};
 use fbc_venue_paradex::ParadexFactory;
 use fbc_venue_paradex::factory::MD_URL;
 use fbc_venue_paradex::md::{BBO, BBO_INTERACTIVE, DELTAS};
 use rust_decimal::Decimal;
 use tokio::sync::Notify;
 
-use crate::args::{HibachiOpts, Market, Options, ParadexTouch};
+use crate::args::{HibachiOpts, Market, MonacoOpts, Options, ParadexTouch};
 use crate::hibachi::{self, Listed, Tally};
+use crate::monaco;
 
 /// Where the lines go: standard output when run, a buffer under test.
 pub type Out = Rc<RefCell<dyn Write>>;
@@ -74,17 +76,19 @@ impl Sink {
     }
 }
 
-/// The Paradex market's, the Binance symbol's and the Hibachi contract's instrument ids; each
-/// venue has its own spec table, and the ids differ so a line can never be printed under the
-/// wrong one.
+/// The Paradex market's, the Binance symbol's, the Hibachi contract's and the Monaco pair's
+/// instrument ids; each venue has its own spec table, and the ids differ so a line can never be
+/// printed under the wrong one.
 pub const PARADEX_INST: InstrumentId = InstrumentId::new(1);
 pub const BINANCE_INST: InstrumentId = InstrumentId::new(2);
 pub const HIBACHI_INST: InstrumentId = InstrumentId::new(3);
+pub const MONACO_INST: InstrumentId = InstrumentId::new(4);
 
 /// Each venue's connection numbers, disjoint on the one ingest clock.
 const PARADEX_CONNS: Range<u16> = 0..64;
 const BINANCE_CONNS: Range<u16> = 64..128;
 const HIBACHI_CONNS: Range<u16> = 128..192;
+const MONACO_CONNS: Range<u16> = 192..256;
 
 /// Reconnects back off from 250 ms to 30 s, at most 10 attempts a minute, each abandoned if it
 /// has not opened in 10 s.
@@ -777,6 +781,59 @@ impl Shard<'_> {
             },
         })
     }
+
+    /// Monaco's perpetual, read from the venue first (`monaco::read_pair`): its `bbo` touch, its
+    /// trades and its `depth` book, decoded on its own tick and step, and its trading status,
+    /// which the codec reports from the channels it subscribes beside them (decision 0130).
+    async fn monaco(&self, opts: &MonacoOpts) -> Result<(Wired, MdVenueControl), String> {
+        let plan = self.monaco_plan(opts).await?;
+        self.wire(plan)
+    }
+
+    /// What [`monaco`](Shard::monaco) wires: the pair read through the run's connector and
+    /// charged to Monaco's declared rate limits, on the limiter the plan then hands the sessions.
+    async fn monaco_plan(&self, opts: &MonacoOpts) -> Result<Plan, String> {
+        let factory = &Monaco;
+        let cfg = monaco::config(opts);
+        let fail = |e: &dyn std::fmt::Display| format!("monaco: {e}");
+        let caps = factory.caps(&cfg).map_err(|e| fail(&e))?;
+        let limiter = RateLimiter::new(&caps.limits, reserve()).map_err(|e| fail(&e))?;
+        let venue = (factory as &dyn VenueFactory, &cfg, &caps);
+        let read = monaco::read_pair(venue, opts, MONACO_INST, &self.connector, &limiter);
+        let spec = read.await.map_err(|e| fail(&e))?;
+        let (tick, step) = (spec.price_grid.finest(), spec.size_step.get());
+        let mut specs = SpecTable::new();
+        specs.insert(spec);
+        let sub = |feed| Subscription {
+            inst: MONACO_INST,
+            feed,
+        };
+        Ok(Plan {
+            factory,
+            cfg,
+            specs,
+            subs: vec![
+                sub(Feed::Touch(TOUCH_BBO)),
+                sub(Feed::Trades),
+                sub(Feed::Book(BOOK_DEPTH)),
+            ],
+            conns: MONACO_CONNS,
+            silence: monaco::SILENCE,
+            limiter: Some(limiter),
+            hibachi: None,
+            labels: Labels {
+                venue: "monaco",
+                symbol: opts.symbol.clone(),
+                about: "bbo, trades, depth book, status".to_owned(),
+                inst: MONACO_INST,
+                touches: vec![(TOUCH_BBO, "bbo")],
+                book: BOOK_DEPTH,
+                book_name: "depth",
+                tick,
+                step,
+            },
+        })
+    }
 }
 
 /// Runs a venue's sessions, if it was asked for, until its control is dropped.
@@ -831,11 +888,17 @@ pub async fn run(
         Some(h) => Some(shard.hibachi(h).await?),
         None => None,
     };
+    let monaco = match &opts.monaco {
+        Some(m) => Some(shard.monaco(m).await?),
+        None => None,
+    };
     let (mut paradex, mut binance, mut hibachi) = (wire(paradex), wire(binance), wire(hibachi));
+    let mut monaco = wire(monaco);
     let watchers: Vec<_> = paradex
         .iter()
         .chain(&binance)
         .chain(&hibachi)
+        .chain(&monaco)
         .map(|w| w.watcher.clone())
         .collect();
     let watching: Vec<String> = watchers
@@ -868,6 +931,7 @@ pub async fn run(
             drive(paradex.as_mut()),
             drive(binance.as_mut()),
             drive(hibachi.as_mut()),
+            drive(monaco.as_mut()),
             stopper
         )
         .map(|_| ())
@@ -912,6 +976,7 @@ mod tests {
             paradex_touch: ParadexTouch::Bbo,
             binance: None,
             hibachi: None,
+            monaco: None,
             proxy: fbc_runtime::ProxyConfig::Direct,
             seconds: None,
             top: 2,

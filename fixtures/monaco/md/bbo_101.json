@@ -1,0 +1,1 @@
+{"type":"Event","channel":"bbo:5f0e0000-0000-4000-8000-000000000001:MARGIN","data":{"trading_pair_id":"5f0e0000-0000-4000-8000-000000000001","trading_mode":"MARGIN","book_seq":101,"prev_book_seq":100,"timestamp_ms":1760013296900,"best_bid":"64250.5","bid_qty":"0.4","best_ask":"64251","ask_qty":"0.3","stale":false}}

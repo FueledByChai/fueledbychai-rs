@@ -1,28 +1,31 @@
-//! The Monaco venue adapter: so far its configuration and instrument discovery, with no market
-//! data and no order entry (decision 0180).
+//! The Monaco venue adapter: its configuration, instrument discovery and public market data,
+//! with no order entry (decision 0180).
 //!
 //! Its capabilities declare `exec: None` (decision 0015) and
 //! [`Readiness::Record`](fbc_core::Readiness) (decision 0180 item 7): [`Monaco`] builds no
 //! order-entry codec, plans no order-entry connection and takes no credential. What the factory
 //! does:
 //!
-//! - [`caps`](VenueFactory::caps): the matching values Monaco documents, every feed declared
-//!   `None` or empty until the market-data codec decodes it (FBC-e25h), and no rate limit for
-//!   discovery's public reads, each value citing Monaco's pages (decision 0003; the citations are
-//!   in `caps.rs`).
-//! - [`config_schema`](VenueFactory::config_schema): the REST origin ([`KEY_REST_URL`]) and its
-//!   timeout ([`KEY_REST_TIMEOUT`]), each required with no default, so no host is written in
-//!   code.
+//! - [`caps`](VenueFactory::caps): the matching values Monaco documents, the market-data feeds
+//!   its WebSocket carries, and the limits on that connection, each value citing Monaco's pages
+//!   (decision 0003; the citations are in `caps.rs`).
+//! - [`config_schema`](VenueFactory::config_schema): the REST origin ([`KEY_REST_URL`]), its
+//!   timeout ([`KEY_REST_TIMEOUT`]) and the market-data WebSocket origin ([`KEY_WS_URL`]), each
+//!   required with no default, so no host is written in code.
 //! - [`discover`](VenueFactory::discover): `GET /api/v1/market/pairs`, page by page (decision
 //!   0183), read into a draft per perpetual (`marketType` `MARGIN`), the pair's UUID its native
 //!   id ([`discover`](crate::discover) says what is read and how).
-//! - [`plan_md`](VenueFactory::plan_md) plans nothing and refuses every feed, and
-//!   [`md_codec`](VenueFactory::md_codec) gives a codec that decodes nothing, until FBC-e25h.
+//! - [`plan_md`](VenueFactory::plan_md): one connection to `/ws` on the WebSocket origin, carrying
+//!   every subscription of the set while their channels fit the 1,024 a connection may hold, and
+//!   [`md_codec`](VenueFactory::md_codec): [`MonacoMd`], which decodes the book
+//!   ([`BOOK_DEPTH`]), the touch ([`TOUCH_BBO`]), trades, mark, index, funding and stats, and
+//!   each subscribed market's trading status (decision 0130).
 //!
 //! # Sessions
 //!
 //! Monaco lists crypto, equities, commodities and fx pairs, and a pair states no trading hours,
-//! so no draft carries a session calendar: none is guessed from a pair's `category`.
+//! so no draft carries a session calendar: none is guessed from a pair's `category`. A market's
+//! hours show in its trading status instead, which the market-data codec reports as it changes.
 
 mod caps;
 mod config;
@@ -32,17 +35,23 @@ mod md;
 use std::collections::BTreeSet;
 
 use fbc_core::{
-    AccountSummary, AssetKey, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint, FieldSpec,
-    HttpPlan, InstrumentSpecDraft, MdCodec, Secrets, SpecTable, Subscription, SymbolError,
-    VenueCaps, VenueConfig, VenueError, VenueFactory,
+    AccountSummary, AssetKey, BookId, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint,
+    FieldSpec, HttpPlan, InstrumentSpecDraft, MdCodec, Secrets, SpecTable, Subscription,
+    SymbolError, TouchSourceId, VenueCaps, VenueConfig, VenueError, VenueFactory,
 };
 
-pub use config::{KEY_REST_TIMEOUT, KEY_REST_URL};
+pub use config::{KEY_REST_TIMEOUT, KEY_REST_URL, KEY_RESUBSCRIBE_WAIT, KEY_WS_URL};
+pub use md::{MonacoMd, MonacoMdCounts};
 
 use crate::config::Settings;
-use crate::md::NoFeeds;
 
-/// The Monaco venue: configuration and discovery, no market data or order entry yet.
+/// The `depth` channel's book: the one book a market has.
+pub const BOOK_DEPTH: BookId = BookId(0);
+
+/// The `bbo` channel's touch: the one touch source a market has.
+pub const TOUCH_BBO: TouchSourceId = TouchSourceId(0);
+
+/// The Monaco venue: configuration, discovery and public market data, no order entry yet.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct Monaco;
 
@@ -75,24 +84,23 @@ impl VenueFactory for Monaco {
         discover::plan(cfg)
     }
 
-    /// No endpoint: no feed is decoded yet (FBC-e25h), so the configuration is checked and every
-    /// subscription refused as an unsupported feed. An empty set plans nothing.
+    /// Connections to `/ws` on the WebSocket origin: one, unless the set's channels pass the
+    /// 1,024 a connection may hold, each market's channels kept on one connection (the module
+    /// `md` says which channels a subscription takes). Every subscription is checked first: a
+    /// feed the codec does not decode is refused as unsupported, and an instrument with no spec,
+    /// or one whose native id is no pair UUID, as unknown. An empty set plans nothing.
     fn plan_md(
         &self,
         cfg: &VenueConfig,
-        _specs: &SpecTable,
+        specs: &SpecTable,
         subs: &BTreeSet<Subscription>,
     ) -> Result<Vec<EndpointPlan>, VenueError> {
-        Settings::read(cfg)?;
-        match subs.first() {
-            Some(sub) => Err(VenueError::UnsupportedFeed(*sub)),
-            None => Ok(Vec::new()),
-        }
+        md::plan(&Settings::read(cfg)?, specs, subs)
     }
 
-    /// A codec that refuses every subscription and decodes nothing, until FBC-e25h's.
-    fn md_codec(&self, _cfg: &VenueConfig, _ep: &EndpointPlan) -> Box<dyn MdCodec> {
-        Box::new(NoFeeds)
+    /// A [`MonacoMd`] writing to the endpoint's stream.
+    fn md_codec(&self, cfg: &VenueConfig, ep: &EndpointPlan) -> Box<dyn MdCodec> {
+        Box::new(MonacoMd::new(ep.stream, cfg))
     }
 
     /// None: no order entry (decisions 0015 and 0180 item 7).

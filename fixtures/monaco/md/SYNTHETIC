@@ -1,0 +1,16 @@
+Synthetic market-data frames (decision 0009). Nothing in this directory was received from
+Monaco or belongs to an account.
+
+- Every file is one frame, hand-built in the shapes Monaco publishes for its public WebSocket
+  market data (docs.0xmonaco.com/reference/websockets.md and
+  docs.0xmonaco.com/reference/details/ws-market.md); README.md cites the source of each shape.
+- The pair ids are those of fixtures/monaco/rest/ (5f0e0000-0000-4000-8000-<n>), and so are the
+  asset ids of an instrument row (a55e0000-0000-4000-8000-<n>). Every trade id is made up and
+  patterned: 7ade0000-0000-4000-8000-0000000<seq><match index>.
+- Every price, size, order count, sequence number, timestamp, funding rate, volume and open
+  interest is a made-up value, on the grids fixtures/monaco/rest/ gives each pair where a frame
+  is meant to be read.
+- No file holds an account id, a wallet address, a key or any other key-shaped value.
+- No value was measured from Monaco's live frames.
+
+This marker covers fixtures/monaco/md/ only. Recorded Monaco frames never go here.

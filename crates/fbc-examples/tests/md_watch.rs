@@ -26,6 +26,8 @@
 mod args;
 #[path = "../examples/md_watch/hibachi.rs"]
 mod hibachi;
+#[path = "../examples/md_watch/monaco.rs"]
+mod monaco;
 #[path = "../examples/md_watch/watch.rs"]
 mod watch;
 
@@ -36,9 +38,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use args::{HibachiOpts, Market, Options, ParadexTouch, Parsed, USAGE};
-use fbc_conformance::{Frame, HttpReply, HttpRoutes, Responder, Step, StubServer, WsScript};
+use fbc_conformance::{
+    Frame, HttpReply, HttpRouter, HttpRoutes, PathPattern, Responder, Step, StubServer, WsScript,
+};
 use fbc_core::WallNs;
 use fbc_runtime::ProxyConfig;
+use fbc_runtime::http::Method;
 use rust_decimal::Decimal;
 
 fn fixture_path(rel: &str) -> PathBuf {
@@ -346,6 +351,7 @@ fn the_command_line_is_parsed_with_defaults_and_refused_with_a_reason() {
         paradex_touch: ParadexTouch::Bbo,
         binance: None,
         hibachi: None,
+        monaco: None,
         proxy: ProxyConfig::Direct,
         seconds: Some(30),
         top: 0,
@@ -2126,4 +2132,432 @@ async fn md_watch_sends_the_hibachi_contract_read_and_its_websocket_through_the_
     assert_eq!(after, both, "{relayed:?}");
     assert_eq!(stub.http_requests(), ["GET /market/exchange-info"; 2]);
     assert_eq!(stub.connections().len(), 1);
+}
+
+// FBC-e25h: Monaco.
+
+/// The hand-built Monaco frame `fixtures/monaco/md/<name>.json`, without its line end.
+fn monaco_frame(name: &str) -> Frame {
+    let path = fixture_path(&format!("monaco/md/{name}.json"));
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    Frame::text(text.trim_end())
+}
+
+/// The stub's `GET /api/v1/market/pairs`: the hand-built pages of `fixtures/monaco/rest/`, by
+/// the `page` its query asks for (BTC/USDC's perpetual on page 1, at tick 0.01 and step
+/// 0.00001), each request's `User-Agent` kept in `agents`.
+fn monaco_pairs(agents: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> HttpRouter {
+    let page = |n: &str| {
+        let path = fixture_path(&format!("monaco/rest/pairs_page_{n}.json"));
+        fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let (one, two) = (page("1"), page("2"));
+    HttpRouter::new().route_fn(
+        Method::GET,
+        PathPattern::exact("/api/v1/market/pairs"),
+        move |req| {
+            let agent = req.header("User-Agent").unwrap_or("").to_owned();
+            agents.lock().unwrap().push(agent);
+            let body = match req.query.as_deref() {
+                Some("page=1&pageSize=100") => one.clone(),
+                Some("page=2&pageSize=100") => two.clone(),
+                _ => {
+                    return HttpReply {
+                        status: 404,
+                        body: Vec::new(),
+                    };
+                }
+            };
+            HttpReply { status: 200, body }
+        },
+    )
+}
+
+/// md_watch's command line for `--monaco <symbol>` against `stub`, with `more` after it.
+fn monaco_args(stub: &StubServer, symbol: &str, more: &[&str]) -> Box<Options> {
+    let (rest, ws) = (stub.http_url(""), stub.ws_url(""));
+    let mut argv = vec![
+        "--monaco",
+        symbol,
+        "--monaco-rest",
+        &rest,
+        "--monaco-ws",
+        &ws,
+    ];
+    argv.extend(more);
+    match args::parse(strings(&argv)).unwrap() {
+        Parsed::Watch(opts) => opts,
+        Parsed::Help => panic!("not a watch"),
+    }
+}
+
+/// FBC-e25h: `--monaco BTC/USDC` reads the pair from the stub's `GET /api/v1/market/pairs`,
+/// every page of it, each request carrying `fbc-venue-monaco`'s fixed `User-Agent`; then
+/// subscribes, in one frame on `/ws`, BTC/USDC's `depth`, `bbo` and `trades` channels by its pair
+/// id and the two status channels beside them, and prints the hand-built frames: the depth
+/// snapshot as the book's touch and its top three levels, the `bbo` snapshot as the venue's
+/// touch, the live trade (the maker bought, so the taker sold), the status the `market_stats`
+/// and `instrument` channels show together, and the book after a frame in sequence. md_watch's
+/// stop closes the one connection.
+#[tokio::test]
+async fn md_watch_prints_monacos_bbo_touch_trades_status_and_depth_book() {
+    let mut steps = vec![Step::Accept, Step::Read { conn: 0 }];
+    for name in [
+        "subscribed",
+        "depth_snapshot",
+        "bbo_snapshot",
+        "trades_snapshot",
+        "trade_119_0",
+        "stats_snapshot",
+        "instrument_snapshot",
+        "depth_101",
+    ] {
+        steps.push(Step::Push {
+            conn: 0,
+            frame: monaco_frame(name),
+        });
+    }
+    let agents = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stub = StubServer::start(WsScript::new(steps), monaco_pairs(agents.clone()))
+        .await
+        .unwrap();
+    let opts = monaco_args(&stub, "BTC/USDC", &["--top", "3"]);
+    let book = "BOOK monaco BTC/USDC depth";
+    let last = format!("{book} bid 64250 x 1.25 ask 64251 x 0.45 mid 64250.5 spread 0.16bps");
+    let lines = watch_until(&opts, false, |t| t.contains(&last)).await;
+    stub.finished().await.unwrap();
+    assert_eq!(
+        lines,
+        [
+            "md_watch: monaco BTC/USDC (bbo, trades, depth book, status); market data only, no \
+             order is ever sent",
+            &format!("{book} bid 64250.5 x 0.5 ask 64251 x 0.3 mid 64250.75 spread 0.08bps"),
+            "  1 bid 64250.5 x 0.5 | ask 64251 x 0.3",
+            "  2 bid 64250 x 1.25 | ask 64251.5 x 0.8",
+            "  3 bid 64249.5 x 0.75 | ask 64252 x 2",
+            "TOUCH monaco BTC/USDC bbo bid 64250.5 x 0.5 ask 64251 x 0.3 mid 64250.75 spread \
+             0.08bps",
+            "TRADE monaco BTC/USDC sell 0.01 @ 64250.5",
+            "STATUS monaco BTC/USDC trading",
+            &last,
+            "  1 bid 64250 x 1.25 | ask 64251 x 0.45",
+            "  2 bid 64249.5 x 0.75 | ask 64251.5 x 0.8",
+            "  3 bid - | ask 64252 x 2",
+            "CLOSED monaco conn 192 epoch 0 ended",
+        ]
+    );
+    // Both pages read, each with the venue's own User-Agent; then one connection, one subscribe.
+    assert_eq!(
+        stub.http_requests(),
+        [
+            "GET /api/v1/market/pairs?page=1&pageSize=100",
+            "GET /api/v1/market/pairs?page=2&pageSize=100",
+        ]
+    );
+    assert_eq!(*agents.lock().unwrap(), ["fbc-venue-monaco"; 2]);
+    let conns = stub.connections();
+    assert_eq!(conns.len(), 1);
+    let [Frame::Text(subscribe)] = conns[0].received.as_slice() else {
+        panic!("{:?}", conns[0].received)
+    };
+    let v: serde_json::Value = serde_json::from_str(subscribe).unwrap();
+    assert_eq!(v["type"], "Subscribe");
+    let mut channels: Vec<&str> = v["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    channels.sort_unstable();
+    let id = "5f0e0000-0000-4000-8000-000000000001";
+    assert_eq!(
+        channels,
+        [
+            format!("bbo:{id}:MARGIN"),
+            format!("depth:{id}:MARGIN"),
+            format!("instrument:{id}"),
+            format!("market_stats:{id}"),
+            format!("trades:{id}"),
+        ]
+    );
+}
+
+/// The pair read refuses, saying why, a symbol Monaco lists no perpetual under (XRP/USDC is not
+/// listed, and T008/USDC only as a spot pair) and an answer with an error status; md_watch then
+/// connects nothing.
+#[tokio::test]
+async fn md_watch_refuses_a_monaco_pair_it_cannot_read() {
+    let agents = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stub = StubServer::start(WsScript::new(Vec::new()), monaco_pairs(agents))
+        .await
+        .unwrap();
+    let buf = Rc::new(RefCell::new(Vec::<u8>::new()));
+    for (symbol, said) in [
+        ("XRP/USDC", "monaco: XRP/USDC: not a perpetual Monaco lists"),
+        (
+            "T008/USDC",
+            "monaco: T008/USDC: not a perpetual Monaco lists",
+        ),
+    ] {
+        let opts = monaco_args(&stub, symbol, &[]);
+        let err = watch::run(&opts, buf.clone(), false, std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(err, said);
+    }
+    // A configuration fbc-venue-monaco refuses is refused before anything is read.
+    let opts = monaco_args(
+        &stub,
+        "BTC/USDC",
+        &["--monaco-ws", "https://ws.example.test"],
+    );
+    let err = watch::run(&opts, buf.clone(), false, std::future::pending())
+        .await
+        .unwrap_err();
+    assert!(
+        err.starts_with("monaco: ") && err.contains("monaco.ws_url"),
+        "{err}"
+    );
+    assert_eq!(stub.http_requests().len(), 4);
+    let failing = StubServer::start(
+        WsScript::new(Vec::new()),
+        HttpRoutes::from([(
+            "/api/v1/market/pairs".to_owned(),
+            HttpReply {
+                status: 503,
+                body: b"{}".to_vec(),
+            },
+        )]),
+    )
+    .await
+    .unwrap();
+    let opts = monaco_args(&failing, "BTC/USDC", &[]);
+    let err = watch::run(&opts, buf.clone(), false, std::future::pending())
+        .await
+        .unwrap_err();
+    assert!(
+        err.starts_with("monaco: GET /api/v1/market/pairs: ") && err.contains("503"),
+        "{err}"
+    );
+    assert!(buf.borrow().is_empty(), "md_watch printed before the read");
+    assert!(stub.connections().is_empty());
+    assert!(failing.connections().is_empty());
+}
+
+/// `--monaco` takes Monaco's mainnet origins and a 5 s read by default, each overridable, and
+/// refuses a symbol it cannot spell on the wire and a timeout that is no positive whole number.
+#[test]
+fn the_monaco_command_line_takes_documented_defaults_and_refuses_with_a_reason() {
+    let Ok(Parsed::Watch(opts)) = args::parse(strings(&["--monaco", "BTC/USDC"])) else {
+        panic!("not a watch")
+    };
+    assert_eq!(
+        opts.monaco,
+        Some(args::MonacoOpts {
+            symbol: "BTC/USDC".to_owned(),
+            rest: "https://apimonaco.xyz".to_owned(),
+            ws: "wss://ws.apimonaco.xyz".to_owned(),
+            timeout_ms: 5_000,
+        })
+    );
+    // The configuration states every key fbc-venue-monaco requires, the wait for a resubscribe's
+    // snapshot among them (2 s, as Hibachi's default retry).
+    {
+        use fbc_core::VenueFactory;
+        let cfg = monaco::config(opts.monaco.as_ref().unwrap());
+        for field in fbc_venue_monaco::Monaco.config_schema() {
+            assert!(cfg.get(field.key).is_some(), "{}", field.key);
+        }
+        assert_eq!(
+            cfg.get(fbc_venue_monaco::KEY_RESUBSCRIBE_WAIT),
+            Some("2000ms")
+        );
+        assert!(fbc_venue_monaco::Monaco.caps(&cfg).is_ok());
+    }
+    let Ok(Parsed::Watch(opts)) = args::parse(strings(&[
+        "--monaco",
+        "ETH/USDC",
+        "--monaco-rest",
+        "https://staging.apimonaco.xyz",
+        "--monaco-ws",
+        "wss://ws-staging.apimonaco.xyz",
+        "--monaco-timeout",
+        "750",
+    ])) else {
+        panic!("not a watch")
+    };
+    let m = opts.monaco.unwrap();
+    assert_eq!(
+        (m.rest.as_str(), m.ws.as_str(), m.timeout_ms),
+        (
+            "https://staging.apimonaco.xyz",
+            "wss://ws-staging.apimonaco.xyz",
+            750
+        )
+    );
+    for (argv, said) in [
+        (
+            &["--monaco", "BTC USDC"][..],
+            "--monaco BTC USDC: not a market as the venue spells it (letters, digits, '/' and \
+             '-', e.g. BTC/USDC)",
+        ),
+        (
+            &["--monaco", "BTC/USDC", "--monaco-timeout", "0"],
+            "--monaco-timeout 0: not a positive whole number of milliseconds",
+        ),
+        (&["--monaco"], "--monaco needs a value"),
+        (
+            &["--monaco-rest", "https://apimonaco.xyz"],
+            "name a market: --paradex <MARKET>, --binance <SYMBOL>, --hibachi <SYMBOL>, \
+             --monaco <SYMBOL>, or more than one",
+        ),
+    ] {
+        assert_eq!(args::parse(strings(argv)), Err(said.to_owned()), "{argv:?}");
+    }
+    for flag in [
+        "--monaco <SYMBOL>",
+        "--monaco-rest <URL>",
+        "--monaco-ws <URL>",
+        "--monaco-timeout <MS>",
+    ] {
+        assert!(USAGE.contains(flag), "--help does not document {flag}");
+    }
+}
+
+/// md_watch's pair read makes only the public GET the plan asks for, its one header,
+/// `fbc-venue-monaco`'s `User-Agent`, sent in clear, each request charged to the run's limiter
+/// before it is sent. Monaco declares no budget for this read, so a limiter with a REST budget of
+/// one stands in for a full one here: the first page is charged, answered and charged once; the
+/// next refused unsent. A request with another method, a redacted header or a body is refused,
+/// charged nothing and sent nowhere, as is an effect that is no request. A request that is not
+/// answered within its timeout, or reaches nothing, is refused saying so; and a next round
+/// asking for nonces, or refused by its builder, is refused.
+#[tokio::test]
+async fn md_watch_sends_the_pair_read_as_the_plans_public_get_charged_to_the_limiter() {
+    use fbc_core::{
+        Effect, Header, HttpMethod, HttpRequest, LimitScope, NextRound, OpKind, PlanError,
+        RateLimit, TagSet, VenueFactory, WireSlice,
+    };
+    use fbc_runtime::{BucketKey, Connector, RateLimiter, SafetyReserve};
+    use fbc_venue_monaco::Monaco;
+    use tokio::time::Instant;
+
+    let agents = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stub = StubServer::start(WsScript::new(Vec::new()), monaco_pairs(agents.clone()))
+        .await
+        .unwrap();
+    let opts = monaco_args(&stub, "BTC/USDC", &[]).monaco.unwrap();
+    let cfg = monaco::config(&opts);
+    let get = Monaco.discover(&cfg).unwrap().requests().to_vec();
+    let one_rest = [RateLimit {
+        scope: LimitScope::Ip,
+        ops: TagSet::of(&[OpKind::Rest]),
+        per: Duration::from_secs(60),
+        units: 1,
+    }];
+    let limiter = || RateLimiter::new(&one_rest, SafetyReserve::percent(0).unwrap()).unwrap();
+    let used = |limiter: &RateLimiter| limiter.used(Instant::now(), 0, BucketKey::Shared);
+    let connector = Connector::new(ProxyConfig::Direct);
+
+    let fresh = limiter();
+    let answers = monaco::fetch(&get, &connector, &fresh).await.unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].1, 200);
+    assert_eq!(used(&fresh), 1);
+    assert_eq!(
+        stub.http_requests(),
+        ["GET /api/v1/market/pairs?page=1&pageSize=100"]
+    );
+    assert_eq!(*agents.lock().unwrap(), ["fbc-venue-monaco"]);
+    let err = monaco::fetch(&get, &connector, &fresh).await.unwrap_err();
+    assert_eq!(
+        err,
+        "GET /api/v1/market/pairs: refused by the run's rate limiter"
+    );
+    assert_eq!(used(&fresh), 1);
+
+    let altered = |change: fn(&mut HttpRequest)| {
+        let mut effects = get.clone();
+        let Effect::Http { req, .. } = &mut effects[0] else {
+            panic!("not HTTP: {effects:?}")
+        };
+        change(req);
+        effects
+    };
+    let post: fn(&mut HttpRequest) = |req| req.method = HttpMethod::Post;
+    let secret: fn(&mut HttpRequest) = |req| {
+        req.headers.push(Header {
+            name: "authorization",
+            value: "made-up".to_owned(),
+            redact: true,
+        })
+    };
+    let body: fn(&mut HttpRequest) = |req| req.body = WireSlice::plain(b"{}".to_vec());
+    for (what, change) in [
+        ("a POST", post),
+        ("a redacted header", secret),
+        ("a body", body),
+    ] {
+        let fresh = limiter();
+        let err = monaco::fetch(&altered(change), &connector, &fresh)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err, "GET /api/v1/market/pairs: the plan asks for a request md_watch does not make",
+            "{what}"
+        );
+        assert_eq!(used(&fresh), 0, "{what}");
+    }
+    let timer = [Effect::Timer {
+        tag: fbc_core::TimerTag(0),
+        after: Duration::from_secs(1),
+    }];
+    let err = monaco::fetch(&timer, &connector, &limiter())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "GET /api/v1/market/pairs: the plan asks for something not HTTP"
+    );
+    // Only the one read as planned reached the stub.
+    assert_eq!(stub.http_requests().len(), 1);
+
+    // A listener that never answers, and then a port nothing listens on.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let to = |port: u16, timeout: Duration| {
+        let mut effects = get.clone();
+        let Effect::Http {
+            req, timeout: t, ..
+        } = &mut effects[0]
+        else {
+            panic!("not HTTP: {effects:?}")
+        };
+        let url = format!("http://127.0.0.1:{port}/api/v1/market/pairs?page=1&pageSize=100");
+        req.url = fbc_core::WireUrl::plain(url);
+        *t = timeout;
+        effects
+    };
+    let err = monaco::fetch(&to(port, Duration::from_millis(50)), &connector, &limiter())
+        .await
+        .unwrap_err();
+    assert_eq!(err, "GET /api/v1/market/pairs: no answer within 50 ms");
+    drop(silent);
+    let err = monaco::fetch(&to(port, Duration::from_secs(5)), &connector, &limiter())
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("GET /api/v1/market/pairs: "), "{err}");
+    assert!(!err.contains("no answer within"), "{err}");
+
+    let asks: NextRound<()> = NextRound::new(1, |_| unreachable!("built with no nonce"));
+    assert_eq!(
+        monaco::round(asks).unwrap_err(),
+        "GET /api/v1/market/pairs: a round asks for nonces"
+    );
+    let refused: NextRound<()> = NextRound::new(0, |_| Err(PlanError::Missing("totalPages")));
+    let err = monaco::round(refused).unwrap_err();
+    assert!(
+        err.starts_with("GET /api/v1/market/pairs: ") && err.contains("totalPages"),
+        "{err}"
+    );
 }

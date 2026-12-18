@@ -473,7 +473,7 @@ fn positive(m: &Map<String, Value>, key: &'static str) -> Result<Decimal, PlanEr
 /// `s` read exactly when it is plain decimal digits with at most one decimal point and a digit on
 /// each side of it; `None` for anything else, a sign, an exponent, a digit separator, a space or
 /// a bare leading or trailing point included, though `Decimal`'s own parser reads some of them.
-fn plain_decimal(s: &str) -> Option<Decimal> {
+pub(crate) fn plain_decimal(s: &str) -> Option<Decimal> {
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let plain = match s.split_once('.') {
         Some((whole, fraction)) => digits(whole) && digits(fraction),
@@ -485,7 +485,7 @@ fn plain_decimal(s: &str) -> Option<Decimal> {
 /// `qty` as a whole number of steps of `step`, or `None` when it is off the step grid. That many
 /// steps must be `qty` exactly: a quotient past `Decimal`'s 28 digits rounds, so one off the grid
 /// by less than that would otherwise read as whole.
-fn whole_steps(qty: Decimal, step: Decimal) -> Option<Lots> {
+pub(crate) fn whole_steps(qty: Decimal, step: Decimal) -> Option<Lots> {
     let count = qty.checked_div(step)?;
     let whole = count.fract().is_zero() && count.checked_mul(step) == Some(qty);
     whole.then(|| count.to_i64()).flatten().and_then(Lots::new)

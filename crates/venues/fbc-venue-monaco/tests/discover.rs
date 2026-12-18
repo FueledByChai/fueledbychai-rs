@@ -21,7 +21,7 @@ use fbc_core::{
 use fbc_venue_monaco::discover::{
     MAX_PAGES, PAGE_SIZE, PAIRS_PATH, PAIRS_TAG, USER_AGENT, decode_pairs_page,
 };
-use fbc_venue_monaco::{KEY_REST_TIMEOUT, KEY_REST_URL, Monaco};
+use fbc_venue_monaco::{KEY_REST_TIMEOUT, KEY_REST_URL, KEY_RESUBSCRIBE_WAIT, KEY_WS_URL, Monaco};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 
@@ -34,6 +34,8 @@ fn cfg() -> VenueConfig {
     let mut cfg = VenueConfig::new();
     cfg.insert(KEY_REST_URL, ORIGIN);
     cfg.insert(KEY_REST_TIMEOUT, "5000ms");
+    cfg.insert(KEY_WS_URL, "wss://ws-staging.apimonaco.xyz");
+    cfg.insert(KEY_RESUBSCRIBE_WAIT, "2000ms");
     cfg
 }
 
