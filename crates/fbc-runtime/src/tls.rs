@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{Cause, NetError, Step};
-use crate::tcp::Tcp;
 
 /// The anchors a server's certificate must chain to, and the client configuration built from
 /// them; rebuilt whenever the consumer adds an anchor, never per connection.
@@ -56,11 +56,11 @@ impl Trust {
 
     /// The TLS client handshake as `name` over `stream`, verifying the certificate's chain and
     /// that it names `name`.
-    pub(crate) async fn handshake(
+    pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         name: ServerName<'static>,
-        stream: Tcp,
-    ) -> Result<TlsStream<Tcp>, NetError> {
+        stream: S,
+    ) -> Result<TlsStream<S>, NetError> {
         TlsConnector::from(self.config.clone())
             .connect(name, stream)
             .await

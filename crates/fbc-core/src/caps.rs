@@ -87,7 +87,12 @@ pub struct OrderCaps {
     pub cancel_refs: TagSet<RefKind>,
     /// The references an order query can name natively.
     pub query_refs: TagSet<RefKind>,
-    /// A cancel may be sent before the order's acknowledgement arrives.
+    /// A cancel may be sent before the order's acknowledgement arrives. A venue whose orders go
+    /// over HTTP declares it `false`: no request reaches the venue in a known order with another
+    /// (decision 0181 item 7), so a cancel sent behind its place could arrive first, find no
+    /// order, and leave the place resting. For the same reason its cancels, single and batched,
+    /// declare no [`RefKind::PlacementNonce`], a reference usable before the acknowledgement
+    /// whatever this says.
     pub cancel_before_ack: bool,
     /// Cancels are signed like orders.
     pub cancel_is_signed: bool,

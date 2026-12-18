@@ -1037,10 +1037,14 @@ fn a_resync_with_no_token_reads_nothing_and_asks_for_the_connection_again() {
 
 #[test]
 fn a_query_answered_with_no_result_is_not_sent_or_unknown_for_its_rpc() {
-    let cases: [(Result<HttpResponse<'_>, HttpFailure>, SubmitOutcome); 6] = [
+    let cases: [(Result<HttpResponse<'_>, HttpFailure>, SubmitOutcome); 7] = [
         (
             Err(HttpFailure::NotSent),
             SubmitOutcome::NotSent(NotSentReason::Disconnected),
+        ),
+        (
+            Err(HttpFailure::Stale),
+            SubmitOutcome::NotSent(NotSentReason::StaleAuthorization),
         ),
         (Err(HttpFailure::TimedOut), SubmitOutcome::Unknown),
         (Err(HttpFailure::Lost), SubmitOutcome::Unknown),

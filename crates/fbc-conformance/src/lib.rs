@@ -40,7 +40,9 @@
 //!   socket, beside [`toy::ToyStats`], its stats polled over HTTP on a poll endpoint under its own
 //!   timer (FBC-z2s); and its URLs from the configuration with the
 //!   credential spans it marks, a resync over REST retried until decoded whole, and a ping on
-//!   its order-entry connection (FBC-ja3).
+//!   its order-entry connection (FBC-ja3); and its HTTP form, which carries each order-affecting
+//!   command and each dead-man refresh as one `POST`, with the order caps it then declares
+//!   ([`toy::ToyExec::orders_over_http`], [`toy::http_order_caps`]; FBC-4nfb, decision 0181).
 //! - [`suite`], the named conformance suite (design §6, FBC-8ew): [`suite!`], which an adapter
 //!   crate's `tests/conformance.rs` invokes with its factory, its fixture directory (whose
 //!   layout [`suite`] documents) and the setup its fixtures assume, each named check becoming a

@@ -11,7 +11,9 @@
 //! decision 0101), and one in format version 8 (`fixtures/journal/v8`), before a consumer input
 //! carried the ingest sequence the shard stamped it with (FBC-hvqi), and one in format version 9
 //! (`fixtures/journal/v9`), before the journal's move of the shard's markets to Cancel-only was a
-//! marker (FBC-8pm, decision 0139).
+//! marker (FBC-8pm, decision 0139), and one in format version 10 (`fixtures/journal/v10`), before
+//! an HTTP request refused as it was about to be written, its authorization stale, was a failure
+//! of its own (FBC-4nfb, decision 0181 item 5).
 //!
 //! Every secret here is synthetic, and each is assembled at run time so no credential-shaped
 //! literal sits in the source.
@@ -407,6 +409,27 @@ fn v9_records() -> Vec<(WallNs, Record)> {
     out
 }
 
+/// What `fixtures/journal/v10` holds: the version 9 records with, after the stamped consumer
+/// input, the marker of the journal's move of the shard's markets to Cancel-only, which version
+/// 10 added, all written by the version 10 writer (its README says how).
+fn v10_records() -> Vec<(WallNs, Record)> {
+    let mut out = v9_records();
+    let at = 1 + out
+        .iter()
+        .position(|(_, r)| {
+            matches!(
+                r,
+                Record::Consumer {
+                    ingest_seq: Some(_),
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    out.insert(at, (NOON, Record::Marker(Marker::CancelOnly)));
+    out
+}
+
 /// A frame written at `at` as `opcode`, with its credential span.
 fn binary_outbound(at: u64, bytes: Vec<u8>, span: std::ops::Range<u32>, opcode: Opcode) -> Record {
     Record::Outbound {
@@ -482,6 +505,14 @@ fn a_journal_written_before_stamped_consumer_inputs_reads_back_unchanged() {
 #[test]
 fn a_journal_written_before_the_cancel_only_marker_reads_back_unchanged() {
     reads_back_unchanged("v9", 9, v9_records());
+}
+
+/// FBC-4nfb: a journal written in format version 10, before a request kept from being written by
+/// its last check was a failure of its own (decision 0181 item 5), reads back unchanged, its
+/// move of the shard's markets to Cancel-only included.
+#[test]
+fn a_journal_written_before_the_stale_http_failure_reads_back_unchanged() {
+    reads_back_unchanged("v10", 10, v10_records());
 }
 
 /// FBC-q7b's done line: a binary frame whose only bytes that are not UTF-8 lie inside its

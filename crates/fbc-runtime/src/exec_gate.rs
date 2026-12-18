@@ -62,8 +62,9 @@
 //! market is [due](Gate::refresh_due), one in flight a market at a time, the next the interval
 //! after the last one's start, on either clock (item 7). The epoch [places](Gate::placing) only
 //! once every market's first refresh on it is accepted (item 4); a first refresh that is refused,
-//! not sent or unanswered at its deadline [fails](Gate::failed) the epoch as a failed arm does,
-//! and a later one leaves the earlier end standing. A market's protection on the epoch ends at
+//! not sent, or unanswered at its deadline or by its HTTP result (decision 0181 item 4)
+//! [fails](Gate::failed) the epoch as a failed arm does, and a later one leaves the earlier end
+//! standing. A market's protection on the epoch ends at
 //! the start of its last accepted refresh plus the length, on either clock (item 5): from the
 //! margin before that end [`Gate::admits`] holds a place, a batch with an item there or an amend
 //! there ([`Hold::Margin`]); at the end the epoch has [lapsed](Gate::lapsed), which holds every
@@ -86,13 +87,13 @@ use fbc_core::{
 pub(crate) type At = (MonoNs, WallNs);
 
 /// `at` moved on by `by` on both clocks, saturating at the end of each.
-fn after(at: At, by: Duration) -> At {
+pub(crate) fn after(at: At, by: Duration) -> At {
     let nanos = i64::try_from(by.as_nanos()).unwrap_or(i64::MAX);
     (at.0 + by, WallNs(at.1.0.saturating_add(nanos)))
 }
 
 /// Whether `now` is at or past `due` on either clock (decision 0182 item 5).
-fn reached(now: At, due: At) -> bool {
+pub(crate) fn reached(now: At, due: At) -> bool {
     now.0 >= due.0 || now.1 >= due.1
 }
 
@@ -553,7 +554,8 @@ impl Gate {
 
     /// Whether `ev` provisionally accepts the pending arm, or a dead-man refresh in flight: it
     /// does not answer it, whose deadline still stands until the venue's final answer (PR #90
-    /// Reviewer A A2; decision 0182 item 7).
+    /// Reviewer A A2; decision 0182 item 7), but for a refresh's HTTP result
+    /// ([`Self::http_done`]).
     pub(crate) fn provisional_arm(&self, ev: &ExecEvent) -> bool {
         let provisional = SubmitOutcome::Accepted {
             ack: AckLevel::Provisional,
@@ -567,7 +569,7 @@ impl Gate {
     }
 
     /// Whether `rpc` is a dead-man refresh in flight on the latest authenticated epoch.
-    fn refreshing(&self, rpc: RpcId) -> bool {
+    pub(crate) fn refreshing(&self, rpc: RpcId) -> bool {
         self.dead_man.as_ref().is_some_and(|d| {
             d.timers
                 .iter()
@@ -643,9 +645,9 @@ impl Gate {
     }
 
     /// The dead-man refresh in flight as `rpc` was answered, `accepted` or not, or its deadline
-    /// fell due (not accepted): accepted, its start is when its market's protection runs from;
-    /// otherwise the earlier end stands, and the epoch fails when its market had none accepted
-    /// on it (decision 0182 items 4, 5 and 7).
+    /// fell due or its HTTP result said nothing final (not accepted): accepted, its start is when
+    /// its market's protection runs from; otherwise the earlier end stands, and the epoch fails
+    /// when its market had none accepted on it (decision 0182 items 4, 5 and 7).
     fn refreshed(&mut self, rpc: RpcId, accepted: bool) {
         let Some(d) = self.dead_man.as_mut() else {
             return;
@@ -718,6 +720,14 @@ impl Gate {
         if self.refreshing(rpc) {
             self.refreshed(rpc, false);
         }
+    }
+
+    /// The call to the codec's `on_http` for request `rpc` returned: a dead-man refresh still in
+    /// flight then, the codec having read no final answer in its result, is not accepted, as at
+    /// its deadline, which `on_http` cleared (decisions 0181 item 4 and 0182 item 7). Any other
+    /// request's changes nothing.
+    pub(crate) fn http_done(&mut self, rpc: RpcId) {
+        self.refreshed(rpc, false);
     }
 
     /// Whether `epoch`'s arm failed, so the epoch is to end.
@@ -795,7 +805,10 @@ impl Gate {
     ///
     /// `now` is read only on a dead-man venue, and only for such a command, once a call. There
     /// the session asks twice: as the command's turn comes, and again once it is encoded, since
-    /// reserving its nonces and encoding it may take until the margin.
+    /// reserving its nonces and encoding it may take until the margin. Of a command carried over
+    /// HTTP its last check asks a third time, just before its first byte, since opening its
+    /// connection may too ([`LastCheck::order`](crate::last_check::LastCheck::order), decision
+    /// 0181 item 2).
     pub(crate) fn admits(
         &self,
         cmd: &VenueCommand,
@@ -2530,6 +2543,36 @@ mod tests {
         first.heard(0, &provisional(1));
         assert!(!first.placing(0) && !first.failed(0));
         first.timed_out(RpcId(1));
+        assert!(first.failed(0) && !first.placing(0));
+    }
+
+    /// Decision 0181 item 4: the return of the codec's `on_http` for a refresh still in flight
+    /// settles it as its deadline would: one accepted already stays accepted, whatever comes
+    /// later, one only provisionally accepted leaves the earlier end standing, and a market's
+    /// first fails its epoch. The return for another request changes nothing.
+    #[test]
+    fn a_refresh_still_in_flight_as_its_http_result_was_read_is_not_accepted() {
+        let t = |n: u64| after((MonoNs(0), WallNs(0)), Duration::from_secs(n));
+        let ack = AckLevel::Provisional;
+        let provisional = |rpc| outcome(rpc, SubmitOutcome::Accepted { ack });
+        let mut gate = dead_man_gate(vec![INST]);
+        refresh_at(&mut gate, INST, 1, t(0));
+        gate.http_done(RpcId(9));
+        assert!(!gate.failed(0));
+        gate.heard(0, &accepted(1));
+        gate.http_done(RpcId(1));
+        assert!(gate.placing(0) && !gate.failed(0));
+        refresh_at(&mut gate, INST, 2, t(10));
+        gate.heard(0, &provisional(2));
+        gate.http_done(RpcId(2));
+        gate.heard(0, &accepted(2));
+        assert_eq!(gate.refresh_due(0, t(20)), Some(INST));
+        assert!(gate.market_open(INST, t(24)) && !gate.market_open(INST, t(25)));
+        assert!(gate.placing(0) && !gate.failed(0));
+
+        let mut first = dead_man_gate(vec![INST]);
+        refresh_at(&mut first, INST, 1, t(0));
+        first.http_done(RpcId(1));
         assert!(first.failed(0) && !first.placing(0));
     }
 

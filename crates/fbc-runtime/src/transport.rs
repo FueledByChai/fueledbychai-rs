@@ -12,11 +12,23 @@ use tokio_rustls::client::TlsStream;
 use crate::tcp::Tcp;
 
 /// A connection the [`crate::Connector`] opened: plain (`ws://`, `http://`) or TLS (`wss://`,
-/// `https://`), directly or through the proxy either way.
+/// `https://`), directly or through the proxy either way, over `S`, the TCP stream beneath: every
+/// connection's is [`Tcp`] but that of a codec's HTTP request, whose stream asks the request's
+/// last check before its first byte (decision 0181 item 2).
 #[derive(Debug)]
-pub enum Transport {
-    Plain(Tcp),
-    Tls(Box<TlsStream<Tcp>>),
+pub enum Transport<S = Tcp> {
+    Plain(S),
+    Tls(Box<TlsStream<S>>),
+}
+
+impl<S> Transport<S> {
+    /// The TCP stream beneath any TLS.
+    pub(crate) fn tcp_mut(&mut self) -> &mut S {
+        match self {
+            Transport::Plain(s) => s,
+            Transport::Tls(s) => s.get_mut().0,
+        }
+    }
 }
 
 impl Transport {
@@ -30,7 +42,7 @@ impl Transport {
     }
 }
 
-impl AsyncRead for Transport {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Transport<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -43,7 +55,7 @@ impl AsyncRead for Transport {
     }
 }
 
-impl AsyncWrite for Transport {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Transport<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

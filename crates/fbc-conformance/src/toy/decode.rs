@@ -202,7 +202,7 @@ fn fill(
 }
 
 /// A refusal of the whole request: its outcome for every item, which answers it.
-fn reject(r: &Record<'_>) -> Result<ExecEvent, DecodeError> {
+pub(super) fn reject(r: &Record<'_>) -> Result<ExecEvent, DecodeError> {
     Ok(ExecEvent::Outcome {
         rpc: RpcId(r.num("rpc")?),
         item: None,

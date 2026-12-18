@@ -11,9 +11,9 @@
 //! 1. no refresh is written before the epoch's resync has ended;
 //! 2. no place, batch or amend on any market before every market's first refresh is accepted;
 //! 3. each is held from a market's end less the margin, counted from the refresh's start, not
-//!    from its answer, and judged again once encoded: one taken up before the margin, whose
-//!    nonce source or codec takes until it, or until the end, is not written, and is charged
-//!    nothing;
+//!    from its answer: one taken up from then on reserves no nonce and reaches no codec; and each
+//!    is judged again once encoded: one taken up before the margin, whose nonce source or codec
+//!    takes until it, or until the end, is not written, and is charged nothing;
 //! 4. the same holds when the wall clock alone has passed, and when the monotonic clock alone has
 //!    (and the lapse on either ends the epoch);
 //! 5. a cancel is written in each of those states while authenticated (here, and in 1 to 4), and
@@ -1108,6 +1108,47 @@ impl Slow {
             Slow::Codec => venue.encode.next(time),
         }
     }
+}
+
+/// Clause 3, at its turn: an order taken up once the margin has begun is held there, before the
+/// nonce source or the codec is asked anything of it, though its own deadline would outlast the
+/// margin too, which only an encode could tell. A cancel behind them goes out, with the first
+/// nonces reserved since.
+#[tokio::test(start_paused = true)]
+async fn an_order_taken_up_within_the_margin_reserves_no_nonce_and_reaches_no_codec() {
+    let thaw = freeze();
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::leak();
+    let (config, source) = slow_config(venue, &server.url(), usual());
+    let (mut session, control, orders, keep) = keep_session(config);
+    let log = Rc::clone(&keep.log);
+    let mut oms = Oms::armed();
+    let script = async {
+        let mut peer = server.accept().await;
+        let start = Instant::now();
+        before_the_margin(&mut peer, &orders).await;
+        advance_to(start + secs(25)).await;
+        let calls = venue.calls();
+        let reserved = source.reserved.lock().unwrap().len();
+        let auths = ORDERS.map(|(_, order, _)| order(&mut oms));
+        let held = auths.map(|auth| orders.submit(auth).unwrap());
+        let got = receipts(&log, &held).await;
+        assert_eq!(got, [Err(NotSentReason::Disconnected); ORDERS.len()]);
+        assert_eq!(source.reserved.lock().unwrap().len(), reserved);
+        assert_eq!(venue.calls(), calls);
+        assert!(peer.quiet());
+        let cancel = orders.submit(oms.cancel()).unwrap();
+        let written = peer.recv().await;
+        assert!(is(&written, "cancel", cancel), "{written}");
+        assert_eq!(source.reserved.lock().unwrap().len(), reserved + 1);
+        drop(control);
+        while peer.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let c = session.counters();
+    assert_eq!((c.margin_refusals, c.unready_refusals), (3, 0));
 }
 
 /// Clause 3, an encode that takes its time: a place, a batch and an amend each taken up 1 s

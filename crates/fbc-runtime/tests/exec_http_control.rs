@@ -6,8 +6,10 @@
 //! codec's `on_http` on the epoch that asked, which clears its deadline whatever the codec
 //! pushes; and one whose result its epoch's end drops, or that never comes back while the
 //! session waits to reconnect, is handed to `on_rpc_timeout` once at its deadline and never
-//! requested again. An order-affecting command over HTTP, and a consumer's cancel-on-disconnect
-//! arm, stay `NotSent(Unencodable)`, nothing requested, until FBC-4nfb.
+//! requested again. A cancel over HTTP is requested the same way (FBC-4nfb, decision 0181; what
+//! 0181 asks of every order-affecting command is `exec_http_orders.rs`'s), while a place on this
+//! venue, which protects each connection's own orders, and a consumer's cancel-on-disconnect arm
+//! are `NotSent(Unencodable)`, nothing requested.
 //!
 //! The venue is the conformance toy's order entry behind a codec that carries a query, a fee
 //! query (and, built so, an order command or a consumer's arm) as one `POST /orders` to a
@@ -27,7 +29,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use armed_oms::{ACCT, Oms, churn, held_caps, settle};
+use armed_oms::{ACCT, Oms, churn, held_caps, http_order_caps, settle};
 use common::{Peer, ScriptedHttp, ScriptedWs};
 use exec_toy::{EXEC_STREAM, OWN_NS, RPC_TIMEOUT, ToyExec, ToySigner};
 use fbc_core::{
@@ -138,6 +140,9 @@ impl VenueFactory for RestToy {
         let mut caps = held_caps();
         if let Some(limits) = &self.limits {
             caps.limits.clone_from(limits);
+        }
+        if self.orders {
+            caps.exec.as_mut().unwrap().order = http_order_caps();
         }
         Ok(caps)
     }
@@ -914,22 +919,23 @@ async fn an_http_query_whose_connection_the_buckets_refuse_is_not_sent_rate_budg
     assert!(venue.results().is_empty());
 }
 
-/// An order-affecting command fbc-oms authorized whose encode carries its request over HTTP is
-/// still `NotSent(Unencodable)` until FBC-4nfb, and so is a consumer's cancel-on-disconnect arm
-/// over HTTP, which would protect another connection than the session's: nothing requested or
-/// written, no deadline set.
+/// On a venue that protects each connection's own orders a place whose encode carries its request
+/// over HTTP is `NotSent(Unencodable)`, since nothing would protect the connection that brought
+/// it, and so is a consumer's cancel-on-disconnect arm, which would protect another connection
+/// than the session's: nothing requested or written, no deadline set. A cancel goes out as one
+/// request (FBC-4nfb, decision 0181 item 1).
 #[tokio::test(start_paused = true)]
-async fn an_order_command_or_a_consumers_arm_over_http_is_still_not_sent_unencodable_with_nothing_requested()
- {
+async fn a_place_and_a_consumers_arm_over_http_are_not_sent_unencodable_and_a_cancel_is_requested()
+{
     let frozen = freeze();
     let mut server = ScriptedWs::start().await;
-    let http = ScriptedHttp::start().await;
+    let mut http = ScriptedHttp::start().await;
     let venue = RestToy::leak(None, true);
     let config = config(venue, &server.url(), &http.url(""), quick(), 0);
     let log = Log::default();
     let (mut session, control) = ExecSession::new(config, Keep(Rc::clone(&log))).unwrap();
     let orders = session.orders();
-    let mut oms = Oms::armed();
+    let mut oms = Oms::over_http();
     let watch = Rc::clone(&log);
     let script = async move {
         let mut peer = server.accept().await;
@@ -941,9 +947,14 @@ async fn an_order_command_or_a_consumers_arm_over_http_is_still_not_sent_unencod
             .submit_control(ControlCommand::ArmCancelOnDisconnect)
             .unwrap();
         settle(|| handles(&watch).len() == 3).await;
+        let exchange = http.request().await;
+        assert_eq!(exchange.line, "POST /orders");
+        let accepted = format!("item|rpc={}|i=0|res=ok", cancelled.0);
+        exchange.answer(OK, &accepted).await;
+        settle(|| venue.results().len() == 1).await;
         advance(RPC_TIMEOUT * 2).await;
         churn().await;
-        assert_eq!(http.connections(), 0);
+        assert_eq!(http.connections(), 1);
         assert!(peer.quiet());
         drop(control);
         [placed, cancelled, armed]
@@ -952,10 +963,15 @@ async fn an_order_command_or_a_consumers_arm_over_http_is_still_not_sent_unencod
     run.unwrap();
     drop(frozen);
 
-    let refused = rpcs.map(|rpc| not_sent(rpc, NotSentReason::Unencodable));
-    assert_eq!(handles(&log), refused);
-    let encodes = venue.calls();
-    assert_eq!(encodes.len(), 3, "{encodes:?}");
+    let [placed, cancelled, armed] = rpcs;
+    let told = handles(&log);
+    assert_eq!(told[0], not_sent(placed, NotSentReason::Unencodable));
+    assert_eq!((told[1].rpc, told[1].receipt.is_ok()), (cancelled, true));
+    assert_eq!(told[2], not_sent(armed, NotSentReason::Unencodable));
+    let encodes = venue.calls().len() - venue.results().len();
+    assert_eq!(encodes, 3, "{:?}", venue.calls());
+    assert_eq!(venue.results(), [(cancelled, Ok(200))]);
     assert!(venue.timeouts().is_empty());
+    // Accepted: no outcome of another kind was heard of any.
     assert!(outcomes(&log).is_empty());
 }

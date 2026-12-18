@@ -453,6 +453,14 @@ holds two of them for one pull request. The rules after the three roles bind all
     starts and restarts that instrument's timer for `ttl`, a codec refusing `Unencodable` a
     length its frame cannot state exactly and never rounding it; fbc-oms's
     `ControlCommand::RefreshDeadMan { inst, ttl }` carries the same two fields (0182).
+    `HttpFailure` says why an HTTP request got no response: `NotSent`, no byte of it written;
+    `Stale`, none written because an order-affecting command's authorization had gone stale;
+    `TimedOut` and `Lost`, after which the venue may have acted on it; and
+    `HttpFailure::outcome()` is the one mapping every codec uses of each to an order-entry
+    request's outcome: `NotSent(Disconnected)`, `NotSent(StaleAuthorization)` and, for the last
+    two, `Unknown` (0181 item 5). No request reaches the venue in a known order with another, so
+    a venue whose orders go over HTTP declares `OrderCaps::cancel_before_ack` false and no
+    `PlacementNonce` among the references its cancels name, single or batched (0181 item 7).
     Every codec names the credentials in what it receives (`redact_inbound`, `InboundSpans`;
     0028) so the journal keeps them only as keyed hashes. Credentials reach `exec_codec` and
     `test_connection` only as `Secrets` (`src/auth.rs`, a review path): no `Clone`, a `Debug`
@@ -518,7 +526,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     each `on_open`, codec timer, resync and encode given the context the journal holds where it
     places it, the session's own cancel-on-disconnect arm where the live session's gate sends it
     (sent where its frame is journaled next), its dead-man refreshes, each whose context the
-    journal holds encoded and only one followed by its frame counted as sent (0182), and a
+    journal holds encoded and only one followed by its frame or HTTP request counted as sent
+    (0181, 0182), and a
     consumer's command as the caller supplies it by request id, frames, HTTP results and request
     deadlines at their recorded stamps, each
     event handed on through the live session's own call, effects not executed, and a control the
@@ -582,9 +591,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     on its next turn with one reserved nonce per item and reported at most once to
     `ExecHandler::on_submitted` (sent, or `NotSent` with nothing written: no authenticated epoch,
     the codec's refusal, effects that do not carry the request,
-    make an HTTP request (except a consumer's order query or fee query carried as exactly one
+    make an HTTP request (except a command that may go over HTTP, below, carried as exactly one
     HTTP request and no frame, its request and the connection it opens charged with the encode,
-    0081) or give it a deadline past the end of the clock, the buckets: every
+    0081, 0181) or give it a deadline past the end of the clock, the buckets: every
     control command, like a place or amend, stops at the safety reserve, while cancels,
     reducing orders, the session's own cancel-on-disconnect arm and dead-man refreshes and the
     resync may use it, 0073; the commands waiting for the connection past the consumer's `outbound`
@@ -596,8 +605,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     when a run ends or its future is dropped, 0105), an
     authorization kept until its command is encoded, request ids from the account's `RpcIds`
     shared by its sessions, and each unanswered request handed to `on_rpc_timeout` once at its
-    deadline, across a reconnect too, never written again (an HTTP query's deadline standing
-    only once the epoch that asked has ended, and cleared by the `on_http` call for it, 0081)
+    deadline, across a reconnect too, never written again (an HTTP request's deadline standing
+    only once the epoch that asked has ended, and cleared by the `on_http` call for it, 0081; a
+    dead-man refresh that call pushed no final answer for is settled as it returns, as one
+    unanswered is, in a replay too, 0181 item 4)
     (0057; compile-fail cases in
     `tests/ui_submit/`) (its tests include the conformance toy by path); each Safety write it
     makes attributed to an input with a `kernel_rx`, a cancel a market-data handler of the shard
@@ -672,9 +683,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     `NotSent(Disconnected)`, counted (`ExecCounters::unready_refusals`, `margin_refusals`;
     `ExecOrders::may_place` and `may_place_on` read the same), one on a market the authority
     does not name or whose own request deadline may outlast the margin `NotSent(Unencodable)`,
-    each judged as its turn comes, before its nonce is reserved, and again once encoded, so one
-    whose nonce source or codec took until the margin is refused and counted the same way,
-    charged nothing and not written, its nonce left reserved, and a cancel never held; a first
+    the market judged as the command's turn comes, before its nonce is reserved, and again once
+    it is encoded, so one whose nonce source or codec took until the margin is refused and
+    counted the same way, charged nothing and not written, its nonce left reserved, while the
+    command's own deadline, known only once it is encoded, is judged only then, its nonce left
+    reserved too, and a cancel never held; a first
     refresh refused, unanswered or held by the buckets ends the epoch as a failed arm does,
     while a later one the buckets hold delays no reconnect; a refresh whose deadline may outlast
     the interval ends the session
@@ -685,9 +698,37 @@ holds two of them for one pull request. The rules after the three roles bind all
     (`ExecCounters::dead_man_lapses`, `EndCause::DeadManLapsed`), but never once a drain has
     begun; each refresh is journaled as the arm is, and `ExecReplay`, given the same settings
     and authority, encodes every refresh whose context the journal holds and counts as sent only
-    those followed by their frame (`tests/exec_dead_man.rs`, on the conformance toy's dead-man
-    form against a stub that keeps each market's timer and cancels its orders when it fires;
-    `IngestClock::with_wall` the wall clock its test sets);
+    those followed by their frame or HTTP request (`tests/exec_dead_man.rs`, on the conformance
+    toy's dead-man form against a stub that keeps each market's timer and cancels its orders when
+    it fires; `IngestClock::with_wall` the wall clock its test sets);
+    a command carried as exactly one HTTP request naming it and no frame is sent when it is an
+    order query, the fee query, the session's own dead-man refresh, a cancel, a cancel-many or
+    an instrument cancel-all, on any venue, or a place, a batch or an amend on a venue whose
+    declared protection is `DeadMan`; on any other venue each of those three and an arm or a
+    disarm, and everywhere a frame beside a request and two requests, is
+    `NotSent(Unencodable)`, nothing requested, a consumer's arm or disarm behind a dead-man
+    timer being `NotSent(Unsupported)` before any encode (FBC-4nfb, 0181, 0182); an
+    order-affecting command's request and a refresh's have one last check
+    (`src/last_check.rs`), on the TCP stream beneath TLS and set once the connection has
+    opened, asked in the poll that writes the request's first byte, on the shard clock read
+    then, and again at each attempt until a write takes a byte, never after: it refuses a
+    command whose authorization fbc-oms's check at submit refuses now (never a cancel by name
+    or a cancel-many); a place, a batch or an amend once its epoch has ended or its stream is
+    no longer reported authenticated, its own deadline has passed on either clock, a stop was
+    asked, its connection's rotation has fallen due with no drain asked (0160, 0169), or the
+    session would hold it at its turn (the dead-man margin above all); and a refresh once its
+    epoch has ended or its stream is no longer reported authenticated, its deadline has passed
+    on either clock, or a stop or a drain was asked; refused, nothing more is written on that stream, TLS's closing bytes included, and
+    the codec is given `HttpFailure::Stale` or `NotSent`, as one whose connection failed while
+    opening is given `NotSent`, so a command reported sent may still come back `NotSent`,
+    counted (`ExecCounters::last_check_refusals`), or, its epoch ended first, be `Unknown` at
+    its deadline; a request is made once, neither retried nor redirected, and a `TickToWire` is
+    reported for frames alone (`tests/exec_http_orders.rs`, on the conformance toy's HTTP form
+    behind a dead-man timer, its replay and exact replay included, a changed body a
+    difference, each connection still opening until the test lets it open, each request's place
+    among those in flight held until it is over, a cancel of an order not acknowledged waiting
+    for its place's answer; `tests/exec_http_control.rs`; unit tests in `src/last_check.rs`; the late
+    `NotSent` taken by the registry in fbc-oms's `tests/dropped_authorization.rs`);
     a venue whose configuration names the consumer account it is bound to
     (`VenueFactory::exec_account_key`, `Ok(None)` by default) refuses a session for any other
     account, `ExecSessionError::AccountBinding`, before caps or planning (0122);
@@ -948,8 +989,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     annotations as opaque bytes with a kind and an input flag, written through the sink in the
     shard's total order under the class the consumer picks; 0101), the ingest sequence of a
     consumer input the shard stamped in version 9 (0103), and the `CancelOnly` marker of the
-    journal's move of the shard's Quoting markets at its soft limit in version 10 (0139), whose
-    reader still reads version 2 to 9 journals), `crates/fbc-sim` (simulated venue and queue-position
+    journal's move of the shard's Quoting markets at its soft limit in version 10 (0139), and the
+    HTTP failure of a request never written because its authorization had gone stale
+    (`HttpFailure::Stale`, 0181) in version 11, refused as malformed in an older segment, whose
+    reader still reads version 2 to 10 journals), `crates/fbc-sim` (simulated venue and queue-position
     fill-model code, never calibrations; it depends on `fbc-core`, `fbc-book` and
     `fbc-runtime` (for the in-process stream's peer, 0104; the runtime never depends on it): so
     far `QueueModel`, each modelled order's place in its level's queue under a `Bracket`
@@ -1023,7 +1066,14 @@ holds two of them for one pull request. The rules after the three roles bind all
     a timer for each instrument of `DEAD_MAN_MIN_TTL` to `DEAD_MAN_MAX_TTL`, each refresh one
     `deadman` frame answered by one item, a length outside that range or of no whole number of
     milliseconds `Unencodable`, and an arm or a disarm `Unsupported`, every other frame the
-    toy's byte for byte (`tests/toy_order_entry.rs`, `tests/toy_answers.rs`); and its factory,
+    toy's byte for byte; and its HTTP form (`ToyExec::orders_over_http`, 0181), which combines
+    with every other: each order-affecting command and dead-man refresh one `POST` to
+    `ORDER_PATH` tagged `order_tag`, its body the frame the toy writes otherwise, byte for byte,
+    the answer's body read whole for the toy's `item` and `reject` records, an item it leaves out,
+    any status but 200 and a body it cannot read each `Unknown`, a failure `HttpFailure::outcome`,
+    and its order caps `http_order_caps`, the form's it is combined with but for no cancel before
+    the acknowledgement and no cancel by placement nonce, which its codec refuses `Unsupported`
+    (`tests/toy_order_entry.rs`, `tests/toy_answers.rs`); and its factory,
     `ToyFactory`; and its market data, `ToyMd`: two
     book channels on one connection kept apart, a snapshot frame decoded whole or not at all, a
     book id outside its declared channels refused with nothing sent, a `rest_anchor` channel

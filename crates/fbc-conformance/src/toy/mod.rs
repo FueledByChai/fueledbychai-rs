@@ -25,7 +25,9 @@
 //! it; and (FBC-z2s) its other feeds, each on the transport its caps' source names
 //! ([`feed_source`]): [`ToyMd`] decodes trades, mark, index and funding on its socket, and
 //! [`ToyStats`] polls volume and open interest over HTTP on a poll endpoint of their own under
-//! its own timer, until the last stats subscription is removed (`feeds.rs`, `stats.rs`).
+//! its own timer, until the last stats subscription is removed (`feeds.rs`, `stats.rs`); and
+//! (FBC-4nfb) its HTTP form, which carries its orders and its dead-man refreshes as one `POST`
+//! each ([`ToyExec::orders_over_http`], its order caps [`http_order_caps`], decision 0181).
 //!
 //! Protocol: its own, describing no real venue, as `fbc-core`'s toy: one record per line,
 //! `kind|key=value|...`. A request's first record names its `rpc`; a batch's first record
@@ -50,11 +52,11 @@ use fbc_core::{
     AckModel, AmendAck, AmendCaps, AmendQty, AssetSym, Batch, BookCaps, BookId, Cadence,
     CancelBatch, CancelOnDisconnect, Channel, Charset, ClientIdFormat, ConnTopology, Continuity,
     DecodeScope, Encoding, ExecCaps, Feature, Feed, FeedSource, FillCaps, FillSource, FundingCaps,
-    FundingSpec, InstrumentId, InstrumentKind, InstrumentSpec, LimitScope, Lots, MatchingCaps,
-    MdCaps, Namespace, NonceScope, OpKind, OrderCaps, OrderKindTag, OrderingKey, PriceGrid,
-    QueueModelQuality, RateLimit, Readiness, RefKind, SizeStep, SnapshotReads, SnapshotSource,
-    SpecTable, StpScope, StreamId, Support, TagSet, TifTag, TimerTag, TradeCaps, TradingStatus,
-    UnderlyingId, VenueCaps, VenueFeeSign, VenueId, WallNs, dispatch,
+    FundingSpec, HttpTag, InstrumentId, InstrumentKind, InstrumentSpec, LimitScope, Lots,
+    MatchingCaps, MdCaps, Namespace, NonceScope, OpKind, OrderCaps, OrderKindTag, OrderingKey,
+    PriceGrid, QueueModelQuality, RateLimit, Readiness, RefKind, RpcId, SizeStep, SnapshotReads,
+    SnapshotSource, SpecTable, StpScope, StreamId, Support, TagSet, TifTag, TimerTag, TradeCaps,
+    TradingStatus, UnderlyingId, VenueCaps, VenueFeeSign, VenueId, WallNs, dispatch,
 };
 use rust_decimal::Decimal;
 
@@ -134,6 +136,19 @@ pub const fn ping_tag(stream: StreamId) -> TimerTag {
         TimerTag(PING_TAGS + stream.0 as u64)
     }
 }
+/// Where the toy's HTTP form posts each order, under its base URL
+/// ([`ToyExec::orders_over_http`]).
+pub const ORDER_PATH: &str = "/order";
+/// Where the tags of the HTTP form's requests start: each is [`order_tag`], above every tag a
+/// resync over REST is asked under.
+pub const ORDER_TAGS: u64 = 1 << 63;
+
+/// The tag the HTTP form asks request `rpc` under: [`ORDER_TAGS`] plus its number, so it is read
+/// from the command's request id alone, whatever the codec was asked before.
+pub const fn order_tag(rpc: RpcId) -> HttpTag {
+    HttpTag(ORDER_TAGS + rpc.0)
+}
+
 /// How long a resync over REST may take ([`ToyExec::rest_resync`]).
 pub const RESYNC_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long after a resync over REST that failed, or came back unreadable, it is asked again,
@@ -179,6 +194,31 @@ pub fn dead_man_caps() -> VenueCaps {
         };
     }
     caps
+}
+
+/// What the toy declares of its orders in its HTTP form ([`ToyExec::orders_over_http`]), `order`
+/// being what the form it is combined with declares ([`caps`], [`dead_man_caps`]). No request
+/// reaches the venue in a known order with another (decision 0181 item 7), so no cancel is to go
+/// before its order's acknowledgement: it declares no [`OrderCaps::cancel_before_ack`], and no
+/// cancel of it, single or in a batch, names an order by its placement nonce, a reference no
+/// acknowledgement is waited for with. Nothing else differs.
+pub fn http_order_caps(order: OrderCaps) -> OrderCaps {
+    let without_nonce = |refs: TagSet<RefKind>| {
+        let kept: Vec<RefKind> = refs
+            .iter()
+            .filter(|kind| *kind != RefKind::PlacementNonce)
+            .collect();
+        TagSet::of(&kept)
+    };
+    OrderCaps {
+        cancel_before_ack: false,
+        cancel_refs: without_nonce(order.cancel_refs),
+        batch_cancel: order.batch_cancel.map(|batch| CancelBatch {
+            refs: without_nonce(batch.refs),
+            ..batch
+        }),
+        ..order
+    }
 }
 
 /// Where the toy's [`caps`] say `feed` comes from: its book channels, trades, mark, index and

@@ -1,11 +1,16 @@
 //! The HTTP/1.1 call (`http://`, and `https://` over TLS), on the one connector, and a codec's
-//! [`Effect::Http`](fbc_core::Effect::Http) made with it under its deadline (decision 0027).
+//! [`Effect::Http`](fbc_core::Effect::Http) made with it under its deadline (decision 0027),
+//! behind an order-entry request's last check before its first byte (decision 0181 item 2).
+//!
+//! Each call opens a connection of its own, makes one request on it and closes it: nothing is
+//! retried and no redirect is followed, so a request is made once at most (decision 0181 item 6).
 
 use fbc_core::{HttpFailure, HttpMethod, HttpRequest};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::client::conn::http1;
 use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, timeout_at};
 
 pub use hyper::body::Bytes;
@@ -13,7 +18,9 @@ pub use hyper::{Method, Request, Response, StatusCode, Uri, header};
 
 use crate::connector::Connector;
 use crate::error::{Cause, NetError, Step};
+use crate::last_check::{Ask, Checked};
 use crate::target;
+use crate::transport::Transport;
 
 impl Connector {
     /// Sends `request`, whose URI is an absolute `http://` or `https://` URL, on a new
@@ -38,18 +45,32 @@ impl Connector {
     /// and any other failure, a body over `max_body` included, [`HttpFailure::Lost`], since the
     /// request may have been written. `on_status` hears the response's status as it arrives,
     /// before its body is read, so a body that fails does not hide it.
+    ///
+    /// `last`, an order-entry request's last check, is asked by the stream beneath any TLS right
+    /// before the request's first byte, in the poll that writes it ([`Checked`]): refused, no
+    /// byte of the request was or will be written, and its failure is the result whatever the
+    /// connection or the deadline says after it (decision 0181 items 2 and 5).
     pub(crate) async fn http_by(
         &self,
         Ready(to, request): Ready,
         deadline: Instant,
         max_body: usize,
         on_status: &mut dyn FnMut(StatusCode),
+        last: Option<Ask>,
     ) -> Result<Response<Bytes>, HttpFailure> {
-        let stream = match timeout_at(deadline, self.open(&to)).await {
+        let mut stream = match timeout_at(deadline, self.open_over(&to, Checked::new)).await {
             Ok(Ok(stream)) => stream,
             _ => return Err(HttpFailure::NotSent),
         };
-        match timeout_at(deadline, exchange(stream, request, max_body, on_status)).await {
+        let refusal = last.as_ref().map(Ask::refusal);
+        if let Some(ask) = last {
+            stream.tcp_mut().arm(ask);
+        }
+        let done = timeout_at(deadline, exchange(stream, request, max_body, on_status)).await;
+        if let Some(refused) = refusal.and_then(|refusal| refusal.get()) {
+            return Err(refused);
+        }
+        match done {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err(HttpFailure::Lost),
             Err(_) => Err(HttpFailure::TimedOut),
@@ -98,8 +119,8 @@ fn prepare(request: Request<Bytes>) -> Result<(target::Target, Request<Full<Byte
 
 /// Sends `request` on the open `stream` and reads the whole response, at most `max_body`
 /// bytes of body, telling `on_status` the status before the body is read.
-async fn exchange(
-    stream: crate::transport::Transport,
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: Transport<S>,
     request: Request<Full<Bytes>>,
     max_body: usize,
     on_status: &mut dyn FnMut(StatusCode),

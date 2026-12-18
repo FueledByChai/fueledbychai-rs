@@ -152,6 +152,7 @@ pub mod http;
 mod in_process;
 mod inputs;
 mod journal;
+mod last_check;
 mod liveness;
 mod md_venue;
 mod nonce;

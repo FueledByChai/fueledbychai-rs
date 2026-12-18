@@ -21,23 +21,26 @@
 //! factory builds it [`pinging`](ToyExec::pinging), a `ping|ts=<wall>` sent on each opened
 //! stream every [`PING_EVERY`] (Codex r4172835747), each on a timer of its own
 //! ([`ping_tag`](super::ping_tag), FBC-tnsf), and, given a REST base, resyncing
-//! [over REST](ToyExec::rest_resync) (`session.rs`, Codex r4172917335).
+//! [over REST](ToyExec::rest_resync) (`session.rs`, Codex r4172917335). Built for its HTTP form
+//! ([`ToyExec::orders_over_http`], decision 0181) it carries each order-affecting command and
+//! each dead-man refresh as one `POST` whose body is the frame it writes otherwise.
 
 use fbc_core::{
     AmendOrder, AmendRef, AmendWire, CancelOnDisconnect, CancelOrder, CancelRef, CancelScope,
     CancelWire, Channel, ChosenRef, ClientOrderId, CtxCall, DecodeError, DecodeScope, Effect,
     Effects, EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, Feature, FillCaps,
-    HttpFailure, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, NewOrder,
-    NotSentReason, OpKind, OrderCaps, OrderKindTag, OrderSigner, PathStage, PathStamps, PlaceWire,
-    RateCharge, RawFrame, RefKind, RpcCall, RpcId, Side, SpecTable, StreamId, TagSet, Tif,
-    TimerTag, TrafficClass, VenueCommand, VenueOrderId, WireCid, WireSlice, WireUrl, encode_cid,
+    HttpFailure, HttpMethod, HttpRequest, HttpResponse, HttpTag, Inbound, InboundSpans,
+    InstrumentId, NewOrder, NotSentReason, OpKind, OrderCaps, OrderKindTag, OrderSigner, PathStage,
+    PathStamps, PlaceWire, RateCharge, RawFrame, RefKind, RpcCall, RpcId, Side, SpecTable,
+    StreamId, TagSet, Tif, TimerTag, TrafficClass, VenueCommand, VenueOrderId, WireCid, WireSlice,
+    WireUrl, encode_cid,
 };
 
 use super::session::{self, Answers};
-use super::url::{echoed, occurrences, secrets};
+use super::url::{echoed, join, occurrences, secrets};
 use super::{
-    EXEC_STREAM, FillIds, PING_EVERY, PING_TAG, PING_TAGS, RPC_TIMEOUT, caps_for, decode, ping_tag,
-    weight,
+    EXEC_STREAM, FillIds, ORDER_PATH, ORDER_TAGS, PING_EVERY, PING_TAG, PING_TAGS, RPC_TIMEOUT,
+    caps_for, decode, order_tag, ping_tag, weight,
 };
 
 use NotSentReason::{FlagConflict, SignFailed, Unencodable, Unsupported};
@@ -51,6 +54,8 @@ pub struct ToyExec {
     answers: Answers,
     /// The base a resync is asked for under over REST; `None` resyncs in frames.
     rest: Option<WireUrl>,
+    /// The base its orders go under over HTTP; `None` writes them as frames.
+    orders: Option<WireUrl>,
     /// Whether `on_open` arms a ping.
     ping: bool,
     /// The streams `on_open` opened, each pinged on its own timer.
@@ -79,6 +84,7 @@ impl ToyExec {
             signer,
             answers: Answers::default(),
             rest: None,
+            orders: None,
             ping: false,
             opened: Vec::new(),
             secrets: Vec::new(),
@@ -114,6 +120,35 @@ impl ToyExec {
         self.secrets.extend(secrets(&base));
         let rest = Some(base);
         ToyExec { rest, ..self }
+    }
+
+    /// This codec, carrying its orders over HTTP under `base`, whose credential spans every
+    /// request keeps: the toy's HTTP form (decision 0181), which combines with every other
+    /// form, the [dead-man](ToyExec::dead_man) one above all, since a session admits a place so
+    /// only behind a dead-man timer.
+    ///
+    /// Each place, batch, amend, cancel, cancel-many, instrument cancel-all and dead-man refresh
+    /// is one `POST <base>/order` ([`ORDER_PATH`](super::ORDER_PATH)) tagged
+    /// [`order_tag`](super::order_tag), its body the frame this codec writes otherwise, byte for
+    /// byte, with that frame's deadline, traffic class and charge, and no frame. Everything else
+    /// (the arm, queries, resyncs, the authentication and the ping) goes as it does otherwise.
+    ///
+    /// The answer is read whole from the response's body, the records a frame each would carry,
+    /// one a line: an `item` for each item answered, or one `reject` of the whole request. An
+    /// item the body leaves out is `Unknown`, since nothing more will answer it. Another status
+    /// than 200, or a body it cannot read, leaves the whole request `Unknown`, and a failure is
+    /// [`HttpFailure::outcome`]. An order's event on the stream may come before the answer to its
+    /// place, and that answer after the order has ended: neither reads the other.
+    ///
+    /// It declares [`http_order_caps`](super::http_order_caps) of the form it is combined with,
+    /// so a cancel that names its order by a placement nonce alone is `NotSent(Unsupported)`.
+    pub fn orders_over_http(mut self, base: WireUrl) -> ToyExec {
+        self.secrets.extend(secrets(&base));
+        ToyExec {
+            order: super::http_order_caps(self.order),
+            orders: Some(base),
+            ..self
+        }
     }
 
     /// This codec, on the order-entry connection at `url`: its credentials are named wherever
@@ -406,6 +441,23 @@ impl ToyExec {
     }
 }
 
+/// Whether the toy's HTTP form carries `cmd` over HTTP: an order-affecting command or a dead-man
+/// refresh (decision 0181 item 1).
+fn over_http(cmd: &VenueCommand) -> bool {
+    match cmd {
+        VenueCommand::Place(_)
+        | VenueCommand::PlaceBatch(_)
+        | VenueCommand::Amend(_)
+        | VenueCommand::Cancel(_)
+        | VenueCommand::CancelMany(_)
+        | VenueCommand::CancelAll(_)
+        | VenueCommand::RefreshDeadMan { .. } => true,
+        VenueCommand::ArmCancelOnDisconnect(_)
+        | VenueCommand::Query(_)
+        | VenueCommand::FeeQuery => false,
+    }
+}
+
 /// The next firing of `stream`'s ping.
 fn ping_timer(stream: StreamId) -> Effect {
     Effect::Timer {
@@ -509,15 +561,32 @@ impl ExecCodec for ToyExec {
     ) -> Result<EncodeReceipt, NotSentReason> {
         let mut receipt = EncodeReceipt::new();
         let (frame, charge) = self.request(cmd, rpc, specs, ctx, &mut receipt, t)?;
-        fx.push(Effect::Send {
-            stream: EXEC_STREAM,
-            frame: WireSlice::plain(frame.into_bytes()),
-            rpc: Some(RpcCall {
-                id: rpc,
+        let frame = WireSlice::plain(frame.into_bytes());
+        let class = cmd.traffic_class();
+        fx.push(match self.orders.as_ref().filter(|_| over_http(cmd)) {
+            Some(base) => Effect::Http {
+                tag: order_tag(rpc),
+                req: HttpRequest {
+                    method: HttpMethod::Post,
+                    url: join(base, ORDER_PATH),
+                    headers: Vec::new(),
+                    body: frame,
+                },
+                rpc: Some(rpc),
                 timeout: RPC_TIMEOUT,
-            }),
-            class: cmd.traffic_class(),
-            charge,
+                class,
+                charge,
+            },
+            None => Effect::Send {
+                stream: EXEC_STREAM,
+                frame,
+                rpc: Some(RpcCall {
+                    id: rpc,
+                    timeout: RPC_TIMEOUT,
+                }),
+                class,
+                charge,
+            },
         });
         self.answers.sent(rpc, cmd);
         Ok(receipt)
@@ -556,7 +625,8 @@ impl ExecCodec for ToyExec {
         }
     }
 
-    /// A resync over REST's response; a codec resyncing in frames asks for no HTTP.
+    /// The answer to a request the HTTP form carried, or a resync over REST's response; a codec
+    /// that writes both as frames asks for no HTTP.
     fn on_http(
         &mut self,
         tag: HttpTag,
@@ -566,6 +636,11 @@ impl ExecCodec for ToyExec {
         sink: &mut dyn ExecSink,
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
+        if self.orders.is_some() && tag.0 >= ORDER_TAGS {
+            let rpc = RpcId(tag.0 - ORDER_TAGS);
+            self.answers.http_answer(rpc, resp, scope, sink);
+            return Ok(());
+        }
         if self.rest.is_none() {
             return Err(DecodeError::Malformed("the toy asks for no HTTP"));
         }

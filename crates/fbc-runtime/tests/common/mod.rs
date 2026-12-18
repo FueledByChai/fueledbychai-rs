@@ -6,12 +6,14 @@
 //! ([`ScriptedWs`], plain or behind TLS), one that refuses every connection and reports when ([`refusing`]), an HTTP
 //! server whose answers the test scripts request by request ([`ScriptedHttp`]), and a toy
 //! market-data venue ([`toy`]), and a WebSocket server whose upgrade response the test writes
-//! ([`upgrading`]). Nothing here reaches the internet. Later runtime tickets reuse and extend
-//! these only as their own done lines need.
+//! ([`upgrading`]), and an HTTP server that says what became of each connection ([`posts`]).
+//! Nothing here reaches the internet. Later runtime tickets reuse and extend these only as their
+//! own done lines need.
 
 #![allow(dead_code)]
 
 pub mod causes;
+pub mod posts;
 pub mod tls;
 pub mod toy;
 
@@ -83,9 +85,42 @@ pub struct Socks5Stub {
     targets: Arc<Mutex<Vec<ConnectTarget>>>,
 }
 
+/// A CONNECT the stub has not answered: the client waits for its connection to open until the test
+/// says. Dropped, the stub closes the client's connection unanswered.
+pub struct Held(oneshot::Sender<(Answer, oneshot::Sender<()>)>);
+
+impl Held {
+    /// Answers as `answer` says, and returns once the reply was written to the client.
+    pub async fn answer(self, answer: Answer) {
+        let (wrote, written) = oneshot::channel();
+        let _ = self.0.send((answer, wrote));
+        written.await.unwrap();
+    }
+}
+
+/// Which CONNECTs the stub holds, by their port, and where it hands them over.
+type Holding = Option<(u16, mpsc::UnboundedSender<Held>)>;
+
 impl Socks5Stub {
     /// A stub that resolves the names in `names` (and only those) to their addresses.
     pub async fn start(names: &[(&str, IpAddr)], answer: Answer) -> Self {
+        Self::run(names, answer, None).await
+    }
+
+    /// A relaying stub that answers each CONNECT to `port` only when the test does, handing it
+    /// over as it comes.
+    pub async fn holding(
+        names: &[(&str, IpAddr)],
+        port: u16,
+    ) -> (Self, mpsc::UnboundedReceiver<Held>) {
+        let (tx, held) = mpsc::unbounded_channel();
+        (
+            Self::run(names, Answer::Relay, Some((port, tx))).await,
+            held,
+        )
+    }
+
+    async fn run(names: &[(&str, IpAddr)], answer: Answer, holding: Holding) -> Self {
         let (listener, addr) = listen().await;
         let names: Arc<HashMap<String, IpAddr>> =
             Arc::new(names.iter().map(|(n, ip)| (n.to_string(), *ip)).collect());
@@ -96,7 +131,8 @@ impl Socks5Stub {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(serve_socks(stream, names.clone(), answer, log.clone()));
+                let (names, log) = (names.clone(), log.clone());
+                tokio::spawn(serve_socks(stream, names, answer, log, holding.clone()));
             }
         });
         Socks5Stub {
@@ -122,6 +158,7 @@ async fn serve_socks(
     names: Arc<HashMap<String, IpAddr>>,
     answer: Answer,
     log: Arc<Mutex<Vec<ConnectTarget>>>,
+    holding: Holding,
 ) {
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await.unwrap();
@@ -155,6 +192,17 @@ async fn serve_socks(
         host: host.clone(),
         port,
     });
+    let (answer, wrote) = match holding {
+        Some((held, tx)) if held == port => {
+            let (release, released) = oneshot::channel();
+            let _ = tx.send(Held(release));
+            let Ok((answer, wrote)) = released.await else {
+                return;
+            };
+            (answer, Some(wrote))
+        }
+        _ => (answer, None),
+    };
 
     let resolved = match atyp {
         3 => names.get(&host).copied(),
@@ -170,6 +218,7 @@ async fn serve_socks(
             .write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0])
             .await
             .unwrap();
+        let _ = wrote.map(|wrote| wrote.send(()));
         return;
     }
     let mut upstream = TcpStream::connect((resolved.unwrap(), port)).await.unwrap();
@@ -177,6 +226,7 @@ async fn serve_socks(
         .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
         .await
         .unwrap();
+    let _ = wrote.map(|wrote| wrote.send(()));
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
 }
 

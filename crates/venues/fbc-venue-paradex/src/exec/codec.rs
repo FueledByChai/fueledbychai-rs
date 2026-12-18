@@ -152,8 +152,8 @@ impl ParadexExec {
                     Err(_) => SubmitOutcome::Unknown,
                 }
             }
-            Err(HttpFailure::NotSent) => SubmitOutcome::NotSent(NotSentReason::Disconnected),
-            Ok(_) | Err(HttpFailure::TimedOut | HttpFailure::Lost) => SubmitOutcome::Unknown,
+            Ok(_) => SubmitOutcome::Unknown,
+            Err(failure) => failure.outcome(),
         };
         let event = ExecEvent::Outcome {
             rpc,

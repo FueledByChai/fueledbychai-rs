@@ -13,13 +13,13 @@ use fbc_conformance::toy::{
     self, EXEC_STREAM, INST_A, INST_B, OWN_NS, TOY_TOKEN, ToyExec, ToySigner,
 };
 use fbc_core::{
-    AccountKey, AckLevel, CancelOrder, Channel, CidMatch, CidMint, ClientOrderId, ConnState,
-    DecodeError, Effect, Effects, EncodeCtx, ExchNs, ExchTsKind, ExecCodec, ExecEvent, ExecSink,
-    HttpResponse, HttpTag, IdError, Inbound, InboundSpans, ItemRef, Lots, MonoNs, NamespaceLease,
-    NewOrder, NonceBlock, OpKind, OrderKind, OrderRef, PathStamps, PxExact, QueryOrder, RateCharge,
-    RawFrame, Reject, RejectKind, RpcCall, RpcId, Side, SignedLots, SubmitOutcome, Ticks, TifTag,
-    TrafficClass, VenueCommand, VenueMeta, VenueOrderId, VenueOrderSnapshot, VenueOrderState,
-    WallNs, encode_cid,
+    AccountKey, AckLevel, CancelOrder, CancelReason, Channel, CidMatch, CidMint, ClientOrderId,
+    ConnState, DecodeError, Effect, Effects, EncodeCtx, ExchNs, ExchTsKind, ExecCodec, ExecEvent,
+    ExecSink, HttpFailure, HttpResponse, HttpTag, IdError, Inbound, InboundSpans, ItemRef, Lots,
+    MonoNs, NamespaceLease, NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind, OrderRef,
+    PathStamps, PxExact, QueryOrder, RateCharge, RawFrame, Reject, RejectKind, RpcCall, RpcId,
+    Side, SignedLots, SubmitOutcome, Ticks, TifTag, TrafficClass, VenueCommand, VenueMeta,
+    VenueOrderId, VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl, encode_cid,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -149,6 +149,43 @@ impl Session {
         let (result, pushed) = self.feed(text);
         assert_eq!(result, Err(DecodeError::Malformed(what)), "{text}");
         assert!(pushed.is_empty(), "{text} pushed {pushed:?}");
+    }
+
+    /// A codec in the toy's HTTP form (decision 0181).
+    fn over_http() -> Session {
+        let base = WireUrl::plain("https://toy.invalid/v1");
+        Session {
+            codec: ToyExec::new(Box::new(ToySigner)).orders_over_http(base),
+        }
+    }
+
+    /// Hands the codec what became of the request it posted for `rpc`: what it pushed. It asks
+    /// for nothing, and never fails (`on_http`'s contract for a request with an `rpc`).
+    fn answer(
+        &mut self,
+        rpc: u64,
+        resp: Result<HttpResponse<'_>, HttpFailure>,
+    ) -> Vec<(VenueMeta, ExecEvent)> {
+        let (mut fx, mut sink, specs) = (Effects::new(), Collect::default(), toy::specs());
+        let tag = toy::order_tag(RpcId(rpc));
+        let result = toy::with_scope(|scope| {
+            self.codec
+                .on_http(tag, resp, scope, &specs, &mut sink, &mut fx)
+        });
+        assert_eq!(result, Ok(()));
+        assert!(fx.is_empty(), "an answer asks for no effect");
+        sink.0
+    }
+
+    /// `body` answers `rpc`'s request with `status`: what the codec pushed.
+    fn body(&mut self, rpc: u64, status: u16, body: &[u8]) -> Vec<(VenueMeta, ExecEvent)> {
+        let headers = &[];
+        let resp = HttpResponse {
+            status,
+            headers,
+            body,
+        };
+        self.answer(rpc, Ok(resp))
     }
 
     fn timeout(&mut self, rpc: u64) -> Vec<(VenueMeta, ExecEvent)> {
@@ -1001,4 +1038,225 @@ fn each_stream_authenticates_on_its_own_and_only_the_order_streams_reopen_cuts_a
     s.holds(&frames[0]);
     s.open();
     s.refuses(&frames[1], "no resync begun");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The HTTP form's answers (decision 0181).
+// ---------------------------------------------------------------------------------------------
+
+/// One response answers every item of its request: each as its record says, with the venue's
+/// time and number, an item the body leaves out `Unknown`, since nothing more will answer it;
+/// and one `reject` alone refuses the request as a whole.
+#[test]
+fn a_posted_request_is_answered_by_its_responses_records() {
+    let mut s = Session::over_http();
+    s.send(VenueCommand::Place(order(0, INST_A)), 41);
+    let place = item(0, Some(cid(0)), Some(vid("V-1")));
+    assert_eq!(
+        s.body(41, 200, b"item|rpc=41|i=0|res=ok|vid=V-1|ts=7|seq=3"),
+        [(seq(7, 3), outcome(41, place, accepted()))]
+    );
+    // Answered, it waits for nothing: a second answer, like its deadline's, adds no item.
+    assert!(
+        s.body(41, 200, b"item|rpc=41|i=0|res=ok|vid=V-1")
+            .is_empty()
+    );
+    assert!(s.answer(41, Err(HttpFailure::Lost)).is_empty());
+
+    let batch = || VenueCommand::PlaceBatch(vec![order(0, INST_A), order(1, INST_B)]);
+    s.send(batch(), 42);
+    let second = outcome(
+        42,
+        item(1, Some(cid(1)), None),
+        rejected("1001", RejectKind::PostOnlyWouldCross, "would cross"),
+    );
+    assert_eq!(
+        s.body(
+            42,
+            200,
+            b"item|rpc=42|i=1|res=rej|code=1001|msg=would cross\nitem|rpc=42|i=0|res=ok|vid=V-2",
+        ),
+        [
+            none(outcome(
+                42,
+                item(0, Some(cid(0)), Some(vid("V-2"))),
+                accepted()
+            )),
+            none(second),
+        ]
+    );
+    s.send(batch(), 43);
+    assert_eq!(
+        s.body(43, 200, b"item|rpc=43|i=1|res=ok|vid=V-3"),
+        [
+            none(outcome(
+                43,
+                item(0, Some(cid(0)), None),
+                SubmitOutcome::Unknown
+            )),
+            none(outcome(
+                43,
+                item(1, Some(cid(1)), Some(vid("V-3"))),
+                accepted()
+            )),
+        ]
+    );
+    s.send(batch(), 44);
+    assert_eq!(
+        s.body(44, 200, b"reject|rpc=44|code=1005|ts=7|seq=4"),
+        [(
+            seq(7, 4),
+            outcome(44, None, rejected("1005", RejectKind::Margin, ""))
+        )]
+    );
+    assert!(s.answer(44, Err(HttpFailure::TimedOut)).is_empty());
+}
+
+/// Another status, a body that says nothing of the request, and one the codec cannot read whole
+/// each leave the whole request `Unknown`, once: the venue may have acted on it.
+#[test]
+fn an_error_status_or_an_unreadable_answer_leaves_the_whole_request_unknown() {
+    let item = "item|rpc=51|i=0|res=ok|vid=V-1";
+    let cases: [(u16, Vec<u8>); 13] = [
+        (500, item.into()),
+        (404, b"".to_vec()),
+        (302, item.into()),
+        (200, b"".to_vec()),
+        (200, vec![0xff, 0xfe]),
+        (200, b"<html>".to_vec()),
+        (200, b"item|rpc=52|i=0|res=ok".to_vec()),
+        (200, b"item|i=0|res=ok".to_vec()),
+        (200, b"item|rpc=51|i=9|res=ok".to_vec()),
+        (200, b"item|rpc=51|i=0|res=maybe".to_vec()),
+        (200, format!("{item}\n{item}").into()),
+        (200, format!("{item}\nreject|rpc=51|code=1005").into()),
+        (200, b"reject|rpc=51".to_vec()),
+    ];
+    for (status, body) in cases {
+        let mut s = Session::over_http();
+        s.send(
+            VenueCommand::PlaceBatch(vec![order(0, INST_A), order(1, INST_B)]),
+            51,
+        );
+        let unknown = [none(outcome(51, None, SubmitOutcome::Unknown))];
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(s.body(51, status, &body), unknown, "{status} {text}");
+        assert!(s.body(51, 200, item.as_bytes()).is_empty(), "{text}");
+    }
+}
+
+/// A request with no response reports what its failure says became of it
+/// ([`HttpFailure::outcome`]), for a place, a cancel and a refresh alike.
+#[test]
+fn a_posted_request_that_failed_reports_what_its_failure_says() {
+    use NotSentReason::{Disconnected, StaleAuthorization};
+    let cancel = VenueCommand::Cancel(CancelOrder {
+        target: OrderRef::Client(cid(0)),
+        inst: INST_A,
+        side: Side::Buy,
+        placement_nonce: None,
+    });
+    let ttl = toy::DEAD_MAN_MIN_TTL;
+    let refresh = VenueCommand::RefreshDeadMan { inst: INST_A, ttl };
+    for (failure, want) in [
+        (HttpFailure::NotSent, SubmitOutcome::NotSent(Disconnected)),
+        (
+            HttpFailure::Stale,
+            SubmitOutcome::NotSent(StaleAuthorization),
+        ),
+        (HttpFailure::TimedOut, SubmitOutcome::Unknown),
+        (HttpFailure::Lost, SubmitOutcome::Unknown),
+    ] {
+        let base = WireUrl::plain("https://toy.invalid/v1");
+        let mut s = Session {
+            codec: ToyExec::dead_man(Box::new(ToySigner)).orders_over_http(base),
+        };
+        for (rpc, cmd) in (61..).zip([
+            VenueCommand::Place(order(0, INST_A)),
+            cancel.clone(),
+            refresh.clone(),
+        ]) {
+            s.send(cmd, rpc);
+            let want = [none(outcome(rpc, None, want.clone()))];
+            assert_eq!(s.answer(rpc, Err(failure)), want, "{failure:?}");
+        }
+    }
+}
+
+/// Nothing orders a response with the stream's frames (decision 0181): an order's event before
+/// the answer to its place, and that answer after the order has ended, are each decoded as they
+/// are; and a deadline passed first leaves the response nothing to answer.
+#[test]
+fn an_orders_events_and_its_places_answer_are_read_in_either_order() {
+    let event = |st: &str, seq: u64| {
+        let cid = wire_cid(cid(0));
+        format!(
+            "order|cid={cid}|vid=V-1|sym=TOYA-PERP|side=B|{st}|cum=0|px=130865|qty=25|po=1|ro=0\
+             |ts=5|seq={seq}"
+        )
+    };
+    let mut s = Session::over_http();
+    s.send(VenueCommand::Place(order(0, INST_A)), 71);
+    for (st, seq, state) in [
+        ("st=open", 1, VenueOrderState::Open),
+        (
+            "st=canceled|why=venue",
+            2,
+            VenueOrderState::Canceled(CancelReason::Venue),
+        ),
+    ] {
+        let (result, pushed) = s.feed(&event(st, seq));
+        assert_eq!(result, Ok(()));
+        let [(_, ExecEvent::Order(update))] = pushed.as_slice() else {
+            panic!("{pushed:?}");
+        };
+        assert_eq!(update.state, state);
+    }
+    let place = item(0, Some(cid(0)), Some(vid("V-1")));
+    let want = [none(outcome(71, place, accepted()))];
+    assert_eq!(s.body(71, 200, b"item|rpc=71|i=0|res=ok|vid=V-1"), want);
+
+    s.send(VenueCommand::Place(order(1, INST_A)), 72);
+    let unknown = [none(outcome(72, None, SubmitOutcome::Unknown))];
+    assert_eq!(s.timeout(72), unknown);
+    assert!(
+        s.body(72, 200, b"item|rpc=72|i=0|res=ok|vid=V-2")
+            .is_empty()
+    );
+}
+
+/// The HTTP form asks for no other request: a tag of no order's is refused as the toy refuses
+/// one without it, and beside a resync over REST each answer goes to the request it answers.
+#[test]
+fn the_http_form_combines_with_a_resync_over_rest() {
+    let resp = || HttpResponse {
+        status: 200,
+        headers: &[],
+        body: b"item|rpc=81|i=0|res=ok",
+    };
+    let on_http = |codec: &mut ToyExec, tag| {
+        let (mut fx, mut sink, specs) = (Effects::new(), Collect::default(), toy::specs());
+        let result = toy::with_scope(|scope| {
+            codec.on_http(tag, Ok(resp()), scope, &specs, &mut sink, &mut fx)
+        });
+        (result, sink.0.len())
+    };
+    let mut alone = Session::over_http().codec;
+    let none_asked = DecodeError::Malformed("the toy asks for no HTTP");
+    assert_eq!(on_http(&mut alone, HttpTag(1)), (Err(none_asked), 0));
+
+    let mut s = Session {
+        codec: Session::over_http()
+            .codec
+            .rest_resync(WireUrl::plain("https://toy.invalid/v1")),
+    };
+    s.send(VenueCommand::Place(order(0, INST_A)), 81);
+    let asked = s.resync(WALL);
+    let [Effect::Http { tag, rpc: None, .. }] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    // The place's records are no resync, and its request still waits for its own answer.
+    let (refused, pushed) = on_http(&mut s.codec, *tag);
+    assert!(refused.is_err() && pushed == 0);
+    assert_eq!(s.body(81, 200, b"item|rpc=81|i=0|res=ok").len(), 1);
 }

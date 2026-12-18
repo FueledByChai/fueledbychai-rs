@@ -7,6 +7,8 @@
 //!   every item is answered and then pushed in one call, since the first answer clears the
 //!   whole request's deadline (record 0014 item 3); [`Answers::timed_out`] pushes those held
 //!   and `Unknown` only for the items still unanswered.
+//!   A request the HTTP form carried ([`ToyExec::orders_over_http`](super::ToyExec::orders_over_http))
+//!   is answered by its response's body, those records one per line ([`Answers::http_answer`]).
 //! - `qres|rpc|found|...|ts?|seq?`: the answer to order query `rpc`, `found` `0` or `1` with
 //!   the order's fields as a resync's (r4172456271). It carries the query's rpc and its target
 //!   (r4172835741), and a snapshot of another order than the one queried is refused.
@@ -168,6 +170,20 @@ impl Answers {
         sink: &mut dyn ExecSink,
     ) -> Result<(), DecodeError> {
         let rpc = RpcId(r.num("rpc")?);
+        if self.hold(rpc, r, scope)? {
+            self.timed_out(rpc, sink);
+        }
+        Ok(())
+    }
+
+    /// Holds `r`, an `item` record, as its answer to its item of request `rpc`; whether every
+    /// item of the request is then answered.
+    fn hold(
+        &mut self,
+        rpc: RpcId,
+        r: &Record<'_>,
+        scope: &DecodeScope<'_>,
+    ) -> Result<bool, DecodeError> {
         let Some(Waiting::Items(items)) = self.waiting.get_mut(&rpc) else {
             return Err(Malformed("rpc"));
         };
@@ -191,10 +207,71 @@ impl Answers {
             vid,
         };
         slot.answer = Some((meta, item, outcome));
-        if items.iter().all(|it| it.answer.is_some()) {
-            self.timed_out(rpc, sink);
+        Ok(items.iter().all(|it| it.answer.is_some()))
+    }
+
+    /// The answer to request `rpc`, carried as one HTTP request, or why none came: what its
+    /// body says of each item, `Unknown` for an item it leaves out, since nothing more will
+    /// answer it; the venue's refusal of the whole request; or one outcome of the whole request,
+    /// [`HttpFailure::outcome`] for a failure and `Unknown` for an answer that cannot be read.
+    /// Ignored once the request waits for none.
+    pub(super) fn http_answer(
+        &mut self,
+        rpc: RpcId,
+        resp: Result<HttpResponse<'_>, HttpFailure>,
+        scope: &DecodeScope<'_>,
+        sink: &mut dyn ExecSink,
+    ) {
+        if !self.waiting.contains_key(&rpc) {
+            return;
         }
-        Ok(())
+        let whole = |outcome| {
+            let item = None;
+            Some((VenueMeta::NONE, ExecEvent::Outcome { rpc, item, outcome }))
+        };
+        let refused = match resp {
+            Err(failure) => whole(failure.outcome()),
+            Ok(resp) => {
+                let read = self.read_answer(rpc, &resp, scope);
+                read.unwrap_or_else(|_| whole(SubmitOutcome::Unknown))
+            }
+        };
+        match refused {
+            Some((meta, event)) => {
+                self.answered(rpc);
+                sink.push(meta, event);
+            }
+            None => self.timed_out(rpc, sink),
+        }
+    }
+
+    /// Reads the response to request `rpc`, one record a line: its items' answers, held, or the
+    /// venue's refusal of the whole request, alone in the body.
+    fn read_answer(
+        &mut self,
+        rpc: RpcId,
+        resp: &HttpResponse<'_>,
+        scope: &DecodeScope<'_>,
+    ) -> Result<Option<(VenueMeta, ExecEvent)>, DecodeError> {
+        if resp.status != 200 {
+            return Err(Malformed("status"));
+        }
+        let text = core::str::from_utf8(resp.body).map_err(|_| Malformed("body"))?;
+        let records = text.lines().map(Record::parse);
+        let records = records.collect::<Result<Vec<Record<'_>>, _>>()?;
+        for r in &records {
+            if RpcId(r.num("rpc")?) != rpc {
+                return Err(Malformed("rpc"));
+            }
+            match r.kind {
+                "item" => self.hold(rpc, r, scope).map(drop)?,
+                "reject" if records.len() == 1 => {
+                    return Ok(Some((r.meta(false)?, decode::reject(r)?)));
+                }
+                _ => return Err(Malformed("kind")),
+            }
+        }
+        Ok(None)
     }
 
     /// A `qres` record: the answer to a query waiting for one, about the order it named.

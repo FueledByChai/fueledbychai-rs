@@ -85,7 +85,9 @@
 //! for joins the rest of the write's batch, except once the session has read a drain call, when
 //! neither fires nor is taken as the write waits. Once the session stops, no timer firing or
 //! result reaches the codec, no effect is executed, and requests still in flight are dropped; a
-//! drain first takes the results that have come back (decision 0169 item 3).
+//! drain first takes the results that have come back (decision 0169 item 3). Dropped, a request
+//! whose connection was still opening is never written, and one already written may have reached
+//! the venue: nothing more is reported of either, as of a frame written before the stop.
 //!
 //! **Submitting commands (FBC-0ga, decision 0057).** Commands reach the codec only through the
 //! session's [`ExecOrders`] ([`ExecSession::orders`]): an order-affecting one only as the
@@ -114,15 +116,13 @@
 //! holding exactly [`VenueCommand::items`](fbc_core::VenueCommand::items) nonces reserved from
 //! the consumer's [`NonceSource`] and the shard clock's time. What the codec refuses is
 //! `NotSent` for its reason; effects that do not carry the request
-//! ([`Effects::carry_request`]), or that name another stream, a reconnect, an HTTP request or
+//! ([`Effects::carry_request`]), or that name another stream, a reconnect, an HTTP request the
+//! command may not go as (the next section) or
 //! a request whose deadline is past the end of the clock, are `NotSent(Unencodable)`, and
 //! frames the buckets do not admit together `NotSent(RateBudget)`, each with nothing written.
-//! An order query or the fee query the consumer submits may instead be carried as exactly one
-//! HTTP request and no frame (FBC-m8vm, decision 0081); every other command over HTTP, an
-//! order-affecting one until FBC-4nfb, stays `NotSent(Unencodable)`, nothing requested.
 //! The frames, or the HTTP request with the connection it opens, are charged together in the
-//! class of their command (FBC-e8i, decision 0073), so a refused HTTP query is
-//! `NotSent(RateBudget)` with nothing requested: a normal
+//! class of their command (FBC-e8i, decision 0073), so a command whose request the buckets refuse
+//! is `NotSent(RateBudget)` with nothing requested: a normal
 //! place or amend and every control command the consumer submits (an order query, an arm, the
 //! fee query) stop at each bucket's safety reserve, while a cancel, a reducing order and the
 //! session's own cancel-on-disconnect arm and dead-man refreshes may use it until the bucket
@@ -141,18 +141,57 @@
 //! write-stall window. Once the session has stopped, nothing more is reported. A command
 //! submitted while a handler is handed an input's events, on this session or another sharing
 //! its [`IngestClock`], is attributed to that input when it is written (decision 0100), and
-//! once a Safety one is written, a cancel or a reducing order, its tick-to-wire from that
-//! input's kernel receive time, when it has one, is handed to
-//! [`ExecHandler::on_tick_to_wire`] (FBC-qfm, as decision 0031 for market data); the
+//! once a Safety one is written as frames, a cancel or a reducing order, its tick-to-wire from
+//! that input's kernel receive time, when it has one, is handed to
+//! [`ExecHandler::on_tick_to_wire`] (FBC-qfm, as decision 0031 for market data), and none is of
+//! one that went as an HTTP request; the
 //! session holds a submission, for [`ShardHost`](crate::ShardHost), from its submission until
 //! the turn that takes it has written it.
 //!
-//! An HTTP query's deadline runs from just before its request starts, and is cleared by the
+//! **Commands over HTTP (FBC-m8vm, FBC-4nfb, decisions 0081 and 0181).** A codec may carry a
+//! command as exactly one HTTP request naming it, and no frame, in place of frames: an order query
+//! or the fee query; a cancel, a cancel-many or an instrument cancel-all, on any venue; a place, a
+//! batch or an amend only where the venue's caps declare a protection that covers an order
+//! whatever connection brought it, a dead-man timer alone; and the session's own dead-man refresh.
+//! Anything else over HTTP (a place, a batch or an amend on any other venue, an arm or a disarm, a
+//! frame beside a request, two requests) is `NotSent(Unencodable)`, nothing requested; behind a
+//! dead-man timer a consumer's arm or disarm never reaches its encode, `NotSent(Unsupported)`
+//! (decision 0182 item 2). Every check above runs before the request starts, as for a frame, the
+//! epoch's being the order connection's: with no authenticated epoch a cancel too is
+//! `NotSent(Disconnected)`.
+//!
+//! Such a request's deadline runs from just before it starts, and is cleared by the
 //! call to the codec's `on_http` for it, whatever the codec pushes, as well as by an event
 //! answering it. While the epoch that asked lasts its result always comes back (the request's
 //! own timeout bounds it), so its deadline stands only once that epoch ends: then its result is
-//! dropped, and the query is handed to `on_rpc_timeout` once at its deadline, on a later epoch
-//! or while the session waits to reconnect, and never requested again (decision 0081).
+//! dropped, and the request is handed to `on_rpc_timeout` once at its deadline, on a later epoch
+//! or while the session waits to reconnect, which reports it `Unknown`, and it is never requested
+//! again (decision 0081): the runtime neither retries a request nor follows a redirect. A dead-man
+//! refresh is settled so too: one whose `on_http` pushed no final answer, nothing or a provisional
+//! acceptance, is unanswered as that call returns, as a frame's is at its deadline, so the earlier
+//! end stands, a market's first refresh on the epoch ends it (decision 0182 items 4 and 7), and a
+//! later final acceptance changes nothing.
+//!
+//! A request waits for its connection to open, as a frame never does, so an order-affecting
+//! command and a refresh have a last check, asked beneath TLS in the poll that writes the request's
+//! first byte, on the session's clocks read then, and again at each attempt until a byte is
+//! written (decision 0181 item 2). It refuses a command whose authorization fbc-oms's check at
+//! submit would refuse now, so never a cancel by name or a cancel-many; a place, a batch or an
+//! amend once its epoch has ended or its codec no longer reports its stream authenticated, its
+//! request's deadline has passed on either clock, a stop was asked (which ends the epoch, 0053),
+//! its connection's rotation has fallen due with no drain asked (0160, 0169), or the epoch holds
+//! it as it would at its turn (the margin before its market's dead-man protection ends, above
+//! all); and a refresh once its epoch has ended or its stream is no longer reported authenticated,
+//! its deadline has passed, or a stop or a drain was asked. Refused, no byte of it is ever
+//! written, and it is counted ([`ExecCounters::last_check_refusals`]) and handed to `on_http` as
+//! [`HttpFailure::Stale`](fbc_core::HttpFailure::Stale) for its authorization, or
+//! [`HttpFailure::NotSent`](fbc_core::HttpFailure::NotSent) otherwise, as a connection that failed
+//! while opening is; the codec then reports `NotSent` of a command `on_submitted` said was sent
+//! ([`HttpFailure::outcome`](fbc_core::HttpFailure::outcome), item 5). A failure after the
+//! connection opened is `Unknown`, since its bytes may have left. The authorization is held for
+//! that check until a byte is written or the request is over, and so are the orders it names. A
+//! request of an ended epoch goes on beside the next: a cancel by name is still written, and what
+//! its last check refuses then is `Unknown` at its deadline, its result dropped as above.
 //!
 //! **Bounds with a Safety reserve (FBC-hwn, design §5.4, decision 0105).** The commands waiting
 //! for the session's turn are bounded by the consumer's [`ExecSessionConfig::outbound`]: Normal
@@ -213,9 +252,11 @@
 //! is sent: the consumer's `ArmCancelOnDisconnect` there, and its `RefreshDeadMan` on any venue,
 //! is `NotSent(Unsupported)`, nothing reserved or written. Once an epoch's resync has ended, while
 //! its stream is authenticated, the session writes, from its own turn, one `RefreshDeadMan` of
-//! each market the authority names, for the length, as a request of its own that may use the
+//! each market the authority names, for the length, as a request of its own, in frames or as one
+//! HTTP request (decision 0181), that may use the
 //! safety reserve, one in flight a market, and the next the interval after the last one's start
-//! (on either clock), its context at that start; none once the session has stopped or its drain
+//! (on either clock), its context at that start, from which its protection is counted, never from
+//! its answer; none once the session has stopped or its drain
 //! was asked, and none on an epoch it lets go. A refresh whose own request deadline may be longer
 //! than the interval ends the session, [`ExecSessionError::RefreshOutlastsInterval`], and one
 //! whose frames never fit, [`ExecSessionError::RefreshNeverFits`]. The epoch takes no place, batch
@@ -497,6 +538,7 @@ use crate::exec_orders::{
 };
 use crate::in_process::{InProcessStream, Link};
 use crate::journal::Journal;
+use crate::last_check::{AskedOn, LastCheck, places};
 use crate::liveness::{Alive, Liveness};
 use crate::pacing::ReconnectPacing;
 use crate::ratelimit::{RateError, RateLimiter, Refused, Request};
@@ -504,7 +546,7 @@ use crate::resync_deadline::ResyncDeadline;
 use crate::session::SessionError;
 use crate::session_core::{
     Answered, Control, Core, CoreConfig, EpochInputs, IngestClock, Pending, TickToWire, WsError,
-    asked, close, frame_of, http_of, next_frame, sleep_or_never, with_response,
+    asked, close, frame_of, http_of, is_http, next_frame, sleep_or_never, with_response,
 };
 use crate::session_core::{Dial, Wire};
 use crate::stall::WriteStall;
@@ -562,14 +604,18 @@ pub trait ExecHandler {
     /// once per submission, in submission order, before any event answering its request
     /// (decision 0057). `handle.receipt` holds the nonces the encode used when it was sent, or
     /// why it was not. A consumer whose OMS awaits a command's outcome implements it: a command
-    /// not sent is reported here only.
+    /// this says was not sent is reported here only. One carried over HTTP is said to be sent as
+    /// its request starts, its connection still to open, so it may come back `NotSent` after
+    /// that, as an event: an outcome of its request (decision 0181 item 5).
     ///
     /// Once the session ends (a stop, an error, or its run dropped once polled, decision 0172 item
     /// 2) nothing more is reported: not the commands still waiting, nor the one whose nonces the
     /// source mis-reserved, and a command reported sent as the control dropped, or as the run was
     /// dropped, may never have been written. A drain (decision 0169 item 5) reports each command
     /// waiting as it begins not sent, `NotSent(Disconnected)`, but the shard host's kept one, which
-    /// the host hands back; a command already reported sent is written. The consumer treats every
+    /// the host hands back; a command already reported sent is written, but one carried over HTTP:
+    /// its request has started, and may still be refused by its last check, or dropped while its
+    /// connection opens. The consumer treats every
     /// submission not reported, and every one reported sent and not answered, as unresolved until
     /// the venue is read again (0013 rule 1). A command submitted from this call waits for the
     /// session's next turn; one not sent is never resubmitted as it was (0013 rule 1).
@@ -1044,6 +1090,13 @@ pub struct ExecCounters {
     /// Drains whose bound passed before they had read and polled each connection they read to
     /// what would wait (decision 0169 item 4).
     pub drains_cut: u64,
+    /// Commands reported sent, and dead-man refreshes sent, as an HTTP request that its last
+    /// check then kept from being written: its authorization had gone stale or, for a place, a
+    /// batch, an amend or a refresh, its epoch had ended or its stream was no longer reported
+    /// authenticated, its deadline had passed or the session held it, as its connection finished
+    /// opening (decision 0181 item 2). Those whose epoch ended first are counted too, though their
+    /// outcome is `Unknown` (item 5).
+    pub last_check_refusals: u64,
 }
 
 /// One account's order-entry connection, driven by [`ExecSession::run`].
@@ -1074,6 +1127,9 @@ pub struct ExecSession<H: ExecHandler> {
     /// How long after its open each epoch of the order connection rotates: `None` where the
     /// venue declares no order-entry lifetime, and on an in-process stream (decision 0160).
     rotate_after: Option<Duration>,
+    /// When the order connection's latest epoch rotates, if it does: what the last check of a
+    /// request it asks over HTTP reads (decision 0181 item 2).
+    rotate_at: Option<Instant>,
     /// The epoch whose resync was asked for last, and when its deadline falls due: `None` when
     /// none was asked for on the open epoch, or its deadline is past the end of the clock.
     resync_by: Option<(u32, Instant)>,
@@ -1313,6 +1369,7 @@ impl<H: ExecHandler> ExecSession<H> {
             resync_deadline,
             silence,
             rotate_after,
+            rotate_at: None,
             resync_by: None,
             resync_timeouts: 0,
             on_demand: OnDemandCounts::default(),
@@ -1429,6 +1486,7 @@ impl<H: ExecHandler> ExecSession<H> {
             in_flight_refusals: self.in_flight_refusals,
             drained: self.drain_run.as_ref().map_or(0, |run| run.taken),
             drains_cut: u64::from(self.drain_run.as_ref().is_some_and(|run| run.cut)),
+            last_check_refusals: self.orders.last_check_refusals(),
         }
     }
 
@@ -1742,6 +1800,7 @@ impl<H: ExecHandler> ExecSession<H> {
         // the keepalive is the codec's own timer (decision 0160 items 2, 6 and 9; 0056).
         let socket = self.in_process.is_none();
         let (mut alive, _) = Alive::open(socket, None, self.silence, self.rotate_after);
+        self.rotate_at = alive.rotate_at;
         let mut rotated = false;
         // A control that dropped as the connection opened stops the session before the codec
         // is told of it, so nothing is reserved or sent; a drain asked by then begins there,
@@ -2116,18 +2175,20 @@ impl<H: ExecHandler> ExecSession<H> {
     /// connection each request opens, charged already ([`Self::encode`]), attributed to the
     /// input stamped `origin`: the one being handled on the shard when the command was
     /// submitted, if one was (decision 0100). `reported` when the handler was told the command
-    /// was sent, whose effects a drain asked since still executes (decision 0169 item 2). False
-    /// when the epoch ended.
+    /// was sent, whose effects a drain asked since still executes (decision 0169 item 2). `last`
+    /// is the last check of the HTTP request that carries it, if one does (decision 0181 item 2).
+    /// False when the epoch ended.
     async fn execute_charged(
         &mut self,
         ws: &mut Option<Link>,
         fx: Effects,
         origin: Option<Stamp>,
         reported: bool,
+        last: Option<LastCheck>,
     ) -> Result<bool, ExecSessionError> {
         let open = self
             .core
-            .execute_all_charged(ws, &mut feed!(self), fx, origin, reported)
+            .execute_all_charged(ws, &mut feed!(self), fx, origin, reported, last)
             .await?;
         self.faulted()?;
         self.route(ws, open).await
@@ -2294,8 +2355,9 @@ impl<H: ExecHandler> ExecSession<H> {
         };
         // Taken over before anything checks, encodes or reports it: from here on the handler is
         // told what became of it, so its drop releases nothing (decision 0152). It is dropped
-        // only once this returns, after `on_submitted`, so its handles pin the orders it names
-        // until the handler has recorded the report (decision 0157 item 3d).
+        // only once this returns, or with the HTTP request that carries it, after
+        // `on_submitted` either way, so its handles pin the orders it names until the handler
+        // has recorded the report (decision 0157 item 3d).
         let item = item.take();
         let cmd = item.command();
         // Only the session refreshes a dead-man timer, and a dead-man timer takes no arm: the
@@ -2333,7 +2395,7 @@ impl<H: ExecHandler> ExecSession<H> {
         // nonce is reserved, not where `ExecOrders::submit` queued it: the kill switch, a
         // disarm or another change of the market's state may have come since (decisions 0057,
         // 0062; PR #87 Reviewer B B7). A refusal is `NotSent(StaleAuthorization)`, nothing
-        // reserved or written. The authorization is spent when this returns.
+        // reserved or written. An HTTP request that carries it asks again (decision 0181).
         if let Taken::Handed(auth) = &item
             && auth.check_at_submit().is_err()
         {
@@ -2361,7 +2423,8 @@ impl<H: ExecHandler> ExecSession<H> {
                 .filter(|_| places(cmd))
                 .map(|plan| plan.margin),
         };
-        let encoded = self.encode(cmd, class, over_http(&item), rpc, key, bounds);
+        let http = over_http(cmd, covers_any_connection(&self.caps));
+        let encoded = self.encode(cmd, class, http, rpc, key, bounds);
         let encoded = match encoded {
             Ok(encoded) => encoded,
             // The session ends with nothing of it encoded or reported (0057): its authorization
@@ -2384,7 +2447,18 @@ impl<H: ExecHandler> ExecSession<H> {
             Ok((receipt, fx)) => {
                 let receipt = Ok(receipt);
                 self.handler.on_submitted(SubmitHandle { rpc, receipt });
-                let open = self.execute_charged(ws, fx, origin, true).await;
+                // Carried by an HTTP request, its authorization goes with the request, asked
+                // again right before the first byte and dropped once that is written or the
+                // request is over (decisions 0181 item 2, 0157 item 3d); otherwise it is dropped
+                // as this returns.
+                let (last, _sent) = match item {
+                    Taken::Handed(auth) if fx.as_slice().iter().any(is_http) => {
+                        let on = self.asked_on(key.epoch);
+                        (Some(LastCheck::order(auth, on)), None)
+                    }
+                    item => (None, Some(item)),
+                };
+                let open = self.execute_charged(ws, fx, origin, true, last).await;
                 // A request the epoch ended before writing gives its place back.
                 self.rpcs.unsent(rpc);
                 open
@@ -2394,6 +2468,17 @@ impl<H: ExecHandler> ExecSession<H> {
                 self.handler.on_submitted(not_sent(unsent.reason()));
                 Ok(true)
             }
+        }
+    }
+
+    /// What the last check of a request asked on `epoch` reads of it.
+    fn asked_on(&self, epoch: u32) -> AskedOn {
+        AskedOn {
+            stop: self.stop.clone(),
+            drain: self.drain.clone(),
+            rotate_at: self.rotate_at,
+            orders: Rc::clone(&self.orders),
+            epoch,
         }
     }
 
@@ -2416,12 +2501,12 @@ impl<H: ExecHandler> ExecSession<H> {
     }
 
     /// Encodes `cmd` as request `rpc` for epoch `key`, with an [`EncodeCtx`] holding exactly
-    /// its items' nonces, carried as one HTTP request only when `http` allows it (decision
-    /// 0081), and charges its frames, or its HTTP request with the connection it opens,
-    /// together as `class` (decisions 0073, 0081): its receipt and effects, ready to execute,
-    /// every frame and request in them charged, or why it is not sent, nothing written or
-    /// requested (the module docs say which). The session's error when the nonce source
-    /// reserved another count.
+    /// its items' nonces, carried as one HTTP request only when `http` allows it ([`over_http`],
+    /// decisions 0081 and 0181), and charges its frames, or its HTTP request with the connection
+    /// it opens, together as `class` (decisions 0073, 0081): its receipt and effects, ready to
+    /// execute, every frame and request in them charged, or why it is not sent, nothing written or
+    /// requested (the module docs say which). The session's error when the nonce source reserved
+    /// another count.
     ///
     /// `bounds` holds it, behind a dead-man timer, to the instant its context is to hold, where
     /// the session decided it then, and to the longest its own request deadline may be, which
@@ -2530,7 +2615,7 @@ impl<H: ExecHandler> ExecSession<H> {
         match self.encode(&cmd, cmd.traffic_class(), false, rpc, key, bounds)? {
             Ok((_, fx)) => {
                 self.orders.gate.borrow_mut().arm_sent(key.epoch, rpc);
-                self.execute_charged(ws, fx, None, false).await
+                self.execute_charged(ws, fx, None, false, None).await
             }
             Err(Unsent::Budget(Refused { ready_at: None })) => Err(ExecSessionError::ArmNeverFits),
             Err(unsent) => {
@@ -2578,7 +2663,10 @@ impl<H: ExecHandler> ExecSession<H> {
 
     /// Sends `refresh` of its market's dead-man timer on epoch `key`, its context at the
     /// instant the session found it due, which its interval and, once accepted, its protection
-    /// run from; it may use the safety reserve (decision 0073). One not sent leaves the earlier
+    /// run from; it may use the safety reserve (decision 0073), and go as one HTTP request, whose
+    /// last check keeps it from being written once the epoch ended or its stream is no longer
+    /// reported authenticated, its deadline passed, or a stop or a drain was asked (decision 0181
+    /// items 1 and 2). One not sent leaves the earlier
     /// end standing, and fails the epoch when it was the market's first on it (decision 0182
     /// items 4 and 7). Buckets that refuse a first one for now hold the next connection attempt
     /// until they would admit it, as for the arm, since the epoch ends; those that refuse a
@@ -2608,13 +2696,16 @@ impl<H: ExecHandler> ExecSession<H> {
             at: Some(now),
             longest: Some(interval),
         };
-        match self.encode(&cmd, cmd.traffic_class(), false, rpc, key, bounds)? {
+        match self.encode(&cmd, cmd.traffic_class(), true, rpc, key, bounds)? {
             Ok((_, fx)) => {
                 self.orders
                     .gate
                     .borrow_mut()
                     .refresh_sent(key.epoch, inst, rpc, now);
-                self.execute_charged(ws, fx, None, false).await
+                // Carried by an HTTP request, it is asked again right before its first byte
+                // (decision 0181 item 2).
+                let last = LastCheck::refresh(self.asked_on(key.epoch));
+                self.execute_charged(ws, fx, None, false, Some(last)).await
             }
             Err(Unsent::Outlasts) => Err(ExecSessionError::RefreshOutlastsInterval),
             Err(Unsent::Budget(Refused { ready_at: None })) => {
@@ -2773,7 +2864,7 @@ impl<H: ExecHandler> ExecSession<H> {
         self.asking = Some((ctx.mono, ctx.wall));
         let run = self
             .core
-            .execute_all_charged(ws, &mut feed!(self), fx, None, true)
+            .execute_all_charged(ws, &mut feed!(self), fx, None, true, None)
             .await;
         let unread = self.asking.take().is_some();
         let open = run?;
@@ -3260,7 +3351,9 @@ async fn together(
         Some(Err(Refused { ready_at: None })) => return Err(never),
     }
     effects.into_iter().for_each(|e| fx.push(e));
-    let open = core.execute_all_charged(ws, feed, fx, None, false).await?;
+    let open = core
+        .execute_all_charged(ws, feed, fx, None, false, None)
+        .await?;
     feed.fault.take().map_or(Ok(open), Err)
 }
 
@@ -3406,23 +3499,40 @@ fn outlasts(fx: &Effects, rpc: RpcId, longest: Option<Duration>) -> bool {
     })
 }
 
-/// Whether `cmd` places or amends: what a dead-man timer's margin holds (decision 0182 item 5).
-fn places(cmd: &VenueCommand) -> bool {
-    matches!(
-        cmd,
-        VenueCommand::Place(_) | VenueCommand::PlaceBatch(_) | VenueCommand::Amend(_)
-    )
+/// Whether `cmd` may be carried as one HTTP request (decisions 0081 and 0181 item 1). A place, a
+/// batch or an amend only where the venue's protection covers an order whatever connection
+/// brought it, as `covered` says ([`covers_any_connection`]); a cancel, a cancel-many or a
+/// cancel-all anywhere, since it needs none; the session's own dead-man refresh, an order query
+/// and the fee query; never a cancel-on-disconnect arm, which would arm another connection than
+/// the session's.
+fn over_http(cmd: &VenueCommand, covered: bool) -> bool {
+    match cmd {
+        VenueCommand::Place(_) | VenueCommand::PlaceBatch(_) | VenueCommand::Amend(_) => covered,
+        VenueCommand::Cancel(_)
+        | VenueCommand::CancelMany(_)
+        | VenueCommand::CancelAll(_)
+        | VenueCommand::RefreshDeadMan { .. }
+        | VenueCommand::Query(_)
+        | VenueCommand::FeeQuery => true,
+        VenueCommand::ArmCancelOnDisconnect(_) => false,
+    }
 }
 
-/// Whether a submitted command may be carried as one HTTP request (FBC-m8vm, decision 0081):
-/// only a read the consumer submits as a control command, an order query or the fee query.
-/// An order-affecting command stays WebSocket-only until FBC-4nfb (0057), and a consumer's
-/// cancel-on-disconnect arm over HTTP would arm another connection than the session's.
-fn over_http(item: &Taken) -> bool {
-    matches!(
-        item,
-        Taken::Control(VenueCommand::Query(_) | VenueCommand::FeeQuery)
-    )
+/// Whether the venue's protection covers an order whatever connection brought it (decision 0181
+/// item 1): a dead-man timer's alone. `PerConnection` covers the orders placed on the armed
+/// connection, which an HTTP request's never is; `AccountWide` would leave one that arrives after
+/// the drop resting until the next accepted arm, and no record admits it.
+fn covers_any_connection(caps: &VenueCaps) -> bool {
+    let cod = caps.exec.as_ref().map(|e| e.order.cancel_on_disconnect);
+    match cod {
+        Some(CancelOnDisconnect::DeadMan { .. }) => true,
+        None
+        | Some(
+            CancelOnDisconnect::None
+            | CancelOnDisconnect::PerConnection { .. }
+            | CancelOnDisconnect::AccountWide { .. },
+        ) => false,
+    }
 }
 
 /// The context for the codec's `call`: exactly the nonces it asks for, reserved from `nonces`
@@ -3477,12 +3587,11 @@ fn reserve(
 /// they carry the request ([`Effects::carry_request`]), every frame goes to the session's own
 /// stream `own`, and none asks to reconnect, which would leave a frame of the request unwritten
 /// with its outcome unreported (0014 item 3). An HTTP request is admitted only when `http`
-/// allows it (an order query or the fee query, decision 0081), and then as the request's only
-/// effect that goes out: one HTTP request and no frame, so the call to `on_http` for it, or its
-/// deadline once its epoch ended, settles the whole request. Otherwise order entry is
-/// WebSocket-only (0057). Nor does a frame or the HTTP request name a request whose deadline,
-/// its timeout from `now`, is past the end of the clock: that request would never come back
-/// `Unknown` (PR #87 Reviewer B B9).
+/// allows it ([`over_http`]), and then as the request's only effect that goes out: one HTTP
+/// request and no frame, so the call to `on_http` for it, or its deadline once its epoch ended,
+/// settles the whole request (decisions 0081 and 0181 item 1). Nor does a frame or the HTTP
+/// request name a request whose deadline, its timeout from `now`, is past the end of the clock:
+/// that request would never come back `Unknown` (PR #87 Reviewer B B9).
 fn carries(
     fx: &Effects,
     rpc: RpcId,
@@ -3818,7 +3927,9 @@ impl EpochInputs for Feed<'_> {
     /// scope. A result of an order-entry request clears its deadline first, whatever the codec
     /// then pushes: `on_http` reports that request's outcome, `Unknown` included, which answers
     /// no request, so `on_rpc_timeout` must not report it again (Codex 4212123422 on PR #109,
-    /// decision 0081).
+    /// decisions 0081 and 0181 item 4). A dead-man refresh whose result the codec read no final
+    /// answer in is settled after that call as at its deadline, which is gone: it would otherwise
+    /// stay in flight for good, its market never refreshed again (decision 0182 item 7).
     fn answer(&mut self, epochs: &mut Epochs, stamp: Stamp, done: Answered, fx: &mut Effects) {
         if !self.live() {
             return;
@@ -3845,6 +3956,9 @@ impl EpochInputs for Feed<'_> {
         let decoded = with_response(&done.result, |resp| {
             decoding.http(codec, done.tag, resp, &mut sink, fx)
         });
+        if let Some(rpc) = done.rpc {
+            self.orders.gate.borrow_mut().http_done(rpc);
+        }
         if decoded.is_err() {
             *self.decode_errors += 1;
             self.handler.on_decode_error(stamp.conn);

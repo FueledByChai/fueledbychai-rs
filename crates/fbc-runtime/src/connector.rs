@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 use crate::error::{NetError, Step, io};
@@ -57,12 +58,23 @@ impl Connector {
     /// for TLS. The server name is checked before any connection opens. The stream keeps the
     /// kernel receive time of what it reads, on Linux ([`Tcp`]).
     pub(crate) async fn open(&self, to: &Target) -> Result<Transport, NetError> {
+        self.open_over(to, |stream| stream).await
+    }
+
+    /// [`Connector::open`], over what `wrap` makes of the TCP stream, beneath any TLS. The
+    /// handshake's last bytes are flushed before it returns, so what is written from then on is
+    /// the caller's.
+    pub(crate) async fn open_over<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        to: &Target,
+        wrap: impl FnOnce(Tcp) -> S,
+    ) -> Result<Transport<S>, NetError> {
         if !to.tls {
             let stream = self.connect(&to.host, to.port).await?;
-            return Ok(Transport::Plain(Tcp::new(stream)));
+            return Ok(Transport::Plain(wrap(Tcp::new(stream))));
         }
         let name = tls::server_name(&to.host)?;
-        let stream = Tcp::new(self.connect(&to.host, to.port).await?);
+        let stream = wrap(Tcp::new(self.connect(&to.host, to.port).await?));
         let stream = self.trust.handshake(name, stream).await?;
         Ok(Transport::Tls(Box::new(stream)))
     }

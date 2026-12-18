@@ -16,6 +16,8 @@
 //! - One a gateway took over is never released by its drop: what the gateway reports of it
 //!   settles it. Nor is an order anything was reported for since, which fails closed.
 //! - A cancel, a cancel-many or an instrument cancel-all holds nothing.
+//! - A command the gateway reported sent may still come back not sent (one carried over HTTP,
+//!   decision 0181): that outcome settles it as never sent.
 //!
 //! The caps are test values: an inventory cap of 60 lots and a resting cap of 10 lots a side.
 
@@ -450,6 +452,81 @@ fn an_order_anything_was_reported_for_is_not_released_by_its_dropped_authorizati
         reg.get(c).unwrap().intent(),
         Intent::PendingAmend { qty, .. } if qty == lots(5)
     ));
+}
+
+/// A command carried over HTTP is reported sent when it is requested, and may come back not sent
+/// after that (FBC-4nfb, decision 0181 item 5): its connection failed while opening, or the last
+/// check before its first byte refused it. Whichever the reason, a place ends never sent and
+/// frees its side, even once escalated to Unknown, a batch's item alone with the others as they
+/// were, and an amend or a cancel leaves its order resting with nothing in flight, to be amended
+/// or cancelled again.
+#[test]
+fn a_command_reported_sent_and_then_not_sent_after_all_is_settled_as_never_sent() {
+    for reason in [
+        NotSentReason::Disconnected,
+        NotSentReason::StaleAuthorization,
+    ] {
+        let not_sent = SubmitOutcome::NotSent(reason);
+        let ended = OrdState::Terminal(TerminalKind::NotSent(reason));
+        let mut reg = registry();
+        let mut gateway = Writing::default();
+        for unknown in [false, true] {
+            let order = buy(RESTING);
+            let c = order.cid;
+            let cmd = reg.place(order).unwrap();
+            let auth = reg.authorize(ACCT, cmd).unwrap();
+            assert!(gateway.send(auth).receipt.is_ok());
+            reg.placement_sent(c, MonoNs(1), WallNs(1)).unwrap();
+            if unknown {
+                let none = item(None);
+                reg.on_outcome(c, OrderOp::Place, &none, &SubmitOutcome::Unknown, MonoNs(2))
+                    .unwrap();
+                assert_eq!(reg.get(c).unwrap().state(), OrdState::Unknown);
+            }
+            assert_eq!(bids(&reg), lots(RESTING));
+            reg.on_outcome(c, OrderOp::Place, &item(None), &not_sent, MonoNs(3))
+                .unwrap();
+            assert_eq!(reg.get(c).unwrap().state(), ended);
+            assert_eq!(bids(&reg), lots(0));
+        }
+
+        let (first, second) = (buy(4), buy(6));
+        let cids = [first.cid, second.cid];
+        let plan = reg.place_batch(vec![first, second]).unwrap();
+        gateway.send(reg.authorize(ACCT, plan.command.unwrap()).unwrap());
+        for c in cids {
+            reg.placement_sent(c, MonoNs(4), WallNs(4)).unwrap();
+        }
+        reg.on_outcome(cids[0], OrderOp::Place, &item(None), &not_sent, MonoNs(5))
+            .unwrap();
+        assert_eq!(reg.get(cids[0]).unwrap().state(), ended);
+        assert_eq!(reg.get(cids[1]).unwrap().state(), OrdState::PendingNew);
+        assert_eq!(bids(&reg), lots(6));
+
+        let c = open(&mut reg, buy(3), "c");
+        for rpc in [RpcId(7), RpcId(8)] {
+            let auth = amend(&mut reg, c, 4);
+            gateway.send(auth);
+            reg.amend_sent(c, Ticks(100), lots(4), rpc, MonoNs(6))
+                .unwrap();
+            assert_eq!(bids(&reg), lots(10));
+            reg.on_outcome(c, OrderOp::Amend(rpc), &item(None), &not_sent, MonoNs(7))
+                .unwrap();
+            assert_eq!(reg.get(c).unwrap().state(), OrdState::Open);
+            assert_eq!(reg.get(c).unwrap().intent(), Intent::None);
+            assert_eq!(bids(&reg), lots(9));
+        }
+        for rpc in [RpcId(9), RpcId(10)] {
+            let auth = cancel(&mut reg, c);
+            gateway.send(auth);
+            reg.cancel_sent(c, rpc, MonoNs(8)).unwrap();
+            reg.on_outcome(c, OrderOp::Cancel(rpc), &item(None), &not_sent, MonoNs(9))
+                .unwrap();
+            assert_eq!(reg.get(c).unwrap().state(), OrdState::Open);
+            assert_eq!(reg.get(c).unwrap().intent(), Intent::None);
+            assert_eq!(bids(&reg), lots(9));
+        }
+    }
 }
 
 #[test]
