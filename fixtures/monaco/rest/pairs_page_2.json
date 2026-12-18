@@ -1,0 +1,11 @@
+{
+  "tradingPairs": [
+    {"id": "5f0e0000-0000-4000-8000-000000000101", "symbol": "SOL/USDC", "baseToken": "SOL", "quoteToken": "USDC", "baseAssetName": "SOL", "quoteAssetName": "USDC", "baseAssetId": "a55e0000-0000-4000-8000-000000000101", "quoteAssetId": "a55e0000-0000-4000-8000-000000000001", "baseTokenContract": "0xfbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc00065", "quoteTokenContract": "0xfbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc00001", "baseDecimals": 18, "quoteDecimals": 6, "baseIconUrl": null, "quoteIconUrl": null, "marketType": "MARGIN", "category": "crypto", "isActive": true, "isolatedOnly": false, "tickSize": "0.001", "quantityStepSize": "0.01", "minOrderSize": "0.1", "maxOrderSize": "10000", "minLeverage": "1", "maxLeverage": "20"},
+    {"id": "5f0e0000-0000-4000-8000-000000000102", "symbol": "SOL/USDC", "baseToken": "SOL", "quoteToken": "USDC", "baseAssetName": "SOL", "quoteAssetName": "USDC", "baseAssetId": "a55e0000-0000-4000-8000-000000000101", "quoteAssetId": "a55e0000-0000-4000-8000-000000000001", "baseTokenContract": "0xfbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc00065", "quoteTokenContract": "0xfbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc00001", "baseDecimals": 18, "quoteDecimals": 6, "baseIconUrl": null, "quoteIconUrl": null, "marketType": "SPOT", "category": "crypto", "isActive": true, "isolatedOnly": false, "tickSize": "0.001", "quantityStepSize": "0.01", "minOrderSize": "0.1", "maxOrderSize": "5000", "minLeverage": null, "maxLeverage": null},
+    {"id": "5f0e0000-0000-4000-8000-000000000103", "symbol": "LINK/USDC", "baseToken": "LINK", "quoteToken": "USDC", "baseAssetName": "LINK", "quoteAssetName": "USDC", "baseAssetId": "a55e0000-0000-4000-8000-000000000102", "quoteAssetId": "a55e0000-0000-4000-8000-000000000001", "baseTokenContract": "0xfbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc00066", "quoteTokenContract": "0xfbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc0fbc00001", "baseDecimals": 18, "quoteDecimals": 6, "baseIconUrl": null, "quoteIconUrl": null, "marketType": "MARGIN", "category": "crypto", "isActive": true, "isolatedOnly": false, "tickSize": "0.001", "quantityStepSize": "0.1", "minOrderSize": "1", "maxOrderSize": null, "minLeverage": "1", "maxLeverage": "10"}
+  ],
+  "page": 2,
+  "pageSize": 100,
+  "total": 103,
+  "totalPages": 2
+}

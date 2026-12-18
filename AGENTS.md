@@ -395,7 +395,8 @@ holds two of them for one pull request. The rules after the three roles bind all
   ingest stamp to write done, off Linux read from the session's journal and labelled so),
   `crates/venues/fbc-venue-hibachi` with its market-data-only factory, discovery, caps,
   `/ws/market` codec (0129) and status poll (0130) and its offline signer (`src/sign`, built
-  from `Secrets` by `src/auth`), `crates/fbc-live` with its link, its classifier of cancels not
+  from `Secrets` by `src/auth`), `crates/venues/fbc-venue-monaco` with its discovery-only
+  factory (0180), `crates/fbc-live` with its link, its classifier of cancels not
   ours, its sizing, its sweep, its positions comparison and its stream check (`src/link.rs`,
   `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`, `src/reconcile.rs`, the
   samples' glue moved there, 0155) and its Exit path (`src/exit.rs`, 0172), and
@@ -2208,7 +2209,38 @@ holds two of them for one pull request. The rules after the three roles bind all
     and hands over an initialized `HibachiSigner` (`auth::order_signer`), which no codec calls
     yet (FBC-x7bi); held to the Java oracle's vectors and the docs' worked examples in
     `fixtures/hibachi/signing/`, with no key or signed payload in a log line or error
-    (`tests/no_leak.rs`)).
+    (`tests/no_leak.rs`)), and `crates/venues/fbc-venue-monaco` (discovery only so far,
+    FBC-0b29, decision 0180: `exec: None` and `Readiness::Record` caps in `src/caps.rs` citing
+    Monaco's pages, every feed `None` or empty, JSON, millisecond timestamps, 1,024 channels a
+    connection and no lifetime stated; the hold on every order and replace that is not
+    post-only declared at the deployment maximum, 100 ms (50 ms today, set per deployment and
+    reported by no endpoint), as `SpeedBumpScope::AllButCancels`, which overstates it since
+    post-only orders, RFQ and the operator's closes are not held either; self-trade prevention
+    across a wallet's accounts (`StpScope::Owner`); no rate limit for its public reads; its two
+    keys in `src/config.rs`, `monaco.rest_url` (`https://`, or `http://` to a loopback host
+    only, then `host[:port]` and nothing more) and `monaco.rest_timeout` (whole milliseconds,
+    zero refused), each required with no default and no host in its source; `plan_md` planning
+    nothing for an empty set and refusing every feed, and a codec in `src/md.rs` that decodes
+    nothing, until FBC-e25h; no Java-era ticker rule (`SymbolError::NoRule`); and discovery in
+    `src/discover.rs` from `GET /api/v1/market/pairs`, 100 a page from page 1, each page a round
+    the one before names (0048) read as 0183 says, every request carrying a fixed `User-Agent`
+    and no filter: page 1's `totalPages` (required, at most 10000) the pages read and no more;
+    the answer refused when a later page states another `totalPages` or `total`, a page states
+    a `page` other than the one asked or a `pageSize` other than 100 or `totalCapped` `true`, a
+    page holds more than 100 pairs, a page past `totalPages` holds any, or a perpetual's `id` is
+    one already read, in any case; a short page or a `total` above the pairs read read; a row
+    whose `marketType` is not exactly `MARGIN` left out unread, a `SPOT` row sharing a
+    perpetual's symbol and a row of a type Monaco adds later included; of each perpetual, its
+    UUID (8-4-4-4-12) the native id, `BASE/QUOTE` the venue symbol and asset key, the quote
+    the settlement currency, `tickSize` and `quantityStepSize` the exact price grid and size
+    step, a missing one refusing the answer as missing and a malformed, zero or negative one as
+    malformed, by its field's name, the order sizes whole steps a `Lots` holds, `isActive`
+    `true` trading and `false`, absent or `null` not (the `marketStatus` that can halt a live
+    pair is FBC-e25h's), of perpetuals sharing a symbol the live one, none when none is live
+    and two live refusing the answer, `max_open_orders` 500 a market (Monaco's current default,
+    set per deployment and reported by no endpoint), and no minimum notional, signing
+    parameters, funding schedule or session calendar; held to the hand-built
+    `fixtures/monaco/rest/` in `tests/discover.rs`, and its factory in `tests/factory.rs`).
   - Dependency direction (design §3): `fbc-core`, `fbc-book`, `fbc-oms`, `fbc-journal` and
     `fbc-sim` never depend on a venue crate; a venue crate depends on `fbc-core` and protocol
     crates only. Nothing here depends on the private consumer. `scripts/check-deps.sh` holds
@@ -2245,6 +2277,10 @@ holds two of them for one pull request. The rules after the three roles bind all
   `fixtures/hibachi/signing/` (marked `SYNTHETIC`) holds the Java oracle
   (`HibachiSignOracle.java`, `run-oracle.sh`) and the vectors it wrote on a synthetic key, its
   README saying how it was run and which buffers Hibachi's docs print.
+  `fixtures/monaco/rest/` (marked `SYNTHETIC`) holds two hand-built pages of
+  `GET /api/v1/market/pairs` in the shape Monaco's OpenAPI document gives, every id and token
+  contract made up and patterned, its README citing each field's page and saying what each pair
+  pins.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
   balance, a stop order and the `get_order_response` that answers an order query, which no
