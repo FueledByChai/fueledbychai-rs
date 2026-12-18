@@ -28,16 +28,18 @@
 //! `pageSize` other than [`PAGE_SIZE`], a page holds more than [`PAGE_SIZE`] pairs (the last
 //! included), a page past `totalPages` (page 1 of an answer stating 0) holds any, or a perpetual's
 //! `id` is one an earlier perpetual of the answer stated, in any case (0183 item 3). A page
-//! stating `totalCapped` `true` is refused too: [REST] Conventions, Pagination, says a listing's
-//! `total` and `totalPages` may be capped, and a capped count fixes no number of pages; `false`,
-//! absent or `null` is read. `tradingPairs` absent or `null` is a page of no pairs (a JSON
+//! stating `totalCapped` `true` is refused too: [REST] Conventions, Pagination, says some
+//! listings' counts are capped and marked so by `totalCapped`, a property the pairs answer does
+//! not document ([SPEC]), and a capped count fixes no number of pages; `false`, absent or `null`
+//! is read. `tradingPairs` absent or `null` is a page of no pairs (a JSON
 //! encoding that leaves an empty list out).
 //!
-//! A short page, or fewer pairs than the stated `total`, is read (0183 item 4): a pair delisted
-//! between two pages ([MD]: "Pairs are listed, delisted and reconfigured while you run") moves a
-//! pair not yet read onto a page already read, which this discovery misses and the next one finds.
-//! A pair shifted the other way is read twice and refuses the answer; the caller runs discovery
-//! again, and no list is built from two versions of it.
+//! A short page, or fewer pairs than the stated `total`, is read (0183 item 4). A list that
+//! changes between two pages ([MD]: "Pairs are listed, delisted and reconfigured while you run"),
+//! or comes back in another order (no page states one), can move a pair onto a page already read,
+//! which this discovery misses and a later one may find. A perpetual moved the other way is read
+//! twice and refuses the answer, and the caller runs discovery again; a row of another type read
+//! twice is never looked at. Each instrument comes from one row, and none is listed twice.
 //!
 //! # Pairs
 //!
@@ -67,12 +69,12 @@
 //!   negative), as malformed, naming it; so does a size off the step grid, a count of steps past
 //!   what a [`Lots`] holds, or a largest order below the smallest. `maxOrderSize` absent or
 //!   `null` states no largest order.
-//! - `isActive` ("Whether the pair is live", [SPEC]) `true` is [`TradingStatus::Trading`]; `false`
-//!   is [`TradingStatus::Halted`], and so is absent or `null`, which no page defines: only a pair
-//!   stated live is read as trading. A value that is not a boolean is malformed. A live pair may
-//!   still be halted: the perpetual summary and the `market_stats` stream carry a `marketStatus`
-//!   of their own that can be `HALTED`, which the market-data codec reads (FBC-e25h), not
-//!   discovery.
+//! - `isActive` ("Pair active", [SPEC]; "Whether the pair is active", [SDK]) `true` is
+//!   [`TradingStatus::Trading`]; `false` is [`TradingStatus::Halted`], and so is absent or
+//!   `null`, which no page defines: only a pair stated active is read as trading. A value that
+//!   is not a boolean is malformed. An active pair may still be halted: the perpetual summary
+//!   and the `market_stats` stream carry a `marketStatus` of their own that can be `HALTED`,
+//!   which the market-data codec reads (FBC-e25h), not discovery.
 //! - Not stated by a pair, so left unset: the smallest notional (Monaco states none; the
 //!   consumer supplies it, FBC-0b29), the quote grid (the pair names no coarser book), the
 //!   position limit (margin and leverage, per account), the price band, the fee schedule, the
@@ -120,7 +122,7 @@ pub const PAIRS_TAG: HttpTag = HttpTag(1);
 pub const PAIRS_PATH: &str = "/api/v1/market/pairs";
 
 /// The pairs asked for per page: the most Monaco serves ([SPEC] `pageSize` 1 to 100; [REST]
-/// Conventions, Pagination: "`pageSize` is at most 100", and "A larger value is rejected").
+/// Conventions, Pagination: for the pairs, "`pageSize` is at most 100").
 pub const PAGE_SIZE: usize = 100;
 
 /// The largest page Monaco takes ([SPEC] `page` 1 to 10000), so the most pages discovery reads.
