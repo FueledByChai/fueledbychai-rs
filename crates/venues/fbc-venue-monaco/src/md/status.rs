@@ -12,8 +12,10 @@
 //!   market whose configuration does not match the spec in force is halted until a row matches
 //!   it again ([`Row::matches`]).
 //!
-//! The status reported is the more restrictive of the two, once both are known, or as soon as
-//! either is halted or delisted.
+//! The status reported is the more restrictive of the two once both are known, and as soon as
+//! either alone is more restrictive than trading (post-only included), so it is the status the
+//! market data shows now (decision 0130 item 1) even while the other channel has said nothing.
+//! Trading is reported only once both have been read and neither is more restrictive.
 
 use fbc_core::{DecodeError, InstrumentSpec, TradingStatus};
 use rust_decimal::Decimal;
@@ -48,14 +50,12 @@ pub(crate) struct Shown {
 
 impl Shown {
     /// The status to report, if one can be: the more restrictive of the two once both are
-    /// shown, either alone when it is halted or delisted, and at least halted when `forced`
-    /// (a status channel refused, or the spec no longer matching).
+    /// shown, either alone when it is more restrictive than trading, and at least halted when
+    /// `forced` (a status channel refused, or the spec no longer matching).
     pub(crate) fn status(self, forced: bool) -> Option<TradingStatus> {
         let known = match (self.market, self.instrument) {
             (Some(a), Some(b)) => Some(worst(a, b)),
-            (one, other) => one
-                .or(other)
-                .filter(|s| rank(*s) >= rank(TradingStatus::Halted)),
+            (one, other) => one.or(other).filter(|s| *s != TradingStatus::Trading),
         };
         if forced {
             let shown = self.market.into_iter().chain(self.instrument);
@@ -74,16 +74,16 @@ pub(crate) struct Row {
     pub tick: Decimal,
     pub step: Decimal,
     pub min: Decimal,
-    pub max: Option<Decimal>,
+    pub max: Decimal,
 }
 
 impl Row {
     /// Whether it states the grids and sizes `spec` holds: the tick, the size step and the
     /// smallest order always, and the largest order when the spec states one. A spec stating
     /// none, as discovery reads one from a REST pair whose `maxOrderSize` is `null`, takes any
-    /// row's: the WebSocket types `max_order_size` as a decimal string, so a spec rediscovered
-    /// from REST would otherwise never match again, and the codec reads no price or size by the
-    /// largest order. A spec stating one and a row stating none, or another, differ.
+    /// row's: the WebSocket types `max_order_size` as a decimal string, never `null`, so a spec
+    /// rediscovered from REST would otherwise never match again, and the codec reads no price or
+    /// size by the largest order. A spec stating one and a row stating another differ.
     pub(crate) fn matches(&self, spec: &InstrumentSpec) -> bool {
         let step = spec.size_step.get();
         let in_units = |lots: fbc_core::Lots| Decimal::from(lots.get()).checked_mul(step);
@@ -92,7 +92,7 @@ impl Row {
             && Some(self.min) == in_units(spec.min_size)
             && spec
                 .max_order_size
-                .is_none_or(|max| self.max.is_some() && self.max == in_units(max))
+                .is_none_or(|max| Some(self.max) == in_units(max))
     }
 }
 
@@ -111,9 +111,9 @@ pub(crate) fn row(row: &Obj) -> Result<Row, DecodeError> {
         tick: decimal("tick_size")?,
         step: decimal("quantity_step_size")?,
         min: decimal("min_order_size")?,
-        max: json::opt_text(row, "max_order_size")?
-            .map(|t| json::unsigned(t, "max_order_size"))
-            .transpose()?,
+        // A "decimal string" (MKT, Instrument), where the same table types the fields that may be
+        // `null` as "string or `null`": absent or `null`, the row cannot be read.
+        max: decimal("max_order_size")?,
     })
 }
 
@@ -126,10 +126,17 @@ mod tests {
     fn the_more_restrictive_status_is_reported_once_it_can_be() {
         let shown = |market, instrument| Shown { market, instrument };
         assert_eq!(shown(None, None).status(false), None);
+        // One source alone: trading says nothing; anything more restrictive is reported.
+        for s in [PostOnly, ReduceOnly, CancelOnly, Halted, Delisted] {
+            assert_eq!(shown(Some(s), None).status(false), Some(s));
+            assert_eq!(shown(None, Some(s)).status(false), Some(s));
+        }
         assert_eq!(shown(Some(Trading), None).status(false), None);
-        assert_eq!(shown(None, Some(PostOnly)).status(false), None);
-        assert_eq!(shown(Some(Halted), None).status(false), Some(Halted));
-        assert_eq!(shown(None, Some(Delisted)).status(false), Some(Delisted));
+        assert_eq!(shown(None, Some(Trading)).status(false), None);
+        assert_eq!(
+            shown(Some(Trading), Some(Trading)).status(false),
+            Some(Trading)
+        );
         assert_eq!(
             shown(Some(Trading), Some(PostOnly)).status(false),
             Some(PostOnly)

@@ -15,8 +15,9 @@ hand-built; nothing here is recorded from Monaco (decision 0009, `SYNTHETIC`).
   then on ETH/USDC, each gapping its own book alone. A frame that overlaps what was applied (its
   `prev_book_seq` at or below the `book_seq` held) is applied, and one at or below it ignored,
   neither a gap; a frame of a gapped book before its next snapshot is passed over.
-- `no_exch_ts_synthesized/depth.frames`: a snapshot carries no venue time; each Event carrying
-  `timestamp_ms` is tagged `ts=<ns>` with it, and one without it is not.
+- `no_exch_ts_synthesized/depth.frames`: a snapshot carries no venue time and is not tagged;
+  each Event carries `timestamp_ms`, as every live `depth` frame does (an Event without it is
+  refused), and is tagged `ts=<ns>` with it.
 - `book_channels/depth.frames`: the `depth` channel shows public liquidity; each frame that
   pushes a level is tagged `public`.
 

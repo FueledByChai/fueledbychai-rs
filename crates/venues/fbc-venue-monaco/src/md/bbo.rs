@@ -6,6 +6,13 @@
 //! `book_seq` is past the one held is applied, and a Snapshot replaces it whatever its
 //! `book_seq`.
 //!
+//! Every one of those keys must be present. The page types each side's price and size "decimal
+//! string or `null`", `null` for an empty side, so a side is empty only when both are `null`; a
+//! key left out is no empty side, and refuses the frame by its name, changing nothing, so a frame
+//! that leaves a side out never erases the touch held or advances its `book_seq`. A live frame's
+//! `prev_book_seq` (an integer), `timestamp_ms` and `stale` ("As on depth": an integer and a
+//! boolean) are never `null`: absent or `null`, each refuses it.
+//!
 //! A Touch is pushed only from a frame whose two sides are each empty or fully stated and whose
 //! bid is below its ask, as Hibachi's touch is: a side with its price or its size alone, which
 //! the pages never show, or a crossed top pushes none and invalidates the Touch in force.
@@ -13,7 +20,7 @@
 use fbc_core::{DecodeError, ExchNs, InstrumentSpec, Lvl};
 
 use super::channel::MODE;
-use super::json::{self, Obj, malformed, present};
+use super::json::{self, Obj, malformed};
 
 /// One side of a frame.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -60,17 +67,18 @@ impl Top {
     }
 }
 
-/// One side: its price on the grid and its size above zero, each read where present.
+/// One side: its price on the grid and its size above zero, each `null` where the side holds
+/// none, and each key required.
 fn side(
     data: &Obj,
     px_key: &'static str,
     qty_key: &'static str,
     spec: &InstrumentSpec,
 ) -> Result<Half, DecodeError> {
-    let px = present(data, px_key)
+    let px = json::nullable(data, px_key)?
         .map(|_| json::price(json::text(data, px_key)?, spec, px_key))
         .transpose()?;
-    let qty = present(data, qty_key)
+    let qty = json::nullable(data, qty_key)?
         .map(|_| json::positive_size(json::text(data, qty_key)?, spec, qty_key))
         .transpose()?;
     Ok(match (px, qty) {
@@ -94,10 +102,10 @@ pub(crate) fn read(
         return Err(malformed("trading_mode"));
     }
     let (ts, stale) = if live {
-        let ts = json::opt_uint(data, "timestamp_ms")?
-            .map(|ms| json::exch_millis(ms, "timestamp_ms"))
-            .transpose()?;
-        (ts, json::opt_bool(data, "stale")?.unwrap_or(false))
+        // Read to hold the frame to its shape: each frame restates the top, so no link is kept.
+        json::uint(data, "prev_book_seq")?;
+        let ts = json::exch_millis(json::uint(data, "timestamp_ms")?, "timestamp_ms")?;
+        (Some(ts), json::boolean(data, "stale")?)
     } else {
         (None, false)
     };

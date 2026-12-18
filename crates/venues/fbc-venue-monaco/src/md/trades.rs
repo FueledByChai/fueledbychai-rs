@@ -7,13 +7,15 @@
 //! market has none; the codec pushes none of those past trades and holds the cursor. A live
 //! frame's `data` is `event_type` `trade`, `trading_pair_id`, `trading_mode`, the trade under
 //! `data` (`trade_id`, `price`, `quantity`, `maker_side`, `executed_at`), its key and the key of
-//! the market's trade before it (`prev_seq`, `prev_match_index`, `null` for a trade with no
-//! known predecessor). [MKT] is that reference.
+//! the market's trade before it (`prev_seq`, an integer, and `prev_match_index`, an integer or
+//! `null`, `null` for a trade with no known predecessor). [MKT] is that reference. The cursor and
+//! both keys of the link must be present, `null` only where the page allows it: a key left out
+//! refuses the frame, which changes nothing, and is never read as no predecessor or no cursor.
 
 use fbc_core::{Aggressor, DecodeError, DecodeScope, ExchNs, InstrumentSpec, Lots, Ticks, TradeId};
 
 use super::channel::MODE;
-use super::json::{self, Obj, malformed, present};
+use super::json::{self, Obj, malformed};
 
 /// A trade's key: its `seq` and `match_index`.
 pub(crate) type Key = (u64, u64);
@@ -98,10 +100,9 @@ pub(crate) fn snapshot(frame: &Obj) -> Result<Option<Key>, DecodeError> {
     for trade in json::array(frame, "data")? {
         trade.as_object().ok_or(malformed("data"))?;
     }
-    if !frame.contains_key("cursor") {
-        return Err(malformed("cursor"));
-    }
-    match present(frame, "cursor") {
+    // An object, or `null` when the server has applied no trade since it last read the market's
+    // history; never left out.
+    match json::nullable(frame, "cursor")? {
         None => Ok(None),
         Some(cursor) => {
             let cursor = cursor.as_object().ok_or(malformed("cursor"))?;
@@ -130,14 +131,10 @@ pub(crate) fn live(
         return Err(malformed("trading_mode"));
     }
     let key = (json::uint(data, "seq")?, json::uint(data, "match_index")?);
-    // `null` `prev_match_index` means no known predecessor, whatever `prev_seq` says.
-    let prev = match json::opt_uint(data, "prev_match_index")? {
-        None => {
-            json::opt_uint(data, "prev_seq")?;
-            None
-        }
-        Some(index) => Some((json::uint(data, "prev_seq")?, index)),
-    };
+    // `prev_seq` is an integer on every trade; `prev_match_index` an integer or `null`, `null`
+    // meaning no known predecessor, whatever `prev_seq` says.
+    let prev_seq = json::uint(data, "prev_seq")?;
+    let prev = json::nullable_uint(data, "prev_match_index")?.map(|index| (prev_seq, index));
     let trade = json::object(data, "data")?;
     let id = scope
         .trade_id_uuid(json::text(trade, "trade_id")?)

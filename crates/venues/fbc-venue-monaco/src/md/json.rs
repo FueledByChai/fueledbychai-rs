@@ -1,8 +1,13 @@
 //! Reading the fields of Monaco's market-data frames. Keys are snake_case, every decimal is a
 //! JSON string, and a time is an integer of epoch milliseconds or an RFC 3339 string, as each
 //! field says (Monaco's market-data channel reference,
-//! <https://docs.0xmonaco.com/reference/details/ws-market.md>, Envelopes). An optional field is
-//! omitted rather than sent as `null`; a `null` one is read as omitted all the same.
+//! <https://docs.0xmonaco.com/reference/details/ws-market.md>, Conventions).
+//!
+//! A key is never read as `null` nor `null` as an absent key, since the pages give each its own
+//! meaning. A field the pages type as "or `null`" ([`nullable`]) must be present, `null` carrying
+//! the meaning the page gives it. A field the pages say may be omitted ([`opt_text`]) is read as
+//! absent only when its key is, and `null` is refused, since Market stats says "Optional fields
+//! are omitted, not `null`". Every other field must be present and not `null`.
 
 use fbc_core::{DecodeError, ExchNs, InstrumentSpec, Lots, PxExact, Ticks, WallNs};
 use rust_decimal::Decimal;
@@ -23,9 +28,14 @@ pub(crate) fn malformed(what: &'static str) -> DecodeError {
     DecodeError::Malformed(what)
 }
 
-/// `m[key]`, `None` when it is absent or `null`.
-pub(crate) fn present<'a>(m: &'a Obj, key: &str) -> Option<&'a Value> {
-    m.get(key).filter(|v| !v.is_null())
+/// `m[key]`, a field the pages type as "or `null`": `None` when it is `null`, and refused by
+/// its name when its key is absent.
+pub(crate) fn nullable<'a>(
+    m: &'a Obj,
+    key: &'static str,
+) -> Result<Option<&'a Value>, DecodeError> {
+    let v = m.get(key).ok_or(malformed(key))?;
+    Ok((!v.is_null()).then_some(v))
 }
 
 /// The object `m[key]`.
@@ -46,9 +56,10 @@ pub(crate) fn text<'a>(m: &'a Obj, key: &'static str) -> Result<&'a str, DecodeE
     m.get(key).and_then(Value::as_str).ok_or(malformed(key))
 }
 
-/// The string `m[key]` when it is present.
+/// The string `m[key]`, a field the pages say may be omitted: `None` when its key is absent,
+/// and refused when it is `null` or not a string.
 pub(crate) fn opt_text<'a>(m: &'a Obj, key: &'static str) -> Result<Option<&'a str>, DecodeError> {
-    present(m, key)
+    m.get(key)
         .map(|v| v.as_str().ok_or(malformed(key)))
         .transpose()
 }
@@ -58,9 +69,10 @@ pub(crate) fn uint(m: &Obj, key: &'static str) -> Result<u64, DecodeError> {
     m.get(key).and_then(Value::as_u64).ok_or(malformed(key))
 }
 
-/// The non-negative integer `m[key]` when it is present.
-pub(crate) fn opt_uint(m: &Obj, key: &'static str) -> Result<Option<u64>, DecodeError> {
-    present(m, key)
+/// The non-negative integer `m[key]`, a field the pages type as "integer or `null`": `None`
+/// when it is `null`, and refused when its key is absent.
+pub(crate) fn nullable_uint(m: &Obj, key: &'static str) -> Result<Option<u64>, DecodeError> {
+    nullable(m, key)?
         .map(|v| v.as_u64().ok_or(malformed(key)))
         .transpose()
 }
@@ -68,13 +80,6 @@ pub(crate) fn opt_uint(m: &Obj, key: &'static str) -> Result<Option<u64>, Decode
 /// The boolean `m[key]`.
 pub(crate) fn boolean(m: &Obj, key: &'static str) -> Result<bool, DecodeError> {
     m.get(key).and_then(Value::as_bool).ok_or(malformed(key))
-}
-
-/// The boolean `m[key]` when it is present.
-pub(crate) fn opt_bool(m: &Obj, key: &'static str) -> Result<Option<bool>, DecodeError> {
-    present(m, key)
-        .map(|v| v.as_bool().ok_or(malformed(key)))
-        .transpose()
 }
 
 /// A decimal string with no sign, read exactly (`crate::discover`'s reading of a decimal).
@@ -271,21 +276,32 @@ mod tests {
     }
 
     #[test]
-    fn fields_are_read_by_type_and_null_is_absent() {
+    fn fields_are_read_by_type_and_null_is_never_an_absent_key() {
         let m = obj(json!({"s": "x", "n": 3, "b": true, "z": null, "neg": -1, "o": {}, "a": []}));
         assert_eq!(text(&m, "s"), Ok("x"));
         assert_eq!(text(&m, "n"), Err(malformed("n")));
-        assert_eq!(opt_text(&m, "z"), Ok(None));
+        assert_eq!(text(&m, "z"), Err(malformed("z")));
+        assert_eq!(text(&m, "absent"), Err(malformed("absent")));
+        // A field that may be omitted: absent is none, `null` is refused.
         assert_eq!(opt_text(&m, "absent"), Ok(None));
+        assert_eq!(opt_text(&m, "s"), Ok(Some("x")));
+        assert_eq!(opt_text(&m, "z"), Err(malformed("z")));
         assert_eq!(opt_text(&m, "n"), Err(malformed("n")));
+        // A field typed "or `null`": `null` is none, absent is refused.
+        assert_eq!(nullable(&m, "z"), Ok(None));
+        assert_eq!(nullable(&m, "s"), Ok(Some(&json!("x"))));
+        assert_eq!(nullable(&m, "absent"), Err(malformed("absent")));
+        assert_eq!(nullable_uint(&m, "z"), Ok(None));
+        assert_eq!(nullable_uint(&m, "n"), Ok(Some(3)));
+        assert_eq!(nullable_uint(&m, "s"), Err(malformed("s")));
+        assert_eq!(nullable_uint(&m, "absent"), Err(malformed("absent")));
         assert_eq!(uint(&m, "n"), Ok(3));
         assert_eq!(uint(&m, "neg"), Err(malformed("neg")));
-        assert_eq!(opt_uint(&m, "z"), Ok(None));
-        assert_eq!(opt_uint(&m, "s"), Err(malformed("s")));
+        assert_eq!(uint(&m, "z"), Err(malformed("z")));
         assert_eq!(boolean(&m, "b"), Ok(true));
         assert_eq!(boolean(&m, "s"), Err(malformed("s")));
-        assert_eq!(opt_bool(&m, "absent"), Ok(None));
-        assert_eq!(opt_bool(&m, "n"), Err(malformed("n")));
+        assert_eq!(boolean(&m, "z"), Err(malformed("z")));
+        assert_eq!(boolean(&m, "absent"), Err(malformed("absent")));
         assert!(object(&m, "o").is_ok());
         assert_eq!(object(&m, "a"), Err(malformed("a")));
         assert!(array(&m, "a").is_ok());

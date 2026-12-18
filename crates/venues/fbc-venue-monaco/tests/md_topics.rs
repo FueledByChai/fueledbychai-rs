@@ -52,6 +52,33 @@ fn edited(name: &str, f: impl FnOnce(&mut Value)) -> Value {
     v
 }
 
+/// Frame `name` with each of `keys` left out of the object at `path` (`data`, a Snapshot's row
+/// `data`, `0`, or the stats or row under `data.data`), a step that is a number an index.
+fn without(name: &str, path: &[&str], keys: &[&str]) -> Value {
+    edited(name, |v| {
+        let at = path.iter().fold(v, |v, key| match key.parse::<usize>() {
+            Ok(index) => &mut v[index],
+            Err(_) => &mut v[*key],
+        });
+        let at = at.as_object_mut().unwrap();
+        for key in keys {
+            assert!(at.remove(*key).is_some(), "{key}");
+        }
+    })
+}
+
+/// The four keys of a bbo frame's two sides, each set in reading order, the first the one a
+/// refusal names.
+const BBO_SIDES: [&[&str]; 7] = [
+    &["best_ask", "ask_qty"],
+    &["best_bid", "bid_qty"],
+    &["best_bid"],
+    &["bid_qty"],
+    &["best_ask"],
+    &["ask_qty"],
+    &["best_bid", "bid_qty", "best_ask", "ask_qty"],
+];
+
 // ---------------------------------------------------------------- bbo
 
 #[test]
@@ -160,6 +187,122 @@ fn a_malformed_bbo_frame_changes_nothing() {
         assert!(d.try_text(&variant.to_string()).is_err(), "{what}");
         // The `book_seq` held is the snapshot's: the next frame is taken.
         assert_eq!(d.feed("bbo_101").len(), 1, "{what}");
+    }
+}
+
+#[test]
+fn a_live_bbo_frame_missing_a_sides_keys_is_refused_and_changes_nothing() {
+    // MKT, BBO: each side's price and size are "decimal string or `null`", `null` for an empty
+    // side. A key left out is no empty side: the frame is refused by the key's name.
+    for keys in BBO_SIDES {
+        let mut d = Driver::new(&[touch_sub(BTC)]);
+        assert_eq!(d.feed("bbo_snapshot").len(), 1);
+        let counts = d.counts();
+        // Past the `book_seq` held (101 over 100), with a side's keys absent.
+        let frame = without("bbo_101", &["data"], keys).to_string();
+        assert_eq!(
+            d.try_text(&frame),
+            Err(DecodeError::Malformed(keys[0])),
+            "{keys:?}"
+        );
+        assert_eq!(d.counts(), counts, "{keys:?}");
+        // The touch and the `book_seq` held stay: the complete frame at that seq is taken.
+        assert_eq!(
+            d.feed("bbo_101"),
+            [MdEvent::Touch {
+                inst: BTC,
+                source: TOUCH_BBO,
+                bid: Some(btc_lvl("64250.5", "0.4")),
+                ask: Some(btc_lvl("64251", "0.3")),
+            }],
+            "{keys:?}"
+        );
+    }
+    // An explicit `null` pair is the empty side the page documents.
+    let mut d = Driver::new(&[touch_sub(BTC)]);
+    d.feed("bbo_snapshot");
+    let empty = edited("bbo_101", |v| {
+        v["data"]["best_ask"] = Value::Null;
+        v["data"]["ask_qty"] = Value::Null;
+    });
+    assert_eq!(
+        d.feed_json(&empty),
+        [MdEvent::Touch {
+            inst: BTC,
+            source: TOUCH_BBO,
+            bid: Some(btc_lvl("64250.5", "0.4")),
+            ask: None,
+        }]
+    );
+}
+
+#[test]
+fn a_bbo_snapshot_missing_a_sides_keys_is_refused_and_changes_nothing() {
+    for keys in BBO_SIDES {
+        // The first frame: refused, and the complete snapshot is then taken.
+        let mut d = Driver::new(&[touch_sub(BTC)]);
+        let counts = d.counts();
+        let frame = without("bbo_snapshot", &["data"], keys).to_string();
+        assert_eq!(
+            d.try_text(&frame),
+            Err(DecodeError::Malformed(keys[0])),
+            "{keys:?}"
+        );
+        assert_eq!(d.counts(), counts, "{keys:?}");
+        assert_eq!(d.feed("bbo_snapshot").len(), 1, "{keys:?}");
+        // Mid-stream, at a later `book_seq` (105): refused, so the `book_seq` held stays 101 and
+        // the live frame at 102 is taken.
+        assert_eq!(d.feed("bbo_101").len(), 1, "{keys:?}");
+        let later = edited("bbo_snapshot", |v| {
+            v["data"]["book_seq"] = json!(105);
+            for key in keys {
+                v["data"].as_object_mut().unwrap().remove(*key);
+            }
+        });
+        assert_eq!(
+            d.try_text(&later.to_string()),
+            Err(DecodeError::Malformed(keys[0])),
+            "{keys:?}"
+        );
+        let next = edited("bbo_101", |v| {
+            v["data"]["book_seq"] = json!(102);
+            v["data"]["prev_book_seq"] = json!(101);
+            v["data"]["bid_qty"] = json!("0.6");
+        });
+        assert_eq!(
+            d.feed_json(&next),
+            [MdEvent::Touch {
+                inst: BTC,
+                source: TOUCH_BBO,
+                bid: Some(btc_lvl("64250.5", "0.6")),
+                ask: Some(btc_lvl("64251", "0.3")),
+            }],
+            "{keys:?}"
+        );
+    }
+}
+
+#[test]
+fn a_live_bbo_frame_without_its_link_time_or_staleness_is_refused() {
+    // MKT, BBO: `prev_book_seq` is an integer, and `timestamp_ms` and `stale` are "As on depth",
+    // an integer and a boolean on every live frame; none is `null`. Absent or `null`, each
+    // refuses the frame, which changes nothing.
+    for key in ["prev_book_seq", "timestamp_ms", "stale"] {
+        for variant in [
+            without("bbo_101", &["data"], &[key]),
+            edited("bbo_101", |v| v["data"][key] = Value::Null),
+        ] {
+            let mut d = Driver::new(&[touch_sub(BTC)]);
+            d.feed("bbo_snapshot");
+            let counts = d.counts();
+            assert_eq!(
+                d.try_text(&variant.to_string()),
+                Err(DecodeError::Malformed(key)),
+                "{variant}"
+            );
+            assert_eq!(d.counts(), counts, "{key}");
+            assert_eq!(d.feed("bbo_101").len(), 1, "{key}");
+        }
     }
 }
 
@@ -283,6 +426,60 @@ fn a_trades_snapshot_mid_stream_gaps_only_what_may_be_missed() {
     assert_eq!(d.feed_json(&next).len(), 1);
     assert_eq!(d.counts().trade_gaps, 2);
     assert!(d.sent().is_empty());
+}
+
+#[test]
+fn a_live_trade_without_its_link_is_refused() {
+    // MKT, Trades: `prev_seq` is an integer and `prev_match_index` an "integer or `null`",
+    // `null` meaning no known predecessor; both are on every live frame. A key left out is no
+    // predecessor unknown: it refuses the trade, which changes nothing.
+    let live = "trade_119_0";
+    for (what, variant, named) in [
+        (
+            "no prev_match_index",
+            without(live, &["data"], &["prev_match_index"]),
+            "prev_match_index",
+        ),
+        (
+            "no prev_seq",
+            without(live, &["data"], &["prev_seq"]),
+            "prev_seq",
+        ),
+        (
+            "no prev_seq, prev_match_index null",
+            edited(live, |v| {
+                v["data"].as_object_mut().unwrap().remove("prev_seq");
+                v["data"]["prev_match_index"] = Value::Null;
+            }),
+            "prev_seq",
+        ),
+        (
+            "prev_seq null, prev_match_index null",
+            edited(live, |v| {
+                v["data"]["prev_seq"] = Value::Null;
+                v["data"]["prev_match_index"] = Value::Null;
+            }),
+            "prev_seq",
+        ),
+    ] {
+        let mut d = Driver::new(&[sub(BTC, Feed::Trades)]);
+        d.feed("trades_snapshot");
+        let counts = d.counts();
+        assert_eq!(
+            d.try_text(&variant.to_string()),
+            Err(DecodeError::Malformed(named)),
+            "{what}"
+        );
+        assert_eq!(d.counts(), counts, "{what}");
+        // The key held is the cursor's: the trade linked to it is taken.
+        assert_eq!(d.feed(live).len(), 1, "{what}");
+    }
+    // `null` `prev_match_index`, with its `prev_seq`, is the page's no known predecessor: after a
+    // `null` cursor it is the base.
+    let mut d = Driver::new(&[sub(BTC, Feed::Trades)]);
+    d.feed("trades_snapshot_empty");
+    let first = edited(live, |v| v["data"]["prev_match_index"] = Value::Null);
+    assert_eq!(d.feed_json(&first).len(), 1);
 }
 
 #[test]
@@ -420,11 +617,11 @@ fn market_stats_pushes_mark_index_funding_and_stats_exactly() {
             },
         ]
     );
-    // A frame without funding, open interest or last funding time is no error.
+    // A frame without open interest or last funding time, each omitted until known, is no error.
     let events = d.feed("stats_quiet");
-    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events.len(), 5, "{events:?}");
     assert!(matches!(
-        events[2],
+        events[3],
         MdEvent::Stats {
             oi: None,
             volume_24h_quote: Some(_),
@@ -432,12 +629,13 @@ fn market_stats_pushes_mark_index_funding_and_stats_exactly() {
         }
     ));
     assert!(matches!(
-        events[3],
+        events[4],
         MdEvent::Status {
             status: TradingStatus::Halted,
             ..
         }
     ));
+    assert_eq!(stats_counts(&d.counts()), [0; 9]);
 }
 
 #[test]
@@ -487,19 +685,16 @@ fn each_funding_value_is_exact_and_a_finer_one_is_never_rounded() {
     let events = d.feed("stats_fine_funding");
     assert!(events.iter().any(|e| matches!(e, MdEvent::Mark { .. })));
     assert!(!events.iter().any(|e| matches!(e, MdEvent::Funding { .. })));
-    // Without an interval or a next boundary, the rate stands alone.
+    // A perpetual's frame carries its interval and next boundary with its rate: without them
+    // the funding cannot be read, and no rate is pushed alone.
     let mut d = Driver::new(&[sub(BTC, Feed::Funding)]);
     let alone = edited("stats_snapshot", |v| {
         let stats = v["data"][0].as_object_mut().unwrap();
         stats.remove("funding_interval_seconds");
         stats.remove("funding_timestamp");
     });
-    assert!(d.feed_json(&alone).contains(&MdEvent::Funding {
-        inst: BTC,
-        rate_e12: 12_500_000,
-        interval: None,
-        next: None,
-    }));
+    assert_eq!(d.feed_json(&alone), []);
+    assert_eq!(d.counts().unreadable_funding, 1);
 }
 
 #[test]
@@ -712,23 +907,11 @@ fn an_unreadable_value_leaves_out_its_own_feed_alone_and_is_counted() {
     assert!(!events.iter().any(|e| feed_of(e) == Some(Feed::Stats)));
     assert_eq!(events.last(), Some(&status(BTC, TradingStatus::Halted)));
     assert_eq!(d.counts().unreadable_stats, 2);
-    // A value absent, or `null`, is no value that cannot be read: its feed's event is left out
-    // and nothing is counted.
-    let mut d = fresh();
-    let frame = halted_stats(|s| {
-        let s = s.as_object_mut().unwrap();
-        for key in ["mark_price", "funding_rate", "daily_quote_token_volume"] {
-            s.remove(key);
-        }
-        s.insert("index_price".into(), Value::Null);
-        s.insert("open_interest".into(), Value::Null);
-    });
-    assert_eq!(
-        d.feed_json(&frame),
-        vec![status(BTC, TradingStatus::Halted)]
-    );
-    let c = d.counts();
-    let counted = [
+}
+
+/// Every count a stats frame can add to.
+fn stats_counts(c: &MonacoMdCounts) -> [u64; 9] {
+    [
         c.unreadable_prices,
         c.inexact_prices,
         c.unreadable_funding,
@@ -738,8 +921,93 @@ fn an_unreadable_value_leaves_out_its_own_feed_alone_and_is_counted() {
         c.oi_off_step,
         c.unknown_market_status,
         c.unreadable_stats_frames,
-    ];
-    assert_eq!(counted, [0; 9]);
+    ]
+}
+
+#[test]
+fn a_stats_value_a_perpetual_always_carries_is_unreadable_absent_or_null() {
+    // MKT, Market stats: "Optional fields are omitted, not `null`", and `open_interest` is
+    // "Omitted, never zero, until known, while every other field still arrives." So on a
+    // perpetual every value read here but `open_interest` is on every frame, and none is ever
+    // `null`: absent or `null`, it leaves out its own feed's event, counted, as a value that
+    // cannot be read does, and never the status.
+    let prices: Count = |c| c.unreadable_prices;
+    let funding: Count = |c| c.unreadable_funding;
+    let fresh = || {
+        let mut d = Driver::new(&stats_subs());
+        d.feed("instrument_snapshot");
+        d
+    };
+    let all = fresh().feed_json(&halted_stats(|_| {}));
+    assert_eq!(all.len(), 5, "{all:?}");
+    for (key, left_out, count) in [
+        ("mark_price", Feed::Mark, prices),
+        ("index_price", Feed::Index, prices),
+        ("funding_rate", Feed::Funding, funding),
+        ("funding_interval_seconds", Feed::Funding, funding),
+        ("funding_timestamp", Feed::Funding, funding),
+    ] {
+        for absent in [true, false] {
+            let mut d = fresh();
+            let frame = halted_stats(|s| match absent {
+                true => drop(s.as_object_mut().unwrap().remove(key)),
+                false => s[key] = Value::Null,
+            });
+            let expected: Vec<MdEvent> = all
+                .iter()
+                .filter(|e| feed_of(e) != Some(left_out))
+                .copied()
+                .collect();
+            assert_eq!(d.feed_json(&frame), expected, "{key} absent {absent}");
+            assert_eq!(count(&d.counts()), 1, "{key} absent {absent}");
+        }
+    }
+    let volume = Money::new(1_234_567_891_000_000, usdc());
+    let stats_of = |events: &[MdEvent]| {
+        events
+            .iter()
+            .find(|e| feed_of(e) == Some(Feed::Stats))
+            .copied()
+    };
+    for (key, absent, stats, unreadable) in [
+        // The volume, absent or `null`: left out of the stats alone, counted.
+        (
+            "daily_quote_token_volume",
+            true,
+            (None, Some(btc_qty("12.5"))),
+            1,
+        ),
+        (
+            "daily_quote_token_volume",
+            false,
+            (None, Some(btc_qty("12.5"))),
+            1,
+        ),
+        // The open interest omitted until known: the stats carry none, and nothing is counted.
+        ("open_interest", true, (Some(volume), None), 0),
+        // `null` is no omission: counted.
+        ("open_interest", false, (Some(volume), None), 1),
+    ] {
+        let mut d = fresh();
+        let frame = halted_stats(|s| match absent {
+            true => drop(s.as_object_mut().unwrap().remove(key)),
+            false => s[key] = Value::Null,
+        });
+        let events = d.feed_json(&frame);
+        assert_eq!(
+            stats_of(&events),
+            Some(MdEvent::Stats {
+                inst: BTC,
+                volume_24h_quote: stats.0,
+                oi: stats.1,
+            }),
+            "{key} absent {absent}"
+        );
+        assert_eq!(events.len(), 5, "{key} absent {absent}");
+        let mut counted = [0; 9];
+        counted[4] = unreadable;
+        assert_eq!(stats_counts(&d.counts()), counted, "{key} absent {absent}");
+    }
 }
 
 #[test]
@@ -943,6 +1211,45 @@ fn a_halt_is_reported_before_the_other_channel_speaks() {
     assert_eq!((d.counts().missing_rows, d.counts().other_rows), (1, 1));
 }
 
+/// Decision 0130 item 1: the status is reported as the market data shows it now. A source more
+/// restrictive than trading is reported alone, post-only included, so a market whose instrument
+/// snapshot never comes is not left at discovery's trading; trading is reported only once both
+/// sources have been read and neither is more restrictive (reviewer-367's P3 on PR #367).
+#[test]
+fn a_restriction_is_reported_before_the_other_channel_speaks_and_trading_only_after_both() {
+    let unavailable = edited("error_snapshot_unavailable", |v| {
+        v["channel"] = json!(instrument(BTC_ID))
+    });
+    let mut d = Driver::new(&[book_sub(BTC)]);
+    assert_eq!(
+        d.feed("stats_post_only"),
+        [status(BTC, TradingStatus::PostOnly)]
+    );
+    // The instrument snapshot is unavailable: nothing changes, the post-only stands.
+    assert_eq!(d.feed_json(&unavailable), []);
+    // The row arrives active: the more restrictive of the two is still post-only.
+    assert_eq!(d.feed("instrument_snapshot"), []);
+    // Stats trading, with the row read: now both agree.
+    assert_eq!(
+        d.feed("stats_snapshot"),
+        [status(BTC, TradingStatus::Trading)]
+    );
+    // The post-only alone from the snapshot too, the one restriction short of a halt the pages
+    // list (`src/md/status.rs`' unit test holds the others).
+    let mut d = Driver::new(&[book_sub(BTC)]);
+    let frame = edited("stats_snapshot", |v| {
+        v["data"][0]["market_status"] = json!("POST_ONLY")
+    });
+    assert_eq!(d.feed_json(&frame), [status(BTC, TradingStatus::PostOnly)]);
+    // A trading `market_stats` with no instrument row read says nothing, nor a trading row with
+    // no `market_stats` read.
+    let mut d = Driver::new(&[book_sub(BTC)]);
+    assert_eq!(d.feed("stats_snapshot"), []);
+    assert_eq!(d.feed_json(&unavailable), []);
+    let mut d = Driver::new(&[book_sub(BTC)]);
+    assert_eq!(d.feed("instrument_snapshot"), []);
+}
+
 #[test]
 fn a_spec_the_venue_no_longer_states_halts_the_market_until_a_row_matches_it_again() {
     let mut d = Driver::new(&[book_sub(BTC), touch_sub(BTC), sub(BTC, Feed::Trades)]);
@@ -1032,7 +1339,6 @@ fn a_spec_the_venue_no_longer_states_halts_the_market_until_a_row_matches_it_aga
         ("quantity_step_size", json!("0.0001")),
         ("min_order_size", json!("0.001")),
         ("max_order_size", json!("100")),
-        ("max_order_size", Value::Null),
     ] {
         let mut d = Driver::new(&[book_sub(BTC)]);
         d.feed("stats_snapshot");
@@ -1045,22 +1351,21 @@ fn a_spec_the_venue_no_longer_states_halts_the_market_until_a_row_matches_it_aga
             "{field} {value}"
         );
     }
-    // DOGE's spec states no largest order, as REST's `null` says: a row stating none matches,
-    // and so does one stating one, which no rediscovery would put in the spec.
-    for max in [Value::Null, json!("1000")] {
-        let mut d = Driver::new(&[book_sub(DOGE)]);
-        let doge = edited("instrument_snapshot", |v| {
-            let row = &mut v["data"][0];
-            row["trading_pair_id"] = json!(DOGE_ID);
-            row["tick_size"] = json!("0.00001");
-            row["quantity_step_size"] = json!("1");
-            row["min_order_size"] = json!("100");
-            row["max_order_size"] = max.clone();
-            v["channel"] = json!(instrument(DOGE_ID));
-        });
-        assert_eq!(d.feed_json(&doge), [], "{max}");
-        assert_eq!(d.counts().spec_mismatches, 0, "{max}");
-    }
+    // DOGE's spec states no largest order, as REST's `null` says: a row stating one matches,
+    // which no rediscovery would put in the spec. (A row stating none cannot be read: the
+    // WebSocket types `max_order_size` as a decimal string.)
+    let mut d = Driver::new(&[book_sub(DOGE)]);
+    let doge = edited("instrument_snapshot", |v| {
+        let row = &mut v["data"][0];
+        row["trading_pair_id"] = json!(DOGE_ID);
+        row["tick_size"] = json!("0.00001");
+        row["quantity_step_size"] = json!("1");
+        row["min_order_size"] = json!("100");
+        row["max_order_size"] = json!("1000");
+        v["channel"] = json!(instrument(DOGE_ID));
+    });
+    assert_eq!(d.feed_json(&doge), []);
+    assert_eq!(d.counts().spec_mismatches, 0);
 }
 
 #[test]
@@ -1166,6 +1471,17 @@ fn an_instrument_row_of_the_market_that_cannot_be_read_halts_it() {
         (
             "max as number",
             edited(snap, |v| v["data"][0]["max_order_size"] = json!(150)),
+        ),
+        // MKT, Instrument: `max_order_size` is a "decimal string", where the same table types the
+        // fields that may be `null` as "string or `null`".
+        ("no max", without(snap, &["data", "0"], &["max_order_size"])),
+        (
+            "max null",
+            edited(snap, |v| v["data"][0]["max_order_size"] = Value::Null),
+        ),
+        (
+            "live row with no max",
+            without(live, &["data", "data"], &["max_order_size"]),
         ),
         (
             "listed twice",
@@ -1322,6 +1638,15 @@ fn errors_naming_no_channel_or_an_unlisted_code_are_counted() {
     ] {
         assert!(d.try_text(&bad.to_string()).is_err(), "{bad}");
     }
+    // WS, Errors: "a connection-wide failure has no `channel` key". A `null` one is neither
+    // that nor a per-channel failure's channel string: refused, changing nothing.
+    let counts = d.counts();
+    let null = edited("error_invalid_subscription", |v| v["channel"] = Value::Null);
+    assert_eq!(
+        d.try_text(&null.to_string()),
+        Err(DecodeError::Malformed("channel"))
+    );
+    assert_eq!(d.counts(), counts);
 }
 
 #[test]
