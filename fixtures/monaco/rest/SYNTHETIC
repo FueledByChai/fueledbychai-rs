@@ -1,0 +1,17 @@
+Synthetic REST answers (decision 0009). Nothing in this directory was received from Monaco or
+belongs to an account.
+
+- Every file is hand-built in the shape Monaco publishes for GET /api/v1/market/pairs (its
+  OpenAPI document's ListTradingPairsResponse and TradingPairData, and the TypeScript SDK's
+  TradingPair table); README.md cites the source of each field.
+- Every pair id, asset id and token contract address is made up and patterned: pair ids
+  5f0e0000-0000-4000-8000-<n>, asset ids a55e0000-0000-4000-8000-<n>, and contracts 0x followed
+  by fbc0 nine times and a four-digit hexadecimal number. The contracts keep clear of the small
+  addresses EVM chains reserve for their precompiles; no claim is made that no chain holds one.
+- The ticks, steps, order sizes, leverage bounds, decimals and the paging fields are made-up
+  inputs, except BTC/USDC's tick, step and order sizes and its perpetual's maximum leverage,
+  which are the public reference values of Monaco's testnet page (docs.0xmonaco.com/testnet.md).
+- No file holds an account id, a wallet address, a key or any other key-shaped value.
+- No value was measured from Monaco's live answers.
+
+This marker covers fixtures/monaco/rest/ only. Recorded Monaco answers never go here.
