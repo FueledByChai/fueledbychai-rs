@@ -793,7 +793,9 @@ impl Gate {
     /// no item (Reviewer B RB-nvxn-3 on PR #127): it runs on the send path of every place and
     /// amend.
     ///
-    /// `now` is read only on a dead-man venue, and only for such a command, once.
+    /// `now` is read only on a dead-man venue, and only for such a command, once a call. There
+    /// the session asks twice: as the command's turn comes, and again once it is encoded, since
+    /// reserving its nonces and encoding it may take until the margin.
     pub(crate) fn admits(
         &self,
         cmd: &VenueCommand,

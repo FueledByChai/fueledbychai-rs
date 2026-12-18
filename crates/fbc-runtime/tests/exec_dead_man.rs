@@ -11,9 +11,13 @@
 //! 1. no refresh is written before the epoch's resync has ended;
 //! 2. no place, batch or amend on any market before every market's first refresh is accepted;
 //! 3. each is held from a market's end less the margin, counted from the refresh's start, not
-//!    from its answer;
-//! 4. the same holds when the wall clock alone has passed (and the lapse on it ends the epoch);
-//! 5. a cancel is written in each of those states while authenticated (here, and in 1 to 4);
+//!    from its answer, and judged again once encoded: one taken up before the margin, whose
+//!    nonce source or codec takes until it, or until the end, is not written, and is charged
+//!    nothing;
+//! 4. the same holds when the wall clock alone has passed, and when the monotonic clock alone has
+//!    (and the lapse on either ends the epoch);
+//! 5. a cancel is written in each of those states while authenticated (here, and in 1 to 4), and
+//!    however long its encode takes;
 //! 6. one refresh is in flight per market;
 //! 7. a refused refresh and an unanswered one each leave the earlier end standing;
 //! 8. a connection that keeps dropping before its resync ends renews nothing, and the stub's
@@ -26,17 +30,19 @@
 //! 13. a lapse ends no epoch once the drain has begun;
 //! 14. a length outside the venue's range is refused, and so is an interval that leaves no room
 //!     for one failed refresh;
-//! 15. a replay of the session's journal gives the same events, every frame matched.
+//! 15. a replay of the session's journal gives the same events, every frame matched, and counts
+//!     an order held once encoded as it counts one whose own deadline may outlast the margin.
 //!
 //! Then the items' own: a first refresh refused, unanswered or held by the buckets ends the
 //! epoch as a failed arm does, in a replay too, and one no bucket ever admits ends the session
 //! with an error; a refresh may use the safety reserve; a later refresh the buckets hold waits
 //! for the next interval and holds back no reconnect; a stop or a drain between two markets'
-//! refreshes holds the second; the session wakes itself for a refresh and for a protection's
-//! end; one market's protection ending holds a place on every market, and its cancels still go;
-//! a stream no longer authenticated is refreshed no more, and its protection still ends; a
-//! refresh whose own deadline may outlast the interval ends the session with an error; a
-//! consumer's `RefreshDeadMan`, on any venue, and its `ArmCancelOnDisconnect` are each
+//! refreshes holds the second, and nothing is refreshed on an epoch that rotates; the session
+//! wakes itself for a refresh, which falls due on the monotonic clock alone too, and for a
+//! protection's end; one market's protection ending holds a place on every market, and its
+//! cancels still go; a stream no longer authenticated is refreshed no more, and its protection
+//! still ends; a refresh whose own deadline may outlast the interval ends the session with an
+//! error; a consumer's `RefreshDeadMan`, on any venue, and its `ArmCancelOnDisconnect` are each
 //! `NotSent(Unsupported)`; every other construction refusal, an authority for a market the spec
 //! table does not hold among them, in a replay too; and an order resting from an earlier epoch
 //! holds no market the authority names, and one on a market it does not name is told as
@@ -53,10 +59,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use armed_oms::{
@@ -70,10 +78,10 @@ use fbc_core::{
     ConnState, CtxCall, DecodeError, DecodeScope, Effect, Effects, EncodeCtx, EncodeReceipt,
     EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, FieldSpec, HttpFailure,
     HttpPlan, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentSpecDraft,
-    LimitScope, MdCodec, NotSentReason, OpKind, PathStamps, RateLimit, RawFrame, RpcId, Secrets,
-    SpecTable, StreamId, SubmitHandle, Subscription, SymbolError, TagSet, TimerTag, VenueCaps,
-    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderSnapshot,
-    VenueOrderState, WallNs, WireUrl, encode_cid,
+    LimitScope, MdCodec, NonceBlock, NonceSource, NotSentReason, OpKind, PathStamps, RateLimit,
+    RawFrame, RpcId, Secrets, SpecTable, StreamId, SubmitHandle, Subscription, SymbolError, TagSet,
+    TimerTag, VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta,
+    VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl, encode_cid,
 };
 use fbc_journal::{
     JournalReader, JournalWriter, Record, RedactionKey, SinkConfig, WriterThread, journal_queue,
@@ -82,7 +90,8 @@ use fbc_oms::{Authorization, ControlCommand};
 use fbc_runtime::{
     DeadManAuthority, DeadManRefusal, DeadManSettings, DrainBound, EndCause, ExecControl,
     ExecHandler, ExecOrders, ExecReplay, ExecReplayConfig, ExecSession, ExecSessionConfig,
-    ExecSessionError, IngestClock, Journal, RateLimiter, ResyncRefusal, SafetyReserve, WallClock,
+    ExecSessionError, IngestClock, Journal, Liveness, RateLimiter, ResyncRefusal, SafetyReserve,
+    WallClock,
 };
 use tokio::time::{Instant, advance};
 
@@ -133,14 +142,18 @@ enum Ending {
 /// The conformance toy's order entry in its dead-man form (`exec_toy::dead_man_caps`, with
 /// `armed_oms`'s amend semantics), declaring the toy's rate limits or, built
 /// [`DeadManToy::limited`], others; its codec's calls logged, with the fault it was built
-/// [`DeadManToy::faulty`] with, if any, and its plans counted.
+/// [`DeadManToy::faulty`] with, if any, its next encode as slow as the test asks
+/// ([`DeadManToy::encode`]), and its plans counted. It declares no order-entry lifetime unless
+/// built [`DeadManToy::living`] one.
 #[derive(Default)]
 struct DeadManToy {
     limits: Option<Vec<RateLimit>>,
+    lifetime: Option<Duration>,
     fault: Option<Fault>,
     calls: Arc<Mutex<Vec<Call>>>,
     plans: AtomicUsize,
     control: Arc<Mutex<Option<ExecControl>>>,
+    encode: Stall,
 }
 
 impl DeadManToy {
@@ -152,6 +165,14 @@ impl DeadManToy {
     fn limited(limits: Vec<RateLimit>) -> &'static DeadManToy {
         Box::leak(Box::new(DeadManToy {
             limits: Some(limits),
+            ..DeadManToy::default()
+        }))
+    }
+
+    /// The venue closing an order-entry connection `lifetime` after it opened (decision 0160).
+    fn living(lifetime: Duration) -> &'static DeadManToy {
+        Box::leak(Box::new(DeadManToy {
+            lifetime: Some(lifetime),
             ..DeadManToy::default()
         }))
     }
@@ -195,8 +216,9 @@ impl VenueFactory for DeadManToy {
     fn caps(&self, _: &VenueConfig) -> Result<VenueCaps, ConfigError> {
         let mut caps = held_caps();
         let dead_man = exec_toy::dead_man_caps().exec.unwrap().order;
-        let order = &mut caps.exec.as_mut().unwrap().order;
-        order.cancel_on_disconnect = dead_man.cancel_on_disconnect;
+        let exec = caps.exec.as_mut().unwrap();
+        exec.order.cancel_on_disconnect = dead_man.cancel_on_disconnect;
+        exec.max_conn_lifetime = self.lifetime;
         if let Some(limits) = &self.limits {
             caps.limits.clone_from(limits);
         }
@@ -248,6 +270,7 @@ impl VenueFactory for DeadManToy {
             calls,
             fault,
             control,
+            slow: self.encode.clone(),
         })))
     }
 
@@ -271,6 +294,7 @@ struct Logged {
     calls: Arc<Mutex<Vec<Call>>>,
     fault: Option<Fault>,
     control: Arc<Mutex<Option<ExecControl>>>,
+    slow: Stall,
 }
 
 impl Logged {
@@ -298,6 +322,7 @@ impl ExecCodec for Logged {
         fx: &mut Effects,
     ) -> Result<EncodeReceipt, NotSentReason> {
         self.log(Call::Encode(cmd.clone(), rpc));
+        self.slow.pass();
         let refresh = matches!(cmd, VenueCommand::RefreshDeadMan { .. });
         let fault = self.fault.filter(|_| refresh);
         if let Some(Fault::Refuses) = fault {
@@ -519,6 +544,12 @@ impl Wall {
         let by = i64::try_from(by.as_nanos()).unwrap();
         self.ahead.store(by, Ordering::Relaxed);
     }
+
+    /// Puts the wall clock alone `by` behind where tokio's clock has brought it.
+    fn behind(&self, by: Duration) {
+        let by = i64::try_from(by.as_nanos()).unwrap();
+        self.ahead.store(-by, Ordering::Relaxed);
+    }
 }
 
 impl WallClock for Wall {
@@ -526,6 +557,53 @@ impl WallClock for Wall {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let passed = i64::try_from(self.origin.elapsed().as_nanos()).unwrap();
         WallNs(WALL0 + passed + self.ahead.load(Ordering::Relaxed))
+    }
+}
+
+/// How long the next call of what holds it takes, once: none until the test says.
+#[derive(Clone, Default)]
+struct Stall(Arc<Mutex<Duration>>);
+
+impl Stall {
+    /// The next call takes `time`.
+    fn next(&self, time: Duration) {
+        *self.0.lock().unwrap() = time;
+    }
+
+    /// Takes the time asked for, if any, as a call that blocks its thread does: both of the
+    /// session's clocks, which go with tokio's, move on by it within the poll that made the call.
+    fn pass(&self) {
+        let time = std::mem::take(&mut *self.0.lock().unwrap());
+        if !time.is_zero() {
+            // The first poll moves the clock; what is left only yields, to nobody here.
+            let mut moved = pin!(advance(time));
+            let _ = moved.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        }
+    }
+}
+
+/// Nonces counted up from 0, each reservation logged, the next one as slow as the test asks.
+#[derive(Clone, Default)]
+struct SlowSource {
+    reserved: Reserved,
+    reserve: Stall,
+}
+
+impl SlowSource {
+    /// How many nonces the latest reservation took.
+    fn latest(&self) -> usize {
+        self.reserved.lock().unwrap().last().unwrap().len()
+    }
+}
+
+impl NonceSource for SlowSource {
+    fn reserve(&mut self, len: u16) -> NonceBlock {
+        self.reserve.pass();
+        let mut reserved = self.reserved.lock().unwrap();
+        let next = reserved.iter().flatten().count();
+        let block = NonceBlock::consecutive(u64::try_from(next).unwrap(), len).unwrap();
+        reserved.push(block.as_slice().to_vec());
+        block
     }
 }
 
@@ -578,6 +656,19 @@ fn usual_config(venue: &'static DeadManToy, url: &str) -> ExecSessionConfig {
         Some(usual()),
         Some(authority(&[INST_A, INST_B])),
     )
+}
+
+/// [`config`] with `dead_man`, over the toy's first market alone, its nonces from the source
+/// given beside it.
+fn slow_config(
+    venue: &'static DeadManToy,
+    url: &str,
+    dead_man: DeadManSettings,
+) -> (ExecSessionConfig, SlowSource) {
+    let source = SlowSource::default();
+    let mut config = config(venue, url, Some(dead_man), Some(authority(&[INST_A])));
+    config.nonces = Box::new(source.clone());
+    (config, source)
 }
 
 /// A session built from `config`, its orders, and its handler.
@@ -763,6 +854,20 @@ async fn ready(
     }
     settle(|| orders.may_place()).await;
     first
+}
+
+/// Readies `peer`'s epoch on the one market the authority names, then leaves its later
+/// refreshes unanswered until 24 s after the first one's start, so 6 s before its protection
+/// ends and, with the [`usual`] settings, 1 s before the margin begins.
+async fn before_the_margin(peer: &mut Peer, orders: &ExecOrders) {
+    let start = Instant::now();
+    ready(peer, orders, 1, &[]).await;
+    for at in [10, 20] {
+        advance_to(start + secs(at)).await;
+        refresh(peer).await;
+    }
+    advance_to(start + secs(24)).await;
+    assert!(orders.may_place_on(INST_A));
 }
 
 /// The venue's side of the dead-man timers, as the stub keeps them: each market's end, which
@@ -978,6 +1083,208 @@ async fn a_place_is_held_from_a_markets_end_less_the_margin_counted_from_the_ref
     assert_eq!(c.dead_man_lapses, 0);
 }
 
+/// How a test has fbc-oms authorize an order.
+type Order = fn(&mut Oms) -> Authorization;
+
+/// What a dead-man timer's margin holds, with the nonces each reserves.
+const ORDERS: [(&str, Order, usize); 3] = [
+    ("a place", Oms::place, 1),
+    ("a batch", |oms| oms.batch(2), 2),
+    ("an amend", Oms::amend, 1),
+];
+
+/// What takes its time as an order is encoded: the consumer's nonce source, or the codec.
+#[derive(Copy, Clone, Debug)]
+enum Slow {
+    Source,
+    Codec,
+}
+
+impl Slow {
+    /// The next reservation of `source`, or the next encode of `venue`'s codec, takes `time`.
+    fn takes(self, venue: &DeadManToy, source: &SlowSource, time: Duration) {
+        match self {
+            Slow::Source => source.reserve.next(time),
+            Slow::Codec => venue.encode.next(time),
+        }
+    }
+}
+
+/// Clause 3, an encode that takes its time: a place, a batch and an amend each taken up 1 s
+/// before the margin begins, whose nonces are reserved, or which the codec has encoded, 1 s
+/// after. Each is `NotSent(Disconnected)`, counted, with nothing written; its nonces stay
+/// reserved, and a cancel goes out after it.
+#[tokio::test(start_paused = true)]
+async fn an_order_whose_encode_ends_within_the_margin_is_not_written() {
+    for (name, order, nonces) in ORDERS {
+        for slow in [Slow::Source, Slow::Codec] {
+            let case = format!("{name}, {slow:?}");
+            let thaw = freeze();
+            let mut server = Stub::start().await;
+            let venue = DeadManToy::leak();
+            let (config, source) = slow_config(venue, &server.url(), usual());
+            let (mut session, control, orders, keep) = keep_session(config);
+            let log = Rc::clone(&keep.log);
+            let mut oms = Oms::armed();
+            let script = async {
+                let mut peer = server.accept().await;
+                before_the_margin(&mut peer, &orders).await;
+                slow.takes(venue, &source, secs(2));
+                let auth = order(&mut oms);
+                let asked = auth.command().clone();
+                let held = orders.submit(auth).unwrap();
+                let got = receipts(&log, &[held]).await;
+                assert_eq!(got, [Err(NotSentReason::Disconnected)], "{case}");
+                let encoded = Call::Encode(asked, held);
+                assert!(venue.calls().contains(&encoded), "{case}");
+                assert_eq!(source.latest(), nonces, "{case}");
+                let cancel = orders.submit(oms.cancel()).unwrap();
+                let written = peer.recv().await;
+                assert!(is(&written, "cancel", cancel), "{case}: {written}");
+                drop(control);
+                while peer.next().await.is_some() {}
+            };
+            let (run, ()) = tokio::join!(session.run(), script);
+            run.unwrap();
+            drop(thaw);
+            let c = session.counters();
+            assert_eq!((c.margin_refusals, c.unready_refusals), (1, 0), "{case}");
+            assert_eq!(c.dead_man_lapses, 0, "{case}");
+        }
+    }
+}
+
+/// Clauses 3 and 12, the same past the protection's end: none of them is written once the
+/// venue's timer may have fired; the cancel waiting behind it goes out, and the epoch lapses.
+#[tokio::test(start_paused = true)]
+async fn an_order_whose_encode_ends_past_the_protection_is_not_written_and_the_epoch_lapses() {
+    for (name, order, _) in ORDERS {
+        for slow in [Slow::Source, Slow::Codec] {
+            let case = format!("{name}, {slow:?}");
+            let thaw = freeze();
+            let mut server = Stub::start().await;
+            let venue = DeadManToy::leak();
+            let (config, source) = slow_config(venue, &server.url(), usual());
+            let (mut session, control, orders, keep) = keep_session(config);
+            let log = Rc::clone(&keep.log);
+            let mut oms = Oms::armed();
+            let script = async {
+                let mut peer = server.accept().await;
+                before_the_margin(&mut peer, &orders).await;
+                slow.takes(venue, &source, secs(7));
+                let held = orders.submit(order(&mut oms)).unwrap();
+                let cancel = orders.submit(oms.cancel()).unwrap();
+                let written = peer.recv().await;
+                assert!(is(&written, "cancel", cancel), "{case}: {written}");
+                assert_eq!(peer.next().await, None, "{case}");
+                let got = receipts(&log, &[held]).await;
+                assert_eq!(got, [Err(NotSentReason::Disconnected)], "{case}");
+                let mut next = reconnected(&mut server).await;
+                login(&mut next).await;
+                drop(control);
+                while next.next().await.is_some() {}
+            };
+            let (run, ()) = tokio::join!(session.run(), script);
+            run.unwrap();
+            drop(thaw);
+            let c = session.counters();
+            assert_eq!((c.margin_refusals, c.dead_man_lapses), (1, 1), "{case}");
+            let told = keep.log.causes.of(CONN);
+            assert_eq!(told[0], EndCause::DeadManLapsed, "{case}");
+        }
+    }
+}
+
+/// Clause 5, an encode that takes its time: a cancel taken up before the margin begins goes out
+/// whether its encode ends within the margin or past the protection's end.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_whose_encode_takes_its_time_still_goes_out() {
+    for slow in [Slow::Source, Slow::Codec] {
+        for (time, lapses) in [(2, 0), (7, 1)] {
+            let case = format!("{slow:?}, {time} s");
+            let thaw = freeze();
+            let mut server = Stub::start().await;
+            let venue = DeadManToy::leak();
+            let (config, source) = slow_config(venue, &server.url(), usual());
+            let (mut session, control, orders, keep) = keep_session(config);
+            let log = Rc::clone(&keep.log);
+            let mut oms = Oms::armed();
+            let script = async {
+                let mut peer = server.accept().await;
+                before_the_margin(&mut peer, &orders).await;
+                slow.takes(venue, &source, secs(time));
+                let cancel = orders.submit(oms.cancel()).unwrap();
+                let written = peer.recv().await;
+                assert!(is(&written, "cancel", cancel), "{case}: {written}");
+                assert_eq!(receipts(&log, &[cancel]).await, [Ok(())], "{case}");
+                assert!(!orders.may_place_on(INST_A), "{case}");
+                if lapses == 1 {
+                    assert_eq!(peer.next().await, None, "{case}");
+                }
+                drop(control);
+                while peer.next().await.is_some() {}
+            };
+            let (run, ()) = tokio::join!(session.run(), script);
+            run.unwrap();
+            drop(thaw);
+            let c = session.counters();
+            assert_eq!(
+                (c.margin_refusals, c.dead_man_lapses),
+                (0, lapses),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Clause 3: an order held once it was encoded is charged nothing. The buckets take one place a
+/// minute: held 1 s into an 8 s margin, then the refresh in flight accepted, the next place
+/// takes that unit and goes out, and the one after finds none.
+#[tokio::test(start_paused = true)]
+async fn an_order_held_once_encoded_is_charged_nothing() {
+    let thaw = freeze();
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::limited(vec![RateLimit {
+        scope: LimitScope::Account,
+        ops: TagSet::of(&[OpKind::Place]),
+        per: secs(60),
+        units: 1,
+    }]);
+    let dead_man = settings(secs(30), secs(10), secs(8));
+    let (config, source) = slow_config(venue, &server.url(), dead_man);
+    let (mut session, control, orders, keep) = keep_session(config);
+    let log = Rc::clone(&keep.log);
+    let mut oms = Oms::armed();
+    let script = async {
+        let mut peer = server.accept().await;
+        let start = Instant::now();
+        ready(&mut peer, &orders, 1, &[]).await;
+        advance_to(start + secs(10)).await;
+        refresh(&mut peer).await;
+        advance_to(start + secs(20)).await;
+        let in_flight = refresh(&mut peer).await;
+        advance_to(start + secs(21)).await;
+        source.reserve.next(secs(2));
+        let held = orders.submit(oms.place()).unwrap();
+        let got = receipts(&log, &[held]).await;
+        assert_eq!(got, [Err(NotSentReason::Disconnected)]);
+        accept(&peer, in_flight.rpc);
+        settle(|| orders.may_place_on(INST_A)).await;
+        let place = orders.submit(oms.place()).unwrap();
+        let written = peer.recv().await;
+        assert!(is(&written, "place", place), "{written}");
+        let over = orders.submit(oms.place()).unwrap();
+        let got = receipts(&log, &[over]).await;
+        assert_eq!(got, [Err(NotSentReason::RateBudget)]);
+        drop(control);
+        while peer.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    assert_eq!(session.counters().margin_refusals, 1);
+}
+
 /// Clause 4, and clause 5's fourth state: the monotonic clock still, the wall clock alone moved
 /// within the margin holds a place, counted, while a cancel goes out (and, the interval past on
 /// it too, each market's next refresh goes); moved to the end, the next turn ends the epoch as a
@@ -1026,6 +1333,58 @@ async fn the_same_holds_when_the_wall_clock_alone_has_passed() {
     assert_eq!((c.margin_refusals, c.dead_man_lapses), (1, 1));
     let told = keep.log.causes.of(CONN);
     assert_eq!(told[0], EndCause::DeadManLapsed);
+}
+
+/// Clause 4, the other clock: the wall clock put back an hour once the last refresh was written,
+/// so that it names neither the margin nor the end, the monotonic clock alone holds a place 4.5 s
+/// before the end, counted, while a cancel goes out, and alone ends the epoch at the end.
+#[tokio::test(start_paused = true)]
+async fn the_same_holds_when_the_monotonic_clock_alone_has_passed() {
+    let thaw = freeze();
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::leak();
+    let wall = Wall::new();
+    let mut config = config(
+        venue,
+        &server.url(),
+        Some(usual()),
+        Some(authority(&[INST_A])),
+    );
+    config.clock = IngestClock::with_wall(wall.clone());
+    let (mut session, control, orders, keep) = keep_session(config);
+    let log = Rc::clone(&keep.log);
+    let mut oms = Oms::armed();
+    let script = async move {
+        let mut peer = server.accept().await;
+        let start = Instant::now();
+        before_the_margin(&mut peer, &orders).await;
+        wall.behind(secs(3_600));
+        assert!(orders.may_place_on(INST_A));
+        advance_to(start + ms(25_500)).await;
+        let held = orders.submit(oms.place()).unwrap();
+        let cancel = orders.submit(oms.cancel()).unwrap();
+        let written = peer.recv().await;
+        assert!(is(&written, "cancel", cancel), "{written}");
+        let got = receipts(&log, &[held]).await;
+        assert_eq!(got, [Err(NotSentReason::Disconnected)]);
+        assert!(!orders.may_place_on(INST_A));
+        advance_to(start + secs(30) - ms(1)).await;
+        churn().await;
+        assert!(peer.quiet());
+        assert_eq!(epochs_ended(&log), 0);
+        advance_to(start + secs(30)).await;
+        assert_eq!(peer.next().await, None);
+        let mut next = reconnected(&mut server).await;
+        login(&mut next).await;
+        drop(control);
+        while next.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let c = session.counters();
+    assert_eq!((c.margin_refusals, c.dead_man_lapses), (1, 1));
+    assert_eq!(keep.log.causes.of(CONN)[0], EndCause::DeadManLapsed);
 }
 
 /// Clause 5 across the states in turn, a cancel, a cancel-many and an instrument cancel-all in
@@ -1621,9 +1980,18 @@ fn replayed(
     root: &Path,
     commands: impl FnMut(RpcId) -> Option<VenueCommand> + 'static,
 ) -> (ExecReplay<Keep>, Log) {
-    let again = Keep::of_a_replay();
     let both = authority(&[INST_A, INST_B]);
     let config = replay_config(venue, cfg, Some(usual()), Some(both));
+    replayed_as(config, root, commands)
+}
+
+/// [`replayed`], configured by `config`.
+fn replayed_as(
+    config: ExecReplayConfig,
+    root: &Path,
+    commands: impl FnMut(RpcId) -> Option<VenueCommand> + 'static,
+) -> (ExecReplay<Keep>, Log) {
+    let again = Keep::of_a_replay();
     let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
     replay.set_commands(commands);
     replay
@@ -1703,6 +2071,82 @@ async fn a_replay_of_the_journal_gives_the_same_events() {
     let exact = replay.exact().unwrap();
     assert!(exact.is_exact(), "{exact:?}");
     assert!(exact.matched > 0);
+}
+
+/// Clause 15, an order encoded and not written: one held once its nonces were reserved within
+/// the margin replays as one whose own deadline may outlast it does. Each gives the same events,
+/// the replay encoding what the session encoded, and exact replay counts each order's frame
+/// asked for and unwritten, with no difference.
+#[tokio::test(start_paused = true)]
+async fn a_replay_counts_an_order_held_once_encoded_as_one_outlasting_the_margin() {
+    let outlasting = settings(secs(30), secs(10), secs(4));
+    for (name, dead_man, time, why) in [
+        (
+            "dead-man-outlasting",
+            outlasting,
+            Duration::ZERO,
+            NotSentReason::Unencodable,
+        ),
+        (
+            "dead-man-late",
+            usual(),
+            secs(2),
+            NotSentReason::Disconnected,
+        ),
+    ] {
+        let thaw = freeze();
+        let root = fresh_dir(name);
+        let mut server = Stub::start().await;
+        let venue = DeadManToy::leak();
+        let (config, source) = slow_config(venue, &server.url(), dead_man);
+        let cfg = config.cfg.clone();
+        let (mut session, control, orders, keep) = keep_session(config);
+        let writer = journaled(&mut session, &root);
+        let log = Rc::clone(&keep.log);
+        let mut oms = Oms::armed();
+        let script = async {
+            let mut peer = server.accept().await;
+            before_the_margin(&mut peer, &orders).await;
+            source.reserve.next(time);
+            let mut commands = BTreeMap::new();
+            let mut submit = |auth: Authorization| {
+                let command = auth.command().clone();
+                let rpc = orders.submit(auth).unwrap();
+                commands.insert(rpc.0, command);
+                rpc
+            };
+            let held = submit(oms.place());
+            let cancel = submit(oms.cancel());
+            let written = peer.recv().await;
+            assert!(is(&written, "cancel", cancel), "{name}: {written}");
+            assert_eq!(receipts(&log, &[held]).await, [Err(why)], "{name}");
+            accept(&peer, cancel.0);
+            settle(|| answered(&log, cancel.0)).await;
+            drop(control);
+            while peer.next().await.is_some() {}
+            commands
+        };
+        let (run, commands) = tokio::join!(session.run(), script);
+        run.unwrap();
+        drop(thaw);
+        drop(session);
+        writer.close().unwrap();
+
+        let live = venue.calls();
+        let config = replay_config(venue, cfg, Some(dead_man), Some(authority(&[INST_A])));
+        let supplied = move |rpc: RpcId| commands.get(&rpc.0).cloned();
+        let (replay, again) = replayed_as(config, &root, supplied);
+        assert_eq!(events(&again), events(&keep.log), "{name}");
+        assert_eq!(venue.calls()[live.len()..], live[..], "{name}");
+        assert_eq!(replay.counters().unsupplied, 0, "{name}");
+        let exact = replay.exact().unwrap();
+        assert!(exact.differences.is_empty(), "{name}: {exact:?}");
+        assert_eq!(
+            (exact.unwritten, exact.excluded),
+            (1, 0),
+            "{name}: {exact:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2472,6 +2916,87 @@ async fn the_session_wakes_itself_as_a_refresh_falls_due() {
     let (run, ()) = tokio::join!(session.run(), script);
     run.unwrap();
     drop(thaw);
+}
+
+/// Items 5 and 7: the wall clock put back an hour once the first refreshes are accepted, so that
+/// it names no interval past, each market's next refresh falls due at 10 s on the monotonic clock
+/// alone, and not before.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_falls_due_when_the_monotonic_clock_alone_has_passed() {
+    let thaw = freeze();
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::leak();
+    let wall = Wall::new();
+    let mut config = usual_config(venue, &server.url());
+    config.clock = IngestClock::with_wall(wall.clone());
+    let (mut session, control, orders, _keep) = keep_session(config);
+    let script = async move {
+        let mut peer = server.accept().await;
+        let start = Instant::now();
+        ready(&mut peer, &orders, 2, &[]).await;
+        wall.behind(secs(3_600));
+        advance_to(start + secs(10) - ms(1)).await;
+        churn().await;
+        assert_eq!(venue.refreshes().len(), 2);
+        advance_to(start + secs(10)).await;
+        churn().await;
+        assert_eq!(venue.refreshes().len(), 4);
+        let second = [refresh(&mut peer).await, refresh(&mut peer).await];
+        assert_eq!(second.map(|r| r.sym), ["TOYA-PERP", "TOYB-PERP"]);
+        drop(control);
+        while peer.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+}
+
+/// Item 8, a rotation (decision 0160): on a connection that rotates 10 s after it opened, as the
+/// market's second refresh falls due, the cancel waiting goes out and no refresh is asked of the
+/// codec; the epoch ends as a rotation, and the next refreshes only once its own resync has ended.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_refreshed_on_an_epoch_that_rotates() {
+    let thaw = freeze();
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::living(secs(12));
+    let mut config = config(
+        venue,
+        &server.url(),
+        Some(usual()),
+        Some(authority(&[INST_A])),
+    );
+    config.liveness = Liveness::new(secs(3_600), secs(2)).unwrap();
+    let (mut session, control, orders, keep) = keep_session(config);
+    let mut oms = Oms::armed();
+    let script = async move {
+        let mut peer = server.accept().await;
+        let start = Instant::now();
+        ready(&mut peer, &orders, 1, &[]).await;
+        advance_to(start + secs(10) - ms(1)).await;
+        churn().await;
+        assert!(peer.quiet());
+        let cancel = orders.submit(oms.cancel()).unwrap();
+        advance(ms(1)).await;
+        let written = peer.recv().await;
+        assert!(is(&written, "cancel", cancel), "{written}");
+        assert_eq!(peer.next().await, None);
+        let mut next = server.accept().await;
+        assert_eq!(Instant::now(), start + secs(10));
+        let wm = login(&mut next).await;
+        churn().await;
+        assert!(next.quiet());
+        assert_eq!(venue.refreshes().len(), 1);
+        resynced(&next, &wm, &[]);
+        refresh(&mut next).await;
+        drop(control);
+        while next.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let c = session.counters();
+    assert_eq!((c.rotations, c.dead_man_lapses, c.arm_failures), (1, 0, 0));
+    assert_eq!(keep.log.causes.of(CONN)[0], EndCause::Rotation);
 }
 
 /// Item 9: the session wakes itself as a market's protection ends. A timer of 26 s, its later
