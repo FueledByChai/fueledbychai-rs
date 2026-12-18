@@ -249,6 +249,8 @@ fn session_config(cfg: VenueConfig) -> ExecSessionConfig {
         creds: Secrets::new(),
         acct: armed_oms::ACCT,
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: exec_toy::specs(),
@@ -569,6 +571,8 @@ fn replay(
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     // The control stands throughout: the live session's was dropped between inputs.
     let (mut replay, _control) = ExecReplay::new(config, log.clone()).unwrap();

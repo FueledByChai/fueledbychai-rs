@@ -47,8 +47,8 @@
 //!   [`SimEngine::close`]); a close loses the frames in flight on it, and the engine cancels
 //!   what the stood-in venue cancels when the connection drops (per connection, behind an
 //!   accepted arm, or account-wide after explicit arming, including same-account placements
-//!   from [`SimEngine::on_other_order_frame`]) or its dead-man timer lapses unrefreshed
-//!   (0097, 0121).
+//!   from [`SimEngine::on_other_order_frame`]) or, for each instrument, when that instrument's
+//!   dead-man timer lapses unrefreshed (0097, 0121, 0182).
 //!   A venue that acknowledges in two phases gets each placement accepted provisionally, then
 //!   final once its `risk_reject_window` passes, or refused by a risk reject the consumer
 //!   configures inside it ([`SimEngine::risk_reject`], [`RiskRefusal`]; 0099). Its amends

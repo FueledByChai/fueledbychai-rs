@@ -13,7 +13,11 @@
 //! `fbc-core`, because `fbc-core` cannot name this crate's types; a gateway's crate depends on
 //! `fbc-oms`, never the reverse.
 
-use fbc_core::{AccountKey, EncodeCtx, PathStamps, QueryOrder, SubmitHandle, VenueCommand};
+use core::time::Duration;
+
+use fbc_core::{
+    AccountKey, EncodeCtx, InstrumentId, PathStamps, QueryOrder, SubmitHandle, VenueCommand,
+};
 
 use crate::Authorization;
 
@@ -27,8 +31,16 @@ pub enum ControlCommand {
     Query(QueryOrder),
     /// Ask for the account's fee rates.
     FeeQuery,
-    /// Refresh the venue's dead-man timer.
-    RefreshDeadMan,
+    /// Start or restart the venue's dead-man timer on `inst` for `ttl`
+    /// ([`VenueCommand::RefreshDeadMan`]). An order-entry session refreshes the timers it is
+    /// given authority for from its own turn, and reports one a consumer submits
+    /// `NotSent(Unsupported)` (decision 0182 item 7); a gateway of another kind may take it.
+    RefreshDeadMan {
+        /// The instrument whose timer it sets.
+        inst: InstrumentId,
+        /// The timer's length.
+        ttl: Duration,
+    },
     /// Turn the venue's cancel-on-disconnect protection on.
     ArmCancelOnDisconnect,
 }
@@ -39,7 +51,9 @@ impl ControlCommand {
         match self {
             ControlCommand::Query(query) => VenueCommand::Query(query),
             ControlCommand::FeeQuery => VenueCommand::FeeQuery,
-            ControlCommand::RefreshDeadMan => VenueCommand::RefreshDeadMan,
+            ControlCommand::RefreshDeadMan { inst, ttl } => {
+                VenueCommand::RefreshDeadMan { inst, ttl }
+            }
             ControlCommand::ArmCancelOnDisconnect => VenueCommand::ArmCancelOnDisconnect(true),
         }
     }
@@ -90,7 +104,7 @@ pub trait ManagedGateway: OrderGateway + Send {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fbc_core::{InstrumentId, OrderRef};
+    use fbc_core::OrderRef;
 
     use crate::common;
 
@@ -107,7 +121,16 @@ mod tests {
                 VenueCommand::Query(query),
             ),
             (ControlCommand::FeeQuery, VenueCommand::FeeQuery),
-            (ControlCommand::RefreshDeadMan, VenueCommand::RefreshDeadMan),
+            (
+                ControlCommand::RefreshDeadMan {
+                    inst: InstrumentId::new(3),
+                    ttl: Duration::from_secs(30),
+                },
+                VenueCommand::RefreshDeadMan {
+                    inst: InstrumentId::new(3),
+                    ttl: Duration::from_secs(30),
+                },
+            ),
             (
                 ControlCommand::ArmCancelOnDisconnect,
                 VenueCommand::ArmCancelOnDisconnect(true),

@@ -344,6 +344,8 @@ fn exec_config(i: usize, clock: &IngestClock) -> ExecSessionConfig {
         creds: Secrets::new(),
         acct: account(i),
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: NS,
         specs: toy::specs(),

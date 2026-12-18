@@ -5,7 +5,8 @@
 //! handler (which, hearing the event that opens the epoch, already sees places taken); an arm
 //! rejected or unanswered by its deadline leaves the epoch refusing orders, counted, and ends it
 //! as a drop reconnected through the pacing, while a command that is not a place or amend still
-//! goes out; a venue declaring cancel-on-disconnect `None` or `DeadMan` is refused when the
+//! goes out; a venue declaring cancel-on-disconnect `None`, or `DeadMan` with no dead-man
+//! settings given (decision 0182; its session is `exec_dead_man.rs`'s), is refused when the
 //! session starts, naming it; and nothing written before a drop is written again after it.
 //!
 //! FBC-nwpr's done line is here too (decisions 0013, 0053, 0058): an epoch whose resync has not
@@ -52,10 +53,10 @@ use fbc_core::{
 };
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
-    AccountWideCodAuthority, Connector, EndCause, ExecHandler, ExecOrders, ExecSession,
-    ExecSessionConfig, ExecSessionError, IngestClock, ProxyConfig, RateLimiter, ReconnectPacing,
-    ResyncDeadline, ResyncDeadlineError, RpcIds, SafetyReserve, ScopeCounts, SessionError,
-    WriteStall,
+    AccountWideCodAuthority, Connector, DeadManRefusal, EndCause, ExecHandler, ExecOrders,
+    ExecSession, ExecSessionConfig, ExecSessionError, IngestClock, ProxyConfig, RateLimiter,
+    ReconnectPacing, ResyncDeadline, ResyncDeadlineError, RpcIds, SafetyReserve, ScopeCounts,
+    SessionError, WriteStall,
 };
 use tokio::time::advance;
 
@@ -178,10 +179,9 @@ impl VenueFactory for ReadyToy {
                 }
             }
             Some("deadman") => {
-                let max_ttl = Duration::from_secs(10);
                 order.cancel_on_disconnect = CancelOnDisconnect::DeadMan {
-                    max_ttl,
-                    offers_disarm: true,
+                    min_ttl: Duration::from_secs(5),
+                    max_ttl: Duration::from_secs(10),
                 };
             }
             Some("once") => {
@@ -491,6 +491,8 @@ fn setup(
         creds: Secrets::new(),
         acct: ACCT,
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: exec_toy::specs(),
@@ -1453,8 +1455,9 @@ async fn protection_not_re_armed_on_reconnect_is_armed_once_and_each_epoch_still
     assert_eq!(venue.resyncs(), 2);
 }
 
-/// A venue declaring no cancel-on-disconnect, or a dead-man timer, is refused when the session
-/// is built, naming what it declares; nothing is connected.
+/// A venue declaring no cancel-on-disconnect is refused when the session is built, naming what it
+/// declares, and so is one declaring a dead-man timer the consumer gives no settings for
+/// (decision 0182 item 3); nothing is connected.
 #[test]
 fn a_venue_without_per_connection_protection_is_refused_at_start_naming_it() {
     let venue = ReadyToy::leak();
@@ -1469,15 +1472,11 @@ fn a_venue_without_per_connection_protection_is_refused_at_start_naming_it() {
     );
     assert!(none.to_string().contains("None"), "{none}");
     let dead_man = refused("deadman").unwrap();
-    let max_ttl = Duration::from_secs(10);
     assert_eq!(
         dead_man,
-        ExecSessionError::CancelOnDisconnect(CancelOnDisconnect::DeadMan {
-            max_ttl,
-            offers_disarm: true
-        })
+        ExecSessionError::DeadMan(DeadManRefusal::NoSettings)
     );
-    assert!(dead_man.to_string().contains("DeadMan"), "{dead_man}");
+    assert!(dead_man.to_string().contains("dead-man"), "{dead_man}");
     assert!(venue.calls().is_empty());
 }
 

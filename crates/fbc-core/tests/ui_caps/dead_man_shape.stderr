@@ -1,0 +1,13 @@
+error[E0063]: missing field `min_ttl` in initializer of `CancelOnDisconnect`
+ --> tests/ui_caps/dead_man_shape.rs:8:13
+  |
+8 |     let _ = CancelOnDisconnect::DeadMan {
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `min_ttl`
+
+error[E0559]: variant `CancelOnDisconnect::DeadMan` has no field named `offers_disarm`
+  --> tests/ui_caps/dead_man_shape.rs:16:9
+   |
+16 |         offers_disarm: false,
+   |         ^^^^^^^^^^^^^ `CancelOnDisconnect::DeadMan` does not have this field
+   |
+   = note: all struct fields are already assigned

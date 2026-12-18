@@ -567,6 +567,8 @@ fn decoder_replay(cfg: VenueConfig, log: &Log) -> (ExecReplay<Log>, ExecControl)
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: false,
+        dead_man: None,
+        dead_man_authority: None,
     };
     ExecReplay::new(config, log.clone()).unwrap()
 }

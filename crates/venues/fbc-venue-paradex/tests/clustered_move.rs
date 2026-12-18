@@ -251,6 +251,8 @@ fn exec_config(cfg: &VenueConfig, clock: &IngestClock) -> ExecSessionConfig {
         creds: secrets(),
         acct: ACCT,
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: NS,
         specs: specs(),

@@ -398,6 +398,20 @@ impl Oms {
         self.reg.authorize(ACCT, cmd).unwrap()
     }
 
+    /// One cancel-many of the resting `V-1` and `V-2`, built and authorized.
+    #[allow(dead_code)]
+    pub fn cancel_many(&mut self) -> Authorization {
+        let both = [self.resting, self.amendable];
+        let mut plan = self.reg.cancel_many(&both, &order_caps());
+        assert!(
+            plan.awaiting_ack.is_empty() && plan.refused.is_empty(),
+            "{plan:?}"
+        );
+        let cmd = plan.commands.pop().unwrap();
+        assert!(plan.commands.is_empty(), "{plan:?}");
+        self.reg.authorize(ACCT, cmd).unwrap()
+    }
+
     /// The kill switch's instrument cancel-all of the toy's market, built and authorized: the
     /// toy has one, the registry holds the market's exclusive lease, a trustworthy resync
     /// requested at the stream's live report showed the account's open orders (the toy's lag
@@ -484,6 +498,8 @@ pub fn session_config_for(
         creds: Secrets::new(),
         acct: ACCT,
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: exec_toy::specs(),

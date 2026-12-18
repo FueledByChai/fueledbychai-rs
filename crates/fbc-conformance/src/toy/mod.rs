@@ -158,6 +158,29 @@ pub fn caps() -> VenueCaps {
     caps_for(FillIds::Venue)
 }
 
+/// The shortest dead-man timer the toy's dead-man form takes ([`dead_man_caps`]).
+pub const DEAD_MAN_MIN_TTL: Duration = Duration::from_secs(5);
+
+/// The longest dead-man timer the toy's dead-man form takes ([`dead_man_caps`]).
+pub const DEAD_MAN_MAX_TTL: Duration = Duration::from_secs(900);
+
+/// What the toy declares in its dead-man form, for tests of a session behind a venue's dead-man
+/// timer (decision 0182): [`caps`] with a timer for each instrument of
+/// [`DEAD_MAN_MIN_TTL`] to [`DEAD_MAN_MAX_TTL`] in place of its protection per connection. A
+/// codec built for it ([`ToyExec::dead_man`]) writes each `RefreshDeadMan` as
+/// `deadman|rpc=<n>|sym=<symbol>|ttl=<ms>`, answered as any request is, and refuses an arm or a
+/// disarm `NotSent(Unsupported)`. The toy's own frames otherwise stay as [`caps`] writes them.
+pub fn dead_man_caps() -> VenueCaps {
+    let mut caps = caps();
+    if let Some(exec) = caps.exec.as_mut() {
+        exec.order.cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+            min_ttl: DEAD_MAN_MIN_TTL,
+            max_ttl: DEAD_MAN_MAX_TTL,
+        };
+    }
+    caps
+}
+
 /// Where the toy's [`caps`] say `feed` comes from: its book channels, trades, mark, index and
 /// funding are streamed on its market-data socket, stats polled over REST, and a book id or a
 /// touch channel it does not declare come from nowhere. Each of its codecs takes only the feeds

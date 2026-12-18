@@ -204,6 +204,8 @@ fn session_config(cfg: VenueConfig) -> ExecSessionConfig {
         creds: Secrets::new(),
         acct: armed_oms::ACCT,
         account_wide_cod_authority: None,
+        dead_man: None,
+        dead_man_authority: None,
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: exec_toy::specs(),
@@ -414,6 +416,8 @@ fn replay_config(cfg: VenueConfig) -> ExecReplayConfig {
         conn: CONN,
         // Decoder replay; exact replay's comparison is asked for where it is tested.
         compare_outbound: false,
+        dead_man: None,
+        dead_man_authority: None,
     }
 }
 
@@ -1120,6 +1124,8 @@ async fn an_epoch_its_rotation_ended_replays_to_what_the_live_handler_heard() {
             specs: exec_toy::specs(),
             conn: CONN,
             compare_outbound: false,
+            dead_man: None,
+            dead_man_authority: None,
         };
         let (mut replay, _control) = ExecReplay::new(config, log.clone()).unwrap();
         let cancel = cmd.clone();
@@ -2063,6 +2069,8 @@ fn opened_and_armed() -> Vec<Record> {
 fn comparing_replay(log: &Log) -> (ExecReplay<Log>, ExecControl) {
     let config = ExecReplayConfig {
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
         ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
     };
     ExecReplay::new(config, log.clone()).unwrap()
@@ -2273,6 +2281,8 @@ fn a_frame_for_a_stream_with_no_connection_open_is_unwritten() {
     let config = ExecReplayConfig {
         venue: OddVenue::leak(Odd::TwoEndpoints),
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
         ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
     };
     let (mut replay, _control) = ExecReplay::new(config, log.clone()).unwrap();
@@ -2311,6 +2321,8 @@ fn a_routed_frame_written_after_its_streams_later_frame_reads_as_a_difference() 
     let config = ExecReplayConfig {
         venue: OddVenue::leak(Odd::TwoEndpoints),
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
         ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
     };
     let (mut replay, _control) = ExecReplay::new(config, log.clone()).unwrap();
@@ -2595,6 +2607,8 @@ fn exact_replay_compares_a_requests_secret_headers_by_their_length() {
     let config = ExecReplayConfig {
         venue: OddVenue::leak(Odd::Headed),
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
         ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
     };
     let (mut replay, _control) = ExecReplay::new(config, log.clone()).unwrap();
@@ -2643,6 +2657,8 @@ impl ExecHandler for Reports {
 fn reporting_replay(reports: &Reports) -> (ExecReplay<Reports>, ExecControl) {
     let config = ExecReplayConfig {
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
         ..replay_config(toy_cfg("ws://127.0.0.1:1/replayed", "http://127.0.0.1:1"))
     };
     ExecReplay::new(config, reports.clone()).unwrap()

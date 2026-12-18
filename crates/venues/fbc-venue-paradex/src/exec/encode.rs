@@ -223,7 +223,9 @@ impl ParadexEncoder {
                 params: format!(r#"{{"enabled":{on}}}"#),
                 charge: RateCharge::one(OpKind::Control, None),
             },
-            VenueCommand::RefreshDeadMan | VenueCommand::FeeQuery | VenueCommand::Query(_) => {
+            VenueCommand::RefreshDeadMan { .. }
+            | VenueCommand::FeeQuery
+            | VenueCommand::Query(_) => {
                 return Err(Unsupported);
             }
         })

@@ -1342,7 +1342,13 @@ mod tests {
         let calls = Calls::default();
         let plan = vec![
             (a.clone(), ControlCommand::FeeQuery),
-            (b.clone(), ControlCommand::RefreshDeadMan),
+            (
+                b.clone(),
+                ControlCommand::RefreshDeadMan {
+                    inst: fbc_core::InstrumentId::new(1),
+                    ttl: std::time::Duration::from_secs(30),
+                },
+            ),
         ];
         let mut decide = Seen::new(&calls, plan);
         // Polled: the wait for an input, the drain's round, before the first command's turn, its
@@ -1353,8 +1359,11 @@ mod tests {
         let ran = host.run(vec![member], &mut decide).await;
         assert_eq!((ran, host.passes(), host.unsubmitted()), (Ok(()), 1, 1));
         let rpc = RpcId(1);
-        let refresh = VenueCommand::RefreshDeadMan;
-        let control = "Control(RefreshDeadMan)".to_owned();
+        let refresh = VenueCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        };
+        let control = format!("Control({refresh:?})");
         let want = [
             Call::Submitted(a.account(), rpc, VenueCommand::FeeQuery),
             Call::Took("A", rpc),
@@ -1678,7 +1687,13 @@ mod tests {
             fn decide(&mut self, _: &[InstrumentId], ladder: &mut Ladder) {
                 if !std::mem::replace(&mut self.1, true) {
                     ladder.push_control(&self.0, ControlCommand::FeeQuery);
-                    ladder.push_control(&self.0, ControlCommand::RefreshDeadMan);
+                    ladder.push_control(
+                        &self.0,
+                        ControlCommand::RefreshDeadMan {
+                            inst: fbc_core::InstrumentId::new(1),
+                            ttl: std::time::Duration::from_secs(30),
+                        },
+                    );
                 }
             }
             fn unsubmitted(&mut self, _: Unsubmitted) {
@@ -1711,7 +1726,13 @@ mod tests {
         let calls = Calls::default();
         let plan = vec![
             (orders.clone(), ControlCommand::FeeQuery),
-            (orders.clone(), ControlCommand::RefreshDeadMan),
+            (
+                orders.clone(),
+                ControlCommand::RefreshDeadMan {
+                    inst: fbc_core::InstrumentId::new(1),
+                    ttl: std::time::Duration::from_secs(30),
+                },
+            ),
         ];
         let mut decide = Seen::new(&calls, plan);
         let mut host = ShardHost::new(clock.clone());

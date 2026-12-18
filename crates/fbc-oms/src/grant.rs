@@ -846,7 +846,7 @@ fn market_of(cmd: &VenueCommand) -> Result<InstrumentId, IssueRefusal> {
         VenueCommand::CancelAll(CancelScope::Instrument(inst)) => Ok(*inst),
         VenueCommand::CancelAll(CancelScope::Account) => Err(IssueRefusal::AccountCancelAll),
         VenueCommand::ArmCancelOnDisconnect(_)
-        | VenueCommand::RefreshDeadMan
+        | VenueCommand::RefreshDeadMan { .. }
         | VenueCommand::Query(_)
         | VenueCommand::FeeQuery => Err(IssueRefusal::NotOrderAffecting),
     }
@@ -1382,7 +1382,10 @@ mod tests {
         for cmd in [
             VenueCommand::Query(query),
             VenueCommand::FeeQuery,
-            VenueCommand::RefreshDeadMan,
+            VenueCommand::RefreshDeadMan {
+                inst: btc,
+                ttl: core::time::Duration::from_secs(30),
+            },
             VenueCommand::ArmCancelOnDisconnect(true),
             VenueCommand::ArmCancelOnDisconnect(false),
         ] {

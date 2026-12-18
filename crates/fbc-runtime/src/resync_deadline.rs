@@ -1,8 +1,9 @@
 //! The bound on an order-entry epoch's resync (FBC-nwpr, decisions 0013, 0053, 0058).
 //!
-//! An epoch takes no place or amend until the venue has accepted its cancel-on-disconnect arm
-//! and its resync's `ResyncEnd` has reached the handler (0058). The arm has a deadline, its
-//! request's own; the consumer's [`ResyncDeadline`] bounds the resync: once it has passed since
+//! An epoch takes no place or amend until the venue has accepted its cancel-on-disconnect arm,
+//! or each market's first refresh behind a dead-man timer (0182), and its resync's `ResyncEnd`
+//! has reached the handler (0058). The arm and each refresh have a deadline, their request's
+//! own; the consumer's [`ResyncDeadline`] bounds the resync: once it has passed since
 //! the session asked the codec's resync, an epoch whose `ResyncEnd` has not reached the handler
 //! ends as a drop, counted, and the session reconnects through its
 //! [`ReconnectPacing`](crate::ReconnectPacing). The deadline is the consumer's, with no default

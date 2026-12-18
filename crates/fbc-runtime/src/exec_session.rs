@@ -123,10 +123,11 @@
 //! The frames, or the HTTP request with the connection it opens, are charged together in the
 //! class of their command (FBC-e8i, decision 0073), so a refused HTTP query is
 //! `NotSent(RateBudget)` with nothing requested: a normal
-//! place or amend and every control command the consumer submits (an order query, an arm, a
-//! dead-man refresh, the fee query) stop at each bucket's safety reserve, while a cancel, a
-//! reducing order and the session's own cancel-on-disconnect arm may use it until the bucket
-//! is empty; each refusal is counted under the scope whose bucket refused it.
+//! place or amend and every control command the consumer submits (an order query, an arm, the
+//! fee query) stop at each bucket's safety reserve, while a cancel, a reducing order and the
+//! session's own cancel-on-disconnect arm and dead-man refreshes may use it until the bucket
+//! is empty; each refusal is counted under the scope whose bucket refused it. A dead-man
+//! refresh the consumer submits is never sent (decision 0182 item 7, below).
 //! Otherwise the handler is told it was sent, with the nonces it used
 //! ([`ExecHandler::on_submitted`]), and its effects are executed. A request's deadline runs
 //! from just before its frame is written; the first event that answers it
@@ -176,10 +177,12 @@
 //!
 //! **Cancel-on-disconnect and the resync, every epoch (FBC-w19, decision 0058).** A session
 //! takes a venue whose cancel-on-disconnect is per connection, or account-wide with explicit
-//! authority bound to its account (0121); one declaring `None` or `DeadMan` is refused when it
-//! is built ([`ExecSessionError::CancelOnDisconnect`]). Before either check, a venue whose
-//! configuration names the consumer account it is bound to ([`VenueFactory::exec_account_key`])
-//! is refused for any other account ([`ExecSessionError::AccountBinding`], 0122). Once the
+//! authority bound to its account (0121), or a dead-man timer for each instrument with the
+//! consumer's settings and authority (decision 0182, the next section); one declaring
+//! `None` is refused when it is built ([`ExecSessionError::CancelOnDisconnect`]). Before either
+//! check, a venue whose configuration names the consumer account it is bound to
+//! ([`VenueFactory::exec_account_key`]) is refused for any other account
+//! ([`ExecSessionError::AccountBinding`], 0122). Once the
 //! codec reports an epoch's stream authenticated, the session sends `ArmCancelOnDisconnect(true)`
 //! as a request of its own (its id from the account's [`RpcIds`], one nonce reserved, its frames
 //! charged together), on every epoch where the protection lapses with the connection and
@@ -200,6 +203,40 @@
 //! the epoch ends as a drop, counted ([`ExecCounters::arm_failures`]), and the next opens
 //! through the pacing, no sooner than the buckets would admit the arm when they refused it for
 //! now; an arm whose frames never fit ends the session ([`ExecSessionError::ArmNeverFits`]).
+//!
+//! **A dead-man timer (FBC-jy2x, decision 0182).** A venue whose protection is a timer for each
+//! instrument ([`CancelOnDisconnect::DeadMan`]) takes the consumer's
+//! [`ExecSessionConfig::dead_man`] (the timer's length, the refresh interval, the margin) and
+//! [`ExecSessionConfig::dead_man_authority`] (its account and markets, each one its spec table
+//! holds), with no default, and is refused before anything is planned or opened,
+//! [`ExecSessionError::DeadMan`], as [`DeadManRefusal`] says; another venue refuses either. No arm
+//! is sent: the consumer's `ArmCancelOnDisconnect` there, and its `RefreshDeadMan` on any venue,
+//! is `NotSent(Unsupported)`, nothing reserved or written. Once an epoch's resync has ended, while
+//! its stream is authenticated, the session writes, from its own turn, one `RefreshDeadMan` of
+//! each market the authority names, for the length, as a request of its own that may use the
+//! safety reserve, one in flight a market, and the next the interval after the last one's start
+//! (on either clock), its context at that start; none once the session has stopped or its drain
+//! was asked, and none on an epoch it lets go. A refresh whose own request deadline may be longer
+//! than the interval ends the session, [`ExecSessionError::RefreshOutlastsInterval`], and one
+//! whose frames never fit, [`ExecSessionError::RefreshNeverFits`]. The epoch takes no place, batch
+//! or amend until every market's first refresh on it is accepted, counted as above
+//! ([`ExecCounters::unready_refusals`]); a first refresh refused, not sent or unanswered at its
+//! deadline ends the epoch as a failed arm does ([`ExecCounters::arm_failures`],
+//! [`EndCause::ArmFailed`]), the next opening no sooner than the buckets would admit it when they
+//! refused it for now, and a later one leaves the earlier end standing and holds back no later
+//! connection attempt. A market's protection on the epoch ends at its last accepted refresh's
+//! start plus the length, on the shard clock's monotonic time or its wall time, whichever reaches
+//! it first: from the margin before that end a place, a batch with an item there or an amend there
+//! is `NotSent(Disconnected)`, counted ([`ExecCounters::margin_refusals`]), and from that end
+//! every place, batch and amend on every market is so refused, and the epoch, once the cancels
+//! waiting have gone out, ends as a drop, counted ([`ExecCounters::dead_man_lapses`],
+//! [`EndCause::DeadManLapsed`]), the next authenticating, resyncing and refreshing before any
+//! place; once the drain is asked a lapse ends nothing. A place, a batch item or an amend on a
+//! market the authority does not name, or whose own request deadline may be longer than the
+//! margin, is `NotSent(Unencodable)`. Cancels are never held. An accepted refresh covers every
+//! order on its market, so an order resting from an earlier epoch on a market the authority names
+//! holds nothing; one on a market it does not name is covered by no timer, and the handler is told
+//! it as unprotected (FBC-nvxn's quarantine, below).
 //!
 //! **The resync's deadline (FBC-nwpr, decisions 0013, 0053, 0058).** The resync an epoch asks
 //! must end within the consumer's [`ExecSessionConfig::resync_deadline`], which has no default
@@ -295,7 +332,10 @@
 //! its market is `NotSent(Disconnected)`, counted ([`ExecCounters::unprotected_refusals`]), with
 //! no nonce reserved and nothing written ([`ExecOrders::may_place_on`]). Other markets place.
 //! An accepted account-wide arm covers existing orders and those opened on other connections
-//! afterward, so this quarantine does not apply to that cap (0121).
+//! afterward, so this quarantine does not apply to that cap (0121). Behind a dead-man timer,
+//! whose accepted refresh covers the orders already open on its market, it applies only on the
+//! markets the consumer's authority does not name, which no refresh covers (decision 0182 items
+//! 10 and 12).
 //!
 //! **An in-process stream (FBC-6mf, decision 0104).** [`ExecSession::in_process`] builds the
 //! same session over an [`InProcessStream`] with a codec of the consumer's: each epoch opens the
@@ -403,11 +443,12 @@
 //! connection one asked before the session read its drain call included (another endpoint's epoch
 //! stays open then, for the drain to end); the venue's close frame, whatever the session did
 //! before it read the connection's end; the connection lost with no close frame; a write that
-//! failed or stalled; the silence window; a rotation; the arm; a resync's deadline; or the buckets
-//! refusing its first frames for now. The counts stay as they were: a silence judged after a close
-//! frame is counted one, and told the venue's close. An attempt that never opened an epoch tells
-//! neither an end nor a cause, and nor does a session dropped as its handler panics. No record
-//! holds a cause, so decoder replay tells none.
+//! failed or stalled; the silence window; a rotation; the arm or, behind a dead-man timer, a
+//! market's first refresh; the end of a market's dead-man protection; a resync's deadline; or the
+//! buckets refusing its first frames for now. The counts stay as they were: a silence judged
+//! after a close frame is counted one, and told the venue's close. An attempt that never opened
+//! an epoch tells neither an end nor a cause, and nor does a session dropped as its handler
+//! panics. No record holds a cause, so decoder replay tells none.
 //!
 //! One thread drives a session (design §5.1): [`ExecSession::run`] spawns no task.
 
@@ -442,11 +483,12 @@ use legs::{Leg, LegWake, Legs, Primary};
 use crate::auth::HandshakeHeaders;
 use crate::bounds::{InFlight, ReservedBound};
 use crate::connector::Connector;
+use crate::dead_man::{self, DeadManAuthority, DeadManRefusal, DeadManSettings};
 use crate::drain_bound::DrainBound;
 use crate::driver_turn::driver_turn;
 use crate::end_cause::{EndCause, read_end};
 use crate::epoch::{Admit, EpochError, Epochs, Input};
-use crate::exec_gate::Hold;
+use crate::exec_gate::{At, DeadManPlan, Hold};
 use crate::exec_orders::{
     EndOnDrop, ExecOrders, OnDemandHold, Queued, RpcIds, Rpcs, Shared, Taken,
 };
@@ -541,17 +583,19 @@ pub trait ExecHandler {
     /// The orders of ours this or an earlier epoch's resync showed resting, placed on an earlier
     /// epoch, which the epoch's cancel-on-disconnect arm may not cover (FBC-nvxn, decision
     /// 0080): called once per epoch, right after the handler is handed the event that lets the
-    /// epoch place (the arm's acceptance or the resync's end, whichever comes last), when there
-    /// are any, on a venue that does not declare that an arm covers the orders already open
-    /// (`covers_open_orders`). Until an order event or an order query's answer shows each
-    /// ended, the session takes no place or amend on its market
-    /// ([`ExecOrders::may_place_on`]). The consumer cancels them, a Safety cancel per order
-    /// built and authorized by fbc-oms ([`ExecOrders::submit`]); one whose registry already
-    /// holds the order ended (a snapshot lagging an end heard on an earlier epoch) queries it
-    /// instead (`ControlCommand::Query`), and the venue's answer showing it ended releases the
-    /// market. One it neither cancels nor queries keeps its market held, and is told again on
-    /// each later epoch. It may be told as the session drains, an input the drain hands on
-    /// letting the epoch place: the cancels submitted then are refused,
+    /// epoch place (the arm's acceptance or the resync's end, whichever comes last, or the last
+    /// market's first dead-man refresh accepted), when there are any, on a venue that does not
+    /// declare that an arm covers the orders already open (`covers_open_orders`), and, behind a
+    /// venue's dead-man timer, only those on a market the consumer's authority does not name,
+    /// which no refresh covers (decision 0182 items 10 and 12). Until an order event or an order
+    /// query's answer shows each ended, the session takes no place or amend on its market
+    /// ([`ExecOrders::may_place_on`]). The consumer cancels them, a Safety cancel per order built
+    /// and authorized by fbc-oms ([`ExecOrders::submit`]); one whose registry already holds the
+    /// order ended (a snapshot lagging an end heard on an earlier epoch) queries it instead
+    /// (`ControlCommand::Query`), and the venue's answer showing it ended releases the market. One
+    /// it neither cancels nor queries keeps its market held, and is told again on each later
+    /// epoch. It may be told as the session drains, an input the drain hands on letting the epoch
+    /// place: the cancels submitted then are refused,
     /// [`SubmitRefusal::Ended`](crate::SubmitRefusal::Ended) (decision 0169 item 5). Nothing by
     /// default.
     fn on_unprotected(&mut self, orders: &[VenueOrderSnapshot]) {
@@ -645,6 +689,14 @@ pub struct ExecSessionConfig {
     /// Required when the venue declares account-wide cancel-on-disconnect. `None` by default
     /// for other venues; this is never inferred from credentials or a local lease (0121).
     pub account_wide_cod_authority: Option<AccountWideCodAuthority>,
+    /// Required when the venue's protection is a dead-man timer for each instrument
+    /// ([`CancelOnDisconnect::DeadMan`]): the timer's length, the refresh interval and the
+    /// margin, with no default (decision 0182 item 3). Refused for any other venue.
+    pub dead_man: Option<DeadManSettings>,
+    /// Required with `dead_man`: the consumer's explicit authority for this account and the
+    /// markets whose timers the session sets, each one `specs` holds (decision 0182 item 12),
+    /// never inferred from a lease. Refused for any other venue.
+    pub dead_man_authority: Option<DeadManAuthority>,
     /// Where the session's request ids are given from: the account's one [`RpcIds`], a clone
     /// handed to every session built for it, so ids never repeat for the account (0057).
     pub rpc_ids: RpcIds,
@@ -739,6 +791,15 @@ pub enum ExecSessionError {
     /// The frames the codec's cancel-on-disconnect arm asks for weigh more than the venue's
     /// buckets ever admit, so no epoch could take places (PR #90 Reviewer B B3).
     ArmNeverFits,
+    /// The consumer's dead-man settings or authority were refused (decision 0182 items 3 and
+    /// 12). Nothing was planned or opened.
+    DeadMan(DeadManRefusal),
+    /// A dead-man refresh's own request deadline may be longer than the refresh interval, so
+    /// the next one could fall due with this one still unanswered (decision 0182 item 7).
+    RefreshOutlastsInterval,
+    /// The frames a dead-man refresh asks for weigh more than the venue's buckets ever admit,
+    /// so no epoch could take places.
+    RefreshNeverFits,
     /// The venue named a credential header on the planned endpoint of `stream` that no opening
     /// handshake can carry: not a header name, one the handshake sets itself (`Host`,
     /// `Connection`, `Upgrade`, a `Sec-WebSocket-` header, or one that frames a body), or one
@@ -820,6 +881,13 @@ impl fmt::Display for ExecSessionError {
             ExecSessionError::ArmNeverFits => f.write_str(
                 "the frames the cancel-on-disconnect arm asks for weigh more than the buckets ever \
                  admit",
+            ),
+            ExecSessionError::DeadMan(why) => write!(f, "{why}"),
+            ExecSessionError::RefreshOutlastsInterval => f.write_str(
+                "a dead-man refresh's request deadline may be longer than the refresh interval",
+            ),
+            ExecSessionError::RefreshNeverFits => f.write_str(
+                "the frames a dead-man refresh asks for weigh more than the buckets ever admit",
             ),
         }
     }
@@ -916,8 +984,10 @@ pub struct ExecCounters {
     pub refused_effects: u64,
     /// Epochs ended because a write did not complete within the write-stall window.
     pub write_stalls: u64,
-    /// Epochs ended because their cancel-on-disconnect arm failed: the codec refused it, the
-    /// buckets did not admit it, the venue rejected it, or it was unanswered at its deadline.
+    /// Epochs ended because their cancel-on-disconnect arm or, behind a dead-man timer, which
+    /// takes no arm, a market's first refresh on them failed (decisions 0058, 0182 item 4): the
+    /// codec refused it, the buckets did not admit it, the venue rejected it, or it was
+    /// unanswered at its deadline.
     pub arm_failures: u64,
     /// Epochs ended because their own resync's `ResyncEnd` had not reached the handler by the
     /// consumer's resync deadline ([`ExecSessionConfig::resync_deadline`], FBC-nwpr).
@@ -948,6 +1018,13 @@ pub struct ExecCounters {
     /// Places, batches of places and amends refused on an armed and resynced epoch because an
     /// order of ours on their market rests unprotected from an earlier epoch (FBC-nvxn).
     pub unprotected_refusals: u64,
+    /// Places, batches of places and amends refused because a market they name was within the
+    /// margin of the end of the protection its dead-man timer was given on the epoch, or because
+    /// any market's protection on it had ended (decision 0182 items 5 and 9).
+    pub margin_refusals: u64,
+    /// Epochs ended because the protection a market's dead-man timer was given on them ended
+    /// (decision 0182 item 9).
+    pub dead_man_lapses: u64,
     /// Inbound frames and HTTP responses whose codec named credential spans that do not fit
     /// them (a codec defect): journaled with the whole body and every header hashed.
     pub refused_redactions: u64,
@@ -1008,6 +1085,13 @@ pub struct ExecSession<H: ExecHandler> {
     unready_refusals: u64,
     /// Places and amends refused on a market an order rests unprotected on.
     unprotected_refusals: u64,
+    /// Places and amends refused within a dead-man margin (decision 0182 item 5).
+    margin_refusals: u64,
+    /// Epochs ended because a market's dead-man protection on them ended (decision 0182 item 9).
+    dead_man_lapses: u64,
+    /// The plan the session refreshes the venue's dead-man timers by, where its protection is
+    /// one (decision 0182).
+    dead_man: Option<DeadManPlan>,
     /// Submissions refused for want of room in the table of requests in flight.
     in_flight_refusals: u64,
     /// What [`ExecOrders`] and the session share: the commands waiting, the authenticated
@@ -1205,6 +1289,7 @@ impl<H: ExecHandler> ExecSession<H> {
             resync_deadline,
             silence,
             rotate_after,
+            dead_man,
             control,
         } = parts(config, entry)?;
         let session = ExecSession {
@@ -1230,6 +1315,9 @@ impl<H: ExecHandler> ExecSession<H> {
             asking: None,
             unready_refusals: 0,
             unprotected_refusals: 0,
+            margin_refusals: 0,
+            dead_man_lapses: 0,
+            dead_man,
             in_flight_refusals: 0,
             orders,
             rpcs,
@@ -1330,6 +1418,8 @@ impl<H: ExecHandler> ExecSession<H> {
             rotations: core.rotations,
             unready_refusals: self.unready_refusals,
             unprotected_refusals: self.unprotected_refusals,
+            margin_refusals: self.margin_refusals,
+            dead_man_lapses: self.dead_man_lapses,
             refused_redactions,
             backpressure_refusals: self.orders.backpressured(),
             in_flight_refusals: self.in_flight_refusals,
@@ -1695,9 +1785,14 @@ impl<H: ExecHandler> ExecSession<H> {
             // A request's deadline, the epoch's resync deadline, its silence window and its
             // rotation wake the turn alike, so the ways it can wake, and the order it polls them
             // in, stay as they were (FBC-nwpr, decision 0160).
+            // A dead-man refresh falling due and a market's protection ending wake it alike
+            // (decision 0182 items 7 and 9).
             let rpc_due = earliest(
                 earliest(self.rpcs.next_deadline(), self.resync_due(key)),
-                earliest(alive.silent_at, alive.rotate_at),
+                earliest(
+                    earliest(alive.silent_at, alive.rotate_at),
+                    self.dead_man_due(key),
+                ),
             );
             // The other endpoints wake the turn too, when there are any (decision 0115).
             let wakes = WAKES + u8::from(!self.legs.is_empty());
@@ -1816,6 +1911,12 @@ impl<H: ExecHandler> ExecSession<H> {
             if open && !rotating {
                 open = self.prepare(&mut ws, key).await?;
             }
+            // Behind a dead-man timer, each market's refresh due goes out from the session's own
+            // turn once the epoch's resync has ended, before what waits (decision 0182 items 4
+            // and 7); none on an epoch the turn lets go.
+            if open && !rotating {
+                open = self.refresh(&mut ws, key).await?;
+            }
             // An on-demand resync requested by now is asked at this turn's end, behind the
             // commands waiting now. One requested while they are taken (by a handler told of a
             // command's send, beside a cancel it submits then) is the next turn's, which its
@@ -1838,6 +1939,13 @@ impl<H: ExecHandler> ExecSession<H> {
             if open && !draining && self.orders.gate.borrow().failed(key.epoch) {
                 self.arm_failures += 1;
                 self.core.note_end(EndCause::ArmFailed);
+                open = false;
+            }
+            // So does one on which a market's dead-man protection has ended, once the cancels
+            // waiting have gone out; from the drain asked on, none (decision 0182 item 9).
+            if open && !draining && self.lapsed(key) {
+                self.dead_man_lapses += 1;
+                self.core.note_end(EndCause::DeadManLapsed);
                 open = false;
             }
             // So does one whose resync's deadline has passed with its `ResyncEnd` not handed to
@@ -2186,23 +2294,52 @@ impl<H: ExecHandler> ExecSession<H> {
         // until the handler has recorded the report (decision 0157 item 3d).
         let item = item.take();
         let cmd = item.command();
+        // Only the session refreshes a dead-man timer, and a dead-man timer takes no arm: the
+        // consumer's refresh, on any venue, and its arm on such a venue are not sent, nothing
+        // reserved or written (decision 0182 items 2 and 7).
+        let unsupported = match cmd {
+            VenueCommand::RefreshDeadMan { .. } => true,
+            VenueCommand::ArmCancelOnDisconnect(_) => self.dead_man.is_some(),
+            _ => false,
+        };
+        if unsupported {
+            self.handler
+                .on_submitted(not_sent(NotSentReason::Unsupported));
+            return Ok(true);
+        }
         let current = self.orders.ready() == Some(key.epoch) && epoch == Some(key.epoch);
         // No place or amend before the epoch's arm is accepted and its resync has ended
         // (decision 0058), nor on a market an order of ours rests unprotected on from an
-        // earlier epoch (FBC-nvxn, decision 0080): counted, no nonce reserved, nothing written.
+        // earlier epoch (FBC-nvxn, decision 0080), nor, behind a dead-man timer, before every
+        // market's first refresh is accepted, from a market's margin on, or on any market once
+        // one's protection has ended (decision 0182 items 4, 5 and 9): counted, no nonce
+        // reserved, nothing written. One on a market the consumer's dead-man authority does not
+        // name is `NotSent(Unencodable)` (item 12).
         let held = if current {
-            self.orders.gate.borrow().admits(cmd, key.epoch).err()
+            let clock = &self.clock;
+            let gate = self.orders.gate.borrow();
+            gate.admits(cmd, key.epoch, || clock.now()).err()
         } else {
             None
         };
-        match held {
-            Some(Hold::Unready) => self.unready_refusals += 1,
-            Some(Hold::Unprotected) => self.unprotected_refusals += 1,
-            None => {}
-        }
+        let reason = match held {
+            Some(Hold::Unready) => {
+                self.unready_refusals += 1;
+                NotSentReason::Disconnected
+            }
+            Some(Hold::Unprotected) => {
+                self.unprotected_refusals += 1;
+                NotSentReason::Disconnected
+            }
+            Some(Hold::Margin) => {
+                self.margin_refusals += 1;
+                NotSentReason::Disconnected
+            }
+            Some(Hold::Unnamed) => NotSentReason::Unencodable,
+            None => NotSentReason::Disconnected,
+        };
         if !current || held.is_some() {
-            self.handler
-                .on_submitted(not_sent(NotSentReason::Disconnected));
+            self.handler.on_submitted(not_sent(reason));
             return Ok(true);
         }
         // fbc-oms's re-check of an authorization (decision 0060), here at encode, before any
@@ -2227,7 +2364,17 @@ impl<H: ExecHandler> ExecSession<H> {
                 .on_submitted(not_sent(NotSentReason::RateBudget));
             return Ok(true);
         }
-        let encoded = self.encode(cmd, class, over_http(&item), rpc, key);
+        // Behind a dead-man timer a place, a batch or an amend whose own request deadline may
+        // outlast the margin is not sent (decision 0182 item 5).
+        let bounds = Bounds {
+            at: None,
+            longest: self
+                .dead_man
+                .as_ref()
+                .filter(|_| places(cmd))
+                .map(|plan| plan.margin),
+        };
+        let encoded = self.encode(cmd, class, over_http(&item), rpc, key, bounds);
         let encoded = match encoded {
             Ok(encoded) => encoded,
             // The session ends with nothing of it encoded or reported (0057): its authorization
@@ -2270,6 +2417,11 @@ impl<H: ExecHandler> ExecSession<H> {
     /// every frame and request in them charged, or why it is not sent, nothing written or
     /// requested (the module docs say which). The session's error when the nonce source
     /// reserved another count.
+    ///
+    /// `bounds` holds it, behind a dead-man timer, to the instant its context is to hold, where
+    /// the session decided it then, and to the longest its own request deadline may be, which
+    /// one longer passes (`Unsent::Outlasts`, `NotSent(Unencodable)`, decision 0182 items 5 and
+    /// 7).
     fn encode(
         &mut self,
         cmd: &VenueCommand,
@@ -2277,6 +2429,7 @@ impl<H: ExecHandler> ExecSession<H> {
         http: bool,
         rpc: RpcId,
         key: ConnKey,
+        bounds: Bounds,
     ) -> Result<Result<(EncodeReceipt, Effects), Unsent>, ExecSessionError> {
         // Its context is journaled under the command's own class, so a cancel's and a reducing
         // order's is Safety; its nonces under Safety (decision 0078).
@@ -2285,9 +2438,8 @@ impl<H: ExecHandler> ExecSession<H> {
         // is read once its nonces are reserved, so a source that takes its time leaves the
         // encode no stale time (Codex P2 on PR #115).
         let (rec, clock) = (&self.rec, &self.core.clock);
-        let items = cmd
-            .items()
-            .map(|n| reserve(&mut *self.nonces, n, rec, || clock.now()));
+        let now = || bounds.at.unwrap_or_else(|| clock.now());
+        let items = cmd.items().map(|n| reserve(&mut *self.nonces, n, rec, now));
         let mut fx = Effects::new();
         let encoded = items
             .transpose()?
@@ -2304,6 +2456,7 @@ impl<H: ExecHandler> ExecSession<H> {
             carries(fx, rpc, cmd.traffic_class(), self.stream, http, now)
         };
         let receipt = match encoded {
+            Ok(_) if outlasts(&fx, rpc, bounds.longest) => return Ok(Err(Unsent::Outlasts)),
             Ok(receipt) if carried(&fx) => receipt,
             Ok(_) => return Ok(Err(Unsent::Codec(NotSentReason::Unencodable))),
             Err(reason) => return Ok(Err(Unsent::Codec(reason))),
@@ -2359,7 +2512,8 @@ impl<H: ExecHandler> ExecSession<H> {
         let rpc = self.orders.next_rpc();
         let cmd = VenueCommand::ArmCancelOnDisconnect(true);
         // The session's own arm, one per epoch, may use the safety reserve (decision 0073).
-        match self.encode(&cmd, cmd.traffic_class(), false, rpc, key)? {
+        let bounds = Bounds::default();
+        match self.encode(&cmd, cmd.traffic_class(), false, rpc, key, bounds)? {
             Ok((_, fx)) => {
                 self.orders.gate.borrow_mut().arm_sent(key.epoch, rpc);
                 self.execute_charged(ws, fx, None, false).await
@@ -2372,6 +2526,121 @@ impl<H: ExecHandler> ExecSession<H> {
                 self.orders.gate.borrow_mut().arm_not_sent(key.epoch);
                 Ok(true)
             }
+        }
+    }
+
+    /// Refreshes, on epoch `key`, the venue's dead-man timer of each market whose refresh is
+    /// due, in the plan's order, as a request of the session's own (decision 0182 items 4 and
+    /// 7): none on a venue with no such timer, once the session has stopped or its drain was
+    /// asked, or on an epoch not authenticated or whose resync has not ended. False when the
+    /// epoch ended.
+    async fn refresh(
+        &mut self,
+        ws: &mut Option<Link>,
+        key: ConnKey,
+    ) -> Result<bool, ExecSessionError> {
+        let Some(plan) = &self.dead_man else {
+            return Ok(true);
+        };
+        let (length, interval) = (plan.length, plan.interval);
+        let mut open = true;
+        while open && !self.stopped() && !self.draining() && self.orders.ready() == Some(key.epoch)
+        {
+            let now = self.clock.now();
+            let due = self.orders.gate.borrow().refresh_due(key.epoch, now);
+            let Some(inst) = due else {
+                break;
+            };
+            let refresh = Refresh {
+                inst,
+                length,
+                interval,
+                now,
+            };
+            open = self.refresh_one(ws, key, refresh).await?;
+        }
+        Ok(open)
+    }
+
+    /// Sends `refresh` of its market's dead-man timer on epoch `key`, its context at the
+    /// instant the session found it due, which its interval and, once accepted, its protection
+    /// run from; it may use the safety reserve (decision 0073). One not sent leaves the earlier
+    /// end standing, and fails the epoch when it was the market's first on it (decision 0182
+    /// items 4 and 7). Buckets that refuse a first one for now hold the next connection attempt
+    /// until they would admit it, as for the arm, since the epoch ends; those that refuse a
+    /// later one hold nothing back, and the market's next refresh is tried once the interval has
+    /// passed. Frames that can never fit end the session with
+    /// [`ExecSessionError::RefreshNeverFits`], and a request deadline that may outlast the
+    /// interval with [`ExecSessionError::RefreshOutlastsInterval`]. False when the epoch ended.
+    async fn refresh_one(
+        &mut self,
+        ws: &mut Option<Link>,
+        key: ConnKey,
+        refresh: Refresh,
+    ) -> Result<bool, ExecSessionError> {
+        let Refresh {
+            inst,
+            length,
+            interval,
+            now,
+        } = refresh;
+        let rpc = self.orders.next_rpc();
+        let cmd = VenueCommand::RefreshDeadMan { inst, ttl: length };
+        self.orders
+            .gate
+            .borrow_mut()
+            .refresh_tried(key.epoch, inst, now);
+        let bounds = Bounds {
+            at: Some(now),
+            longest: Some(interval),
+        };
+        match self.encode(&cmd, cmd.traffic_class(), false, rpc, key, bounds)? {
+            Ok((_, fx)) => {
+                self.orders
+                    .gate
+                    .borrow_mut()
+                    .refresh_sent(key.epoch, inst, rpc, now);
+                self.execute_charged(ws, fx, None, false).await
+            }
+            Err(Unsent::Outlasts) => Err(ExecSessionError::RefreshOutlastsInterval),
+            Err(Unsent::Budget(Refused { ready_at: None })) => {
+                Err(ExecSessionError::RefreshNeverFits)
+            }
+            Err(unsent) => {
+                let first = self
+                    .orders
+                    .gate
+                    .borrow_mut()
+                    .refresh_not_sent(key.epoch, inst);
+                if let Unsent::Budget(Refused { ready_at: Some(at) }) = unsent
+                    && first
+                {
+                    self.core.pacer.hold_until(at);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// When epoch `key`'s dead-man timers next call for a turn: a refresh falling due while the
+    /// codec holds the stream authenticated, as [`Self::refresh`] writes none otherwise, or a
+    /// market's protection ending (decision 0182 items 7 and 9); `None` on a venue with no such
+    /// timer.
+    fn dead_man_due(&self, key: ConnKey) -> Option<Instant> {
+        self.dead_man.as_ref()?;
+        let ready = self.orders.ready() == Some(key.epoch);
+        let due = self.orders.gate.borrow().dead_man_due(key.epoch, ready)?;
+        // Past the end of the clock it never falls due.
+        self.clock.instant(due)
+    }
+
+    /// Whether a market's dead-man protection on epoch `key` has ended, now on either clock
+    /// (decision 0182 items 5 and 9); never on a venue with no such timer, whose clock is not
+    /// read for it.
+    fn lapsed(&self, key: ConnKey) -> bool {
+        self.dead_man.is_some() && {
+            let now = self.clock.now();
+            self.orders.gate.borrow().lapsed(key.epoch, now)
         }
     }
 
@@ -2406,10 +2675,14 @@ impl<H: ExecHandler> ExecSession<H> {
     }
 
     /// Whether an on-demand resync requested on epoch `epoch` is to be asked: the epoch is the
-    /// session's current one, it places, and one is requested on it (decision 0171 item 3).
-    /// It reads the request and takes nothing.
+    /// session's current one, it places (so, behind a dead-man timer, no market's protection on
+    /// it has ended: the turn then ends it, decision 0182 item 9), and one is requested on it
+    /// (decision 0171 item 3). It reads the request and takes nothing.
     fn on_demand_due(&self, epoch: u32) -> bool {
-        self.orders.ready() == Some(epoch) && self.orders.gate.borrow().take_requested(epoch)
+        let gate = self.orders.gate.borrow();
+        self.orders.ready() == Some(epoch)
+            && gate.take_requested(epoch)
+            && gate.places(epoch, || self.clock.now())
     }
 
     /// Asks the codec's resync on epoch `key` for the on-demand resync the turn found requested
@@ -2731,6 +3004,8 @@ struct Parts {
     silence: Duration,
     /// How long after its open a socket session's connection rotates (decision 0160).
     rotate_after: Option<Duration>,
+    /// The plan of the venue's dead-man timers, where its protection is one (decision 0182).
+    dead_man: Option<DeadManPlan>,
     control: ExecControl,
 }
 
@@ -2758,6 +3033,16 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
     if account_wide && config.account_wide_cod_authority.map(|a| a.account) != Some(config.acct) {
         return Err(ExecSessionError::AccountWideCodAuthority);
     }
+    // A dead-man timer's settings and authority, before anything is planned or opened
+    // (decision 0182 items 3 and 12).
+    let dead_man = dead_man::plan(
+        exec.order.cancel_on_disconnect,
+        config.dead_man,
+        config.dead_man_authority.as_ref(),
+        Some(config.acct),
+        |inst| config.specs.get(inst).is_some(),
+    )
+    .map_err(ExecSessionError::DeadMan)?;
     config
         .limiter
         .check(caps.exec_limits.as_deref().unwrap_or(&caps.limits))?;
@@ -2860,6 +3145,9 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
     if serves_on_demand(&caps) {
         orders.serve_on_demand();
     }
+    if let Some(plan) = &dead_man {
+        orders.set_dead_man(plan.clone());
+    }
     Ok(Parts {
         core,
         codec,
@@ -2882,6 +3170,7 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         resync_deadline: config.resync_deadline.after(),
         silence,
         rotate_after,
+        dead_man,
         control,
     })
 }
@@ -2890,10 +3179,14 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
 /// 0058, 0080, 0121): whether its protection lapses with each connection, so every epoch arms it
 /// (an account-wide one is armed on each); whether an accepted arm covers the orders already
 /// open; and whether our client id names one venue order, its amends keeping the venue id (or
-/// none taken). The protection itself when a session takes none of it: none, or a dead-man
-/// timer. One function for the live session and its decoder replay (FBC-tgt).
+/// none taken). A dead-man timer for each instrument is sent no arm, and an accepted refresh
+/// covers the orders already open on its market (decision 0182 items 2 and 10); the gate is
+/// given its plan apart ([`Shared::set_dead_man`]), and checks for itself the orders on a market
+/// the plan does not name. The protection itself when a session takes none of it: none. One
+/// function for the live session and its decoder replay (FBC-tgt).
 pub(crate) fn gate_flags(order: &OrderCaps) -> Result<(bool, bool, bool), CancelOnDisconnect> {
     let (rearm, covers_open) = match order.cancel_on_disconnect {
+        CancelOnDisconnect::DeadMan { .. } => (false, true),
         // Whether the venue offers a disarm changes nothing here: the session sends none
         // (decision 0141).
         CancelOnDisconnect::PerConnection {
@@ -3047,6 +3340,9 @@ impl Recorder {
 enum Unsent {
     Codec(NotSentReason),
     Budget(Refused),
+    /// Its own request deadline may be longer than its encode's bounds allow (decision 0182
+    /// items 5 and 7).
+    Outlasts,
 }
 
 impl Unsent {
@@ -3055,8 +3351,51 @@ impl Unsent {
         match self {
             Unsent::Codec(reason) => *reason,
             Unsent::Budget(_) => NotSentReason::RateBudget,
+            Unsent::Outlasts => NotSentReason::Unencodable,
         }
     }
+}
+
+/// What an encode is held to behind a venue's dead-man timer (decision 0182): the instant its
+/// context holds, where the session decided it then (a refresh's start), and the longest its own
+/// request deadline may be (a refresh's interval, a place's margin). Neither by default.
+#[derive(Copy, Clone, Debug, Default)]
+struct Bounds {
+    at: Option<At>,
+    longest: Option<Duration>,
+}
+
+/// A dead-man refresh the session sends ([`ExecSession::refresh_one`]): its market, the length
+/// it asks for, the interval its own deadline may not outlast, and its start.
+#[derive(Copy, Clone, Debug)]
+struct Refresh {
+    inst: fbc_core::InstrumentId,
+    length: Duration,
+    interval: Duration,
+    now: At,
+}
+
+/// Whether `fx`, an encode's effects for request `rpc`, give it a deadline longer than
+/// `longest`, on a frame or an HTTP request; never with no `longest`.
+fn outlasts(fx: &Effects, rpc: RpcId, longest: Option<Duration>) -> bool {
+    let Some(longest) = longest else {
+        return false;
+    };
+    fx.as_slice().iter().any(|effect| match effect {
+        Effect::Send {
+            rpc: Some(call), ..
+        } => call.id == rpc && call.timeout > longest,
+        Effect::Http { timeout, .. } => *timeout > longest,
+        _ => false,
+    })
+}
+
+/// Whether `cmd` places or amends: what a dead-man timer's margin holds (decision 0182 item 5).
+fn places(cmd: &VenueCommand) -> bool {
+    matches!(
+        cmd,
+        VenueCommand::Place(_) | VenueCommand::PlaceBatch(_) | VenueCommand::Amend(_)
+    )
 }
 
 /// Whether a submitted command may be carried as one HTTP request (FBC-m8vm, decision 0081):
@@ -3653,7 +3992,59 @@ pub(crate) fn hand_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fbc_core::ConfigError;
+    use fbc_core::{
+        ConfigError, HttpMethod, HttpRequest, OpKind, RateCharge, RpcCall, WireSlice, WireUrl,
+    };
+
+    /// What a dead-man timer's bounds read (decision 0182 items 5 and 7): the deadline the
+    /// effects give the request itself, on its frame or its HTTP request; one exactly the bound,
+    /// another request's, an effect with none, or no bound is never too long.
+    #[test]
+    fn a_requests_own_deadline_is_held_to_its_bound_on_a_frame_or_an_http_request() {
+        let (bound, over) = (Duration::from_secs(5), Duration::from_secs(6));
+        let charge = RateCharge::one(OpKind::Place, None);
+        let frame = |id: u64, timeout: Duration| Effect::Send {
+            stream: StreamId(1),
+            frame: WireSlice::plain(Vec::new()),
+            rpc: Some(RpcCall {
+                id: RpcId(id),
+                timeout,
+            }),
+            class: TrafficClass::Normal,
+            charge,
+        };
+        let http = |timeout: Duration| Effect::Http {
+            tag: HttpTag(1),
+            req: HttpRequest {
+                method: HttpMethod::Get,
+                url: WireUrl::plain("http://127.0.0.1:1/".to_owned()),
+                headers: Vec::new(),
+                body: WireSlice::plain(Vec::new()),
+            },
+            rpc: Some(RpcId(1)),
+            timeout,
+            class: TrafficClass::Normal,
+            charge,
+        };
+        let timer = Effect::Timer {
+            tag: TimerTag(1),
+            after: over,
+        };
+        for (effect, longest, want) in [
+            (frame(1, over), Some(bound), true),
+            (frame(1, bound), Some(bound), false),
+            (frame(2, over), Some(bound), false),
+            (frame(1, over), None, false),
+            (http(over), Some(bound), true),
+            (http(bound), Some(bound), false),
+            (timer, Some(bound), false),
+        ] {
+            let mut fx = Effects::new();
+            let shown = format!("{effect:?} {longest:?}");
+            fx.push(effect);
+            assert_eq!(outlasts(&fx, RpcId(1), longest), want, "{shown}");
+        }
+    }
 
     #[test]
     fn an_exec_session_error_reads_as_its_cause() {
@@ -3691,11 +4082,23 @@ mod tests {
             ),
             (
                 ExecSessionError::CancelOnDisconnect(CancelOnDisconnect::DeadMan {
-                    max_ttl: std::time::Duration::from_secs(1),
-                    offers_disarm: true,
+                    min_ttl: std::time::Duration::from_secs(1),
+                    max_ttl: std::time::Duration::from_secs(2),
                 }),
                 "the venue declares cancel-on-disconnect DeadMan; a session places orders only \
                  behind supported protection",
+            ),
+            (
+                ExecSessionError::DeadMan(DeadManRefusal::NoAuthority),
+                "a dead-man timer needs the consumer's explicit authority for its markets",
+            ),
+            (
+                ExecSessionError::RefreshOutlastsInterval,
+                "a dead-man refresh's request deadline may be longer than the refresh interval",
+            ),
+            (
+                ExecSessionError::RefreshNeverFits,
+                "the frames a dead-man refresh asks for weigh more than the buckets ever admit",
             ),
             (
                 ExecSessionError::AccountWideCodAuthority,

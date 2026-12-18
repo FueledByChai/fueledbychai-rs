@@ -828,7 +828,13 @@ fn refusals() -> Vec<(VenueCommand, NotSentReason)> {
         // The cancel-on-disconnect arm, on and off, and what QFEX has no request for.
         (VenueCommand::ArmCancelOnDisconnect(true), Unsupported),
         (VenueCommand::ArmCancelOnDisconnect(false), Unsupported),
-        (VenueCommand::RefreshDeadMan, Unsupported),
+        (
+            VenueCommand::RefreshDeadMan {
+                inst: fbc_core::InstrumentId::new(1),
+                ttl: std::time::Duration::from_secs(30),
+            },
+            Unsupported,
+        ),
         (VenueCommand::FeeQuery, Unsupported),
     ];
     out.push((

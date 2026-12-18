@@ -131,6 +131,9 @@
 //! as an [`Answer`] says (decision 0083). Each check builds a fresh setup, so a replier keeping state starts
 //! clean. The session runs on a paused clock the check moves itself, every order command built
 //! and authorized by an fbc-oms registry armed on the first instrument, as a live consumer's are.
+//! A [`Setup`] states no dead-man settings or authority yet, so the order-entry checks cannot run
+//! on a venue whose protection is a dead-man timer (decision 0182): its session is refused as it
+//! is built, and each of them fails saying so. [`caps_truthful`] probes such a venue's refreshes.
 //! These checks take the venue for the program's life, as fbc-runtime's session does
 //! ([`Subject<'static>`](Subject), which the macro's factory, a constant, gives), build a runtime
 //! of their own, and so are not called from inside one.

@@ -11,6 +11,7 @@
 
 use core::fmt::{Display, Write as _};
 use core::str::FromStr;
+use core::time::Duration;
 
 use fbc_core::{
     AssetSym, CancelReason, InstrumentId, Liquidity, Lots, MonoNs, NotAmendable, RejectKind, Side,
@@ -282,8 +283,8 @@ pub(crate) enum Command {
     },
     /// Cancel-on-disconnect turned on (`true`) or off.
     Protect(Head, bool),
-    /// A dead-man timer refreshed.
-    Refresh(Head),
+    /// One instrument's dead-man timer refreshed for a length (decision 0182 item 1).
+    Refresh(Head, InstrumentId, Duration),
 }
 
 /// What every command frame starts with: its request and when it left the client.
@@ -483,7 +484,7 @@ impl Command {
             | Command::Cancels(head, _)
             | Command::CancelAll(head, _)
             | Command::Protect(head, _)
-            | Command::Refresh(head) => head.sent,
+            | Command::Refresh(head, ..) => head.sent,
             Command::Resync { sent, .. } => *sent,
         }
     }
@@ -533,7 +534,9 @@ impl Command {
                 .field("wall", sent.wall.0)
                 .field("req", req),
             Command::Protect(head, on) => Writer::head("protect", *head).flag("on", *on),
-            Command::Refresh(head) => Writer::head("refresh", *head),
+            Command::Refresh(head, inst, ttl) => Writer::head("refresh", *head)
+                .field("inst", inst.get())
+                .field("ttl", u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX)),
         }
         .finish()
     }
@@ -589,7 +592,11 @@ impl Command {
                 cid: r.opt("qcid").map(str::to_owned),
             })),
             "protect" => single(Command::Protect(head, r.flag("on")?)),
-            "refresh" => single(Command::Refresh(head)),
+            "refresh" => single(Command::Refresh(
+                head,
+                r.inst()?,
+                Duration::from_nanos(r.num("ttl")?),
+            )),
             _ => Err(WireError("kind")),
         }
     }
@@ -627,9 +634,10 @@ pub(crate) enum Refusal {
     InvalidPrice,
     /// An amend the stood-in venue's amend capabilities do not allow.
     NotAmendable(NotAmendable),
-    /// A protection command the stood-in venue does not take (cancel-on-disconnect on a venue
-    /// with none, a dead-man refresh on one with no dead-man timer), or a refresh with no timer
-    /// running.
+    /// A protection command the stood-in venue does not take: an arm or a disarm on a venue with
+    /// no protection or, as it takes neither, a dead-man timer (decision 0182 item 2), a disarm
+    /// on one that offers none, a dead-man refresh on one with no such timer, or one for a length
+    /// outside the timer's range.
     NoProtection,
 }
 

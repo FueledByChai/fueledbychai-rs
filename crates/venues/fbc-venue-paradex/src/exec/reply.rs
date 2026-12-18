@@ -194,7 +194,9 @@ impl ParadexReplies {
             }
             VenueCommand::CancelAll(_) => Request::CancelAll,
             VenueCommand::ArmCancelOnDisconnect(on) => Request::CancelOnDisconnect(*on),
-            VenueCommand::RefreshDeadMan | VenueCommand::FeeQuery | VenueCommand::Query(_) => {
+            VenueCommand::RefreshDeadMan { .. }
+            | VenueCommand::FeeQuery
+            | VenueCommand::Query(_) => {
                 return;
             }
         };

@@ -87,7 +87,12 @@
 //! scope, every event stamped and handed to the consumer's [`ExecHandler`] inline, and reconnects
 //! paced by the consumer's [`ReconnectPacing`]. It takes a venue whose cancel-on-disconnect
 //! is per connection (0058), or an account-wide venue only with explicit account-bound
-//! authority (0121), and arms it and resyncs before it places or amends. Why each connection
+//! authority (0121), and arms it and resyncs before it places or amends. Behind a venue's
+//! dead-man timer for each instrument (decision 0182) it takes the consumer's
+//! [`DeadManSettings`] and [`DeadManAuthority`], sends no arm, refreshes each market it names from
+//! its own turn once the epoch's resync has ended, places on none until every first refresh is
+//! accepted, holds a market's places from the margin before its protection's end and ends the
+//! epoch when one ends. Why each connection
 //! epoch ended is told right before its end ([`ExecHandler::on_epoch_cause`], [`EndCause`];
 //! FBC-dmlw), live only.
 //! With a [`Journal`] set it records what crosses its boundary (FBC-2pr, decision 0078), and
@@ -132,6 +137,7 @@ mod auth;
 mod books;
 mod bounds;
 mod connector;
+mod dead_man;
 mod drain_bound;
 mod driver_turn;
 mod end_cause;
@@ -188,6 +194,7 @@ const _: () = assert!(
 pub use books::{BookHandler, BookKeeper, MdBooks, TradingBookConflict, TradingBooks};
 pub use bounds::{BoundError, InFlight, ReservedBound};
 pub use connector::{Connector, ProxyConfig};
+pub use dead_man::{DeadManAuthority, DeadManRefusal, DeadManSettings};
 pub use drain_bound::{DrainBound, DrainBoundError};
 pub use end_cause::{EndCause, VenueClose};
 pub use epoch::{Admit, EpochError, Epochs, Input};

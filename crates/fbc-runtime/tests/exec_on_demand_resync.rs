@@ -659,6 +659,8 @@ async fn reads_the_buckets_refuse_go_unwritten_the_reserve_kept_and_replay_finds
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
     replay.set_commands(move |rpc| (rpc == cancelled).then(|| command.clone()));
@@ -895,6 +897,8 @@ async fn an_on_demand_read_that_fails_is_resync_failed_and_the_epoch_goes_on() {
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
     replay.set_commands(move |rpc| (rpc == placed).then(|| command.clone()));
@@ -1265,6 +1269,8 @@ async fn a_drain_asked_as_the_resync_is_built_leaves_it_written_and_told_asked()
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
     replay
@@ -1444,6 +1450,8 @@ async fn a_stop_brought_as_the_resync_is_built_writes_nothing_of_it_and_tells_no
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
     replay
@@ -1546,6 +1554,8 @@ async fn a_stop_brought_as_a_resync_the_buckets_refuse_is_built_tells_the_handle
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
     replay
@@ -1660,6 +1670,8 @@ async fn a_drain_asked_as_a_resync_the_buckets_refuse_is_built_leaves_it_unwritt
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
     replay
@@ -1777,6 +1789,8 @@ async fn the_handler_is_told_asked_as_the_asks_first_read_is_journaled_before_it
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
     replay
@@ -1859,6 +1873,8 @@ async fn an_ask_whose_codec_asks_no_read_is_told_unwritten_live_and_in_replay() 
         specs: exec_toy::specs(),
         conn: CONN,
         compare_outbound: true,
+        dead_man: None,
+        dead_man_authority: None,
     };
     let (mut replay, _control) = ExecReplay::new(config, again.clone()).unwrap();
     replay

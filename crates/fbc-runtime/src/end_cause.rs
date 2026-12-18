@@ -39,9 +39,14 @@ pub enum EndCause {
     Silence,
     /// The connection was let go before the venue's order-entry lifetime (decision 0160).
     Rotation,
-    /// The epoch's cancel-on-disconnect arm failed: rejected, unanswered by its deadline, or not
-    /// sent, the codec or the rate limits refusing it (decision 0058).
+    /// What the epoch owes before it places failed: its cancel-on-disconnect arm (decision 0058)
+    /// or, behind a dead-man timer, which takes no arm, a market's first refresh on it (decision
+    /// 0182 item 4), rejected, unanswered by its deadline, or not sent, the codec or the rate
+    /// limits refusing it.
     ArmFailed,
+    /// The protection a market's dead-man timer was given on the epoch ended: no refresh of it
+    /// was accepted in time (decision 0182 item 9). The venue cancels that market's orders.
+    DeadManLapsed,
     /// A resync did not end within the consumer's deadline: the epoch's own, or with `on_demand`
     /// one the consumer asked for (decision 0171 item 6).
     ResyncDeadline {
@@ -78,7 +83,10 @@ impl fmt::Display for EndCause {
             EndCause::WriteStalled => "a write stalled",
             EndCause::Silence => "nothing was heard within the silence window",
             EndCause::Rotation => "the session let it go before the venue's connection lifetime",
-            EndCause::ArmFailed => "the cancel-on-disconnect arm failed",
+            EndCause::ArmFailed => {
+                "the cancel-on-disconnect arm or a first dead-man refresh failed"
+            }
+            EndCause::DeadManLapsed => "a market's dead-man protection ended",
             EndCause::ResyncDeadline { on_demand: false } => {
                 "its resync did not end within the deadline"
             }
@@ -192,6 +200,7 @@ mod tests {
             EndCause::Silence,
             EndCause::Rotation,
             EndCause::ArmFailed,
+            EndCause::DeadManLapsed,
             EndCause::ResyncDeadline { on_demand: false },
             EndCause::ResyncDeadline { on_demand: true },
             EndCause::RateBudget,
@@ -216,7 +225,8 @@ mod tests {
                 "a write stalled",
                 "nothing was heard within the silence window",
                 "the session let it go before the venue's connection lifetime",
-                "the cancel-on-disconnect arm failed",
+                "the cancel-on-disconnect arm or a first dead-man refresh failed",
+                "a market's dead-man protection ended",
                 "its resync did not end within the deadline",
                 "an on-demand resync did not end within the deadline",
                 "the rate limits had no room for its first frames",

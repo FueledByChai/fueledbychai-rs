@@ -59,9 +59,11 @@ use crate::wire::{
 /// A venue that cancels on disconnect (FBC-fji) is placed through like any other: the engine
 /// ends what the venue would when the simulated stream closes or a dead-man timer lapses. The
 /// codec writes the arm, `ArmCancelOnDisconnect(true)`, for a venue whose `cancel_on_disconnect`
-/// is `PerConnection`, `AccountWide` or `DeadMan`, the disarm, `ArmCancelOnDisconnect(false)`,
-/// only where that protection offers one (decision 0141), and `RefreshDeadMan` for a `DeadMan`
-/// one, each a control frame naming no instrument, answered as one outcome for the whole
+/// is `PerConnection` or `AccountWide`, and the disarm, `ArmCancelOnDisconnect(false)`, only
+/// where that protection offers one (decision 0141), each a control frame naming no instrument;
+/// for a `DeadMan` one it writes `RefreshDeadMan` instead, a control frame naming its instrument
+/// and length, a length outside the venue's range, or longer than the frame can state, refused
+/// `Unencodable` (decision 0182 items 1 and 2). Each is answered as one outcome for the whole
 /// request; it refuses them (`Unsupported`), nothing written, for any other.
 ///
 /// Each event is ordered as the stood-in venue's [`OrderingKey`] says (decision 0050): by the
@@ -309,19 +311,28 @@ impl SimCodec {
             }
             // A control frame of the venue's session, naming no instrument.
             // The arm where the venue takes one, the disarm only where it offers one (0141).
+            // A dead-man timer takes no arm and offers no disarm (decision 0182 item 2).
             VenueCommand::ArmCancelOnDisconnect(on)
-                if self.cancel_on_disconnect != CancelOnDisconnect::None
-                    && (*on || self.cancel_on_disconnect.offers_disarm()) =>
+                if !matches!(
+                    self.cancel_on_disconnect,
+                    CancelOnDisconnect::None | CancelOnDisconnect::DeadMan { .. }
+                ) && (*on || self.cancel_on_disconnect.offers_disarm()) =>
             {
                 (Command::Protect(head, *on), OpKind::Control, None, 1)
             }
-            VenueCommand::RefreshDeadMan
-                if matches!(
-                    self.cancel_on_disconnect,
-                    CancelOnDisconnect::DeadMan { .. }
-                ) =>
-            {
-                (Command::Refresh(head), OpKind::Control, None, 1)
+            // One instrument's timer, for a length within the venue's range (decision 0182
+            // item 1) that the frame can state, a `u64` of nanoseconds: never a shorter one.
+            VenueCommand::RefreshDeadMan { inst, ttl } => {
+                let CancelOnDisconnect::DeadMan { min_ttl, max_ttl } = self.cancel_on_disconnect
+                else {
+                    return Err(Unsupported);
+                };
+                let stated = u64::try_from(ttl.as_nanos()).is_ok();
+                if !stated || !(min_ttl..=max_ttl).contains(ttl) {
+                    return Err(NotSentReason::Unencodable);
+                }
+                let refresh = Command::Refresh(head, *inst, *ttl);
+                (refresh, OpKind::Control, Some(*inst), 1)
             }
             _ => return Err(Unsupported),
         })

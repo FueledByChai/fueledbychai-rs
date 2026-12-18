@@ -30,8 +30,9 @@
 //! refused. Per connection, the stream's close cancels (CancelReason::Venue) the orders placed
 //! on it behind its protection, which no later trade then fills; where the protection lapses
 //! with the connection, nothing placed on the next one is protected until it is asked for
-//! again. A dead-man venue cancels every order once its timer lapses unrefreshed, and none
-//! while it is refreshed in time.
+//! again. A dead-man venue keeps a timer for each instrument: one that lapses unrefreshed
+//! cancels every order on its instrument and none on another, and none is cancelled while it is
+//! refreshed in time (decision 0182).
 //!
 //! FBC-zr1's done line: a placement for a venue that acknowledges in two phases is answered
 //! Accepted Provisional after the latency, then Accepted Final once its `risk_reject_window`
@@ -2438,14 +2439,26 @@ fn account_wide() -> Venue {
     })
 }
 
-/// The dead-man venue's longest timer, which SimVenue's timer runs from each arm or refresh.
+/// The dead-man venue's longest timer, the length the tests' refreshes name.
 const TTL: u64 = 100 * MS;
+/// The dead-man venue's shortest timer.
+const MIN_TTL: u64 = 10 * MS;
 
 fn dead_man() -> Venue {
-    protected(CancelOnDisconnect::DeadMan {
-        max_ttl: Duration::from_nanos(TTL),
-        offers_disarm: true,
-    })
+    protected(dead_man_cod())
+}
+
+/// A refresh of `inst`'s dead-man timer for `ttl` nanoseconds (decision 0182 item 1).
+fn refresh_for(inst: InstrumentId, ttl: u64) -> VenueCommand {
+    VenueCommand::RefreshDeadMan {
+        inst,
+        ttl: Duration::from_nanos(ttl),
+    }
+}
+
+/// A refresh of the trading instrument's timer for [`TTL`].
+fn refresh() -> VenueCommand {
+    refresh_for(INST, TTL)
 }
 
 const ARM: VenueCommand = VenueCommand::ArmCancelOnDisconnect(true);
@@ -2467,11 +2480,12 @@ fn account_wide_cod() -> CancelOnDisconnect {
     }
 }
 
-/// A dead-man timer of [`TTL`] offering no disarm.
+/// A dead-man timer for each instrument, of [`MIN_TTL`] to [`TTL`], which offers no disarm and
+/// takes no arm (decision 0182 items 1 and 2).
 fn dead_man_cod() -> CancelOnDisconnect {
     CancelOnDisconnect::DeadMan {
+        min_ttl: Duration::from_nanos(MIN_TTL),
         max_ttl: Duration::from_nanos(TTL),
-        offers_disarm: false,
     }
 }
 
@@ -2785,23 +2799,23 @@ fn a_per_connection_venue_with_its_protection_turned_off_cancels_nothing_at_the_
 }
 
 #[test]
-fn a_dead_man_venue_cancels_every_order_once_its_timer_lapses_unrefreshed() {
+fn a_dead_man_venue_cancels_every_order_on_an_instrument_once_its_timer_lapses_unrefreshed() {
     // FBC-fji's done line: refreshed in time, the timer cancels nothing, well past its first
     // deadline; once refreshes stop (here the stream closes, which by itself cancels nothing),
-    // every order SimVenue holds is cancelled by the venue at the instant the timer lapses,
-    // and a later trade fills none of them.
+    // every order SimVenue holds on its instrument is cancelled by the venue at the instant the
+    // timer lapses, and a later trade fills none of them.
     let mut v = dead_man();
     v.snapshot(T0, &[(199, 5), (198, 5)], &[(201, 5), (202, 5)]);
-    // Placed before the arm: the timer covers everything.
+    // Placed before the first refresh: the timer covers every order on its instrument.
     let first = v.rest(limit(cid(), Side::Buy, 199, 1), 1, T0);
-    v.protect(ARM, 2, T0 + 10 * MS);
+    v.protect(refresh(), 2, T0 + 10 * MS);
     let second = v.rest(limit(cid(), Side::Sell, 202, 1), 3, T0 + 20 * MS);
-    // Armed on arrival at T0 + 15 ms: refreshes sent every 50 ms each arrive 5 ms later, so
+    // Started on arrival at T0 + 15 ms: refreshes sent every 50 ms each arrive 5 ms later, so
     // the timer never runs 100 ms unrefreshed.
     let mut rpc = 10;
     let mut at = T0 + 60 * MS;
     while at <= T0 + 360 * MS {
-        v.protect(VenueCommand::RefreshDeadMan, rpc, at);
+        v.protect(refresh(), rpc, at);
         rpc += 1;
         at += 50 * MS;
     }
@@ -2840,7 +2854,7 @@ fn a_dead_man_timer_lapses_before_a_trade_stamped_after_it() {
     // deadline finds the order gone.
     let mut v = dead_man();
     v.snapshot(T0, &[(199, 5)], &[(201, 5)]);
-    v.protect(ARM, 1, T0);
+    v.protect(refresh(), 1, T0);
     let vid = v.rest(limit(cid(), Side::Buy, 199, 1), 2, T0 + 10 * MS);
     let lapse = T0 + 5 * MS + TTL;
     v.trade(lapse + MS, Aggressor::Seller, 199, 10);
@@ -2857,38 +2871,148 @@ fn a_dead_man_timer_lapses_before_a_trade_stamped_after_it() {
 }
 
 #[test]
-fn a_dead_man_timer_turned_off_or_never_armed_cancels_nothing() {
+fn a_dead_man_venue_takes_no_arm_and_a_market_never_refreshed_cancels_nothing() {
+    // Decision 0182 item 2: an arm or a disarm frame on a dead-man venue is refused, and starts
+    // no timer; so is a refresh for a length outside the venue's range. Neither cancels anything.
     let mut v = dead_man();
     v.snapshot(T0, &[(199, 5)], &[(201, 5)]);
     let vid = v.rest(limit(cid(), Side::Buy, 199, 1), 1, T0);
-    // A refresh with no timer running is refused, and arms nothing.
-    v.send(VenueCommand::RefreshDeadMan, 2, T0 + 10 * MS);
+    let refused = [
+        format!("protect|rpc=2|mono={}|wall=0|on=1", T0 + 10 * MS),
+        format!("protect|rpc=3|mono={}|wall=0|on=0", T0 + 10 * MS),
+        format!(
+            "refresh|rpc=4|mono={}|wall=0|inst={}|ttl={}",
+            T0 + 10 * MS,
+            INST.get(),
+            TTL + 1
+        ),
+        format!(
+            "refresh|rpc=5|mono={}|wall=0|inst={}|ttl={}",
+            T0 + 10 * MS,
+            INST.get(),
+            MIN_TTL - 1
+        ),
+    ];
+    for frame in &refused {
+        v.engine.on_order_frame(frame.as_bytes()).unwrap();
+    }
     v.tick(T0 + 15 * MS);
     let got = v.events();
-    let [
-        (
-            _,
-            ExecEvent::Outcome {
-                outcome: SubmitOutcome::Rejected(r),
-                ..
-            },
-        ),
-    ] = got.as_slice()
-    else {
-        panic!("{got:?}")
-    };
-    assert_eq!(
-        (r.kind, r.venue_code.as_deref()),
-        (RejectKind::Other, Some("no_protection"))
-    );
-    v.tick(T0 + 15 * MS + 2 * TTL);
-    assert!(v.events().is_empty());
-    // Armed, then turned off before it lapses.
-    v.protect(ARM, 3, T0 + 300 * MS);
-    v.protect(DISARM, 4, T0 + 350 * MS);
-    v.tick(T0 + 300 * MS + 3 * TTL);
+    assert_eq!(got.len(), refused.len(), "{got:?}");
+    for (_, ev) in &got {
+        let Some((_, SubmitOutcome::Rejected(r))) = outcome_of(ev) else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            (r.kind, r.venue_code.as_deref()),
+            (RejectKind::Other, Some("no_protection"))
+        );
+    }
+    v.tick(T0 + 15 * MS + 3 * TTL);
     assert!(v.events().is_empty());
     assert!(v.engine.queue_position(&vid).is_some());
+}
+
+/// A second instrument, with a book of its own, for a dead-man timer of each (decision 0182).
+const OTHER: InstrumentId = InstrumentId::new(3);
+
+/// A dead-man venue trading [`INST`] and [`OTHER`], each on a book of its own: [`INST`]'s 199 by
+/// 201 and [`OTHER`]'s 99 by 101.
+fn dead_man_on_two() -> Venue {
+    let mut config = config(Bracket::Optimistic, VenueFeeSign::PositiveIsCost, fees());
+    config.exec.order.cancel_on_disconnect = dead_man_cod();
+    config.specs.insert(spec(OTHER, "OTHER-PERP"));
+    config.books.insert(OTHER, BOOK);
+    let mut v = Venue::with(config);
+    v.snapshot(T0, &[(199, 5)], &[(201, 5)]);
+    let begin = MdEvent::BookSnapshotBegin {
+        inst: OTHER,
+        book: BOOK,
+        epoch: 1,
+    };
+    v.md(T0, begin).unwrap();
+    for (side, px) in [(BookSide::Bid, 99), (BookSide::Ask, 101)] {
+        let level = MdEvent::Level {
+            inst: OTHER,
+            book: BOOK,
+            side,
+            px: Ticks(px),
+            qty: lots(5),
+        };
+        v.md(T0, level).unwrap();
+    }
+    let end = MdEvent::BookSnapshotEnd {
+        inst: OTHER,
+        book: BOOK,
+    };
+    v.md(T0, end).unwrap();
+    v
+}
+
+/// A post-only limit order like [`limit`]'s, on `inst`.
+fn limit_on(inst: InstrumentId, side: Side, px: i64) -> VenueCommand {
+    let mut cmd = limit(cid(), side, px, 1);
+    if let VenueCommand::Place(order) = &mut cmd {
+        order.inst = inst;
+    }
+    cmd
+}
+
+#[test]
+fn a_dead_man_timer_lapsing_cancels_its_own_markets_orders_and_leaves_another_markets() {
+    // Decision 0182 item 1: a timer for each instrument, of the length each refresh names, which
+    // its first refresh starts. INST's timer runs 20 ms, OTHER's the whole TTL: INST's lapse
+    // cancels its orders alone, and OTHER's order rests until its own timer lapses.
+    let mut v = dead_man_on_two();
+    let mine = v.rest(limit_on(INST, Side::Buy, 199), 1, T0);
+    let other = v.rest(limit_on(OTHER, Side::Sell, 101), 2, T0 + MS);
+    // Both started on arrival at T0 + 15 ms.
+    v.protect(refresh_for(INST, 2 * MIN_TTL), 3, T0 + 10 * MS);
+    v.protect(refresh_for(OTHER, TTL), 4, T0 + 10 * MS);
+    let lapse = T0 + 15 * MS + 2 * MIN_TTL;
+    v.tick(lapse - MS);
+    assert!(v.events().is_empty());
+    v.tick(lapse + MS);
+    let got = v.events();
+    let ended: Vec<_> = venue_canceled(&got).into_iter().map(|(v, _)| v).collect();
+    assert_eq!(ended, std::slice::from_ref(&mine), "{got:?}");
+    assert!(v.engine.queue_position(&other).is_some());
+    // OTHER's timer, untouched, lapses at its own end and cancels its order then.
+    let other_lapse = T0 + 15 * MS + TTL;
+    v.tick(other_lapse - MS);
+    assert!(v.events().is_empty());
+    v.tick(other_lapse + MS);
+    let got = v.events();
+    let ended: Vec<_> = venue_canceled(&got).into_iter().map(|(v, _)| v).collect();
+    assert_eq!(ended, [other], "{got:?}");
+    // Each timer lapsed once: nothing more is due.
+    assert_eq!(v.engine.next_due(), None);
+}
+
+#[test]
+fn of_two_instruments_dead_man_timers_the_earlier_is_due_and_lapses_first_in_either_order() {
+    // Decision 0182 item 1: whichever of the two instruments' timers runs out first, the lowest
+    // instrument's or the other's, is the one the engine is next due at, and one advance past
+    // both cancels its order first, each at its own timer's instant.
+    for (early, late) in [(INST, OTHER), (OTHER, INST)] {
+        let mut v = dead_man_on_two();
+        let on = |inst| limit_on(inst, Side::Buy, if inst == INST { 199 } else { 99 });
+        let late_order = v.rest(on(late), 1, T0);
+        let early_order = v.rest(on(early), 2, T0 + MS);
+        // Both started on arrival at T0 + 15 ms.
+        v.protect(refresh_for(late, TTL), 3, T0 + 10 * MS);
+        v.protect(refresh_for(early, 2 * MIN_TTL), 4, T0 + 10 * MS);
+        let due = |ttl: u64| MonoNs(T0 + 15 * MS + ttl);
+        assert_eq!(v.engine.next_due(), Some(due(2 * MIN_TTL)), "{early:?}");
+        v.tick(due(TTL).0 + 10 * MS);
+        let got = v.events();
+        let ended: Vec<_> = venue_canceled(&got).into_iter().map(|(v, _)| v).collect();
+        assert_eq!(ended, [early_order, late_order], "{got:?}");
+        let at: Vec<MonoNs> = got.iter().map(|(at, _)| *at).collect();
+        let heard = [due(2 * MIN_TTL) + TO_CLIENT, due(TTL) + TO_CLIENT];
+        assert_eq!(at, heard, "{early:?}");
+        assert_eq!(v.engine.next_due(), None);
+    }
 }
 
 #[test]
@@ -2927,16 +3051,16 @@ fn the_codec_sends_protection_commands_only_to_a_venue_that_takes_them() {
         (per_connection(true, false), true, true, false),
         (per_connection(false, true), true, true, false),
         (account_wide(), true, true, false),
-        (dead_man(), true, true, true),
+        // A dead-man timer takes no arm and offers no disarm (decision 0182 item 2).
+        (dead_man(), false, false, true),
         (without_disarm(per_connection_cod()), true, false, false),
         (without_disarm(account_wide_cod()), true, false, false),
-        (without_disarm(dead_man_cod()), true, false, true),
     ];
-    for (mut v, protection, disarm, refresh) in cases {
+    for (mut v, protection, disarm, timer) in cases {
         assert!(v.encode(&limit(cid(), Side::Buy, 199, 1), 1, T0).is_ok());
         for (cmd, takes) in [(ARM, protection), (DISARM, disarm)]
             .into_iter()
-            .chain([(VenueCommand::RefreshDeadMan, refresh)])
+            .chain([(refresh(), timer)])
         {
             let sent = v.encode(&cmd, 2, T0);
             if !takes {
@@ -2958,8 +3082,46 @@ fn the_codec_sends_protection_commands_only_to_a_venue_that_takes_them() {
             };
             assert_eq!(*stream, STREAM);
             assert_eq!(*class, cmd.traffic_class());
-            assert_eq!(*charge, RateCharge::one(OpKind::Control, None));
+            // A refresh names its instrument; the arm and the disarm none.
+            let inst = matches!(cmd, VenueCommand::RefreshDeadMan { .. }).then_some(INST);
+            assert_eq!(*charge, RateCharge::one(OpKind::Control, inst));
         }
+        // A refresh for a length outside a dead-man venue's range is not encoded.
+        if timer {
+            for ttl in [MIN_TTL - 1, TTL + 1] {
+                let sent = v.encode(&refresh_for(INST, ttl), 3, T0);
+                assert_eq!(sent.err(), Some(NotSentReason::Unencodable), "{ttl}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refresh_for_a_length_its_frame_cannot_state_is_unencodable() {
+    // A frame states a timer's length in whole nanoseconds, a `u64` of them. A venue that sets no
+    // longest timer of its own takes the longest the frame states, and one nanosecond more is
+    // refused, nothing written, rather than sent as a shorter one.
+    let mut v = protected(CancelOnDisconnect::DeadMan {
+        min_ttl: Duration::from_nanos(MIN_TTL),
+        max_ttl: Duration::MAX,
+    });
+    let longest = VenueCommand::RefreshDeadMan {
+        inst: INST,
+        ttl: Duration::from_nanos(u64::MAX),
+    };
+    let fx = v.encode(&longest, 1, T0).unwrap();
+    let [Effect::Send { frame, .. }] = fx.as_slice() else {
+        panic!("{fx:?}")
+    };
+    let sent = String::from_utf8(frame.bytes().to_vec()).unwrap();
+    assert!(sent.ends_with(&format!("ttl={}", u64::MAX)), "{sent}");
+    for over in [Duration::from_nanos(1), Duration::from_secs(1)] {
+        let longer = VenueCommand::RefreshDeadMan {
+            inst: INST,
+            ttl: Duration::from_nanos(u64::MAX) + over,
+        };
+        let sent = v.encode(&longer, 2, T0);
+        assert_eq!(sent.err(), Some(NotSentReason::Unencodable), "{over:?}");
     }
 }
 
@@ -2970,7 +3132,12 @@ fn the_engine_refuses_a_disarm_the_stood_in_venue_does_not_offer_and_keeps_prote
     for cod in [per_connection_cod(), account_wide_cod(), dead_man_cod()] {
         let mut v = without_disarm(cod);
         v.snapshot(T0, &[(199, 5)], &[(201, 5)]);
-        v.protect(ARM, 1, T0);
+        // A dead-man timer is started by its instrument's first refresh, not an arm.
+        let start = match cod {
+            CancelOnDisconnect::DeadMan { .. } => refresh(),
+            _ => ARM,
+        };
+        v.protect(start, 1, T0);
         let vid = v.rest(limit(cid(), Side::Buy, 199, 1), 2, T0 + 10 * MS);
         let disarm = format!("protect|rpc=3|mono={}|wall=0|on=0", T0 + 20 * MS);
         v.engine.on_order_frame(disarm.as_bytes()).unwrap();
@@ -3013,8 +3180,10 @@ fn the_engine_refuses_protection_the_stood_in_venue_does_not_take() {
         ),
         (
             per_connection(true, false),
-            format!("refresh|rpc=1|mono={T0}|wall=0"),
+            format!("refresh|rpc=1|mono={T0}|wall=0|inst=1|ttl={TTL}"),
         ),
+        // A dead-man venue takes no arm (decision 0182 item 2).
+        (dead_man(), format!("protect|rpc=1|mono={T0}|wall=0|on=1")),
     ] {
         v.snapshot(T0, &[(199, 5)], &[(201, 5)]);
         v.engine.on_order_frame(frame.as_bytes()).unwrap();
@@ -3030,7 +3199,9 @@ fn the_engine_refuses_protection_the_stood_in_venue_does_not_take() {
     for (frame, what) in [
         ("protect|rpc=1|mono=1|wall=1", "on"),
         ("protect|rpc=1|mono=1|wall=1|on=2", "on"),
-        ("refresh|rpc=1|mono=1|wall=1\nitem|x=1", "item"),
+        ("refresh|rpc=1|mono=1|wall=1|inst=1|ttl=1\nitem|x=1", "item"),
+        ("refresh|rpc=1|mono=1|wall=1|ttl=1", "inst"),
+        ("refresh|rpc=1|mono=1|wall=1|inst=1", "ttl"),
     ] {
         let refused = v.engine.on_order_frame(frame.as_bytes());
         assert_eq!(refused, Err(SimError::Malformed(what)), "{frame}");

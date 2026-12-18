@@ -1082,7 +1082,13 @@ fn a_query_the_codec_cannot_send_is_refused_with_no_effect() {
     let by_venue = VenueCommand::Query(query_of(OrderRef::Venue(vid(OID))));
     not_sent(&mut codec, &by_venue, RpcId(12), NotSentReason::Unsupported);
     // Commands the encoder refuses go nowhere either, and are not waited on.
-    for cmd in [VenueCommand::RefreshDeadMan, VenueCommand::FeeQuery] {
+    for cmd in [
+        VenueCommand::RefreshDeadMan {
+            inst: fbc_core::InstrumentId::new(1),
+            ttl: std::time::Duration::from_secs(30),
+        },
+        VenueCommand::FeeQuery,
+    ] {
         not_sent(&mut codec, &cmd, RpcId(12), NotSentReason::Unsupported);
     }
 }
