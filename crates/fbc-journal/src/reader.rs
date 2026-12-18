@@ -243,17 +243,17 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{JournalWriter, Marker, Opaque, RedactionKey};
-    use fbc_core::{MonoNs, WallNs};
+    use crate::{JournalWriter, Opaque, RedactionKey};
+    use fbc_core::{ConnKey, HttpFailure, HttpTag, MonoNs, Stamp, WallNs};
     use std::sync::Arc;
 
-    /// FBC-hxkm's done line, and FBC-8pm's version: a reader of the previous format version
-    /// (now 9) refuses a journal of the current one at its segment's header, naming that
-    /// version, rather than part way through at the first `CancelOnly` marker (decision 0139);
-    /// the reader of the current version reads the same journal whole.
+    /// FBC-hxkm's done line, and FBC-4nfb's version: a reader of the previous format version
+    /// (now 10) refuses a journal of the current one at its segment's header, naming that
+    /// version, rather than part way through at the first HTTP result that says `Stale`
+    /// (decision 0181); the reader of the current version reads the same journal whole.
     #[test]
     fn a_reader_of_the_previous_version_refuses_the_new_one_naming_it() {
-        assert_eq!(VERSION, 10);
+        assert_eq!(VERSION, 11);
         // Unit tests get no CARGO_TARGET_TMPDIR: a directory of this process's own.
         let root = std::env::temp_dir().join(format!(
             "fbc-journal-reader-previous-{}",
@@ -270,7 +270,17 @@ mod tests {
                 ingest_seq: Some(4),
                 bytes: Opaque(b"Start".to_vec()),
             },
-            Record::Marker(Marker::CancelOnly),
+            Record::HttpResult {
+                stamp: Stamp {
+                    ingest_seq: 5,
+                    kernel_rx: None,
+                    recv_mono: MonoNs(2),
+                    recv_wall: WallNs(0),
+                    conn: ConnKey { conn: 1, epoch: 0 },
+                },
+                tag: HttpTag(1),
+                result: Err(HttpFailure::Stale),
+            },
         ];
         for record in &records {
             writer.append(WallNs(0), record).unwrap();
@@ -289,10 +299,10 @@ mod tests {
         let [Err(e @ JournalError::UnsupportedVersion { segment, version })] = &previous[..] else {
             panic!("{previous:?}");
         };
-        assert_eq!(*version, 10);
+        assert_eq!(*version, 11);
         assert_eq!(*segment, root.join("19700101/1-000000.fbcj"));
         let said = e.to_string();
-        assert!(said.contains("journal format version 10,"), "{said}");
+        assert!(said.contains("journal format version 11,"), "{said}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

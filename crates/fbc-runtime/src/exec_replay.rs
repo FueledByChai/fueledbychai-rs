@@ -71,10 +71,12 @@
 //!   arm, a context whose command the caller does not supply is the session's own refresh of the
 //!   market whose refresh is due at the context's instant, as the gate says, the live session
 //!   giving a refresh's context the instant it found it due; it counts as sent, its start that
-//!   instant, only where the record after its context is its frame written on that epoch, and
-//!   one not sent leaves the earlier end standing, failing the epoch when it was its market's
-//!   first (decision 0182 item 8). The caller gives the dead-man settings and authority the
-//!   session ran with ([`ExecReplayConfig::dead_man`]);
+//!   instant, only where the record after its context is its frame written, or its HTTP request
+//!   asked, on that epoch (decision 0181), and one not sent leaves the earlier end standing,
+//!   failing the epoch when it was its market's first (decision 0182 item 8); one asked over HTTP
+//!   whose result, found by its request's tag, the codec read no final answer in is unanswered
+//!   then, as live (decision 0181 item 4). The caller gives the dead-man settings and authority
+//!   the session ran with ([`ExecReplayConfig::dead_man`]);
 //! - every event the codec pushes is stamped with its input's stamp and handed to the consumer's
 //!   [`ExecHandler`] through the function the live session hands it through: the order
 //!   connection's authentication, the arm's answer, the resync's end and what the event shows of
@@ -275,6 +277,9 @@ pub struct ExecReplay<H> {
     /// the start it was encoded with, until the next record says whether the session wrote it
     /// (decision 0182 item 8).
     refresh: Option<Refreshing>,
+    /// The dead-man refreshes the journal shows asked over HTTP on an open epoch, each with the
+    /// tag its result names it by, until that result is fed (decision 0181 item 4).
+    http_refreshes: Vec<(ConnKey, HttpTag, RpcId)>,
     /// The on-demand resync the codec was just asked, with the epoch it was asked on and its
     /// context's `mono` and `wall`, until the next record says whether the session journaled a
     /// read of it (decision 0171 item 8).
@@ -366,6 +371,7 @@ impl<H: ExecHandler> ExecReplay<H> {
             next: None,
             arm: None,
             refresh: None,
+            http_refreshes: Vec::new(),
             on_demand: None,
             orders,
             stop,
@@ -571,15 +577,24 @@ impl<H: ExecHandler> ExecReplay<H> {
     }
 
     /// The dead-man refresh `refresh` was sent where `record`, the one after its context, is its
-    /// frame written on its epoch; otherwise the session wrote nothing of it, which leaves the
-    /// earlier end standing and fails the epoch when it was its market's first (decision 0182
-    /// items 4 and 7).
+    /// frame written, or its HTTP request asked (decision 0181), on its epoch; otherwise the
+    /// session wrote nothing of it, which leaves the earlier end standing and fails the epoch
+    /// when it was its market's first (decision 0182 items 4 and 7). A request its last check
+    /// then kept from being written was sent as far as this says: its result, journaled, is what
+    /// the codec answers it from, as live.
     fn refresh_written(&mut self, refresh: Refreshing, record: &Record) {
         let Refreshing { key, inst, rpc, at } = refresh;
         let written = matches!(
             record,
-            Record::Outbound { conn, rpc: Some(id), .. } if *conn == key && *id == rpc
+            Record::Outbound { conn, rpc: Some(id), .. }
+            | Record::HttpRequest { conn, rpc: Some(id), .. }
+                if *conn == key && *id == rpc
         );
+        if let Record::HttpRequest { tag, .. } = record
+            && written
+        {
+            self.http_refreshes.push((key, *tag, rpc));
+        }
         let mut gate = self.orders.gate.borrow_mut();
         if written {
             gate.refresh_sent(key.epoch, inst, rpc, at);
@@ -652,6 +667,7 @@ impl<H: ExecHandler> ExecReplay<H> {
     /// Ends epoch `key` of endpoint `endpoint`, the open one or not, and tells the handler, as
     /// live: the order connection's ends its readiness.
     fn end(&mut self, endpoint: usize, key: ConnKey) {
+        self.http_refreshes.retain(|(asked, ..)| *asked != key);
         if self.current(endpoint, key) {
             self.open[endpoint] = None;
             if endpoint == 0 {
@@ -831,6 +847,12 @@ impl<H: ExecHandler> ExecReplay<H> {
             }),
             Err(e) => decoding.http(codec, tag, Err(*e), &mut sink, &mut fx),
         };
+        // A refresh the codec read no final answer of is settled as live settles it.
+        let asked = |(key, t, _): &(ConnKey, HttpTag, RpcId)| (*key, *t) == (stamp.conn, tag);
+        if let Some(at) = self.http_refreshes.iter().position(asked) {
+            let (_, _, rpc) = self.http_refreshes.remove(at);
+            self.orders.gate.borrow_mut().http_done(rpc);
+        }
         self.asked(&mut fx, stamp.conn);
         self.counters.http += 1;
         self.decoded(stamp, fed.is_ok());

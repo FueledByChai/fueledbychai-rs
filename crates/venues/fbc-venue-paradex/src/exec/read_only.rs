@@ -455,7 +455,8 @@ fn login_refusal(
     let (venue_code, raw) = match err {
         LoginError::Failed(failure) => {
             let why = match failure {
-                HttpFailure::NotSent => "the request was never sent",
+                // `Stale` is an order command's alone (decision 0181 item 2).
+                HttpFailure::NotSent | HttpFailure::Stale => "the request was never sent",
                 HttpFailure::TimedOut => "no answer came within the timeout",
                 HttpFailure::Lost => "the connection failed after the request was sent",
             };

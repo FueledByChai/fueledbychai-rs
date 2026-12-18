@@ -42,8 +42,10 @@ use crate::drain_bound::DrainBound;
 use crate::end_cause::{EndCause, VenueClose, ws_cause};
 use crate::epoch::{Admit, Epochs, Input};
 use crate::error::Cause;
+use crate::exec_gate::{At, after};
 use crate::http::{self, Bytes, Response, StatusCode};
 use crate::journal::Journal;
+use crate::last_check::LastCheck;
 use crate::nonce::WallClock;
 use crate::pacing::{Pacer, ReconnectPacing};
 use crate::ratelimit::{RateLimiter, Request};
@@ -935,6 +937,7 @@ impl Core {
                 effect,
                 origin,
                 reported: false,
+                last: None,
             })
             .collect();
         self.run_effects(ws, inputs, effects).await
@@ -945,7 +948,9 @@ impl Core {
     /// ([`http_of`]), so none is charged again (PR #90 Reviewer B B7). `reported` when they are
     /// a command's the handler was told was sent, or an on-demand resync's reads asked before
     /// the session read a drain (decision 0171 item 7), which a drain asked since still executes
-    /// (decision 0169 item 2).
+    /// (decision 0169 item 2). `last` is the last check of the one HTTP request among them, asked
+    /// right before its first byte (decision 0181 item 2) and dropped with it, whether it starts
+    /// or not.
     pub(crate) async fn execute_all_charged(
         &mut self,
         ws: &mut Option<impl Wire>,
@@ -953,10 +958,12 @@ impl Core {
         mut fx: Effects,
         origin: Option<Stamp>,
         reported: bool,
+        mut last: Option<LastCheck>,
     ) -> Result<bool, SessionError> {
         let effects = fx.take().into_iter();
         let effects = effects
             .map(|effect| Due {
+                last: last.take_if(|_| is_http(&effect)),
                 effect,
                 charged: true,
                 origin,
@@ -992,6 +999,7 @@ impl Core {
                 effect,
                 charged,
                 origin,
+                last,
                 ..
             }) = next_admitted(&mut effects, self, key, ws.is_some())
         {
@@ -1068,7 +1076,7 @@ impl Core {
                     self.rates
                         .provider_rejected(Instant::now(), key, charge, retry_after);
                 }
-                (ask @ Effect::Http { .. }, _) => self.ask(inputs, epoch, ask, charged),
+                (ask @ Effect::Http { .. }, _) => self.ask(inputs, epoch, ask, charged, last),
                 // Another connection's, which the session executes there (FBC-tnsf).
                 (
                     other @ (Effect::Send { .. }
@@ -1175,13 +1183,14 @@ impl Core {
                     ends |= ends_epoch(&effect, own);
                     match effect {
                         ask @ Effect::Http { .. } if !ends => {
-                            self.ask(inputs, epoch, ask, false);
+                            self.ask(inputs, epoch, ask, false, None);
                         }
                         effect => effects.push_back(Due {
                             effect,
                             charged: false,
                             origin: Some(stamp),
                             reported: false,
+                            last: None,
                         }),
                     }
                 }
@@ -1189,15 +1198,25 @@ impl Core {
         }
     }
 
-    /// Starts the HTTP request `ask` for the codec of `epoch` ([`start_http`]), journaled as it
-    /// starts, under its class and the epoch that asked; `charged` when it and the connection it
-    /// opens were charged already. One that carries an order-entry request tells `inputs`, so
+    /// Starts the HTTP request `ask` for the codec of `epoch` ([`Core::start_http`]), journaled as
+    /// it starts, under its class and the epoch that asked; `charged` when it and the connection
+    /// it opens were charged already. One that carries an order-entry request tells `inputs`, so
     /// the request's deadline runs from now ([`EpochInputs::asked_rpc`]); one that carries none
-    /// tells `inputs` it was journaled ([`EpochInputs::journaled_read`]).
-    fn ask(&mut self, inputs: &mut dyn EpochInputs, epoch: u32, ask: Effect, charged: bool) {
+    /// tells `inputs` it was journaled ([`EpochInputs::journaled_read`]). `last`, its last check,
+    /// is asked right before its first byte, with its deadline on both clocks counted from now
+    /// (decision 0181 item 2).
+    fn ask(
+        &mut self,
+        inputs: &mut dyn EpochInputs,
+        epoch: u32,
+        ask: Effect,
+        charged: bool,
+        last: Option<LastCheck>,
+    ) {
         // The timeout runs from the ask, so journaling the request counts against it (Codex
         // r4178197281).
         let now = Instant::now();
+        let (at, wall) = self.clock.now();
         let key = ConnKey {
             epoch,
             ..self.current()
@@ -1222,7 +1241,6 @@ impl Core {
             ..
         } = &ask
         {
-            let (at, wall) = self.clock.now();
             // Offered borrowed, so a full journal refuses it before it is cloned (Codex
             // r4178287660).
             if let Some(journal) = &self.journal {
@@ -1241,16 +1259,77 @@ impl Core {
                 inputs.journaled_read();
             }
         }
-        let (rates, connector) = (&self.rates, &self.connector);
-        self.http.extend(start_http(
-            ask,
-            key,
-            now,
-            rates,
-            connector,
-            self.http_max_body,
-            charged,
-        ));
+        let last = last.map(|last| (last, (at, wall)));
+        self.http
+            .extend(self.start_http(ask, key, now, charged, last));
+    }
+
+    /// The request of the HTTP effect `ask`, for the codec of epoch `key`, as it runs beside the
+    /// session until it is answered, fails or times out. Its timeout runs from `now`, when the
+    /// codec asked; one past the end of the clock bounds nothing, so the request is not sent, nor
+    /// is one the runtime cannot make, both before anything is charged (Codex r4179682244), nor
+    /// one the buckets refuse (decision 0030): each comes back as [`HttpFailure::NotSent`]; one
+    /// `charged` already, with the connection it opens ([`http_of`]), is not charged again. A 429
+    /// or 418 to it is counted under the scopes it was charged to. `last`, its last check and the
+    /// instant it was asked on both of the session's clocks, is asked right before its first
+    /// byte, and dropped with a request that does not get that far (decision 0181 item 2). `None`
+    /// for any other effect.
+    fn start_http(
+        &self,
+        ask: Effect,
+        key: ConnKey,
+        now: Instant,
+        charged: bool,
+        last: Option<(LastCheck, At)>,
+    ) -> Option<Pending> {
+        let charges = http_of(&ask);
+        let Effect::Http {
+            tag,
+            req,
+            rpc,
+            timeout,
+            class,
+            ..
+        } = ask
+        else {
+            return None;
+        };
+        let epoch = key.epoch;
+        let deadline = now.checked_add(timeout);
+        let last = last.map(|(last, asked)| last.by(after(asked, timeout)));
+        // The request and the connection it opens are charged together ([`http_of`]). A 429 or
+        // 418 answers the request, so it is counted under the request's scopes alone (Codex
+        // r4179558360).
+        let ready = deadline.zip(http::ready(&req));
+        let (rates, connector) = (self.rates.clone(), self.connector.clone());
+        let go = ready.zip(charges).and_then(|(ready, [r, c])| {
+            let admitted = charged || rates.charge(now, key, &[r, c]).is_ok();
+            admitted.then(|| (ready, rates.scopes(key, &r)))
+        });
+        let max_body = self.http_max_body;
+        Some(Box::pin(async move {
+            let result = match go {
+                Some(((deadline, ready), charged)) => {
+                    // Counted as the status arrives, before a body that may fail is read.
+                    let mut on_status = |status: StatusCode| {
+                        if let 429 | 418 = status.as_u16() {
+                            rates.rejected(charged);
+                        }
+                    };
+                    connector
+                        .http_by(ready, deadline, max_body, &mut on_status, last)
+                        .await
+                }
+                None => Err(HttpFailure::NotSent),
+            };
+            Answered {
+                epoch,
+                tag,
+                rpc,
+                class,
+                result,
+            }
+        }))
     }
 
     /// Stamps an HTTP result as it comes back, under the epoch that asked for it, so it takes
@@ -1429,7 +1508,7 @@ pub(crate) fn frame_of(effect: &Effect, own: StreamId, socket: bool) -> Option<R
 }
 
 /// Whether `effect` is an HTTP request.
-fn is_http(effect: &Effect) -> bool {
+pub(crate) fn is_http(effect: &Effect) -> bool {
     matches!(effect, Effect::Http { .. })
 }
 
@@ -1456,14 +1535,16 @@ pub(crate) struct Due {
     /// asked before the session read a drain (decision 0171 item 7), which a drain asked since
     /// still executes (decision 0169 item 2).
     reported: bool,
+    /// The last check of an order-entry session's HTTP request (decision 0181 item 2).
+    last: Option<LastCheck>,
 }
 
 /// The next of `effects` for `core` to execute: a frame on `core`'s own stream of a socket
 /// endpoint is charged on connection `key` as its turn comes, unless it was already, and one the
 /// buckets refuse is dropped unwritten (decision 0030); an HTTP request is charged as it starts
-/// ([`start_http`]). Once the drain has been asked, the first not of a command reported sent is
-/// dropped unexecuted and uncharged with the rest of the batch behind it, which holds only what
-/// a write took meanwhile, never a command's reported sent; the reconnects among them are noted
+/// ([`Core::start_http`]). Once the drain has been asked, the first not of a command reported
+/// sent is dropped unexecuted and uncharged with the rest of the batch behind it, which holds only
+/// what a write took meanwhile, never a command's reported sent; the reconnects among them are noted
 /// for the drain ([`Core::not_executed`], decision 0169 item 2).
 fn next_admitted(
     effects: &mut VecDeque<Due>,
@@ -1496,70 +1577,6 @@ pub(crate) async fn asked(asked: &mut Option<watch::Receiver<Option<DrainBound>>
     if dropped {
         std::future::pending::<()>().await;
     }
-}
-
-/// The request of the HTTP effect `ask`, for the codec of epoch `key`, as it runs beside the
-/// session until it is answered, fails or times out. Its timeout runs from `now`, when the
-/// codec asked; one past the end of the clock bounds nothing, so the request is not sent, nor is one
-/// the runtime cannot make, both before anything is charged (Codex r4179682244), nor one the
-/// buckets refuse (decision 0030): each comes back as [`HttpFailure::NotSent`]; one `charged`
-/// already, with the connection it opens ([`http_of`]), is not charged again. A 429 or 418 to
-/// it is counted under the scopes it was charged to. `None` for any other effect.
-fn start_http(
-    ask: Effect,
-    key: ConnKey,
-    now: Instant,
-    rates: &RateLimiter,
-    connector: &Connector,
-    max_body: usize,
-    charged: bool,
-) -> Option<Pending> {
-    let charges = http_of(&ask);
-    let Effect::Http {
-        tag,
-        req,
-        rpc,
-        timeout,
-        class,
-        ..
-    } = ask
-    else {
-        return None;
-    };
-    let epoch = key.epoch;
-    let deadline = now.checked_add(timeout);
-    // The request and the connection it opens are charged together ([`http_of`]). A 429 or 418
-    // answers the request, so it is counted under the request's scopes alone (Codex
-    // r4179558360).
-    let ready = deadline.zip(http::ready(&req));
-    let go = ready.zip(charges).and_then(|(ready, [r, c])| {
-        let admitted = charged || rates.charge(now, key, &[r, c]).is_ok();
-        admitted.then(|| (ready, rates.scopes(key, &r)))
-    });
-    let (rates, connector) = (rates.clone(), connector.clone());
-    Some(Box::pin(async move {
-        let result = match go {
-            Some(((deadline, ready), charged)) => {
-                // Counted as the status arrives, before a body that may fail is read.
-                let mut on_status = |status: StatusCode| {
-                    if let 429 | 418 = status.as_u16() {
-                        rates.rejected(charged);
-                    }
-                };
-                connector
-                    .http_by(ready, deadline, max_body, &mut on_status)
-                    .await
-            }
-            None => Err(HttpFailure::NotSent),
-        };
-        Answered {
-            epoch,
-            tag,
-            rpc,
-            class,
-            result,
-        }
-    }))
 }
 
 /// Sends a close frame on connection `key` if the buckets admit it, charged as a control

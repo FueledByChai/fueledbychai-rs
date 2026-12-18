@@ -219,6 +219,11 @@ pub fn order_caps() -> OrderCaps {
     held_caps().exec.unwrap().order
 }
 
+/// The order caps of the test's venue in the toy's HTTP form.
+pub fn http_order_caps() -> OrderCaps {
+    exec_toy::http_order_caps(order_caps())
+}
+
 /// The directory this test binary's leases are taken in.
 pub fn lease_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fbc-runtime-armed-oms-{}", std::process::id()));
@@ -243,6 +248,8 @@ pub struct Oms {
     pub reg: Registry,
     pub resting: ClientOrderId,
     pub amendable: ClientOrderId,
+    /// The caps of the venue it is for.
+    pub caps: OrderCaps,
     cids: Box<dyn FnMut() -> ClientOrderId + Send>,
 }
 
@@ -263,13 +270,31 @@ impl Oms {
         Oms::minting(position, Box::new(cid))
     }
 
+    /// [`Oms::armed_holding`], on the toy's HTTP form.
+    pub fn over_http_holding(position: i64) -> Oms {
+        Oms::of(http_order_caps(), position, Box::new(cid))
+    }
+
+    /// [`Oms::armed`], on the toy's HTTP form.
+    pub fn over_http() -> Oms {
+        Oms::over_http_holding(0)
+    }
+
     /// [`Oms::armed_holding`], every client id it mints, `V-1`'s and `V-2`'s first, taken from
     /// `cids`: a mint of the test's own makes the commands it builds the same on every run
     /// (FBC-qwq's golden).
-    pub fn minting(position: i64, mut cids: Box<dyn FnMut() -> ClientOrderId + Send>) -> Oms {
+    pub fn minting(position: i64, cids: Box<dyn FnMut() -> ClientOrderId + Send>) -> Oms {
+        Oms::of(order_caps(), position, cids)
+    }
+
+    /// [`Oms::minting`], on a venue of `caps`.
+    fn of(
+        caps: OrderCaps,
+        position: i64,
+        mut cids: Box<dyn FnMut() -> ClientOrderId + Send>,
+    ) -> Oms {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let account = format!("acct-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let caps = order_caps();
         let symbol = exec_toy::specs().get(INST_A).unwrap().venue_symbol.clone();
         let keys = LeaseKeys::new("toy", &account, &caps).with_market(INST_A, symbol.clone());
         let limits = MarketCapsConfig {
@@ -347,6 +372,7 @@ impl Oms {
             reg,
             resting,
             amendable,
+            caps,
             cids,
         }
     }
@@ -375,7 +401,7 @@ impl Oms {
             .reg
             .live(self.amendable)
             .unwrap()
-            .amend(&order_caps(), Ticks(130_855), Lots::new(10).unwrap(), false)
+            .amend(&self.caps, Ticks(130_855), Lots::new(10).unwrap(), false)
             .unwrap();
         self.reg.authorize(ACCT, cmd).unwrap()
     }
@@ -383,7 +409,7 @@ impl Oms {
     /// A cancel of the resting `V-1`, built and authorized.
     pub fn cancel(&mut self) -> Authorization {
         let permit = self.reg.cancellable(self.resting).unwrap();
-        let CancelChoice::Send(cmd) = permit.cancel(&order_caps()) else {
+        let CancelChoice::Send(cmd) = permit.cancel(&self.caps) else {
             panic!("a cancel of an acknowledged order is sent");
         };
         self.reg.authorize(ACCT, cmd).unwrap()
@@ -392,7 +418,7 @@ impl Oms {
     /// A cancel of the resting `V-2`, built and authorized.
     pub fn cancel_amendable(&mut self) -> Authorization {
         let permit = self.reg.cancellable(self.amendable).unwrap();
-        let CancelChoice::Send(cmd) = permit.cancel(&order_caps()) else {
+        let CancelChoice::Send(cmd) = permit.cancel(&self.caps) else {
             panic!("a cancel of an acknowledged order is sent");
         };
         self.reg.authorize(ACCT, cmd).unwrap()
@@ -402,7 +428,7 @@ impl Oms {
     #[allow(dead_code)]
     pub fn cancel_many(&mut self) -> Authorization {
         let both = [self.resting, self.amendable];
-        let mut plan = self.reg.cancel_many(&both, &order_caps());
+        let mut plan = self.reg.cancel_many(&both, &self.caps);
         assert!(
             plan.awaiting_ack.is_empty() && plan.refused.is_empty(),
             "{plan:?}"
@@ -421,7 +447,7 @@ impl Oms {
         let CancelEverything::CancelAll {
             command,
             unanswered,
-        } = self.reg.cancel_everything(INST_A, &order_caps())
+        } = self.reg.cancel_everything(INST_A, &self.caps)
         else {
             panic!("0005's I7 guard holds");
         };

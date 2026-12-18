@@ -58,8 +58,14 @@
 //! Version 10 (FBC-8pm, decision 0139) adds a marker and changes nothing else: `CancelOnly`,
 //! marker byte 3, with no field, where the journal's soft limit moved every Quoting market of
 //! the shard to Cancel-only. A version 2 to 9 segment holding it is malformed, and a reader of version 9
-//! refuses a version 10 segment at its header, naming the version. The reader reads versions 2
-//! to 10, so a journal written before reads back unchanged.
+//! refuses a version 10 segment at its header, naming the version.
+//!
+//! Version 11 (FBC-4nfb, decisions 0062 and 0181) adds a reason an HTTP request got no response,
+//! [`HttpFailure::Stale`], as byte 3 after the three before it, and changes nothing else: an
+//! `HttpResult` whose order command's authorization was stale before its first byte was written.
+//! A version 2 to 10 segment holding it is malformed, and a reader of version 10 refuses a
+//! version 11 segment at its header, naming the version. The reader reads versions 2 to 11, so a
+//! journal written before reads back unchanged.
 
 use core::ops::Range;
 
@@ -86,8 +92,9 @@ pub const MAGIC: [u8; 4] = *b"FBCJ";
 /// `StaleAuthorization` reason a write result may be not sent for (FBC-j5bw); version 7 adds the
 /// `RpcTimeout` kind (FBC-0hfl); version 8 adds the `Consumer` kind (FBC-hxkm); version 9 adds
 /// the ingest sequence of a consumer input the shard stamped (FBC-hvqi); version 10 adds the
-/// `CancelOnly` marker (FBC-8pm).
-pub const VERSION: u16 = 10;
+/// `CancelOnly` marker (FBC-8pm); version 11 adds the `Stale` failure an HTTP request may end
+/// with (FBC-4nfb).
+pub const VERSION: u16 = 11;
 /// The oldest format version this crate reads: version 1 is refused (0024).
 pub const OLDEST_READABLE: u16 = 2;
 /// The most bytes one record may redact, its spans and secret header values together.
@@ -123,10 +130,11 @@ const METHODS: [HttpMethod; 4] = [
     HttpMethod::Put,
     HttpMethod::Delete,
 ];
-const FAILURES: [HttpFailure; 3] = [
+const FAILURES: [HttpFailure; 4] = [
     HttpFailure::NotSent,
     HttpFailure::TimedOut,
     HttpFailure::Lost,
+    HttpFailure::Stale,
 ];
 const NOT_SENT: [NotSentReason; 8] = [
     NotSentReason::Disconnected,
@@ -160,6 +168,7 @@ fn failure_byte(v: HttpFailure) -> u8 {
         HttpFailure::NotSent => 0,
         HttpFailure::TimedOut => 1,
         HttpFailure::Lost => 2,
+        HttpFailure::Stale => 3,
     }
 }
 
@@ -1095,7 +1104,11 @@ pub(crate) fn decode_version(body: &[u8], version: u16) -> Result<(Record, Vec<S
                         body_redact,
                     })
                 }
-                1 => Err(d.pick(&FAILURES, "http failure")?),
+                1 => Err(match d.pick(&FAILURES, "http failure")? {
+                    // Version 11's: no writer before it could have written it.
+                    HttpFailure::Stale if version < 11 => return Err("http failure"),
+                    failure => failure,
+                }),
                 _ => return Err("http result"),
             },
         },
@@ -1647,6 +1660,37 @@ mod tests {
         }
     }
 
+    /// FBC-4nfb (decisions 0062 and 0181): an HTTP request whose command's authorization was
+    /// stale before its first byte is a version 11 value, byte 3; a segment of version 10 or
+    /// earlier, which no writer of it could have written it in, refuses it, and reads every
+    /// failure before it as version 11 does.
+    #[test]
+    fn a_stale_http_failure_is_refused_before_version_11() {
+        assert_eq!(VERSION, 11);
+        let body_of = |failure| {
+            let r = Record::HttpResult {
+                stamp: stamp(),
+                tag: HttpTag(1),
+                result: Err(failure),
+            };
+            let mut body = Vec::new();
+            encode(&r, &key(), &mut body).unwrap();
+            (r, body)
+        };
+        let (stale, body) = body_of(HttpFailure::Stale);
+        assert_eq!(body.last(), Some(&3));
+        assert_eq!(decode_version(&body, VERSION).unwrap().0, stale);
+        for version in OLDEST_READABLE..VERSION {
+            assert_eq!(decode_version(&body, version), Err("http failure"));
+        }
+        for failure in FAILURES.into_iter().filter(|f| *f != HttpFailure::Stale) {
+            let (r, body) = body_of(failure);
+            for version in OLDEST_READABLE..=VERSION {
+                assert_eq!(decode_version(&body, version).unwrap().0, r);
+            }
+        }
+    }
+
     #[test]
     fn every_feed_round_trips() {
         let feeds = [
@@ -1834,7 +1878,7 @@ mod tests {
                 "http result",
             ),
             (
-                [&[HTTP_RESULT][..], &[0; 31], &[0; 8], &[1, 3]].concat(),
+                [&[HTTP_RESULT][..], &[0; 31], &[0; 8], &[1, 4]].concat(),
                 "http failure",
             ),
             ([&[CONTROL][..], &[0; 8], &[3]].concat(), "control event"),
@@ -2093,7 +2137,7 @@ mod tests {
     /// markers before it as version 10 does.
     #[test]
     fn a_cancel_only_marker_round_trips_and_is_refused_before_version_10() {
-        assert_eq!(VERSION, 10);
+        assert_eq!(VERSION, 11);
         let record = Record::Marker(Marker::CancelOnly);
         assert_eq!(record.blanked(), record);
         assert!(record.digests(&key()).is_empty());
@@ -2134,7 +2178,7 @@ mod tests {
     /// as it was.
     #[test]
     fn a_stamped_consumer_input_round_trips_with_its_ingest_sequence_from_version_9() {
-        assert_eq!(VERSION, 10);
+        assert_eq!(VERSION, 11);
         let bytes = b"Stop".to_vec();
         for seq in [0, 41, u64::MAX] {
             let record = Record::Consumer {

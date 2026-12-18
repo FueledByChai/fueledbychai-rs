@@ -519,6 +519,7 @@ fn a_refused_login_reports_its_http_status_and_paradexs_error_code_and_message()
 fn a_login_with_no_response_reports_how_the_transport_failed() {
     let cases = [
         (HttpFailure::NotSent, "the request was never sent"),
+        (HttpFailure::Stale, "the request was never sent"),
         (HttpFailure::TimedOut, "no answer came within the timeout"),
         (
             HttpFailure::Lost,

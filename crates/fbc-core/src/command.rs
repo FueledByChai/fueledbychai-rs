@@ -305,7 +305,9 @@ pub enum AckLevel {
 /// Why a command never reached the venue: no byte of it was written to a socket buffer.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum NotSentReason {
-    /// The stream it needs is not connected.
+    /// The stream it needs is not connected; or the HTTP request that carried it ended with no
+    /// byte written, its connection never opened or the session's last check refusing it for
+    /// any reason but its authorization (decision 0181 item 5).
     Disconnected,
     /// The socket's buffer is full.
     Backpressure,
@@ -321,7 +323,8 @@ pub enum NotSentReason {
     /// The signer refused or failed.
     SignFailed,
     /// The order-entry session's re-check of the command's authorization refused it just
-    /// before encoding: its market's state changed since the command was built (the kill
+    /// before encoding, or just before the first byte of the HTTP request that carried it
+    /// (decision 0181 item 2): its market's state changed since the command was built (the kill
     /// switch, a disarm, an arming call), or, for an instrument cancel-all, the guard it was
     /// built under no longer holds (decisions 0060, 0062). Build it again from the market's
     /// state now.

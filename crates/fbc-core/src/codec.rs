@@ -28,7 +28,7 @@ use arrayvec::ArrayVec;
 use compact_str::CompactString;
 
 use crate::caps::{RateCharge, Via};
-use crate::command::{NotSentReason, OrderKind, Tif, VenueCommand};
+use crate::command::{NotSentReason, OrderKind, SubmitOutcome, Tif, VenueCommand};
 use crate::event::{BookId, ExecEvent, MdEvent, RpcId, StreamId, TouchSourceId, VenueMeta};
 use crate::fee::FeeError;
 use crate::ids::{IdError, InstrumentId, VenueOrderId};
@@ -410,16 +410,43 @@ impl fmt::Debug for HttpResponse<'_> {
     }
 }
 
-/// Why an HTTP request got no response.
+/// Why an HTTP request got no response. [`HttpFailure::NotSent`] and [`HttpFailure::Stale`] say
+/// that no byte of the request was written, so the venue never saw it; after
+/// [`HttpFailure::TimedOut`] and [`HttpFailure::Lost`] the venue may have acted on it. What each
+/// says of an order-entry request is [`HttpFailure::outcome`].
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum HttpFailure {
-    /// No byte of the request was written (connect, TLS or proxy failure): the venue never saw
-    /// it.
+    /// No byte of the request was written, for any reason but a stale authorization: its
+    /// connection never opened (a connect, TLS or proxy failure, or its timeout passing
+    /// meanwhile), or the order-entry session's last check before its first byte refused it
+    /// because its epoch had ended or its stream was no longer reported authenticated, its
+    /// deadline had passed, its market was held before its dead-man protection's end, its
+    /// connection's rotation had fallen due, or the session was stopping or draining (decision
+    /// 0181 item 2).
     NotSent,
-    /// The request was written and its timeout passed with no response.
+    /// Its connection opened and its timeout passed with no response: it was written, or may
+    /// have been.
     TimedOut,
-    /// The connection failed after the request was written: the venue may have acted on it.
+    /// Its connection opened and then failed: it was written, or may have been.
     Lost,
+    /// No byte of the request was written: the order-entry session's last check before its
+    /// first byte found the command's authorization stale (decisions 0060 and 0181 item 2).
+    Stale,
+}
+
+impl HttpFailure {
+    /// What this failure says became of the order-entry request it ended, the one mapping every
+    /// codec reports it by (decision 0181 item 5): a stale authorization is
+    /// `NotSent(StaleAuthorization)`, as the check at submit reports it (0062), any other
+    /// request never written `NotSent(Disconnected)`, and one that was or may have been written
+    /// `Unknown`, never resent (0005).
+    pub const fn outcome(self) -> SubmitOutcome {
+        match self {
+            HttpFailure::Stale => SubmitOutcome::NotSent(NotSentReason::StaleAuthorization),
+            HttpFailure::NotSent => SubmitOutcome::NotSent(NotSentReason::Disconnected),
+            HttpFailure::TimedOut | HttpFailure::Lost => SubmitOutcome::Unknown,
+        }
+    }
 }
 
 /// Bytes that came in from a venue, for a codec to name the credentials in before the journal
@@ -544,14 +571,21 @@ pub enum Effect {
         class: TrafficClass,
         charge: RateCharge,
     },
-    /// Make `req`, handing the codec's `on_http` the response with `tag`, or the
-    /// [`HttpFailure`] when none came: `timeout`, which every request has, passing without a
-    /// response is [`HttpFailure::TimedOut`]. `rpc` names an order-entry request (journal and
-    /// rate scope); unlike [`Effect::Send`], its timeout comes back to `on_http`, not
-    /// `on_rpc_timeout`, while the connection epoch that asked lasts. Once that epoch has
-    /// ended, its result is dropped and the runtime hands the request to `on_rpc_timeout` at
-    /// its deadline, `timeout` from when it started, unless `on_http` was already called for
-    /// it (decision 0081).
+    /// Make `req` once, with no retry and no redirect followed, handing the codec's `on_http`
+    /// the response with `tag`, or the [`HttpFailure`] when none came: `timeout`, which every
+    /// request has, passing without a response is [`HttpFailure::TimedOut`], or
+    /// [`HttpFailure::NotSent`] while its connection was still opening. `rpc` names an
+    /// order-entry request (journal and rate scope); unlike [`Effect::Send`], its timeout comes
+    /// back to `on_http`, not `on_rpc_timeout`, while the connection epoch that asked lasts.
+    /// Once that epoch has ended, its result is dropped and the runtime hands the request to
+    /// `on_rpc_timeout` at its deadline, `timeout` from when it started, unless `on_http` was
+    /// already called for it (decision 0081). Which commands may go so is decision 0181's item
+    /// 1: an encode carries one as exactly one request and no frame. No request reaches the
+    /// venue in a known order with another, so what needs an order waits for the first's answer
+    /// (item 7): a venue whose orders go so declares
+    /// [`OrderCaps::cancel_before_ack`](crate::OrderCaps::cancel_before_ack) `false`, and no
+    /// [`RefKind::PlacementNonce`](crate::RefKind::PlacementNonce) among the references its
+    /// cancels name, so a cancel of an order waits for the answer to its place.
     Http {
         tag: HttpTag,
         req: HttpRequest,
@@ -1092,11 +1126,17 @@ pub trait ExecCodec: Send {
     ) -> Result<(), DecodeError>;
     /// Decode the response to an HTTP request the codec asked for, or learn why none came. For
     /// an order-entry request (one with an `rpc`), the call always reports that request's
-    /// outcome: a failure is [`HttpFailure::NotSent`] for `NotSent`, the others `Unknown`, never
-    /// resent; and a response the codec cannot decode is `Unknown` too (the venue may have
-    /// acted), pushed with `Ok`, since the request's timeout is spent and nothing else will
-    /// settle it. `Err` means nothing was pushed ([`ExecSink`]), and is only for a response to a
+    /// outcome: a failure's is [`HttpFailure::outcome`], never resent; and a response the codec
+    /// cannot decode is `Unknown` (the venue may have acted), pushed with `Ok`, since the
+    /// request's timeout is spent and nothing else will settle it: the session takes a dead-man
+    /// refresh this call pushed no final answer for as unanswered once it returns (decision 0181
+    /// item 4). `Err` means nothing was pushed ([`ExecSink`]), and is only for a response to a
     /// request without an `rpc`.
+    ///
+    /// A request's answer comes on a connection of its own, so nothing orders it with the
+    /// frames on the codec's streams: a codec that carries orders over HTTP takes an order's
+    /// event before the answer to its place, and that answer after the order has ended
+    /// (decision 0181).
     fn on_http(
         &mut self,
         tag: HttpTag,
@@ -1353,6 +1393,26 @@ mod tests {
         assert_eq!(table.by_symbol("B-PERP").unwrap().id, InstrumentId::new(3));
         let ids: Vec<u32> = table.iter().map(|s| s.id.get()).collect();
         assert_eq!(ids, [1, 3]);
+    }
+
+    /// Decision 0181 item 5 (FBC-4nfb): the one mapping every codec reports a failed
+    /// order-entry request by. Only a failure that says no byte was written is `NotSent`, with
+    /// the reason the check at submit gives for a stale authorization (0062).
+    #[test]
+    fn an_http_failure_says_what_became_of_the_request_it_ended() {
+        use NotSentReason::{Disconnected, StaleAuthorization};
+        let cases = [
+            (
+                HttpFailure::Stale,
+                SubmitOutcome::NotSent(StaleAuthorization),
+            ),
+            (HttpFailure::NotSent, SubmitOutcome::NotSent(Disconnected)),
+            (HttpFailure::TimedOut, SubmitOutcome::Unknown),
+            (HttpFailure::Lost, SubmitOutcome::Unknown),
+        ];
+        for (failure, outcome) in cases {
+            assert_eq!(failure.outcome(), outcome, "{failure:?}");
+        }
     }
 
     #[test]

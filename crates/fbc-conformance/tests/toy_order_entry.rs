@@ -13,12 +13,13 @@ use fbc_conformance::toy::{
 use fbc_core::{
     AccountKey, AmendOrder, AmendRef, AmendWire, CancelOrder, CancelRef, CancelScope, CancelWire,
     Channel, CidMint, ClientOrderId, CtxCall, DecodeError, Effect, Effects, EncodeCtx,
-    EncodeReceipt, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpTag, Inbound, InboundSpans,
-    InstrumentId, Lots, MonoNs, NamespaceLease, NewOrder, NonceBlock, NotSentReason, OpKind,
-    OrderKind, OrderRef, OrderSigner, PathEdge, PathMark, PathRecorder, PathStage, PathStamps,
-    PlaceWire, QueryOrder, RateCharge, RawFrame, RpcCall, RpcId, Side, Sig, SignError, StreamId,
-    SubmitOutcome, Ticks, TifTag, TimerTag, TrafficClass, VenueCommand, VenueMeta, VenueOrderId,
-    Via, WallNs, encode_cid,
+    EncodeReceipt, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpMethod, HttpRequest, HttpTag,
+    Inbound, InboundSpans, InstrumentId, Lots, MonoNs, NamespaceLease, NewOrder, NonceBlock,
+    NotSentReason, OpKind, OrderCaps, OrderKind, OrderRef, OrderSigner, PathEdge, PathMark,
+    PathRecorder, PathStage, PathStamps, PlaceWire, QueryOrder, RateCharge, RawFrame, RefKind,
+    RpcCall, RpcId, Side, Sig, SignError, StreamId, SubmitOutcome, TagSet, Ticks, TifTag, TimerTag,
+    TrafficClass, VenueCommand, VenueMeta, VenueOrderId, Via, WallNs, WireSlice, WireUrl,
+    encode_cid,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -991,5 +992,161 @@ fn the_dead_man_form_refreshes_each_market_takes_no_arm_and_writes_the_rest_as_t
         let encoded = encode_on(&mut ToyExec::dead_man(Box::new(ToySigner)), &cmd, &ctx());
         assert!(encoded.result.is_ok(), "{cmd:?}: {:?}", encoded.result);
         assert_eq!(encoded.text(), golden, "{cmd:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The HTTP form (decision 0181).
+// ---------------------------------------------------------------------------------------------
+
+/// A synthetic credential in the orders' base path, of no account and no venue.
+const SECRET: &str = "SYNTHETIC-ORDER-PATH-KEY";
+
+/// `suffix` under the base the HTTP form posts its orders under, its credential marked.
+fn orders_at(suffix: &str) -> WireUrl {
+    let head = "https://toy.invalid/v1/";
+    let span = head.len() as u32..(head.len() + SECRET.len()) as u32;
+    WireUrl::redacted(format!("{head}{SECRET}{suffix}"), vec![span]).unwrap()
+}
+
+/// The toy's HTTP form carries each order-affecting command and each dead-man refresh as exactly
+/// one `POST` under its base and no frame: its body the frame the toy writes otherwise, byte for
+/// byte, with that frame's deadline, traffic class and charge, its tag read from its request
+/// alone; an arm, a query and a fee query stay the frames they were; and what the toy refuses it
+/// refuses alike, with no effect.
+#[test]
+fn the_http_form_posts_each_order_and_refresh_once_as_the_frame_the_toy_writes_otherwise() {
+    let http = |dead_man: bool| {
+        let signer = Box::new(ToySigner);
+        let codec = match dead_man {
+            true => ToyExec::dead_man(signer),
+            false => ToyExec::new(signer),
+        };
+        codec.orders_over_http(orders_at(""))
+    };
+    let limits = toy::caps().limits;
+    let mut posted = std::collections::HashSet::new();
+    let refreshes = [
+        (
+            refresh(INST_A, toy::DEAD_MAN_MIN_TTL),
+            "deadman|rpc=11|sym=TOYA-PERP|ttl=5000".to_owned(),
+        ),
+        (
+            refresh(INST_B, toy::DEAD_MAN_MAX_TTL),
+            "deadman|rpc=11|sym=TOYB-PERP|ttl=900000".to_owned(),
+        ),
+    ];
+    let refreshes = refreshes.into_iter().map(|case| (true, case));
+    for (dead_man, (cmd, golden)) in sent()
+        .into_iter()
+        .map(|case| (false, case))
+        .chain(refreshes)
+    {
+        let as_frame = match dead_man {
+            true => encode_on(&mut ToyExec::dead_man(Box::new(ToySigner)), &cmd, &ctx()),
+            false => encode(&cmd),
+        };
+        let encoded = encode_on(&mut http(dead_man), &cmd, &ctx());
+        assert_eq!(encoded.result, as_frame.result, "{cmd:?}");
+        assert_eq!(encoded.marks, as_frame.marks, "{cmd:?}");
+        let frames = matches!(
+            cmd,
+            VenueCommand::ArmCancelOnDisconnect(_)
+                | VenueCommand::Query(_)
+                | VenueCommand::FeeQuery
+        );
+        if frames {
+            assert_eq!(encoded.fx, as_frame.fx, "{cmd:?}");
+            continue;
+        }
+        let [Effect::Send { charge, class, .. }] = as_frame.fx.as_slice() else {
+            panic!("{:?}", as_frame.fx);
+        };
+        let request = Effect::Http {
+            tag: HttpTag(toy::ORDER_TAGS + RPC.0),
+            req: HttpRequest {
+                method: HttpMethod::Post,
+                url: orders_at("/order"),
+                headers: Vec::new(),
+                body: WireSlice::plain(golden.into_bytes()),
+            },
+            rpc: Some(RPC),
+            timeout: RPC_TIMEOUT,
+            class: *class,
+            charge: *charge,
+        };
+        assert_eq!(encoded.fx, [request], "{cmd:?}");
+        assert_eq!(*class, cmd.traffic_class(), "{cmd:?}");
+        assert!(limits.iter().any(|l| l.counts(charge, Via::Http)));
+        posted.insert(std::mem::discriminant(&cmd));
+    }
+    assert_eq!(posted.len(), 7, "every order command kind and the refresh");
+    for (dead_man, cmd, why) in [
+        (
+            false,
+            VenueCommand::CancelAll(CancelScope::Account),
+            NotSentReason::Unsupported,
+        ),
+        (
+            false,
+            refresh(INST_A, toy::DEAD_MAN_MIN_TTL),
+            NotSentReason::Unsupported,
+        ),
+        (
+            true,
+            VenueCommand::ArmCancelOnDisconnect(true),
+            NotSentReason::Unsupported,
+        ),
+        (
+            true,
+            refresh(INST_A, std::time::Duration::from_secs(1)),
+            NotSentReason::Unencodable,
+        ),
+        (
+            false,
+            VenueCommand::CancelMany(vec![by_nonce()]),
+            NotSentReason::Unsupported,
+        ),
+    ] {
+        let refused = encode_on(&mut http(dead_man), &cmd, &ctx());
+        assert_eq!(refused.result, Err(why), "{cmd:?}");
+        assert!(refused.fx.is_empty(), "{cmd:?}");
+    }
+    // The last, an item naming its order by its placement nonce alone, the toy writes as a frame.
+    assert!(
+        encode(&VenueCommand::CancelMany(vec![by_nonce()]))
+            .result
+            .is_ok()
+    );
+}
+
+/// A cancel a batch can name only by its order's placement nonce: one the venue has not
+/// acknowledged.
+fn by_nonce() -> CancelOrder {
+    CancelOrder {
+        placement_nonce: Some(98),
+        ..cancel(OrderRef::Client(cid(5)), INST_A, Side::Buy)
+    }
+}
+
+/// Decision 0181 item 7: the caps of the toy's HTTP form, whatever form they are taken from, let
+/// no cancel go before its order's acknowledgement: none is declared, and no cancel, single or
+/// in a batch, names an order by its placement nonce, which needs none. Nothing else differs.
+#[test]
+fn the_http_forms_caps_let_no_cancel_before_its_orders_acknowledgement() {
+    for form in [toy::caps(), toy::dead_man_caps()] {
+        let order = form.exec.unwrap().order;
+        let http = toy::http_order_caps(order.clone());
+        assert!(order.cancel_before_ack && !http.cancel_before_ack);
+        let batch = http.batch_cancel.unwrap();
+        assert!(http.cancel_refs == TagSet::of(&[RefKind::Venue, RefKind::Client]));
+        assert!(batch.refs == TagSet::of(&[RefKind::Venue]));
+        let back = OrderCaps {
+            cancel_before_ack: order.cancel_before_ack,
+            cancel_refs: order.cancel_refs,
+            batch_cancel: order.batch_cancel,
+            ..http
+        };
+        assert_eq!(back, order);
     }
 }

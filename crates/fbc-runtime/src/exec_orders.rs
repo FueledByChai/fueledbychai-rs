@@ -273,6 +273,8 @@ pub(crate) struct Shared {
     bound: ReservedBound,
     /// The submissions refused for want of room in the queue.
     backpressured: Cell<u64>,
+    /// The HTTP requests their last check kept from being written (decision 0181 item 2).
+    last_check_refusals: Cell<u64>,
     /// Where such a refusal is journaled as a write result, once the consumer sets a journal.
     journal: RefCell<Option<Journal>>,
     /// The connection epoch the session is in, or waits to open: the one a refusal is journaled
@@ -324,6 +326,7 @@ impl Shared {
             queue: RefCell::default(),
             bound,
             backpressured: Cell::new(0),
+            last_check_refusals: Cell::new(0),
             journal: RefCell::new(None),
             conn: Cell::new(ConnKey { conn: 0, epoch: 0 }),
             kept: Cell::new(None),
@@ -450,6 +453,17 @@ impl Shared {
     /// The submissions refused because the commands waiting filled their bound.
     pub(crate) fn backpressured(&self) -> u64 {
         self.backpressured.get()
+    }
+
+    /// A request's last check kept it from being written ([`crate::last_check`]).
+    pub(crate) fn count_last_check_refusal(&self) {
+        self.last_check_refusals
+            .set(self.last_check_refusals.get() + 1);
+    }
+
+    /// The HTTP requests their last check kept from being written.
+    pub(crate) fn last_check_refusals(&self) -> u64 {
+        self.last_check_refusals.get()
     }
 
     /// Whether a command waits.
