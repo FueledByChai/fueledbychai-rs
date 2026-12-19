@@ -1,0 +1,8 @@
+{
+  "error": "REGION_RESTRICTED",
+  "message": "Trading is not available in your region.",
+  "statusCode": 451,
+  "details": {
+    "reason": "app_geo_block"
+  }
+}

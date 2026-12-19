@@ -1,0 +1,6 @@
+GET https://staging.apimonaco.xyz/api/v1/orders/0d0e0000-0000-4000-8000-000000000001
+User-Agent: fbc-venue-monaco
+[redacted] X-Monaco-PublicKey: 60f5b9493b7e0dfc515c8fed246b9026eb0256ee1570450c1aef87cbf0fef47c
+X-Monaco-Timestamp: 1790000000123
+[redacted] X-Monaco-Signature: 9540a11e1c44f0067f436a37a2d9cab1f18b709317a55370eaca17816f361e22b5234a3bbfd08693bcb9d47d6958f36f68b881c6dad3a07c20c0b700d894c10d
+

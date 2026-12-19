@@ -115,7 +115,7 @@
 mod bbo;
 mod channel;
 mod depth;
-mod json;
+pub(crate) mod json;
 mod stats;
 mod status;
 mod trades;

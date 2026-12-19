@@ -1,0 +1,5 @@
+{
+  "error": "UNAUTHORIZED",
+  "message": "Unauthorized: made-up reason",
+  "statusCode": 401
+}

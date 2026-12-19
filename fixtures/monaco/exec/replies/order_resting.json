@@ -1,0 +1,22 @@
+{
+  "id": "0d0e0000-0000-4000-8000-000000000001",
+  "tradingPairId": "5f0e0000-0000-4000-8000-000000000001",
+  "orderType": "LIMIT",
+  "side": "BUY",
+  "price": "62000.50",
+  "quantity": "0.00150",
+  "filledQuantity": "0",
+  "averageFillPrice": null,
+  "status": "SUBMITTED",
+  "tradingMode": "MARGIN",
+  "timeInForce": "GTC",
+  "createdAt": "2026-09-21T14:13:20.123456Z",
+  "updatedAt": "2026-09-21T14:13:20.123456Z",
+  "marginAccountId": "acc00000-0000-4000-8000-000000000001",
+  "leverage": "10",
+  "reduceOnly": false,
+  "clientOrderId": "00SKtpk7pg2aj2IrCnsJ2",
+  "postOnly": true,
+  "version": 918342,
+  "origin": "USER"
+}

@@ -1,0 +1,8 @@
+POST https://staging.apimonaco.xyz/api/v1/orders
+User-Agent: fbc-venue-monaco
+Content-Type: application/json
+[redacted] X-Monaco-PublicKey: 60f5b9493b7e0dfc515c8fed246b9026eb0256ee1570450c1aef87cbf0fef47c
+X-Monaco-Timestamp: 1790000000123
+[redacted] X-Monaco-Signature: 32c385f74179d6db625bda8c1c1b055e3f4b2019600a0cc2c3b0f08db0dadfb4d7720c3403e8954c47662de3ea922860bccfaf27fef799782437c49b938f0104
+
+{"tradingPairId":"5f0e0000-0000-4000-8000-000000000001","orderType":"LIMIT","side":"BUY","price":"62000.51","quantity":"0.0015","tradingMode":"MARGIN","marginMode":"ISOLATED","leverage":"10","timeInForce":"IOC","postOnly":false,"reduceOnly":false,"clientOrderId":"00SKtpk7pg2aj2IrCnsJ2","idempotencyKey":"00SKtpk7pg2aj2IrCnsJ2"}

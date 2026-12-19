@@ -1,7 +1,7 @@
 //! What Monaco offers, and the limits it enforces (decision 0003: each value cites its source;
-//! decision 0015: order and fill capabilities are declared together or not at all, and this crate
+//! decision 0015: order and fill capabilities are declared together or not at all, and the factory
 //! declares none; decision 0180 item 7: `exec: None` and `Readiness::Record` until its order entry
-//! is built).
+//! is built). What order entry will declare is [`exec::caps`](crate::exec::caps).
 //!
 //! The market-data feeds are those the codec in `md/` decodes from the public WebSocket
 //! (FBC-e25h): the `depth` book, the `bbo` touch, `trades`, and `market_stats` (mark, index,
@@ -83,9 +83,9 @@ pub(crate) const BBO_CHANNEL: &str = "bbo";
 const DEPTH_BATCH: Duration = Duration::from_millis(100);
 
 /// Inbound frames one connection may send: 20 a second sustained, a burst of 1,200 [WS].
-const FRAME_BURST: u32 = 1_200;
+pub(crate) const FRAME_BURST: u32 = 1_200;
 /// The window [`FRAME_BURST`] is declared over: the burst at the sustained rate.
-const FRAME_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const FRAME_WINDOW: Duration = Duration::from_secs(60);
 
 /// New connections a minute per client address [WS].
 const CONNECTS_PER_MINUTE: u32 = 6;

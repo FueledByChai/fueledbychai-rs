@@ -1,4 +1,5 @@
-//! Reading the fields of Monaco's market-data frames. Keys are snake_case, every decimal is a
+//! Reading the fields of Monaco's market-data frames, and the values of its order answers
+//! (`crate::exec`, whose rule for `null` is its own). Keys are snake_case, every decimal is a
 //! JSON string, and a time is an integer of epoch milliseconds or an RFC 3339 string, as each
 //! field says (Monaco's market-data channel reference,
 //! <https://docs.0xmonaco.com/reference/details/ws-market.md>, Conventions).

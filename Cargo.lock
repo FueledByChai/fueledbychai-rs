@@ -725,6 +725,7 @@ dependencies = [
  "fbc-conformance",
  "fbc-core",
  "fbc-journal",
+ "fbc-oms",
  "fbc-runtime",
  "hmac",
  "k256",

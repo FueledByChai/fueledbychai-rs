@@ -4,11 +4,18 @@
 //! written in the crate's source: Monaco's testnet and mainnet hosts are named in the fixture
 //! READMEs (`fixtures/monaco/rest/README.md`, `fixtures/monaco/md/README.md`) and used as
 //! configuration values in the tests.
+//!
+//! The two settings of an order, its leverage and margin mode, are read here too
+//! ([`OrderSettings`]), for [`exec`](crate::exec) alone: the factory's schema lists neither while
+//! it builds no order entry (decision 0180 item 7).
 
 use core::time::Duration;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use fbc_core::{ConfigError, ConfigScope, FieldSpec, FieldUnit, VenueConfig};
+use rust_decimal::Decimal;
+
+use crate::discover::plain_decimal;
 
 /// The REST origin: scheme, host and optional port, nothing more. HTTPS, or plain HTTP to a
 /// loopback host for a test stub. Every route this crate calls is under `/api/v1` on it
@@ -62,6 +69,80 @@ pub(crate) const SCHEMA: &[FieldSpec] = &[
               reconnect",
     },
 ];
+
+/// The leverage every order that may open a position states, a decimal from 1 to 100 in plain
+/// digits (`10`, `2.5`). Monaco requires it on a perpetual's order that is not reduce-only and
+/// refuses, never caps, one above the order's risk tier (Monaco's order fields page,
+/// <https://docs.0xmonaco.com/reference/details/order-fields.md>, Perps fields).
+///
+/// The two bounds are ours, against a mistyped value: no page states any for the field. 1 is the
+/// `minLeverage` its OpenAPI document shows for a pair, and 100 the highest "Max leverage" its
+/// markets page lists (<https://docs.0xmonaco.com/markets.md>, read 2026-12-17). A pair's own
+/// highest is Monaco's to refuse.
+pub const KEY_LEVERAGE: &str = "monaco.leverage";
+/// The margin mode every order states: `isolated` or `cross`. Monaco takes one mode a market for
+/// each margin account (the same page).
+pub const KEY_MARGIN_MODE: &str = "monaco.margin_mode";
+
+/// The schema entries of the two order settings, for order entry to list (FBC-rpu3); the factory
+/// does not list them while nothing it builds reads them.
+pub const ORDER_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        key: KEY_LEVERAGE,
+        scope: ConfigScope::Account,
+        unit: FieldUnit::Dimensionless,
+        doc: "the leverage of every order that may open a position: a decimal from 1 to 100 in \
+              plain digits (e.g. 10)",
+    },
+    FieldSpec {
+        key: KEY_MARGIN_MODE,
+        scope: ConfigScope::Account,
+        unit: FieldUnit::Dimensionless,
+        doc: "the margin mode of every order: isolated or cross",
+    },
+];
+
+/// The order settings and the REST timeout, read and checked.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) struct OrderSettings {
+    /// With no zeros after its last digit.
+    pub leverage: Decimal,
+    /// As Monaco writes it.
+    pub margin_mode: &'static str,
+    /// How long a request waits.
+    pub rest_timeout: Duration,
+}
+
+impl OrderSettings {
+    /// Every key, each checked.
+    pub fn read(cfg: &VenueConfig) -> Result<OrderSettings, ConfigError> {
+        let leverage = cfg
+            .get(KEY_LEVERAGE)
+            .ok_or(ConfigError::Missing(KEY_LEVERAGE))?;
+        let leverage = plain_decimal(leverage)
+            .filter(|l| (Decimal::ONE..=Decimal::ONE_HUNDRED).contains(l))
+            .ok_or(ConfigError::Invalid {
+                key: KEY_LEVERAGE,
+                reason: "not a decimal from 1 to 100 in plain digits",
+            })?;
+        let margin_mode = match cfg.get(KEY_MARGIN_MODE) {
+            Some("isolated") => "ISOLATED",
+            Some("cross") => "CROSS",
+            Some(_) => {
+                return Err(ConfigError::Invalid {
+                    key: KEY_MARGIN_MODE,
+                    reason: "neither isolated nor cross",
+                });
+            }
+            None => return Err(ConfigError::Missing(KEY_MARGIN_MODE)),
+        };
+        Ok(OrderSettings {
+            leverage: leverage.normalize(),
+            margin_mode,
+            rest_timeout: millis(cfg, KEY_REST_TIMEOUT)?,
+        })
+    }
+}
 
 /// A configuration read and checked.
 #[derive(Clone, Eq, PartialEq, Debug)]
