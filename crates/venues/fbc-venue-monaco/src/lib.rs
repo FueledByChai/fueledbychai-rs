@@ -1,9 +1,9 @@
-//! The Monaco venue adapter: its configuration, instrument discovery and public market data,
-//! with no order entry (decision 0180).
+//! The Monaco venue adapter: its configuration, instrument discovery and public market data, and
+//! the signer and sign-in order entry will use, with no order entry yet (decision 0180).
 //!
 //! Its capabilities declare `exec: None` (decision 0015) and
 //! [`Readiness::Record`](fbc_core::Readiness) (decision 0180 item 7): [`Monaco`] builds no
-//! order-entry codec, plans no order-entry connection and takes no credential. What the factory
+//! order-entry codec, plans no order-entry connection and reads no credential. What the factory
 //! does:
 //!
 //! - [`caps`](VenueFactory::caps): the matching values Monaco documents, the market-data feeds
@@ -21,16 +21,27 @@
 //!   ([`BOOK_DEPTH`]), the touch ([`TOUCH_BBO`]), trades, mark, index, funding and stats, and
 //!   each subscribed market's trading status (decision 0130).
 //!
-//! # Sessions
+//! # Signing in
+//!
+//! [`sign`] signs Monaco's requests and its WebSocket's `Authenticate` with a session key, and
+//! the sign-in's message with the agent's wallet. [`auth`] runs the delegated agent's sign-in and
+//! refreshes as effects, and gives the session that signs as the owner (decision 0184). Nothing
+//! uses either yet: the order-entry codec will (FBC-7pvr, FBC-rpu3). So the factory lists none of
+//! the keys [`auth`] reads ([`auth::FIELDS`]), and neither the capabilities, discovery nor market
+//! data reads one.
+//!
+//! # Trading hours
 //!
 //! Monaco lists crypto, equities, commodities and fx pairs, and a pair states no trading hours,
 //! so no draft carries a session calendar: none is guessed from a pair's `category`. A market's
 //! hours show in its trading status instead, which the market-data codec reports as it changes.
 
+pub mod auth;
 mod caps;
 mod config;
 pub mod discover;
 mod md;
+pub mod sign;
 
 use std::collections::BTreeSet;
 
@@ -51,7 +62,8 @@ pub const BOOK_DEPTH: BookId = BookId(0);
 /// The `bbo` channel's touch: the one touch source a market has.
 pub const TOUCH_BBO: TouchSourceId = TouchSourceId(0);
 
-/// The Monaco venue: configuration, discovery and public market data, no order entry yet.
+/// The Monaco venue: configuration, discovery and public market data. It has no order entry yet,
+/// though [`auth`] and [`sign`] hold the sign-in it will use.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct Monaco;
 
@@ -109,7 +121,7 @@ impl VenueFactory for Monaco {
     }
 
     /// None: no order entry (decisions 0015 and 0180 item 7); the credentials are dropped, and
-    /// so zeroed, unread.
+    /// so zeroed, unread. The codec that will drive [`auth::SignInCycle`] is FBC-rpu3's.
     fn exec_codec(
         &self,
         _cfg: &VenueConfig,
@@ -118,7 +130,7 @@ impl VenueFactory for Monaco {
         None
     }
 
-    /// None: it takes no credentials yet.
+    /// None: no connection is tested yet, and the credentials are dropped, and so zeroed, unread.
     fn test_connection(
         &self,
         _cfg: &VenueConfig,

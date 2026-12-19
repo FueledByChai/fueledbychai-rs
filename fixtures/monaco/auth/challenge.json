@@ -1,0 +1,5 @@
+{
+  "nonce": "made-up-nonce-0001",
+  "message": "Sign this message to authenticate with a made-up \"Monaco\".\n\nWallet: 0x12d811D36622a9F9F32180275730EF545Fb5E072\nSession key: f3106e5093a5f5252d003591c6df6aef6b4a3a721b840496a74695b2a059e60c\nNonce: made-up-nonce-0001\nIssued: 2026-09-21T14:13:20Z — good for five minutes",
+  "expiresAt": 1790000300
+}
