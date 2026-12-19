@@ -169,7 +169,7 @@ pub enum Step {
     /// The session is live, and is refreshed after this long.
     SignedIn(Duration),
     /// The session from before the opening, or before a refresh that failed, stands, and is
-    /// refreshed after this long.
+    /// refreshed after this long. So does one whose refresh timer fired before the wait was over.
     Kept(Duration),
     /// The session has its new expiry, and is refreshed again after this long.
     Refreshed(Duration),

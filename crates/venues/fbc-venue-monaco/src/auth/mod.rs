@@ -56,7 +56,8 @@ pub use cycle::{Session, SessionNumber, SignInCycle};
 pub use step::{Failure, Round, Step, Then, Why};
 
 /// The credential key of the agent wallet's private key: `0x` and 64 hex digits, as a wallet
-/// exports it. It signs one message a sign-in, and nothing else here.
+/// exports it. It signs one message a sign-in, and nothing else here. Monaco writes most of that
+/// message unchecked, so the wallet is to be used for nothing else (decision 0184 item 6).
 pub const AGENT_WALLET_KEY: &str = "monaco.agent_wallet_key";
 /// The credential key of the session seed: 32 random bytes as 64 hex digits, with no `0x`. Every
 /// session key is derived from it (decision 0184), so it ranks with the wallet's key, and must

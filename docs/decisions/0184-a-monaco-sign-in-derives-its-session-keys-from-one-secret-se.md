@@ -35,13 +35,17 @@ the agent's own, then the one that acts for the owner (0180 item 3).
    the agent wallet's key, is refused.
 5. **Two identifying values stay readable in the journal, because the answers are judged by them**
    (0028): the session public key inside the message the wallet signs, with the character on each
-   side of it, and the owner's Monaco id. Neither opens anything without a private key. The client
-   id, timestamps, expiries, whether a delegation is active, and a refusal's code stay readable too.
-   Every other value is kept only as a keyed hash: signatures, public keys in headers and bodies,
-   the nonce, the rest of the message, the agent's address, names, and every other id.
-6. **The wallet signs only a message that names this sign-in's own session key** and has not
-   expired. Monaco does not publish the message's text, so the rest of it is not checked. What it
-   can do is limited by the form of the signature (EIP-191), which no transaction has.
+   side of it, and the owner's Monaco id. Neither opens anything without a private key. Field names,
+   the client id, timestamps, expiries and whether a delegation is active stay readable too, and so
+   does a refusal's code: up to 40 capitals, digits and underscores under a name Monaco uses for
+   one. Every other value is kept only as a keyed hash: signatures, public keys in headers and
+   bodies, the nonce, the rest of the message, the agent's address, names, and every other id.
+6. **The wallet signs only a message that names this sign-in's own session key**, is at most 4,096
+   bytes long and has not expired. Monaco does not publish the message's text, so the rest of it is
+   not checked. Whoever can answer as Monaco can therefore have the wallet sign any text that holds
+   that key. The form of the signature (EIP-191) is one no transaction has, but such a text could be
+   a login to another site. So the agent's wallet is used for signing in to Monaco and for nothing
+   else.
 
 ## Alternatives
 
@@ -60,7 +64,7 @@ the agent's own, then the one that acts for the owner (0180 item 3).
 
 ## Consequences
 
-- The owner makes one more secret for each agent wallet.
+- The owner makes one more secret for each agent wallet, and keeps that wallet for Monaco alone.
 - The journal records when each sign-in started. The journal and the seed together give every
   session key of that journal, so they are not stored in the same place. The journal alone gives
   none.

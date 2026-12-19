@@ -1110,11 +1110,42 @@ fn a_session_past_its_expiry_ends_and_signs_in_again() {
         let _ = rig.answer(503, "");
         assert_eq!(rig.fire(), Step::Kept(WAIT));
         let (tag, _) = rig.timer.unwrap();
+        rig.advance(WAIT);
         rig.wall = EXPIRES.0 + late;
         assert_eq!(rig.expires().is_some(), late < 0);
         assert_eq!(rig.fire_tag(tag), Step::Asked(step));
         assert_eq!(rig.expires().is_some(), late < 0);
     }
+}
+
+/// A refresh timer cut short at the expiry fires with the wall clock still behind it: what is left
+/// is waited for again, and no refresh goes out sooner than the wait after the last try.
+#[test]
+fn a_timer_that_fires_with_the_wall_clock_behind_asks_for_no_refresh_too_soon() {
+    const BEHIND: i64 = 1_000;
+    let mut rig = Rig::refreshing();
+    rig.advance(LEAD - secs(2));
+    let _ = rig.no_answer(HttpFailure::TimedOut);
+    assert_eq!(rig.fire(), Step::Kept(secs(2)), "to the expiry");
+    let asked = rig.requests.len();
+    rig.wall -= BEHIND;
+    let left = Duration::from_nanos(BEHIND as u64);
+    assert_eq!(rig.fire(), Step::Kept(left));
+    assert_eq!(rig.requests.len(), asked, "nothing is asked for");
+    assert_eq!(rig.expires(), Some(EXPIRES));
+    assert_eq!(rig.fire(), Step::Asked(Round::Challenge));
+    assert_eq!(rig.started, EXPIRES.0);
+
+    // With the clock held back for longer than the wait, the refresh goes out at the wait.
+    let mut rig = Rig::refreshing();
+    rig.advance(LEAD - secs(2));
+    let _ = rig.no_answer(HttpFailure::TimedOut);
+    let failed_at = rig.mono;
+    assert_eq!(rig.fire(), Step::Kept(secs(2)));
+    rig.wall -= 60 * SECOND;
+    assert_eq!(rig.fire(), Step::Kept(WAIT - secs(2)));
+    assert_eq!(rig.fire(), Step::Asked(Round::Refresh));
+    assert_eq!(rig.mono, failed_at + 5 * SECOND as u64);
 }
 
 /// Refreshes that fail to the end, each answered after a while or not at all: each is asked for no
