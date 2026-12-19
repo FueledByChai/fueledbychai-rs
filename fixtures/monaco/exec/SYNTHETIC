@@ -1,0 +1,18 @@
+Synthetic order requests and answers (decision 0009). Nothing in this directory was received from
+Monaco, sent to it, or belongs to an account.
+
+- requests/oracle.py wrote every file of requests/. Each is signed with the owner's session key that
+  fixtures/monaco/signing/derived.tsv gives for the instant 1790000000123456789, derived there from
+  a synthetic seed; fixtures/monaco/signing/SYNTHETIC says where that seed comes from.
+- Every file of replies/ is one answer, hand-built in the shape Monaco publishes for that request;
+  README.md cites the source of each.
+- Every id is made up and patterned: orders are 0d0e0000-0000-4000-8000-<n>, the margin account
+  acc00000-0000-4000-8000-000000000001, its risk bucket b0c00000-0000-4000-8000-000000000001, and
+  the delegation de1e0000-0000-4000-8000-000000000001, as in fixtures/monaco/auth/. The pairs are
+  those of fixtures/monaco/rest/.
+- The client id is the one fbc-core gives the first order of the made-up namespace 7 at that
+  instant.
+- The prices, quantities, versions, texts and instants are made up.
+
+This marker covers fixtures/monaco/exec/ and the two directories in it. Recorded Monaco answers
+never go here.

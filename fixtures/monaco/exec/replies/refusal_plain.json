@@ -1,0 +1,5 @@
+{
+  "error": "BAD_REQUEST",
+  "message": "Bad request: Order is already cancelled",
+  "statusCode": 400
+}

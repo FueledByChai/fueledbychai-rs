@@ -1,6 +1,6 @@
 [package]
 name = "fbc-venue-monaco"
-description = "Monaco venue adapter: instrument discovery from its trading pairs; public market data from its WebSocket (book, touch, trades, mark, index, funding, stats and trading status); and the signer and delegated agent's sign-in that order entry will use. Order entry is not enabled."
+description = "Monaco venue adapter: instrument discovery from its trading pairs; public market data from its WebSocket (book, touch, trades, mark, index, funding, stats and trading status); and the signer, delegated agent's sign-in and signed order requests that order entry will use. Order entry is not enabled."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -34,6 +34,8 @@ zeroize.workspace = true
 fbc-book = { path = "../../fbc-book" }
 fbc-conformance = { path = "../../fbc-conformance" }
 fbc-journal = { path = "../../fbc-journal" }
+# The registry an order's answers and events are applied to in tests/exec_replies.rs (FBC-7pvr).
+fbc-oms = { path = "../../fbc-oms" }
 fbc-runtime = { path = "../../fbc-runtime" }
 # The sign-in's leak test reads every record the log facade emits, at TRACE (FBC-z72t).
 log = { workspace = true, features = ["std"] }

@@ -1,5 +1,6 @@
 //! The Monaco venue adapter: its configuration, instrument discovery and public market data, and
-//! the signer and sign-in order entry will use, with no order entry yet (decision 0180).
+//! the signer, sign-in and order requests that order entry will use, which the factory does not
+//! offer yet (decision 0180).
 //!
 //! Its capabilities declare `exec: None` (decision 0015) and
 //! [`Readiness::Record`](fbc_core::Readiness) (decision 0180 item 7): [`Monaco`] builds no
@@ -25,10 +26,15 @@
 //!
 //! [`sign`] signs Monaco's requests and its WebSocket's `Authenticate` with a session key, and
 //! the sign-in's message with the agent's wallet. [`auth`] runs the delegated agent's sign-in and
-//! refreshes as effects, and gives the session that signs as the owner (decision 0184). Nothing
-//! uses either yet: the order-entry codec will (FBC-7pvr, FBC-rpu3). So the factory lists none of
-//! the keys [`auth`] reads ([`auth::FIELDS`]), and neither the capabilities, discovery nor market
-//! data reads one.
+//! refreshes as effects, and gives the session that signs as the owner (decision 0184).
+//!
+//! # Order requests
+//!
+//! [`exec`] says what Monaco's order entry can do, writes each command as one signed HTTP request
+//! and reads what each answer means (decision 0181). The codec that will drive it and the sign-in,
+//! with the private stream and the resync, is FBC-rpu3's. Until then the factory offers none of it,
+//! so it lists none of the keys [`auth`] and [`exec`] read ([`auth::FIELDS`], [`exec::FIELDS`]),
+//! and neither its capabilities, discovery nor market data reads one.
 //!
 //! # Trading hours
 //!
@@ -40,6 +46,7 @@ pub mod auth;
 mod caps;
 mod config;
 pub mod discover;
+pub mod exec;
 mod md;
 pub mod sign;
 
@@ -62,8 +69,8 @@ pub const BOOK_DEPTH: BookId = BookId(0);
 /// The `bbo` channel's touch: the one touch source a market has.
 pub const TOUCH_BBO: TouchSourceId = TouchSourceId(0);
 
-/// The Monaco venue: configuration, discovery and public market data. It has no order entry yet,
-/// though [`auth`] and [`sign`] hold the sign-in it will use.
+/// The Monaco venue: configuration, discovery and public market data. It offers no order entry yet,
+/// though [`auth`], [`sign`] and [`exec`] hold the sign-in and the order requests it will use.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct Monaco;
 
@@ -121,7 +128,8 @@ impl VenueFactory for Monaco {
     }
 
     /// None: no order entry (decisions 0015 and 0180 item 7); the credentials are dropped, and
-    /// so zeroed, unread. The codec that will drive [`auth::SignInCycle`] is FBC-rpu3's.
+    /// so zeroed, unread. The codec that will drive [`auth::SignInCycle`] and
+    /// [`exec::MonacoOrders`] is FBC-rpu3's.
     fn exec_codec(
         &self,
         _cfg: &VenueConfig,

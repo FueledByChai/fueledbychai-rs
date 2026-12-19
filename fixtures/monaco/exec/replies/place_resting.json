@@ -1,0 +1,14 @@
+{
+  "orderId": "0d0e0000-0000-4000-8000-000000000001",
+  "status": "SUCCESS",
+  "message": "Order created successfully",
+  "matchResult": {
+    "tradesCount": 0,
+    "totalFilled": "0",
+    "remainingQuantity": "0.0015",
+    "status": "SUBMITTED"
+  },
+  "marginAccountId": "acc00000-0000-4000-8000-000000000001",
+  "riskBucketId": "b0c00000-0000-4000-8000-000000000001",
+  "delegationId": "de1e0000-0000-4000-8000-000000000001"
+}

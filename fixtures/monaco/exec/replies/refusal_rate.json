@@ -1,0 +1,8 @@
+{
+  "error": "RATE_LIMIT_EXCEEDED",
+  "message": "Rate limit exceeded: order budget",
+  "statusCode": 429,
+  "details": {
+    "retryAfter": 2
+  }
+}

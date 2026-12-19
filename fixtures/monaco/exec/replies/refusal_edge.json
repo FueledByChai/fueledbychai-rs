@@ -1,0 +1,9 @@
+{
+  "error": "RATE_LIMIT_EXCEEDED",
+  "message": "Rate limit exceeded: too many rejected requests",
+  "statusCode": 429,
+  "details": {
+    "reason": "edge_429_flood",
+    "retryAfter": 60
+  }
+}

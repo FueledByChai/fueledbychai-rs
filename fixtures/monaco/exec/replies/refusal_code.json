@@ -1,0 +1,6 @@
+{
+  "error": "BAD_REQUEST",
+  "message": "Bad request: would cross the book",
+  "code": "POST_ONLY_WOULD_CROSS",
+  "statusCode": 400
+}
