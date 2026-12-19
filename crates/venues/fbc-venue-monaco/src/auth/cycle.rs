@@ -153,8 +153,9 @@ enum Waiting {
 /// **One thing at a time.** The cycle waits for one answer or one timer, each with a tag of its
 /// own, so a late answer, a stale timer and a refresh beside a sign-in cannot act.
 ///
-/// **A failure** that may pass is followed by a whole new sign-in after the configured wait; one
-/// that will not pass stops the cycle until the next opening ([`Then`], [`Why`]).
+/// **A failure** that may pass is followed by a whole new sign-in after the configured wait, a 429
+/// too, whose own hint is not read; one that will not pass stops the cycle until the next opening
+/// ([`Then`], [`Why`]). The codec must act on that: with no session, no order can be cancelled.
 ///
 /// **A sign-in** starts at once at the first opening, and every other one, whatever asks for it,
 /// no sooner than the wait after the last one started. Its keys come from the instant it starts at
@@ -478,16 +479,20 @@ impl SignInCycle {
         Step::SignedIn(self.refresh_later(expires, ctx, fx))
     }
 
-    /// Asks for a refresh, or for a new sign-in when the session has expired meanwhile.
+    /// Asks for a refresh, or for a new sign-in when the session has expired meanwhile. A timer cut
+    /// short at the expiry can fire while the wall clock is still behind it: what is left is waited
+    /// for again, so no refresh is asked for sooner than the wait after the last try.
     fn refresh(&mut self, ctx: &EncodeCtx, fx: &mut Effects) -> Step {
-        let none = WireSlice::plain(Vec::new());
-        let req = self
-            .session(ctx.wall)
-            .map(|session| session.request(ctx, HttpMethod::Post, REFRESH_PATH, none));
-        match req {
-            Some(req) => self.ask(req, Asked::Refresh, ctx, fx),
-            None => self.sign_in(ctx, fx),
+        let Some(session) = self.session(ctx.wall) else {
+            return self.sign_in(ctx, fx);
+        };
+        if since(self.tried, ctx.mono) < self.with.wait {
+            let expires = session.expires;
+            return Step::Kept(self.refresh_later(expires, ctx, fx));
         }
+        let none = WireSlice::plain(Vec::new());
+        let req = session.request(ctx, HttpMethod::Post, REFRESH_PATH, none);
+        self.ask(req, Asked::Refresh, ctx, fx)
     }
 
     /// The session now lasts until `expires`, which may be no later than before.
