@@ -1,0 +1,21 @@
+Synthetic signing fixtures (decision 0009). Nothing in this directory belongs to an account.
+
+- derived.tsv: the session seed and the agent wallet's secp256k1 key in its header are each
+  SHA-256 of the made-up phrase on the line before it, "fueledbychai-rs FBC-z72t synthetic Monaco
+  session seed, belonging to no account" and "fueledbychai-rs FBC-z72t synthetic Monaco agent
+  wallet key, belonging to no account", chosen for these vectors alone. oracle.py computes them
+  from the phrases, and the Rust tests check that they are. The address is that key's. Every
+  session key, public key and signature in its rows is computed from the seed by oracle.py. None is
+  a key of the owner's or of any Monaco account, and none was ever registered with Monaco.
+- ed25519.tsv: the five key pairs, messages and signatures RFC 8032 publishes in section 7.1.
+- request.tsv: the worked example Monaco publishes, signed with the key of RFC 8032's test 1. The
+  order id in its body is the page's own.
+- eip191.tsv: the private key, address, message hash and signature web3.js publishes in its
+  documentation of accounts.sign.
+- eip55.tsv: the eight addresses EIP-55 publishes as its test cases.
+
+README.md cites each source. The Rust tests read all of it from here, so no key-, hash- or
+address-shaped value sits in crates/.
+
+This marker covers fixtures/monaco/signing/ only. Recorded Monaco answers never go here;
+fixtures/monaco/auth/ has its own marker.

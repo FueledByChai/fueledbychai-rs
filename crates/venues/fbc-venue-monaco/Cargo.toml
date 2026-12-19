@@ -1,6 +1,6 @@
 [package]
 name = "fbc-venue-monaco"
-description = "Monaco venue adapter: instrument discovery from its trading pairs, and public market data (book, touch, trades, mark, index, funding, stats and trading status) from its WebSocket; order entry is not enabled."
+description = "Monaco venue adapter: instrument discovery from its trading pairs; public market data from its WebSocket (book, touch, trades, mark, index, funding, stats and trading status); and the signer and delegated agent's sign-in that order entry will use. Order entry is not enabled."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,19 @@ publish = false
 fbc-core = { path = "../../fbc-core" }
 rust_decimal.workspace = true
 serde_json.workspace = true
-# A trade's `executed_at`, an RFC 3339 time (FBC-e25h); already in the lockfile, as
-# fbc-venue-qfex reads its trade times with it.
+# A trade's `executed_at` (FBC-e25h) and the end of a delegation (FBC-z72t), RFC 3339 times; already
+# in the lockfile, as fbc-venue-qfex reads its trade times with it.
 time.workspace = true
+
+# The signer (FBC-z72t): the session keys (ed25519) and their derivation from the seed
+# (HMAC-SHA-256, decision 0184), the agent wallet's key (secp256k1 over Keccak-256, as Ethereum
+# wallets sign), and the wipe of each key's bytes.
+ed25519-dalek.workspace = true
+hmac.workspace = true
+k256.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+zeroize.workspace = true
 
 # Test-only: the conformance suite (tests/conformance.rs), and the stub test (tests/md_stub.rs),
 # which runs the codec in fbc-runtime's market-data session against the conformance kit's stub
@@ -25,4 +35,6 @@ fbc-book = { path = "../../fbc-book" }
 fbc-conformance = { path = "../../fbc-conformance" }
 fbc-journal = { path = "../../fbc-journal" }
 fbc-runtime = { path = "../../fbc-runtime" }
+# The sign-in's leak test reads every record the log facade emits, at TRACE (FBC-z72t).
+log = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "macros", "net", "sync", "time", "test-util"] }

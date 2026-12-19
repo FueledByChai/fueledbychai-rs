@@ -1,0 +1,10 @@
+{
+  "error": "FORBIDDEN",
+  "message": "Forbidden: the made-up wallet 0x12d811D36622a9F9F32180275730EF545Fb5E072 may not sign in",
+  "code": "INVITE_CODE_REQUIRED",
+  "statusCode": 403,
+  "details": {
+    "retryAfter": 30,
+    "reason": "made up"
+  }
+}

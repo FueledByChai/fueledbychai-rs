@@ -80,13 +80,17 @@ impl Settings {
     /// Every key, each checked.
     pub fn read(cfg: &VenueConfig) -> Result<Settings, ConfigError> {
         Ok(Settings {
-            rest_origin: origin(cfg, KEY_REST_URL, ("https://", "http://"), NOT_AN_ORIGIN)?
-                .to_owned(),
+            rest_origin: rest_origin(cfg)?.to_owned(),
             rest_timeout: millis(cfg, KEY_REST_TIMEOUT)?,
             ws_origin: origin(cfg, KEY_WS_URL, ("wss://", "ws://"), NOT_A_WS_ORIGIN)?.to_owned(),
             resubscribe_wait: millis(cfg, KEY_RESUBSCRIBE_WAIT)?,
         })
     }
+}
+
+/// The REST origin, without a trailing slash.
+pub(crate) fn rest_origin(cfg: &VenueConfig) -> Result<&str, ConfigError> {
+    origin(cfg, KEY_REST_URL, ("https://", "http://"), NOT_AN_ORIGIN)
 }
 
 /// Why a REST origin is refused.
@@ -117,7 +121,7 @@ fn origin<'a>(
 }
 
 /// The duration `key` names: a positive whole number of milliseconds written `<n>ms`.
-fn millis(cfg: &VenueConfig, key: &'static str) -> Result<Duration, ConfigError> {
+pub(crate) fn millis(cfg: &VenueConfig, key: &'static str) -> Result<Duration, ConfigError> {
     let raw = cfg.get(key).ok_or(ConfigError::Missing(key))?;
     raw.strip_suffix("ms")
         .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))

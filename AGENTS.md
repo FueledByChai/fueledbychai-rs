@@ -396,7 +396,8 @@ holds two of them for one pull request. The rules after the three roles bind all
   `crates/venues/fbc-venue-hibachi` with its market-data-only factory, discovery, caps,
   `/ws/market` codec (0129) and status poll (0130) and its offline signer (`src/sign`, built
   from `Secrets` by `src/auth`), `crates/venues/fbc-venue-monaco` with its market-data-only
-  factory, discovery and public `/ws` codec (0180), `crates/fbc-live` with its link, its
+  factory, discovery and public `/ws` codec (0180) and its signer and delegated agent's sign-in
+  (`src/sign`, `src/auth`, 0184), which nothing uses yet, `crates/fbc-live` with its link, its
   classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
   check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
   `src/reconcile.rs`, the samples' glue moved there, 0155) and its Exit path (`src/exit.rs`,
@@ -2407,7 +2408,35 @@ holds two of them for one pull request. The rules after the three roles bind all
     `tests/md_topics.rs`), the named conformance suite on `fixtures/monaco/conformance/`
     (`tests/conformance.rs`), and a stub test on a paused clock with decoder replay of its journal
     (`tests/md_stub.rs`, `fbc-runtime`, `fbc-conformance`, `fbc-journal`, `fbc-book` and tokio as
-    dev-dependencies)).
+    dev-dependencies); and, for order entry to use and used by nothing yet (FBC-z72t, 0184; FBC-7pvr
+    and FBC-rpu3 will), its signer and its sign-in, both review paths: `src/sign`, pure, the session
+    seed (refused when it is zeros or the wallet's key) and the ed25519 session key it derives per
+    role and sign-in instant (`ed25519-dalek`, pinned exactly), the agent wallet's secp256k1 key
+    with its EIP-55 address and EIP-191 `personal_sign`, and the two texts signed, Monaco's default
+    request scheme and the WebSocket's `Authenticate`, the stored keys wiped on drop and no key,
+    signature or address in a `Debug`; and `src/auth`, which reads the two credentials from
+    `Secrets` and four settings of its own (`auth::FIELDS`: the owner's id, the client id, the
+    refresh lead, longer than the REST timeout and the wait together, and the wait before another
+    try; none in the factory's schema, which will list them with order entry), and whose
+    `SignInCycle` an `ExecCodec` will drive: the four rounds (challenge, verify, owners, delegated
+    session) and the refresh as `Effect::Http`, each built from the context of a timer's firing or
+    of the opening, one request or timer waited for at a time under tags with the top bit set; the
+    wallet signing only a message of at most 4,096 bytes that names the sign-in's own session key,
+    no hex digit beside it, while the challenge stands; every sign-in but a cycle's first starting
+    no sooner than the wait after the last one started; a sign-in round that failed as one that may
+    pass (a 400 or 404 on verify among them) followed by a whole new sign-in, with new keys, after
+    the wait, and any other failure of one stopping the cycle until the next opening; a refresh the
+    lead before the expiry, never sooner than the wait after the last try and never waiting past the
+    expiry, where a sign-in starts, a failed one keeping the session and tried again after the wait,
+    but a 401, 403 or 404 on one ending the session and signing in again at once, the wait between
+    sign-ins kept; each reported as a `Step` with no text of Monaco's; `Session::request` and
+    `Session::authenticate` signing as the owner; `redact_inbound` naming every value of an answer
+    but the expiries, `isActive`, the configured owner's id, our own key inside the message with the
+    character on each side of it, and a refusal's code, and `redact_handshake` every value of the
+    socket's answer to `Authenticate` but its type and a code; held to `fixtures/monaco/signing/`
+    (`tests/signing.rs`) and `fixtures/monaco/auth/` (`tests/auth.rs`, a replay on blanked answers
+    included), with no secret, signature, key, address or nonce in a log line, error or printed
+    form, and the owner's id in one printed request alone (`tests/no_leak.rs`)).
   - Dependency direction (design §3): `fbc-core`, `fbc-book`, `fbc-oms`, `fbc-journal` and
     `fbc-sim` never depend on a venue crate; a venue crate depends on `fbc-core` and protocol
     crates only. Nothing here depends on the private consumer. `scripts/check-deps.sh` holds
@@ -2452,6 +2481,12 @@ holds two of them for one pull request. The rules after the three roles bind all
   shapes Monaco's WebSocket and market-data channel pages give, on the pairs of
   `fixtures/monaco/rest/`, its README citing each shape; and `fixtures/monaco/conformance/`
   (marked `SYNTHETIC`) the conformance suite's cases built from them.
+  `fixtures/monaco/signing/` (marked `SYNTHETIC`) holds the published vectors Monaco's signer is
+  held to (Monaco's worked example, RFC 8032's ed25519 vectors, web3.js's EIP-191 signature and
+  EIP-55's addresses) and 0184's derivation on a synthetic seed, written by `oracle.py` with
+  Python's standard library alone, its README citing each page and saying how it was run; and
+  `fixtures/monaco/auth/` (marked `SYNTHETIC`) hand-built answers to the sign-in's rounds, the
+  refresh and a refusal, in the shapes of Monaco's OpenAPI document, its README citing each.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
   balance, a stop order and the `get_order_response` that answers an order query, which no

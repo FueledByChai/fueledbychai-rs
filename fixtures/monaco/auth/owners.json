@@ -1,0 +1,18 @@
+{
+  "owners": [
+    {
+      "ownerUserId": "0e0e0000-0000-4000-8000-000000000002",
+      "delegationId": "de1e0000-0000-4000-8000-000000000001",
+      "name": "another owner's",
+      "isActive": true,
+      "expiresAt": "2026-10-30T00:00:00Z"
+    },
+    {
+      "ownerUserId": "0e0e0000-0000-4000-8000-000000000001",
+      "delegationId": "de1e0000-0000-4000-8000-000000000002",
+      "name": "made-up agent",
+      "isActive": true,
+      "expiresAt": "2026-10-05T14:13:20Z"
+    }
+  ]
+}
