@@ -132,6 +132,7 @@ use fbc_core::{
 };
 use serde_json::Value;
 
+pub(crate) use self::channel::canonical_uuid;
 use self::channel::{Kind, STATUS_CHANNELS};
 use self::depth::{Book, Step};
 use self::json::{Found, Obj, malformed};

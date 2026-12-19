@@ -1,0 +1,16 @@
+Synthetic sign-in answers (decision 0009). Nothing in this directory was received from Monaco or
+belongs to an account.
+
+- Every file is one answer, hand-built in the shape Monaco publishes for that endpoint; README.md
+  cites the source of each.
+- The wallet address is the one of the synthetic wallet key in fixtures/monaco/signing/, and the
+  session public key inside the challenge's message is the one derived there from the synthetic
+  seed for the instant 1790000000123456789. fixtures/monaco/signing/SYNTHETIC says where both
+  secrets come from.
+- Every id is made up and patterned: owners are 0e0e0000-0000-4000-8000-<n>, delegations
+  de1e0000-0000-4000-8000-<n>, the agent's own account a9e00000-0000-4000-8000-000000000001.
+- The nonce, names, texts and instants are made up. Monaco publishes only the opening words of the
+  message a wallet signs, so the one here is ours: it holds the session public key, as Monaco says
+  its own does, and a quote, line breaks and a dash outside ASCII, which a signer must get right.
+
+This marker covers fixtures/monaco/auth/ only. Recorded Monaco answers never go here.

@@ -65,6 +65,16 @@ getrandom = { version = "=0.3.4", default-features = false }
 # not. Its SHA-256 is the sha2 pinned above. The precomputed tables speed the k x G of every
 # signature, a protective cancel's included; they need std.
 k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "precomputed-tables", "std"] }
+# Monaco's session keys (FBC-z72t): ed25519, pinned exactly, since a silent change here changes
+# signatures. This crate and not ring, which TLS already brings: with `zeroize` its key is wiped
+# when it drops, and ring's is not. BSD-3-Clause, on the licence gate's allowlist (0017). 3.0.0 and
+# not 2.2.0, which takes curve25519-dalek 4: RUSTSEC-2026-0620, wrong multiples of a point from that
+# crate's AVX-512 backend, is fixed only from 5.1.0 on, the version in the lockfile here. No build
+# of ours selects that backend. 3.0.0 adds a second sha2 (0.11) and a second signature (3) beside
+# those the crates above use; its digest 0.11 was already here, under the WebSocket client's sha1.
+# `fast` is the precomputed table of base-point multiples, which the one multiplication in each
+# request's signature uses, a cancel's included, for about 30 KB of constants.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 # The journal's closed segments are zstd-compressed (FBC-g67, decision 0026): pinned exactly,
 # default features off (no legacy formats, no dictionary builder). zstd-safe and zstd-sys are
 # BSD-3-Clause; zstd-sys builds the bundled C libzstd (BSD-3-Clause).
@@ -108,4 +118,9 @@ opt-level = 3
 [profile.dev.package.elliptic-curve]
 opt-level = 3
 [profile.dev.package.rfc6979]
+opt-level = 3
+# ed25519 likewise: Monaco's sign-in tests derive, sign and verify with fresh keys throughout.
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
 opt-level = 3
