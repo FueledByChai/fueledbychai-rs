@@ -744,7 +744,7 @@ fn its_own_timer_asks_to_reconnect_until_resync_end_and_a_failed_read_does_too()
         fbc_core::DecodeError::Malformed("invalid QFEX resync page")
     ));
     for bad in [
-        r#"{"all_orders_response":{"orders":[],"twaps":[],"stop_orders":[]}}"#.to_owned(),
+        r#"{"all_orders_response":{"orders":[],"twaps":[],"stop_orders":[{}]}}"#.to_owned(),
         page(&[order(1, &[("price", Some("200.005"))])], &[]),
         page(&[order(1, &[("side", None)])], &[]),
         page(&[order(1, &[("order_id", None)])], &[]),

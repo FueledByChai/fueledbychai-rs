@@ -353,7 +353,7 @@ pub(crate) mod echo;
 mod ids;
 pub(crate) mod json;
 mod order;
-mod private;
+pub(crate) mod private;
 mod resync;
 
 use core::ops::Range;
@@ -377,6 +377,7 @@ use crate::account_reads;
 use crate::auth::TradeAuth;
 use crate::probe::{Environment, ExecMode, HistoryKeys, KEY_EXEC_MODE, Probe, Settings};
 use crate::rate;
+use crate::unknown;
 
 pub use self::caps::{
     RISK_REJECT_WINDOW, SUPERVISED_SNAPSHOT_LAG_BOUND, probe_exec_caps, supervised_exec_caps,
@@ -448,6 +449,10 @@ pub struct QfexExecCounts {
     /// Private state frames inspected or decoded, valid or not; recording-only, each ended its
     /// epoch.
     pub private_state: u64,
+    /// Frames, in a probe mode or with none, that name no private-state envelope, no err, ack or
+    /// channel reply and nothing about an order, a fill or a position, which QFEX added and the
+    /// codec passes over (decision 0186).
+    pub unknown_frames: u64,
     /// `order_response` frames, in a probe mode or with none, whose status it does not map
     /// (decision 0132 item 8); each was a decode error with the epoch open.
     pub unmapped_statuses: u64,
@@ -1568,7 +1573,12 @@ impl QfexExec {
             }
         }
         let decodes = self.mode.settings().is_some();
-        if let [(name, value)] = top
+        // Decision 0186: a member QFEX adds beside the envelope changes nothing, but a second
+        // private-state envelope does.
+        let mut states = top
+            .iter()
+            .filter(|(name, _)| private::ENVELOPES.contains(&name.as_ref()));
+        if let (Some((name, value)), None) = (states.next(), states.next())
             && (name == "order_response" || decodes && name == private::ORDER_ANSWER)
             && value
                 .members()
@@ -1608,9 +1618,11 @@ impl QfexExec {
     /// alone. A member QFEX adds beside a `balance_response` changes nothing, but private state
     /// beside one is never passed over: that frame is read as any other.
     fn on_balances(&mut self, top: &[Member<'_>], sink: &mut dyn ExecSink) -> bool {
-        if let [(name, value)] = top
-            && matches!(name.as_ref(), "subscribed" | "unsubscribed")
+        if let Some((_, value)) = top
+            .iter()
+            .find(|(name, _)| matches!(name.as_ref(), "subscribed" | "unsubscribed"))
             && value.str() == Some(BALANCES)
+            && !private::names_state(top)
         {
             self.counts.balance_replies += 1;
             return true;
@@ -1652,6 +1664,15 @@ impl QfexExec {
     ) -> Result<(), DecodeError> {
         let Some(read) = private::decode(top, scope, specs) else {
             if self.taken_for_balances_refusal() {
+                return Ok(());
+            }
+            // Decision 0186: a frame QFEX added that says nothing about an order, a fill or a
+            // position is passed over; one that may is still a frame the codec cannot read.
+            if !unknown::about_state(top) {
+                self.counts.unknown_frames += 1;
+                for (name, _) in top {
+                    unknown::note("a trade frame of a kind the codec does not read", name);
+                }
                 return Ok(());
             }
             self.end(fx, "an unrecognised QFEX trade frame");
@@ -1817,16 +1838,36 @@ pub(crate) fn subscription(channel: &str) -> (WireSlice, RateCharge, TrafficClas
 }
 
 /// A reply about one of [`CHANNELS`]: `top`, the members of a frame in none of the err and ack
-/// envelopes, is one member whose value is a string naming a channel the codec subscribes (the
+/// envelopes, holds one member whose value is a string naming a channel the codec subscribes (the
 /// AsyncAPI's `{"subscribed":…}` and `{"unsubscribed":…}` replies to a subscribe and an
-/// unsubscribe). The member's name, and the channel's place in [`CHANNELS`]. The codec and the
-/// probe's liveness hold (`account_reads::confirmation`, decision 0146) read nothing else as one.
+/// unsubscribe). The member's name, and the channel's place in [`CHANNELS`]. A member QFEX adds
+/// beside a `subscribed` or `unsubscribed` one is passed over and named once (decision 0186),
+/// but never one of the private-state envelopes; with any other name the member must be the
+/// frame's only one, as before. The codec and the probe's liveness hold
+/// (`account_reads::confirmation`, decision 0146) read nothing else as one.
 pub(crate) fn channel_reply<'t>(top: &'t [Member<'_>]) -> Option<(&'t str, usize)> {
-    let [(name, value)] = top else {
+    let channel = |value: &Node<'_>| {
+        let channel = value.str()?;
+        CHANNELS.iter().position(|ours| *ours == channel)
+    };
+    if let [(name, value)] = top {
+        return Some((name.as_ref(), channel(value)?));
+    }
+    if private::names_state(top) {
+        return None;
+    }
+    let mut replies = top
+        .iter()
+        .filter(|(name, _)| matches!(name.as_ref(), "subscribed" | "unsubscribed"));
+    let (Some((name, value)), None) = (replies.next(), replies.next()) else {
         return None;
     };
-    let channel = value.str()?;
-    let at = CHANNELS.iter().position(|ours| *ours == channel)?;
+    let at = channel(value)?;
+    for (other, _) in top {
+        if other != name {
+            unknown::note("a channel reply", other);
+        }
+    }
     Some((name.as_ref(), at))
 }
 
@@ -1839,8 +1880,19 @@ pub(crate) fn auth_success(top: &[Member<'_>]) -> bool {
     let documented = text("type") == Some("auth")
         && text("result") == Some("success")
         && json::get(top, "err").is_none();
-    let observed = matches!(top, [(name, value)]
-        if name == "authenticated" && matches!(value.kind, Kind::Literal("true")));
+    // Decision 0186: a member QFEX adds beside `authenticated` is passed over, but never an
+    // `err` or a private-state envelope.
+    let observed = json::get(top, "authenticated")
+        .is_some_and(|value| matches!(value.kind, Kind::Literal("true")))
+        && json::get(top, "err").is_none()
+        && !private::names_state(top);
+    if observed {
+        for (name, _) in top {
+            if name != "authenticated" {
+                unknown::note("the authenticated reply", name);
+            }
+        }
+    }
     documented || observed
 }
 

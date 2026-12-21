@@ -2814,6 +2814,15 @@ Design rules the records fix:
   exception is 0139's: once the soft limit moves a Quoting market to Cancel-only, that market
   builds no reducing orders of its own, the owner's Flatten or Wind-down still reducing.
 - Always use the pinned toolchain; moving it is a ticket of its own (0008).
+- Always read what a venue sends as a tolerant reader (0186): a member (a JSON field) the decoder
+  does not read is passed over at every depth, on REST and on sockets, never a refusal, and named
+  once in the `log` facade's WARN level, never with a value or a name that could be an id. Refuse
+  an answer only when a member it reads is missing or not as documented, or when an unread member
+  may list open orders or positions beside an answer read as the account's whole list of them
+  (an array holding an item). A frame of a kind the codec does not read is passed over and
+  counted when nothing in it names an order, a fill, a position or a request; one that may is
+  still a decode error. A new decoder, test or record never refuses a member only because no
+  page documents it.
 
 ### Docs to keep current
 

@@ -14,6 +14,9 @@ fbc-core = { path = "../../fbc-core" }
 # random nonces it signs.
 getrandom.workspace = true
 hmac.workspace = true
+# The tolerant reader names each member QFEX adds that this crate does not read, once, at WARN
+# (src/unknown.rs, decision 0186). The facade alone: the consumer installs a logger, or none.
+log.workspace = true
 rust_decimal.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
