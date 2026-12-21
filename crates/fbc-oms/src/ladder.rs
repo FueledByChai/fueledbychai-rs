@@ -412,14 +412,14 @@ impl Registry {
     /// other query is recorded nowhere, so the registry awaits nothing of it and ignores its
     /// answer and outcome ([`LadderResolution::Ignored`]): one planned while the order was on
     /// the ladder that it left before the query was reported sent, as when it ended kept (but
-    /// reported after a pass planned the kept order's query, it is taken as that query, since
-    /// the queries of one order are told apart by the order of their reports alone, and the
-    /// kept order's own query, reported next, is recorded nowhere) or was resolved, one the
-    /// ladder gave up for
-    /// resyncs before it was reported sent, and one planned of a kept order released before it
-    /// was reported sent. Nor is anything recorded for a client id within
-    /// the span of the orders a retention pass forgot: the order has left the ladder (decision
-    /// 0157 item 6). An error only for a client id the registry never held.
+    /// reported after a pass planned the kept order's query and before that query's own report,
+    /// it is taken as that query, since the queries of one order are told apart by the order
+    /// of their reports alone, and the kept order's own query, reported next, is recorded
+    /// nowhere) or was resolved, one the ladder gave up for resyncs before it was reported
+    /// sent, and one planned of a kept order released before it was reported sent. Nor is
+    /// anything recorded for a client id within the span of the orders a retention pass
+    /// forgot: the order has left the ladder (decision 0157 item 6). An error only for a client
+    /// id the registry never held.
     pub fn query_sent(&mut self, cid: ClientOrderId, rpc: RpcId) -> Result<(), OmsError> {
         self.reap_dropped();
         if self.forgot_any(cid) {

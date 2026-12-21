@@ -6,11 +6,12 @@
 //! order, the first the venue's lag bound after the stamp, then each maximum time unknown after
 //! the last, never while one is awaited, by client id alone when an amend unanswered, or
 //! confirmed naming no new id, may have moved its venue id; a query planned before it ended is
-//! none of its unless reported sent after a pass planned its own, the registry telling an
-//! order's queries apart by the order of their reports alone. Only an answer showing the order ended with its cumulative fill (under a venue
-//! id it never held, when an amend may have moved its id), or its fills heard up to the most it
-//! may have filled, releases it: no order event after its end, snapshot, position check or time
-//! does, but a resync showing an order ended Lost open again registers it live (decision 0108).
+//! none of its unless reported sent after a pass planned its own and before that one's report,
+//! the registry telling an order's queries apart by the order of their reports alone. Only an
+//! answer showing the order ended with its cumulative fill (under a venue id it never held,
+//! when an amend may have moved its id), or its fills heard up to the most it may have filled,
+//! releases it: no order event after its end, snapshot, position check or time does, but a
+//! resync showing an order ended Lost open again registers it live (decision 0108).
 //! `Registry::held_unheard` names what is kept.
 
 #[path = "common/arm.rs"]
