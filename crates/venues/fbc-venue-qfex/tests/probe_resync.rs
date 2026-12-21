@@ -487,6 +487,58 @@ fn pages_get_user_orders_across_boundaries_at_page_sizes_1_and_1000_and_counts_f
     assert_eq!(codec.counts().full_pages, 1);
 }
 
+/// The page `body` with QFEX production's `timestamp` member last, as it has sent it since
+/// 2026-12-20 (decision 0185).
+fn stamped(body: &str) -> String {
+    let open = body.strip_suffix("}}").unwrap();
+    format!(r#"{open},"timestamp":1797790412.715}}}}"#)
+}
+
+#[test]
+fn pages_stamped_with_a_timestamp_resync_as_the_same_pages_unstamped() {
+    // The answer QFEX production gave on 2026-12-20 to an account with no open order.
+    assert_eq!(
+        stamped(&page(&[], &[])),
+        r#"{"all_orders_response":{"orders":[],"twaps":[],"timestamp":1797790412.715}}"#
+    );
+    for size in [1_u16, 2, 1000] {
+        for base in [preprod("primary"), production(SUB)] {
+            let cfg = sized(base, size);
+            let run = |stamp: bool| {
+                let mut steps = resynced(&flat());
+                steps.extend(
+                    pages(&account(), usize::from(size))
+                        .iter()
+                        .map(|p| Step::frame(&if stamp { stamped(p) } else { p.clone() })),
+                );
+                let (codec, outs, _) = run_twice(|| probe_on(&cfg), &steps);
+                (outs, codec.counts().full_pages, codec.counts().resyncs)
+            };
+            let (outs, full, resyncs) = run(true);
+            assert_eq!((outs.clone(), full, resyncs), run(false), "size {size}");
+            let last = outs.last().unwrap();
+            assert!(last.effects.is_empty() && last.result.is_ok(), "{last:?}");
+            assert_eq!(resyncs, 1);
+        }
+    }
+    // An empty account answered as QFEX now answers it finishes the resync with no order.
+    let cfg = sized(production(SUB), 1000);
+    let mut steps = resynced(&flat());
+    steps.push(Step::frame(&stamped(&page(&[], &[]))));
+    let (codec, outs, _) = run_twice(|| probe_on(&cfg), &steps);
+    let last = outs.last().unwrap();
+    assert!(last.effects.is_empty() && last.result.is_ok(), "{last:?}");
+    assert_eq!(untimed(last), bracket(5, vec![]));
+    assert!(codec.last_resync().unwrap().finished);
+    // A timestamp that is not a number still refuses the page.
+    let mut steps = resynced(&flat());
+    steps.push(Step::frame(
+        &stamped(&page(&[], &[])).replace("1797790412.715", "\"1797790412.715\""),
+    ));
+    let (_, outs, _) = run_twice(|| probe_on(&cfg), &steps);
+    assert!(outs[7].asks_to_reconnect() && outs[7].events.is_empty());
+}
+
 #[test]
 fn deduplicates_order_ids_a_shifting_set_repeats_across_pages() {
     // Page size 2: order 9 arrives at the front between the first page and the second, so the

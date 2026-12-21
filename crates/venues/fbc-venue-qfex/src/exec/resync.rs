@@ -42,7 +42,8 @@
 //!   ("Take-profit stop order.") and `STOP_LOSS` ("Stop-loss stop order."), are left out of the
 //!   snapshot, though their ids count toward fullness and new ids. A page that names a
 //!   `stop_orders` member is refused, as the probe's own read refuses it
-//!   (`account_reads::page_rows`). A row on a symbol the table does not hold is skipped and
+//!   (`account_reads::page_rows`); a page's `timestamp`, a number of at least zero, is taken
+//!   and not read (decision 0185). A row on a symbol the table does not hold is skipped and
 //!   counted, whatever it holds but its `order_id` (decision 0147 item 2). Each other row is read
 //!   as an `order_response` is, but for its status, which is not read, its `quantity` always the
 //!   order's (decision 0176 item 4; `private::snapshot`), and one not as documented, off the grid
