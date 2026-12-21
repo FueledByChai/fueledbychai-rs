@@ -668,6 +668,54 @@ fn an_emulated_reduce_only_quote_is_post_only_without_the_flag_sized_to_what_is_
     assert!(again.refused.is_empty());
 }
 
+/// Decision 0187 item 1: an order kept unheard on the reducing side counts on what is left to
+/// reduce as the fills it may have had. Long 20, our reduce-only ask of 11 goes unanswered and a
+/// trustworthy snapshot that leaves it out ends it Lost while the venue holds 9; an emulated
+/// maker exit wanting 20 gets the 9 left with its 11 counted.
+#[test]
+fn an_emulated_quote_is_sized_beside_an_order_kept_unheard_on_its_side() {
+    let mut reg = quoting(20);
+    let mut mint = mint();
+    let mut p = planner();
+    let caps = conflicting(&[(Feature::PostOnly, Feature::ReduceOnly)]);
+    let ask = book().with(Side::Sell, 0, reduce_only(limit(10_010, 11)));
+    let plan = plan_and_send(&mut p, &ask, &mut reg, &caps, &mut mint, MonoNs(0));
+    let c = plan.commands[0].cid;
+    for p in plan.commands {
+        drop(p.auth.hand_over());
+    }
+    reg.placement_sent(c, MonoNs(1), WallNs(1)).unwrap();
+    let item = ItemRef {
+        idx: 0,
+        cid: Some(c),
+        vid: None,
+    };
+    reg.on_outcome(c, OrderOp::Place, &item, &SubmitOutcome::Unknown, MonoNs(2))
+        .unwrap();
+    let snap = ResyncSnapshot {
+        watermark: WallNs(500),
+        requested_at: MonoNs(500),
+        orders: vec![],
+        positions: vec![(INST, SignedLots(9))],
+    };
+    let report = reg.resync(&ladder_cfg(), &caps, &snap, key(2)).unwrap();
+    assert_eq!(report.ladder.lost, vec![c]);
+    let rec = reg.get(c).unwrap();
+    assert_eq!((rec.resting(), rec.exposure()), (lots(0), lots(11)));
+    assert_eq!(reg.position(INST), Some(SignedLots(20)));
+    let exit = book().with(
+        Side::Sell,
+        1,
+        maker_exit(10_020, 20, ReduceFallback::EmulateReduceOnly),
+    );
+    let plan = plan_and_send(&mut p, &exit, &mut reg, &caps, &mut mint, LATER);
+    assert_eq!(
+        shape(&plan),
+        vec![(Stage::Reducing, "place", Side::Sell, 1)]
+    );
+    assert_emulated(placed(&plan.commands[0]), 9);
+}
+
 #[test]
 fn two_emulated_levels_share_what_is_left_to_reduce() {
     let mut reg = quoting(10);

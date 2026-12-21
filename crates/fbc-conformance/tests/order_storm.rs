@@ -85,8 +85,11 @@ const AMENDED_PX: i64 = 130_864;
 const EARLY_PX: i64 = 130_863;
 /// The lots each partly filled order fills.
 const FILLED: i64 = 5;
-/// The registry's inventory and resting caps on [`INST_A`], in lots: room for every order here.
-const CAP: i64 = 1_000;
+/// The registry's inventory and resting caps on [`INST_A`], in lots: room for every order here,
+/// each order Lost included, which keeps its 25 lots on the inventory cap for the rest of the
+/// storm, since no ladder pass queries it and no fill of it is heard (decision 0187): 68 of
+/// them, 1,700 lots, beside the position and the orders resting.
+const CAP: i64 = 4_000;
 /// How long, by the wall clock, a wait lasts before the test fails.
 const WATCHDOG: Duration = Duration::from_secs(60);
 /// The paused clock's timer resolution: the clock is first moved this short of each attempt the
@@ -1185,6 +1188,14 @@ fn the_340_reconnect_storm_resends_nothing_and_arms_and_resyncs_before_every_ord
     };
     assert_eq!(p.st.lost, placed_on(Kind::LostInFlight));
     assert_eq!(p.st.reg.lost(), (LAST / 5) as u64);
+    // Lost with no final fill count, each keeps what it may have filled unheard, the whole
+    // order, on the inventory cap while it rests nothing: this consumer runs no ladder pass and
+    // hears no fill of it, so none is queried or released (decision 0187).
+    let mut lost = p.st.lost.clone();
+    lost.sort();
+    let kept = p.st.reg.held_unheard();
+    assert_eq!(kept.iter().map(|h| h.cid).collect::<Vec<_>>(), lost);
+    assert!(kept.iter().all(|h| h.qty == Lots::new(QTY).unwrap()));
     // Every order resting as an epoch opened was told unprotected on that epoch, and only it.
     let told: Vec<_> = p.st.told.iter().filter(|(_, t)| !t.is_empty()).collect();
     assert_eq!(told.len(), rests);

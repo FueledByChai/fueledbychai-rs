@@ -1941,8 +1941,9 @@ fn crossing_overshot(
 /// What is left for an emulated reduce-only order on `side` of `market` to reduce: the
 /// position's size when `side` reduces it (none while it is flat, unknown or on `side`), less
 /// the fills on `side` the venue reported on order updates that the inventory does not hold
-/// yet (they reduced it already), less what our other orders reducing it on `side` (all but
-/// `except`) may have resting; zero when they cover it or a sum does not fit a lot count.
+/// yet (they reduced it already) and the most each kept order on `side` may have filled unheard
+/// (decision 0187 item 1), less what our other orders reducing it on `side` (all but `except`)
+/// may have resting; zero when they cover it or a sum does not fit a lot count.
 fn reduce_room(
     reg: &Registry,
     market: InstrumentId,

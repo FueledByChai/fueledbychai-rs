@@ -1290,6 +1290,124 @@ fn an_acknowledged_ladder_query_never_answered_is_dropped_once_the_ladder_gives_
     assert_eq!(link.ladder_notes(), []);
 }
 
+/// An answer to query `rpc` showing our order `cid` on `INST_A` in `state`, `cum` of it
+/// filled, under the venue id `vid`.
+fn shown_as(rpc: RpcId, cid: ClientOrderId, state: VenueOrderState, cum: i64) -> ExecEvent {
+    let snap = fbc_core::VenueOrderSnapshot {
+        state,
+        cum_filled: Lots::new(cum).unwrap(),
+        ..earlier_runs(cid, "V-7")
+    };
+    let target = fbc_core::OrderRef::Client(cid);
+    ExecEvent::QueryResult(QueryAnswer::new(rpc, target, Some(snap)).unwrap())
+}
+
+/// Decision 0187 through the link: two orders of ours the ladder tombstoned, each cancel accepted
+/// for good with no fill count from the venue, are kept, and fbc-oms's ladder queries each
+/// through the link by the reference the toy's caps declare for it (its placement nonce: neither
+/// was acknowledged), the toy's lag bound being zero, from each tombstone's answer. Acknowledged,
+/// each query is kept while fbc-oms awaits it: the answer to the first, showing its order
+/// canceled with a lot filled, releases it and names its market; the second, never answered, is
+/// forgotten once fbc-oms gives it up, so a late answer reaches neither the registry nor a note,
+/// and the next query of that order follows a maximum time unknown after the first.
+#[test]
+fn a_kept_orders_query_goes_through_the_link_and_an_answer_showing_it_ended_releases_it() {
+    let NeverRun {
+        mut link,
+        session: _session,
+        orders,
+        cids: [first, second],
+        ..
+    } = never_run(order_caps());
+    // The ladder's first queries, reported not sent: inconclusive.
+    let pass = link.ladder(&orders, MonoNs(3_000));
+    for (_, rpc) in pass.queries {
+        link.on_submitted(SubmitHandle {
+            rpc,
+            receipt: Err(NotSentReason::Disconnected),
+        });
+    }
+    // At the maximum time on the ladder, both tombstones, sent and accepted for good.
+    let due = 2_011 + u64::try_from(MAX_UNKNOWN.as_nanos()).unwrap();
+    let pass = link.ladder(&orders, MonoNs(due));
+    assert_eq!(pass.tombstones.len(), 2);
+    for (n, (_, rpc)) in (0u64..).zip(pass.tombstones) {
+        link.on_submitted(SubmitHandle {
+            rpc,
+            receipt: Ok(fbc_core::EncodeReceipt::new()),
+        });
+        link.on_exec(env(30 + n, due + 10 + n, accepted(rpc)));
+    }
+    let canceled = OrdState::Terminal(TerminalKind::Canceled(CancelReason::Requested));
+    let held: Vec<(ClientOrderId, Lots)> = link
+        .registry()
+        .held_unheard()
+        .iter()
+        .map(|h| (h.cid, h.qty))
+        .collect();
+    let one = Lots::new(1).unwrap();
+    assert_eq!(held, [(first, one), (second, one)]);
+    link.take_ladder_notes();
+
+    // Queried from each answer's time, by placement nonce, and acknowledged.
+    let planned = due + 11;
+    let pass = link.ladder(&orders, MonoNs(planned));
+    let queried: Vec<ClientOrderId> = pass.queries.iter().map(|(c, _)| *c).collect();
+    assert_eq!(queried, [first, second]);
+    assert!(pass.tombstones.is_empty() && !pass.resync_wanted);
+    let rpcs: Vec<RpcId> = pass.queries.iter().map(|(_, rpc)| *rpc).collect();
+    for (n, rpc) in (0u64..).zip(&rpcs) {
+        assert!(link.registry().awaits_query(*rpc));
+        link.on_exec(env(40 + n, planned + 1 + n, accepted(*rpc)));
+    }
+    link.take_ladder_notes();
+    // Before the intent timeout both are awaited: a pass keeps them and plans nothing beside.
+    let pass = link.ladder(&orders, MonoNs(planned + intent_timeout_ns() - 1));
+    assert!(pass.queries.is_empty() && pass.tombstones.is_empty());
+    link.take_markets_filled();
+    link.on_exec(env(
+        42,
+        planned + 100,
+        shown_as(rpcs[0], first, canceled_state(), 1),
+    ));
+    let released = Some(LadderResolution::Released);
+    assert_eq!(answered(&link), [(rpcs[0], released)]);
+    let rec = link.registry().get(first).unwrap();
+    assert_eq!((rec.state(), rec.cum_venue()), (canceled, one));
+    assert_eq!(link.markets_filled(), [INST_A]);
+    let held: Vec<ClientOrderId> = link
+        .registry()
+        .held_unheard()
+        .iter()
+        .map(|h| h.cid)
+        .collect();
+    assert_eq!(held, [second]);
+    link.take_ladder_notes();
+    // At the intent timeout fbc-oms gives the second up; the link forgets it, so a late answer
+    // reaches neither the registry nor a note.
+    let pass = link.ladder(&orders, MonoNs(planned + intent_timeout_ns()));
+    assert!(pass.queries.is_empty());
+    assert!(!link.registry().awaits_query(rpcs[1]));
+    link.on_exec(env(
+        43,
+        planned + 200,
+        shown_as(rpcs[1], second, canceled_state(), 1),
+    ));
+    assert_eq!(link.ladder_notes(), []);
+    assert_eq!(link.registry().get(second).unwrap().cum_venue(), Lots::ZERO);
+    // A maximum time unknown after the first, the next query of the order still kept.
+    let next = planned + u64::try_from(MAX_UNKNOWN.as_nanos()).unwrap();
+    assert!(link.ladder(&orders, MonoNs(next - 1)).queries.is_empty());
+    let pass = link.ladder(&orders, MonoNs(next));
+    let queried: Vec<ClientOrderId> = pass.queries.iter().map(|(c, _)| *c).collect();
+    assert_eq!(queried, [second]);
+}
+
+/// A cancel by request.
+fn canceled_state() -> VenueOrderState {
+    VenueOrderState::Canceled(CancelReason::Requested)
+}
+
 /// An earlier run's order of ours, `cid`, resting under venue id `vid` on `INST_A`, as a
 /// resync shows it.
 fn earlier_runs(cid: ClientOrderId, vid: &str) -> fbc_core::VenueOrderSnapshot {
