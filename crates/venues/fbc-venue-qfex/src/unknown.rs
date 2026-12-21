@@ -40,6 +40,16 @@ pub(crate) fn note(place: &'static str, member: &str) {
     }
 }
 
+/// Names once each member of `members` that is not among `read`, the members the caller reads at
+/// that level, so a frame passed with members QFEX added still names them (decision 0186 item 2).
+pub(crate) fn note_others(place: &'static str, members: &[Member<'_>], read: &[&str]) {
+    for (name, _) in members {
+        if !read.contains(&name.as_ref()) {
+            note(place, name);
+        }
+    }
+}
+
 /// Whether `value`, a member this crate does not read, may list open orders or positions: an
 /// array holding at least one item. Beside an answer read as the account's whole list of them,
 /// such a member refuses the answer (decision 0186 item 3); an empty array, an object, a string,
@@ -103,5 +113,16 @@ mod tests {
         assert!(seen.contains(&("a test", "next_cursor".to_owned())));
         assert!(seen.contains(&("a test", "<a name not shown>".to_owned())));
         assert!(!seen.iter().any(|(_, name)| name.contains("5a5a")));
+    }
+
+    #[test]
+    fn the_members_beside_those_read_are_noted_and_those_read_are_not() {
+        let root = crate::exec::json::parse(r#"{"subscribed":"balances","balances_v2":1}"#)
+            .expect("an object");
+        let top = root.members().expect("members");
+        note_others("a note_others test", top, &["subscribed"]);
+        let seen = SEEN.lock().unwrap();
+        assert!(seen.contains(&("a note_others test", "balances_v2".to_owned())));
+        assert!(!seen.contains(&("a note_others test", "subscribed".to_owned())));
     }
 }
