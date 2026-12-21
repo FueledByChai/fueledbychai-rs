@@ -197,12 +197,14 @@ fn the_balances_replies_end_nothing() {
         }
     }
 
-    // Every other mode: the confirmation is not recognised and ends the epoch, as before.
+    // Every other mode: the confirmation is not recognised, and, saying nothing of an order, a
+    // fill or a position, is passed over and counted (decision 0186).
     for (mode, mut codec) in others() {
         probe_harness::authenticate(&mut codec, 1);
         let out = text(&mut codec, &confirm(BALANCES));
-        assert!(out.result.is_err() && ends(&out), "{mode}: {out:?}");
+        assert!(out.result.is_ok() && !ends(&out), "{mode}: {out:?}");
         assert_eq!(codec.counts().balance_replies, 0);
+        assert_eq!(codec.counts().unknown_frames, 1, "{mode}");
     }
 }
 
@@ -771,12 +773,13 @@ fn a_balance_response_not_as_documented_pushes_nothing_and_is_no_decode_error() 
     let out = text(&mut codec, &snapshot("1", "0", "0"));
     assert_eq!(out.events, balance(1_000_000_000, 1_000_000_000));
 
-    // Every other mode does not recognise the frame and ends the epoch.
+    // Every other mode does not recognise the frame and passes it over, counted (decision 0186).
     for (mode, mut codec) in others() {
         probe_harness::authenticate(&mut codec, 1);
         let out = text(&mut codec, &snapshot("1", "0", "0"));
-        assert!(out.result.is_err() && out.events.is_empty(), "{mode}");
-        assert!(ends(&out), "{mode}: {out:?}");
+        assert!(out.result.is_ok() && out.events.is_empty(), "{mode}");
+        assert!(!ends(&out), "{mode}: {out:?}");
+        assert_eq!(codec.counts().unknown_frames, 1, "{mode}");
     }
     for (mode, mut codec) in others() {
         probe_harness::authenticate(&mut codec, 1);

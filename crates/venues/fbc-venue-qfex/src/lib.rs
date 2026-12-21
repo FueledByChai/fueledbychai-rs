@@ -74,6 +74,7 @@ mod rate;
 pub mod sign;
 mod status;
 mod trade_rate;
+mod unknown;
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};

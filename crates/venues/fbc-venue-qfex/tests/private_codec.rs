@@ -1086,7 +1086,6 @@ fn an_auth_failure_a_missing_auth_reply_and_a_malformed_frame_each_end_their_own
         r#"{"type":"auth","result":"success","err":"x"}"#,
         r#"{"authenticated":false}"#,
         r#"{"authenticated":"true"}"#,
-        r#"{"authenticated":true,"user_id":"u"}"#,
         r#"{"subscribed":"fills"}"#,
         &fixture("order_response.json"),
     ] {
@@ -1094,6 +1093,10 @@ fn an_auth_failure_a_missing_auth_reply_and_a_malformed_frame_each_end_their_own
         let out = text(&mut codec, reply);
         assert!(out.reconnects() && out.result.is_ok(), "{reply}: {out:?}");
     }
+    // Decision 0186: a member QFEX adds beside the observed success is passed over.
+    reopen(&mut codec);
+    let out = text(&mut codec, r#"{"authenticated":true,"user_id":"u"}"#);
+    assert!(!out.reconnects() && out.result.is_ok(), "{out:?}");
     // A malformed frame, and any input that is no JSON object, in every state.
     for frame in [
         "not-json",
@@ -1440,8 +1443,6 @@ fn every_recognised_private_state_frame_ends_the_epoch_with_no_order_fill_positi
         r#"{"user_trades":[{"trade_id":"55555555-5555-4555-8555-555555555555","symbol":"AAPL-USD","price":1,"quantity":1,"order_id":"11111111-1111-4111-8111-111111111111","fee":0,"timestamp":1},{"trade_id":"55555555-5555-4555-8555-555555555555","symbol":"AAPL-USD","price":1,"quantity":1,"order_id":"11111111-1111-4111-8111-111111111111","fee":0,"timestamp":1}],"count":2}"#.to_owned(),
         r#"{"position_response":{"symbol":"AAPL-USD"}}"#.to_owned(),
         r#"{"position_response":[]}"#.to_owned(),
-        // A RATE_LIMITED order holds only as the frame's one member; otherwise it is an order.
-        r#"{"order_response":{"status":"RATE_LIMITED"},"x":1}"#.to_owned(),
         edit(&fill_frame, &["position_response"], serde_json::json!({"symbol":"AAPL-USD","position":0})),
     ];
     // The page's companion may be its stop orders instead of its TWAPs.
@@ -1457,6 +1458,14 @@ fn every_recognised_private_state_frame_ends_the_epoch_with_no_order_fill_positi
         edit(&page, &["all_orders_response", "stop_orders"], 1.into())
             .replace("\"twaps\"", "\"other\""),
     );
+    // Decision 0186: a RATE_LIMITED order holds beside a member QFEX adds, as it holds alone.
+    let mut codec = authed(SUB);
+    let out = text(
+        &mut codec,
+        r#"{"order_response":{"status":"RATE_LIMITED"},"x":1}"#,
+    );
+    assert_eq!(out.result, Ok(()));
+    assert!(!out.reconnects(), "{out:?}");
     for frame in &invalid {
         let mut codec = authed(SUB);
         let out = text(&mut codec, frame);
@@ -1473,7 +1482,6 @@ fn every_recognised_private_state_frame_ends_the_epoch_with_no_order_fill_positi
         fixture("stop_order_response.json"),
         r#"{"subscribed":"balances"}"#.to_owned(),
         r#"{"unsubscribed":"balances"}"#.to_owned(),
-        r#"{"subscribed":"fills","x":1}"#.to_owned(),
         AUTHENTICATED.to_owned(),
     ] {
         let mut codec = authed(SUB);
