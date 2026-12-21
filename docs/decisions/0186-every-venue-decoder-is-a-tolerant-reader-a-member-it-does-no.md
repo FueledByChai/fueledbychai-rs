@@ -30,7 +30,12 @@ Date: 2026-12-21
 1. **A member a decoder does not read is passed over**, at every depth, on every venue, on REST
    answers and on socket frames alike. An answer or frame is refused only when a member it reads
    is missing, repeated or not as documented, or as item 3 says.
-2. **Each such member is named once**, at the `log` facade's WARN level, with where it was found,
+2. **Each such member is named once where a decoder checks an answer's or a frame's members**
+   (the places that used to refuse one: an envelope's or a page's members, a reply's, a REST
+   read's top level, a frame of a kind the codec does not read). A member added inside a row or
+   payload, which no venue ever refused, is passed over unnamed: naming those would mean listing
+   each decoder's members by hand, and the outer checks show the owner that a venue's answers
+   changed. A member is named at the `log` facade's WARN level, with where it was found,
    once per place and name in the process (at most 256 names); never its value, and its name only
    when it is 1 to 40 lowercase letters, digits and underscores, as venues write members, since a
    member named by an id could otherwise reach a log. Logging changes nothing a codec decodes, so
