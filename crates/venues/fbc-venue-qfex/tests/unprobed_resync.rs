@@ -576,6 +576,86 @@ fn an_orders_page_stamped_with_a_timestamp_finishes_the_resync() {
     assert!(codec.last_resync().unwrap().finished);
 }
 
+/// Decision 0186, with no probe mode as `production_reconnecting` runs: members QFEX adds to the
+/// positions answer and the orders' page are passed over, the resync finishing as it does
+/// without them; a frame of a kind the codec does not read that says nothing of an order, a
+/// fill or a position is passed over and counted with the epoch open; one that may still ends it.
+#[test]
+fn members_and_frames_qfex_adds_are_passed_over_unless_they_may_name_orders() {
+    let mut steps = epoch(1);
+    steps.extend([
+        Step::Resync(2),
+        Step::Http {
+            nth: 0,
+            status: 200,
+            body: r#"{"balance":{},"positions":[],"as_of":1797790412.715,"stop_positions":[]}"#
+                .to_owned(),
+        },
+        Step::frame(
+            r#"{"all_orders_response":{"orders":[],"twaps":[],"stop_orders":[],"timestamp":1.5},"server_time":2}"#,
+        ),
+    ]);
+    let resync_end = steps.len() - 1;
+    steps.push(Step::frame(r#"{"heartbeat":{"seq":7}}"#));
+    let quiet = steps.len() - 1;
+    let (codec, outs, _) = run_twice_on(&specs(), || unprobed_codec(&cfg(1000)), &steps);
+    assert!(bracket(&outs[resync_end]), "{:?}", outs[resync_end]);
+    assert!(codec.last_resync().unwrap().finished);
+    assert!(
+        outs[quiet].result.is_ok() && outs[quiet].events.is_empty(),
+        "{:?}",
+        outs[quiet]
+    );
+    assert!(outs[quiet].effects.is_empty(), "{:?}", outs[quiet]);
+    assert_eq!(codec.counts().unknown_frames, 1);
+    // A frame of a new kind naming an order, a fill, a position or an error still ends the epoch.
+    for frame in [
+        r#"{"order_notice":{"order_id":"x"}}"#,
+        r#"{"notice":[{"trade_id":"x"}]}"#,
+        r#"{"type":"error","error_code":"x"}"#,
+        r#"{"warning":{"status":"x"}}"#,
+    ] {
+        let mut steps = resynced(1, 2, 0);
+        steps.push(Step::frame(frame));
+        let last = steps.len() - 1;
+        let (codec, outs, _) = run_twice_on(&specs(), || unprobed_codec(&cfg(1000)), &steps);
+        assert!(outs[last].result.is_err(), "{frame}: {:?}", outs[last]);
+        assert!(
+            matches!(outs[last].effects.as_slice(), [Effect::Reconnect { .. }]),
+            "{frame}: {:?}",
+            outs[last]
+        );
+        assert_eq!(codec.counts().unknown_frames, 0, "{frame}");
+    }
+    // A member beside the positions or the page that lists an item still refuses the resync.
+    for (positions, page) in [
+        (
+            r#"{"balance":{},"positions":[],"stop_positions":[{}]}"#,
+            EMPTY_PAGE,
+        ),
+        (
+            FLAT,
+            r#"{"all_orders_response":{"orders":[],"twaps":[],"stop_orders":[{}]}}"#,
+        ),
+    ] {
+        let mut steps = epoch(1);
+        steps.extend([
+            Step::Resync(2),
+            Step::Http {
+                nth: 0,
+                status: 200,
+                body: positions.to_owned(),
+            },
+            Step::frame(page),
+        ]);
+        let (codec, _, _) = run_twice_on(&specs(), || unprobed_codec(&cfg(1000)), &steps);
+        assert!(
+            codec.last_resync().is_none_or(|resync| !resync.finished),
+            "{positions} {page}"
+        );
+    }
+}
+
 // ----- The fences -----
 
 /// One fence: what epoch 2's first page of A answers with, the reason the epoch ends for, and

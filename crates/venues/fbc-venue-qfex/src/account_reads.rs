@@ -91,6 +91,7 @@ use crate::auth::{AccountSelection, ReadAuth, canonical_uuid};
 use crate::exec::echo::{self, Envelope};
 use crate::exec::json::{self, Kind, Member, Node};
 use crate::exec::{self, ErrCode, TRADES_WEIGHT, exact, is_venue_order_id};
+use crate::unknown;
 use crate::{probe, rate};
 
 /// The account listing's path on the REST origin.
@@ -657,7 +658,8 @@ pub enum AnswerError {
     Malformed,
     /// A required member is missing.
     Missing(&'static str),
-    /// A top-level member QFEX does not document.
+    /// A top-level member QFEX does not document that may list positions beside the
+    /// positions: an array holding an item (decision 0186). Any other such member is passed over.
     Undocumented,
     /// A member's value is not as documented.
     Invalid(&'static str),
@@ -671,7 +673,9 @@ impl fmt::Display for AnswerError {
             AnswerError::Status(status) => write!(f, "QFEX answered HTTP {status}"),
             AnswerError::Malformed => f.write_str("QFEX's answer is not one JSON object"),
             AnswerError::Missing(member) => write!(f, "QFEX's answer has no {member}"),
-            AnswerError::Undocumented => f.write_str("QFEX's answer has an undocumented member"),
+            AnswerError::Undocumented => {
+                f.write_str("QFEX's answer has an undocumented member that may list positions")
+            }
             AnswerError::Invalid(member) => write!(f, "QFEX's answer has an invalid {member}"),
             AnswerError::Repeated(member) => write!(f, "QFEX's answer repeats a {member}"),
         }
@@ -740,7 +744,7 @@ impl fmt::Debug for Subaccounts {
 /// answer reads no member the journal blanks, so it decodes the same from the journal as live.
 pub fn decode_subaccounts(resp: &HttpResponse<'_>) -> Result<Subaccounts, AnswerError> {
     let root = body(resp)?;
-    let top = documented(&root, &["account_ids"])?;
+    let top = documented(&root, &["account_ids"], "GET /user/subaccounts", false)?;
     let mut ids = Vec::new();
     for item in nullable_array(top, "account_ids")? {
         match item.str() {
@@ -791,7 +795,12 @@ pub fn decode_positions(
     scope: &DecodeScope<'_>,
 ) -> Result<Positions, AnswerError> {
     let root = body(resp)?;
-    let top = documented(&root, &["balance", "positions"])?;
+    let top = documented(
+        &root,
+        &["balance", "positions"],
+        "GET /user/positions",
+        true,
+    )?;
     if required(top, "balance")?.members().is_none() {
         return Err(AnswerError::Invalid("balance"));
     }
@@ -854,7 +863,12 @@ impl HistoricOrders {
 /// it decodes the same from the journal as live.
 pub fn decode_historic(resp: &HttpResponse<'_>) -> Result<HistoricOrders, AnswerError> {
     let root = body(resp)?;
-    let top = documented(&root, &["count", "data"])?;
+    let top = documented(
+        &root,
+        &["count", "data"],
+        "GET /user/historic-orders",
+        false,
+    )?;
     let count = count_of(required(top, "count")?).ok_or(AnswerError::Invalid("count"))?;
     let mut rows = Vec::new();
     for row in nullable_array(top, "data")? {
@@ -883,10 +897,15 @@ fn body<'a>(resp: &HttpResponse<'a>) -> Result<Node<'a>, AnswerError> {
         .ok_or(AnswerError::Malformed)
 }
 
-/// The top-level members of `root`, each one of `members` or an optional `$schema` string.
+/// The top-level members of `root`, `members` read and an optional `$schema` string. Any other
+/// member is passed over and named once (decision 0186), unless `whole` says the answer is read
+/// as the account's whole list of positions and the member may list some ([`unknown::lists`]),
+/// which refuses it, `AnswerError::Undocumented`.
 fn documented<'n, 'a>(
     root: &'n Node<'a>,
     members: &[&str],
+    place: &'static str,
+    whole: bool,
 ) -> Result<&'n [Member<'a>], AnswerError> {
     let top = root.members().unwrap_or_default();
     for (name, value) in top {
@@ -894,7 +913,8 @@ fn documented<'n, 'a>(
             "$schema" if value.str().is_none() => return Err(AnswerError::Invalid("$schema")),
             "$schema" => {}
             name if members.contains(&name) => {}
-            _ => return Err(AnswerError::Undocumented),
+            _ if whole && unknown::lists(value) => return Err(AnswerError::Undocumented),
+            name => unknown::note(place, name),
         }
     }
     Ok(top)
@@ -1129,25 +1149,29 @@ fn page(
 }
 
 /// The rows of the page `top`, a frame's top-level members, lists: one `all_orders_response`
-/// holding exactly an `orders` array and a `twaps` array of objects, at most `limit` together,
-/// and at most a `timestamp`, a number of at least zero that is not read. QFEX production has
-/// sent that `timestamp` since 2026-12-20 though no page documents it (decision 0185). A
-/// `stop_orders` member, or any other, is not documented on the get_user_orders page and is
-/// refused, as a page it would leave partial. The orders' rows and the TWAPs, each unread.
+/// holding an `orders` array and a `twaps` array of objects, at most `limit` together, and at
+/// most a `timestamp`, a number of at least zero that is not read. QFEX production has sent that
+/// `timestamp` since 2026-12-20 though no page documents it (decision 0185). Any other member,
+/// in the page or beside it, is passed over and named once, unless it is an array holding an
+/// item, such as a `stop_orders` listing one, which may list open orders the page would leave
+/// out and refuses it (decision 0186). The orders' rows and the TWAPs, each unread.
 pub(crate) fn page_rows<'n, 'a>(
     top: &'n [Member<'a>],
     limit: u16,
 ) -> Result<(&'n [Node<'a>], &'n [Node<'a>]), &'static str> {
-    let page = match top {
-        [(name, body)] if name == "all_orders_response" => body.members(),
+    let mut found = top.iter().filter(|(name, _)| name == "all_orders_response");
+    let page = match (found.next(), found.next()) {
+        (Some((_, body)), None) => body.members(),
         _ => None,
     }
     .ok_or("not one all_orders_response")?;
-    if page
-        .iter()
-        .any(|(name, _)| !matches!(name.as_ref(), "orders" | "twaps" | "timestamp"))
-    {
-        return Err("an undocumented page member");
+    // Decision 0186: a member QFEX adds is passed over unless it may list open orders.
+    for (name, value) in top.iter().chain(page) {
+        match name.as_ref() {
+            "all_orders_response" | "orders" | "twaps" | "timestamp" => {}
+            _ if unknown::lists(value) => return Err("an undocumented page member"),
+            name => unknown::note("get_user_orders", name),
+        }
     }
     if json::get(page, "timestamp")
         .is_some_and(|at| number(at).is_none_or(|at| at.is_sign_negative()))
@@ -1296,7 +1320,8 @@ impl std::error::Error for NotATradesPage {}
 /// The page `frame`, off `reader`'s trade socket, is: exactly one of the two envelopes
 /// [`TradesEnvelope`] names, as the resync reads both, holding an array of objects, with a
 /// `count` beside it, a whole number of at least zero, which `user_trades` requires and
-/// `user_trades_response` may leave out, and no other member. Each row is read as [`TradeRow`]
+/// `user_trades_response` may leave out; any other member but another private-state envelope
+/// is passed over and named once (decision 0186). Each row is read as [`TradeRow`]
 /// says, a row missing a field or carrying it otherwise read, not refused; the order-entry
 /// codec's resync reads its own pages with its own reader, which this leaves as it is. It is
 /// read from the bytes the journal keeps, so no member the journal blanks is read. An err, a
@@ -1322,11 +1347,16 @@ fn trades(top: &[Member<'_>]) -> Result<TradesPage, &'static str> {
         (Some(_), Some(_)) => return Err("two trades envelopes"),
         (None, None) => return Err("no trades envelope"),
     };
-    if top
-        .iter()
-        .any(|(name, _)| name != envelope.name() && name != "count")
-    {
-        return Err("a member beside the trades envelope");
+    // Decision 0186: a member QFEX adds beside the envelope is passed over, but never another
+    // private-state envelope.
+    for (name, _) in top {
+        match name.as_ref() {
+            name if name == envelope.name() || name == "count" => {}
+            name if crate::exec::private::ENVELOPES.contains(&name) => {
+                return Err("a member beside the trades envelope");
+            }
+            name => unknown::note("get_user_trades", name),
+        }
     }
     let rows = rows
         .items()

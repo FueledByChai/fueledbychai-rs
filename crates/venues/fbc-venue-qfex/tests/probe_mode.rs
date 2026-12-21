@@ -2453,8 +2453,13 @@ fn the_probe_keeps_its_epoch_open_on_private_state_and_through_its_resync() {
             ..Out::quiet()
         }
     );
-    // One the codec does not recognise still ends it, as does a frame that is not an object.
-    assert!(text(&mut probe, &fixture("balance_response.json")).reconnects());
+    // One the codec does not recognise that says nothing of an order, a fill or a position is
+    // passed over and counted (decision 0186); a frame that is not an object still ends it.
+    assert_eq!(
+        text(&mut probe, &fixture("balance_response.json")),
+        Out::quiet()
+    );
+    assert_eq!(probe.counts().unknown_frames, 1);
     let mut probe = probe_codec(SUB);
     authenticate(&mut probe, 1);
     let out = text(&mut probe, "[1]");

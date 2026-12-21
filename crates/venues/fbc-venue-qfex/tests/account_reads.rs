@@ -603,7 +603,7 @@ fn the_listing_refuses_a_status_malformed_json_a_missing_bad_or_repeated_id_and_
         let got = account_reads::decode_subaccounts(&answer(status, body));
         assert_eq!(got.is_ok(), status == 204, "{status}");
     }
-    let cases: [(&str, AnswerError); 14] = [
+    let cases: [(&str, AnswerError); 13] = [
         ("{", AnswerError::Malformed),
         ("", AnswerError::Malformed),
         ("[]", AnswerError::Malformed),
@@ -624,10 +624,6 @@ fn the_listing_refuses_a_status_malformed_json_a_missing_bad_or_repeated_id_and_
         (
             &format!(r#"{{"account_ids":["{SUB}","{SUB2}","{SUB}"]}}"#),
             AnswerError::Repeated("account id"),
-        ),
-        (
-            &format!(r#"{{"account_ids":["{SUB}"],"next_cursor":"x"}}"#),
-            AnswerError::Undocumented,
         ),
         (
             r#"{"account_ids":"x"}"#,
@@ -652,6 +648,12 @@ fn the_listing_refuses_a_status_malformed_json_a_missing_bad_or_repeated_id_and_
             Err(*want),
             "{body}"
         );
+    }
+    // A member QFEX adds is passed over, whatever it holds (decision 0186).
+    for added in [r#""x""#, "[1]", "{}", "null"] {
+        let body = format!(r#"{{"account_ids":["{SUB}"],"next_cursor":{added}}}"#);
+        let read = account_reads::decode_subaccounts(&ok(&body));
+        assert!(read.is_ok(), "{body}: {read:?}");
     }
     // Not UTF-8.
     let bytes = [0xffu8, 0xfe];
@@ -802,7 +804,7 @@ fn positions_refuse_a_missing_or_string_position_a_repeated_symbol_and_more() {
             AnswerError::Invalid("balance"),
         ),
         (
-            r#"{"balance":{},"positions":null,"count":0}"#.to_owned(),
+            r#"{"balance":{},"positions":null,"more_positions":[{"symbol":"A-USD"}]}"#.to_owned(),
             AnswerError::Undocumented,
         ),
         (r#"{"balance":{}}"#.to_owned(), AnswerError::Missing("positions")),
@@ -849,6 +851,11 @@ fn positions_refuse_a_missing_or_string_position_a_repeated_symbol_and_more() {
     ];
     for (body, want) in &cases {
         assert_eq!(decode_positions(body), Err(*want), "{body}");
+    }
+    // Decision 0186: a member QFEX adds is passed over unless it is an array holding an item.
+    for added in ["0", r#""x""#, "[]", r#"{"a":[1]}"#, "null"] {
+        let body = format!(r#"{{"balance":{{}},"positions":null,"count":{added}}}"#);
+        assert!(decode_positions(&body).is_ok(), "{body}");
     }
     // A status outside 2xx is refused by its status, whatever the body holds.
     let flat = fixture("positions_flat.json");
@@ -944,14 +951,25 @@ fn a_page_stamped_with_a_timestamp_reads_as_the_same_page_and_an_unreadable_one_
         page_of(&twice, 1000),
         Err(NotAPage::Other("a repeated member"))
     );
-    // Any other member beside it is still refused.
+    // Decision 0186: a member beside it that lists an item is still refused; one that lists
+    // nothing, or holds anything else, in the page or beside it, is passed over.
+    let beside = |added: &str| {
+        stamped(&page(&[], 0), "1").replace("\"twaps\"", &format!("{added},\"twaps\""))
+    };
     assert_eq!(
-        page_of(
-            &stamped(&page(&[], 0), "1").replace("\"twaps\"", "\"stop_orders\":[],\"twaps\""),
-            1000
-        ),
+        page_of(&beside(r#""stop_orders":[{"order_id":"x"}]"#), 1000),
         Err(NotAPage::Other("an undocumented page member"))
     );
+    for added in [
+        r#""stop_orders":[]"#,
+        r#""count":0"#,
+        r#""next":{"a":[1]}"#,
+        r#""x":null"#,
+    ] {
+        assert!(page_of(&beside(added), 1000).unwrap().is_empty(), "{added}");
+    }
+    let outside = r#"{"all_orders_response":{"orders":[],"twaps":[]},"count":0,"stop_orders":[]}"#;
+    assert!(page_of(outside, 1000).unwrap().is_empty());
 }
 
 #[test]
@@ -1087,15 +1105,15 @@ fn any_frame_but_one_page_of_orders_and_twaps_is_no_page() {
         "twaps",
     );
     other(
-        r#"{"all_orders_response":{"orders":[],"twaps":[],"stop_orders":[]}}"#,
+        r#"{"all_orders_response":{"orders":[],"twaps":[],"stop_orders":[{}]}}"#,
+        "an undocumented page member",
+    );
+    other(
+        r#"{"all_orders_response":{"orders":[],"twaps":[]},"stop_orders":[1]}"#,
         "an undocumented page member",
     );
     other(
         r#"{"all_orders_response":[]}"#,
-        "not one all_orders_response",
-    );
-    other(
-        r#"{"all_orders_response":{"orders":[],"twaps":[]},"count":0}"#,
         "not one all_orders_response",
     );
     other(r#"{"user_trades":[]}"#, "not one all_orders_response");
@@ -1331,7 +1349,7 @@ fn a_confirmation_is_read_exactly_where_the_codec_reads_one() {
         (RawFrame::Text(r#" { "subscribed" : "fills" } "#), Some(1)),
         (RawFrame::Text(r#"{"subscribed":"trades"}"#), None),
         (RawFrame::Text(r#"{"unsubscribed":"fills"}"#), None),
-        (RawFrame::Text(r#"{"subscribed":"fills","x":1}"#), None),
+        (RawFrame::Text(r#"{"subscribed":"fills","x":1}"#), Some(1)),
         (
             RawFrame::Text(r#"{"subscribed":"fills","subscribed":"fills"}"#),
             None,
@@ -1504,9 +1522,10 @@ fn the_authentication_reply_is_success_exactly_where_the_codec_takes_it_as_succe
         );
         accepted += usize::from(codec);
     }
-    // The documented and the observed replies, spaced, with a member beside, and escaped.
+    // The documented and the observed replies, spaced, each with a member beside (the observed
+    // one's by decision 0186), and escaped.
     assert_eq!(
-        accepted, 5,
+        accepted, 6,
         "the documented, the observed and their spellings"
     );
     // A binary frame is no reply, to either.
@@ -2087,6 +2106,9 @@ fn a_frame_that_is_not_one_trades_envelope_holding_an_array_of_objects_is_refuse
         }
         let frame = format!(r#"{{"{envelope}":[],"count":0,"order_response":{{}}}}"#);
         other(&frame, "a member beside the trades envelope");
+        // Decision 0186: any other member beside it is passed over.
+        let frame = format!(r#"{{"{envelope}":[],"count":0,"timestamp":1.5,"next":[1]}}"#);
+        assert!(trades_of(&frame).unwrap().rows().is_empty(), "{frame}");
     }
     // The documented page states its count, as the resync holds it to one; the AsyncAPI's need
     // not.
@@ -2350,10 +2372,6 @@ fn historic_orders_are_signed_and_decoded_exactly() {
             AnswerError::Invalid("data"),
         ),
         (
-            r#"{"count":0,"data":null,"next_cursor":"x"}"#.to_owned(),
-            AnswerError::Undocumented,
-        ),
-        (
             r#"{"count":0,"count":0,"data":null}"#.to_owned(),
             AnswerError::Malformed,
         ),
@@ -2377,6 +2395,11 @@ fn historic_orders_are_signed_and_decoded_exactly() {
     ];
     for (body, want) in &cases {
         assert_eq!(decode_historic(body), Err(*want), "{body}");
+    }
+    // Decision 0186: a member QFEX adds is passed over, whatever it holds.
+    for added in [r#""x""#, "[1]"] {
+        let body = format!(r#"{{"count":0,"data":null,"next_cursor":{added}}}"#);
+        assert!(decode_historic(&body).is_ok(), "{body}");
     }
     let refused = account_reads::decode_historic(&answer(401, &listing));
     assert_eq!(refused, Err(AnswerError::Status(401)));
