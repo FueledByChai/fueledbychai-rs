@@ -906,6 +906,54 @@ fn an_empty_page_decodes_empty_and_a_page_of_the_limit_is_full() {
     );
 }
 
+/// The page `body` with QFEX production's `timestamp` member last, as it has sent it since
+/// 2026-12-20 (decision 0185).
+fn stamped(body: &str, at: &str) -> String {
+    let close = |text: &str| text.trim_end().strip_suffix('}').unwrap().to_owned();
+    let open = close(&close(body));
+    format!(r#"{open},"timestamp":{at}}}}}"#)
+}
+
+#[test]
+fn a_page_stamped_with_a_timestamp_reads_as_the_same_page_and_an_unreadable_one_is_none() {
+    // The answer QFEX production gave on 2026-12-20, byte for byte.
+    let seen = r#"{"all_orders_response":{"orders":[],"twaps":[],"timestamp":1797790412.715}}"#;
+    assert_eq!(stamped(&page(&[], 0), "1797790412.715"), seen);
+    let empty = page_of(seen, 1000).unwrap();
+    assert!(empty.is_empty() && !empty.is_full());
+    // A stamped page lists what the same page unstamped lists, wherever the member sits.
+    let all = fixture("all_orders_response.json");
+    let plain = page_of(&all, 3).unwrap();
+    for at in ["0", "1797790412", "1797790412.715", "1.797790412715e9"] {
+        let page = page_of(&stamped(&all, at), 3).unwrap();
+        assert_eq!(page.orders(), plain.orders(), "{at}");
+        assert_eq!((page.twaps(), page.is_full()), (1, true), "{at}");
+    }
+    let first = r#"{"all_orders_response":{"timestamp":1797790412.715,"orders":[],"twaps":[]}}"#;
+    assert!(page_of(first, 1000).unwrap().is_empty());
+    // A timestamp that is no number of at least zero is no page, and the member counts once.
+    for at in ["-1", r#""1797790412.715""#, "null", "true", "{}", "[]"] {
+        assert_eq!(
+            page_of(&stamped(&page(&[], 0), at), 1000),
+            Err(NotAPage::Other("timestamp")),
+            "{at}"
+        );
+    }
+    let twice = stamped(&stamped(&page(&[], 0), "1"), "2");
+    assert_eq!(
+        page_of(&twice, 1000),
+        Err(NotAPage::Other("a repeated member"))
+    );
+    // Any other member beside it is still refused.
+    assert_eq!(
+        page_of(
+            &stamped(&page(&[], 0), "1").replace("\"twaps\"", "\"stop_orders\":[],\"twaps\""),
+            1000
+        ),
+        Err(NotAPage::Other("an undocumented page member"))
+    );
+}
+
 #[test]
 fn rows_decode_exactly_and_a_repeated_order_id_is_kept() {
     let fixed = page_of(&fixture("all_orders_response.json"), 1000).unwrap();

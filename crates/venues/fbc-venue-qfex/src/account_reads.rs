@@ -1129,8 +1129,10 @@ fn page(
 }
 
 /// The rows of the page `top`, a frame's top-level members, lists: one `all_orders_response`
-/// holding exactly an `orders` array and a `twaps` array of objects, at most `limit` together.
-/// A `stop_orders` member, or any other, is not documented on the get_user_orders page and is
+/// holding exactly an `orders` array and a `twaps` array of objects, at most `limit` together,
+/// and at most a `timestamp`, a number of at least zero that is not read. QFEX production has
+/// sent that `timestamp` since 2026-12-20 though no page documents it (decision 0185). A
+/// `stop_orders` member, or any other, is not documented on the get_user_orders page and is
 /// refused, as a page it would leave partial. The orders' rows and the TWAPs, each unread.
 pub(crate) fn page_rows<'n, 'a>(
     top: &'n [Member<'a>],
@@ -1143,9 +1145,14 @@ pub(crate) fn page_rows<'n, 'a>(
     .ok_or("not one all_orders_response")?;
     if page
         .iter()
-        .any(|(name, _)| name != "orders" && name != "twaps")
+        .any(|(name, _)| !matches!(name.as_ref(), "orders" | "twaps" | "timestamp"))
     {
         return Err("an undocumented page member");
+    }
+    if json::get(page, "timestamp")
+        .is_some_and(|at| number(at).is_none_or(|at| at.is_sign_negative()))
+    {
+        return Err("timestamp");
     }
     let rows = json::get(page, "orders")
         .and_then(Node::items)

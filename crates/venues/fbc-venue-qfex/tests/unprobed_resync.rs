@@ -555,6 +555,27 @@ fn a_fill_of_another_order_alone_reads_no_trades() {
     assert!(frame.contains(r#""start_ts":1760000003"#), "{frame}");
 }
 
+/// Decision 0185: with no probe mode, as `production_reconnecting` runs, an empty account
+/// answered as QFEX production has answered `get_user_orders` since 2026-12-20, a `timestamp`
+/// beside the page's arrays, finishes the resync as the unstamped page does.
+#[test]
+fn an_orders_page_stamped_with_a_timestamp_finishes_the_resync() {
+    const STAMPED: &str =
+        r#"{"all_orders_response":{"orders":[],"twaps":[],"timestamp":1797790412.715}}"#;
+    let mut plain = Script::default();
+    let plain_end = plain.add(resynced(1, 2, 0));
+    let mut steps = resynced(1, 2, 0);
+    *steps.last_mut().unwrap() = Step::frame(STAMPED);
+    let mut stamped = Script::default();
+    let stamped_end = stamped.add(steps);
+    let (codec, outs, _) = run_twice_on(&specs(), || unprobed_codec(&cfg(1000)), &stamped.0);
+    let (_, plain_outs, _) = run_twice_on(&specs(), || unprobed_codec(&cfg(1000)), &plain.0);
+    assert!(bracket(&outs[stamped_end]), "{:?}", outs[stamped_end]);
+    assert_eq!(outs, plain_outs);
+    assert_eq!(stamped_end, plain_end);
+    assert!(codec.last_resync().unwrap().finished);
+}
+
 // ----- The fences -----
 
 /// One fence: what epoch 2's first page of A answers with, the reason the epoch ends for, and

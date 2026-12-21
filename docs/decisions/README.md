@@ -187,3 +187,4 @@ the old one. Cite a decision by its number. `scripts/decisions.sh new "<title>"`
 - [0182](0182-an-order-entry-session-may-trade-behind-a-venue-s-dead-man-t.md) An order-entry session may trade behind a venue's dead-man timer, which it alone refreshes, holding places as the protection runs out, amending 0045, 0056, 0058, 0073, 0097 and 0141 — accepted
 - [0183](0183-discovery-may-read-a-paged-list-one-page-a-round-refusing-th.md) Discovery may read a paged list one page a round, refusing the whole list when it shows it changed while read, augmenting 0035 and 0048 — accepted
 - [0184](0184-a-monaco-sign-in-derives-its-session-keys-from-one-secret-se.md) A Monaco sign-in derives its session keys from one secret seed and the instant it starts at — accepted
+- [0185](0185-qfex-s-get-user-orders-page-may-carry-a-timestamp-beside-its.md) QFEX's get_user_orders page may carry a timestamp beside its orders and TWAPs, which is taken and not read, amending 0132 — accepted
