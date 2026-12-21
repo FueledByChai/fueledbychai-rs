@@ -2815,8 +2815,10 @@ Design rules the records fix:
   builds no reducing orders of its own, the owner's Flatten or Wind-down still reducing.
 - Always use the pinned toolchain; moving it is a ticket of its own (0008).
 - Always read what a venue sends as a tolerant reader (0186): a member (a JSON field) the decoder
-  does not read is passed over at every depth, on REST and on sockets, never a refusal, and named
-  once in the `log` facade's WARN level, never with a value or a name that could be an id. Refuse
+  does not read is passed over at every depth, on REST and on sockets, never a refusal; one
+  beside an envelope, page, reply or REST read's top level is named once in the `log` facade's
+  WARN level, never with a value or a name that could be an id (one inside a row or payload is
+  passed over unnamed). Refuse
   an answer only when a member it reads is missing or not as documented, or when an unread member
   may list open orders or positions beside an answer read as the account's whole list of them
   (an array holding an item). A frame of a kind the codec does not read is passed over and
