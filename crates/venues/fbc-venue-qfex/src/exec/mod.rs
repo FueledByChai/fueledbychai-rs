@@ -1588,6 +1588,7 @@ impl QfexExec {
         {
             // Only a request's echo names a bucket (0126), and neither frame carries one: hold
             // them all.
+            unknown::note_others("a RATE_LIMITED order answer", top, &[name.as_ref()]);
             self.hold(None, None, fx);
             return Ok(());
         }
@@ -1624,6 +1625,11 @@ impl QfexExec {
             && value.str() == Some(BALANCES)
             && !private::names_state(top)
         {
+            unknown::note_others(
+                "a balances channel reply",
+                top,
+                &["subscribed", "unsubscribed"],
+            );
             self.counts.balance_replies += 1;
             return true;
         }
@@ -1631,6 +1637,7 @@ impl QfexExec {
         let Some(body) = body.filter(|_| !private::names_state(top)) else {
             return false;
         };
+        unknown::note_others("a balance_response frame", top, &[private::BALANCE]);
         match private::balance(body) {
             Some((equity, available)) => {
                 self.balances.answered = true;
@@ -1863,11 +1870,7 @@ pub(crate) fn channel_reply<'t>(top: &'t [Member<'_>]) -> Option<(&'t str, usize
         return None;
     };
     let at = channel(value)?;
-    for (other, _) in top {
-        if other != name {
-            unknown::note("a channel reply", other);
-        }
-    }
+    unknown::note_others("a channel reply", top, &[name.as_ref()]);
     Some((name.as_ref(), at))
 }
 
@@ -1887,11 +1890,7 @@ pub(crate) fn auth_success(top: &[Member<'_>]) -> bool {
         && json::get(top, "err").is_none()
         && !private::names_state(top);
     if observed {
-        for (name, _) in top {
-            if name != "authenticated" {
-                unknown::note("the authenticated reply", name);
-            }
-        }
+        unknown::note_others("the authenticated reply", top, &["authenticated"]);
     }
     documented || observed
 }
