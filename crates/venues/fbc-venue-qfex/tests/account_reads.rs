@@ -1112,6 +1112,15 @@ fn any_frame_but_one_page_of_orders_and_twaps_is_no_page() {
         r#"{"all_orders_response":{"orders":[],"twaps":[]},"stop_orders":[1]}"#,
         "an undocumented page member",
     );
+    // The page's own names are read inside the envelope alone, so a list of them beside it, or
+    // the envelope's name listing inside it, is a list nothing reads (decision 0186).
+    for frame in [
+        r#"{"all_orders_response":{"orders":[],"twaps":[]},"orders":[{"order_id":"x"}]}"#,
+        r#"{"all_orders_response":{"orders":[],"twaps":[]},"twaps":[{}]}"#,
+        r#"{"all_orders_response":{"orders":[],"twaps":[],"all_orders_response":[{}]}}"#,
+    ] {
+        other(frame, "an undocumented page member");
+    }
     other(
         r#"{"all_orders_response":[]}"#,
         "not one all_orders_response",
