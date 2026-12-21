@@ -118,8 +118,14 @@ trusted.
      be a retired leg: only one under another venue id, no other order of ours holds, releases
      it. Where the venue never applied the amend, the order then stays kept until a restart.
 
-   Only a query the pass planned for a kept order is taken as one: a query of the order planned
-   before it ended and sent after is not, and its answer releases nothing.
+   Only a query reported sent while one the pass planned for the kept order waits to be
+   reported is taken as one, and the registry tells the order's queries apart by the order of
+   their reports alone. A query of the order planned before it ended and reported sent before a
+   pass plans its kept query is recorded nowhere, and its answer releases nothing. Reported
+   after that plan and before the kept query's own report, it is taken as the kept query: its
+   answer, the venue's own statement of the order, is judged as the kept query's would be, and
+   the kept query, reported next, is recorded nowhere. A consumer that reports each query in the
+   pass that planned it, as fbc-live's `Link` does, never meets that case.
 
    Whatever an answer naming the order shows, its venue id names the order from then on, as a
    fill's does (0158 item 4's rule on an order ended Lost unchanged), so a later fill naming only

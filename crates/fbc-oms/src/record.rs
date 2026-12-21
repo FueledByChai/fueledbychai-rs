@@ -883,7 +883,10 @@ impl OrderRecord {
     /// Records `rpc` as the request of the query of a kept order awaited, against the query the
     /// Unknown ladder last planned of it and not yet reported sent (decision 0187 item 4).
     /// Whether it did: not for an order that is not kept, nor for one with no such query, as
-    /// for a query planned before it ended or one already reported sent.
+    /// for a query planned before it ended and reported before a pass planned the kept one, or
+    /// once the kept one was reported sent. Queries of one order are told apart by the order of
+    /// their reports alone, so a query planned before it ended and reported after a pass
+    /// planned the kept one is taken as the kept one.
     pub(crate) fn unheard_query_sent(&mut self, rpc: RpcId) -> bool {
         match &mut self.unheard {
             Some(kept) if kept.unsent => {
