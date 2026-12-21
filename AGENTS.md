@@ -837,10 +837,27 @@ holds two of them for one pull request. The rules after the three roles bind all
     resolved by the answer or a resync, Lost after the configured trustworthy snapshots past its
     sent time plus the settle time (never less than the venue's declared snapshot lag bound,
     decision 0109), tombstone-cancelled by client id after the maximum, and
-    never placed or amended again; resyncs (0055; `src/resync.rs`, `tests/resync.rs`): the
-    first seeds each market's position once and registers our open orders it shows, the
-    position unknown until then, a fill straddling the snapshot counted once, later ones
-    compared and reported, never overwriting the inventory (a resync asked mid-epoch applied by
+    never placed or amended again; an order it ends Lost by absence, Lost by a tombstone refused as
+    already ended or Canceled by a tombstone accepted rests nothing, but keeps on its exposure what
+    it may have filled unheard (the larger of the largest total the venue may have held as it ended
+    and the venue's count, plus its remaining-quantity amends' wire quantities, less the fills
+    counted), so the inventory cap, Exit's admission, the planner's sizing and the room left to
+    reduce still count it, until an answer to the ladder's query of it shows it ended with its
+    cumulative fill (under a venue id it never held, when an amend may have moved its id; one
+    under an id it held only counting its fill) or its fills heard reach that most, no order
+    event after its end, snapshot, position check or time releasing it, but a trustworthy resync
+    showing one ended Lost open again registers it as a live order counting its whole total on
+    both caps (0108): each pass queries it by a declared reference (by client id alone when an
+    amend unanswered as it ended, or one confirmed naming no new id, may have moved its venue
+    id) first the venue's snapshot lag bound after the ending's stamp (the tombstone answer's
+    `now`, or the first pass after the absence), then each maximum time unknown after the last,
+    never while one is awaited, any unanswered the intent timeout after its planning given up,
+    acknowledged or not, a query planned before it ended and sent after recorded nowhere, and
+    `Registry::held_unheard` names each such order (0187, `tests/unheard.rs`); resyncs (0055;
+    `src/resync.rs`, `tests/resync.rs`): the first seeds each market's position once and registers
+    our open orders it shows, the position unknown until then, a fill straddling the snapshot
+    counted once, later ones compared and reported, never overwriting the inventory (a resync asked
+    mid-epoch applied by
     `Registry::resync_on_demand`, which views nothing and sets no price, total or ordering key of
     an order it shows, its report's `on_demand` set, 0171 item 9), and none seeding a market while
     its snapshot shows an open order with no client id under a venue id no order the registry holds
@@ -1271,9 +1288,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     one showing it open or on none, none sent where the caps declare no query reference, and a
     notice's Safety cancel sent before its query; an Unknown order queried by its placement nonce
     and resolved by the answer; a tombstone sent once by client id and ended by its acceptance;
-    on a session never run, each query or tombstone not sent noted with why, and an acknowledged
-    query never answered forgotten as said; and no text in its source naming FBC-m8vm;
-    FBC-2cv0),
+    on a session never run, each query or tombstone not sent noted with why, an acknowledged
+    query never answered forgotten as said, and an order a tombstone left kept unheard queried,
+    its acknowledged query kept while fbc-oms awaits it and released by an answer showing it
+    ended (0187); and no text in its source naming FBC-m8vm; FBC-2cv0),
     `tests/sweep.rs` (the sweep and `live_on` on a paused runtime against the conformance stub's
     serving script: each end, each refusal, one of a cancel not the sweep's failing nothing, a
     batch's and a whole request's answer, the cancel-all or explicit cancels in the order the link

@@ -388,13 +388,11 @@ impl Registry {
     /// The fills the venue reported on the order updates of our orders on `inst` and `side`
     /// that the ledger has not counted yet (each order's `cum_venue` past its `cum_fills`,
     /// terminal orders included): executions the inventory does not hold until their fill
-    /// events arrive. `None` when the sum does not fit a lot count.
+    /// events arrive. A kept order counts, in their place, the most it may have filled less
+    /// the fills counted (its exposure), every lot of which may have filled unheard (decision
+    /// 0187 item 1). `None` when the sum does not fit a lot count.
     pub(crate) fn unaccounted_fills_on(&self, inst: InstrumentId, side: Side) -> Option<Lots> {
-        self.sum_on(inst, side, &[], |rec| {
-            rec.cum_venue()
-                .checked_sub(rec.cum_fills())
-                .unwrap_or(Lots::ZERO)
-        })
+        self.sum_on(inst, side, &[], OrderRecord::fills_unaccounted)
     }
 
     /// The sum of `each` over our orders on `inst` and `side` but those in `except`; `None`
@@ -771,8 +769,9 @@ impl Registry {
     /// ours is shown resting under it (decision 0158 item 1).
     ///
     /// The index names the order that learnt `vid` first. When that order counts on neither
-    /// cap, a live order of ours that learnt `vid` since holds it all the same, as it did when it
-    /// learnt it (item 4).
+    /// cap (of the resting cap alone while one ended Lost is kept, decision 0187 item 6), a live
+    /// order of ours that learnt `vid` since holds it all the same, as it did when it learnt it
+    /// (item 4).
     pub(crate) fn held_live(&self, vid: &VenueOrderId) -> bool {
         match self.cid_of(vid).and_then(|cid| self.orders.get(&cid)) {
             None => false,
@@ -1769,7 +1768,11 @@ impl Registry {
 }
 
 /// Whether an order in `state` counts on neither cap though the registry holds it: ended Lost
-/// or never sent (decision 0158 item 1).
+/// or never sent (decision 0158 item 1). While an order ended Lost is kept, that holds of the
+/// resting cap alone: it keeps what it may have filled unheard on its exposure, which the
+/// inventory cap reads through [`OrderRecord::exposure`], until a query's answer or its fills
+/// release it (decision 0187 item 6). It reads the state alone, so the rule decision 0158 sets
+/// is unchanged.
 fn counts_on_neither(state: OrdState) -> bool {
     matches!(
         state,

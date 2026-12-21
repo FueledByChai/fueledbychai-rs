@@ -31,13 +31,34 @@
 //!    the configured number of snapshots in a row, each with a watermark at least its sent
 //!    time plus the settle time (or the venue's snapshot lag bound when longer:
 //!    [`LadderConfig::absence_settle`], decision 0109), ends [`TerminalKind::Lost`] and is counted
-//!    ([`Registry::lost`]). An order whose sent time was never recorded
+//!    ([`Registry::lost`]). Lost so, it rests nothing, which frees the resting cap, but no final
+//!    fill count came with its end: it is kept, keeping what it may have filled unheard on its
+//!    [`exposure`](crate::OrderRecord::exposure), so the inventory cap, Exit's admission and
+//!    the planner's sizing still count it ([`Registry::held_unheard`]). The ladder's next pass
+//!    stamps it, and plans a query of it once that stamp is at least the venue's snapshot lag
+//!    bound before the pass, then again each maximum time unknown after the last planned, never
+//!    while one is awaited, any still unanswered the intent timeout after its planning given
+//!    up, acknowledged or not ([`LadderPlan::queries`]); by its client id alone when an amend
+//!    unanswered as it ended, or one confirmed naming no new id, may have moved its venue id.
+//!    Only a query a pass planned of it kept is its query: one planned while it was on the
+//!    ladder and sent after it ended is recorded nowhere ([`Registry::query_sent`]). An answer
+//!    showing it ended with its cumulative fill releases it ([`LadderResolution::Released`]),
+//!    leaving only what the venue reported, but when an amend may have moved its venue id only
+//!    one under a venue id it never held does: one under an id it held may be the retired
+//!    leg's, and only its fill counts. So do its fills once heard up to the most it may have
+//!    filled; nothing else does, no order event after its end, snapshot, position check or time
+//!    among them, but a trustworthy resync showing an order ended Lost open again, which
+//!    registers it as a live order of ours counting its whole total on both caps (decision
+//!    0108; decision 0187). An order whose sent time was never recorded
 //!    ([`Registry::placement_sent`]), or whose venue id an unconfirmed amend may have replaced
 //!    on a venue whose amend gives a new id, is never found absent: a snapshot may show it
 //!    under an id the record does not know.
 //! 3. Still on the ladder after the configured maximum, a tombstone cancel names it by client
 //!    id, and again each maximum after; accepted for good it ends the order Canceled, refused
-//!    because the order already ended, Lost ([`Registry::tombstone_sent`]). Until every
+//!    because the order already ended, Lost ([`Registry::tombstone_sent`]). Neither end carries
+//!    a final fill count: as after an absence, the order rests nothing but is kept, queried and
+//!    released as step 2 says, the stamp being the time given with the answer (decision 0187).
+//!    Until every
 //!    tombstone sent, every amend or cancel whose outcome went unanswered (the one that put
 //!    the order on the ladder among them), and every one replaced in flight while the order is
 //!    on the ladder, is answered (not sent, refused other than as already ended, confirmed,
@@ -55,9 +76,9 @@ use std::fmt;
 use std::time::Duration;
 
 use fbc_core::{
-    CidMatch, ClientOrderId, MonoNs, OrderCaps, OrderUpdate, QueryAnswer, QueryOrder, RefKind,
-    RpcId, SnapshotSource, SubmitOutcome, VenueOrderId, VenueOrderSnapshot, VenueOrderState,
-    WallNs,
+    CidMatch, ClientOrderId, InstrumentId, Lots, MonoNs, OrderCaps, OrderRef, OrderUpdate,
+    QueryAnswer, QueryOrder, RefKind, RpcId, Side, SnapshotSource, SubmitOutcome, VenueOrderId,
+    VenueOrderSnapshot, VenueOrderState, WallNs,
 };
 
 use crate::gateway::ControlCommand;
@@ -175,8 +196,9 @@ pub struct LadderPlan {
     /// The orders this pass put on the ladder: a placement or a command in flight past the
     /// intent timeout.
     pub escalated: Vec<ClientOrderId>,
-    /// One query per order newly on the ladder, by a reference the venue's `query_refs`
-    /// declare: its request is recorded with [`Registry::query_sent`].
+    /// One query per order newly on the ladder, and one per kept order due one (decision 0187
+    /// item 4; [`Registry::held_unheard`]), by a reference the venue's `query_refs` declare:
+    /// its request is recorded with [`Registry::query_sent`].
     pub queries: Vec<(ClientOrderId, ControlCommand)>,
     /// An order on the ladder waits for a resync.
     pub resync: bool,
@@ -194,7 +216,12 @@ pub enum LadderResolution {
     /// The order left the ladder, in this state: the venue showed it resting with nothing in
     /// flight and no tombstone, amend or cancel whose fate is unanswered, or ended.
     Resolved(OrdState),
-    /// The venue did not settle it: resyncs decide ([`LadderPlan::resync`]).
+    /// The venue did not settle it: resyncs decide ([`LadderPlan::resync`]). For a kept order's
+    /// query (decision 0187 item 4), the answer showed the order open or did not find it, or,
+    /// when an amend may have moved its venue id, showed it ended under a venue id it held (its
+    /// cumulative fill counted), or the query went unanswered, was not sent or was refused: the
+    /// query is spent, the order stays kept, and the ladder plans the next a maximum time
+    /// unknown after this one was planned.
     Inconclusive,
     /// The answer carries the query's request but names another order than the one queried
     /// (another client id, or a venue id another order of ours holds, in the query's target or
@@ -202,8 +229,29 @@ pub enum LadderResolution {
     /// order, the query is spent and resyncs decide.
     TargetMismatch,
     /// Not the answer to a ladder query the registry holds, or its order is no longer on the
-    /// ladder: nothing changed.
+    /// ladder nor kept awaiting it: nothing changed.
     Ignored,
+    /// The answer to a kept order's query showed it ended, filled, canceled, rejected or
+    /// expired, with its cumulative fill, which raised the fill the venue reported on it, under
+    /// a venue id it never held when an amend may have moved its id, or under one it held that
+    /// brought the venue's count to the most it may have filled: the order is released and
+    /// keeps only what the venue reported, its ending unchanged (decision 0187 items 2 and 4).
+    Released,
+}
+
+/// An order of ours that ended with no final fill count from the venue and keeps what it may
+/// have filled unheard on the inventory cap ([`Registry::held_unheard`], decision 0187 item 5).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct HeldUnheard {
+    /// The order.
+    pub cid: ClientOrderId,
+    /// Its market.
+    pub inst: InstrumentId,
+    /// Its side, whose inventory headroom it holds.
+    pub side: Side,
+    /// What it keeps beyond the fills the venue reported that the inventory does not hold yet:
+    /// the most it may still have filled unheard.
+    pub qty: Lots,
 }
 
 /// What a resync did to the orders on the ladder ([`Registry::on_resync`]).
@@ -248,6 +296,20 @@ impl Registry {
     /// Each order on the ladder then takes its step: a query when one is due, a resync while
     /// resyncs decide, and a tombstone cancel by client id once it has been on the ladder the
     /// maximum time, and again each maximum after. Orders in client id order.
+    ///
+    /// The pass also stamps with `now` each kept order an absence ended Lost since the last
+    /// pass, then, in client id order, plans a query of each kept order by a reference the
+    /// venue's `query_refs` declare and the order has: the first once its stamp is at least the
+    /// venue's snapshot lag bound (`caps.snapshot_lag_bound`) before `now`, then each maximum time
+    /// unknown after the last planned, never while one of its queries is awaited (decision 0187
+    /// items 3 and 4; [`Registry::held_unheard`]). Any still unanswered at a pass at least the
+    /// intent timeout after its planning is given up there, acknowledged or not, as an order's
+    /// query on the ladder is, so the next comes the maximum time unknown after it was planned;
+    /// one never reported sent ([`Registry::query_sent`]) awaits nothing, and the next planned
+    /// replaces it. An order whose venue id may name a leg an amend retired (an amend of it
+    /// unanswered as it ended, or one confirmed naming no new id, on a venue whose amend gives
+    /// the order a new id) is queried by its client id alone, so not at all where the venue's
+    /// queries name no client id; an order no declared reference names is never queried.
     pub fn ladder(&mut self, cfg: &LadderConfig, caps: &OrderCaps, now: MonoNs) -> LadderPlan {
         self.reap_dropped();
         let mut plan = LadderPlan::default();
@@ -255,7 +317,25 @@ impl Registry {
         // it, or it ended) or gave its query up, and the result may never come.
         let orders = &self.orders;
         self.queries
-            .retain(|rpc, cid| orders[cid].query_rpc() == Some(*rpc));
+            .retain(|rpc, cid| orders[cid].awaits_query(*rpc));
+        let mut kept: Vec<ClientOrderId> = self
+            .orders
+            .iter()
+            .filter(|(_, rec)| rec.is_kept())
+            .map(|(cid, _)| *cid)
+            .collect();
+        kept.sort();
+        let times = (cfg.max_unknown, cfg.intent_timeout);
+        for cid in kept {
+            let rec = self.orders.get_mut(&cid).expect("listed above");
+            rec.stamp_unheard(now);
+            let query = kept_query_of(rec, caps);
+            if query.reference(caps.query_refs).is_some()
+                && rec.plan_unheard_query(caps.snapshot_lag_bound, times, now)
+            {
+                plan.queries.push((cid, ControlCommand::Query(query)));
+            }
+        }
         let mut cids: Vec<ClientOrderId> = self
             .orders
             .iter()
@@ -288,18 +368,78 @@ impl Registry {
         plan
     }
 
+    /// Each kept order of ours, one that ended with no final fill count from the venue (Lost by
+    /// absence, Lost by a tombstone refused as already ended, or Canceled by a tombstone
+    /// accepted) and still keeps what it may have filled unheard on its
+    /// [`exposure`](crate::OrderRecord::exposure), with its market, side and the quantity it
+    /// keeps beyond what the venue reported, in client id order (decision 0187 item 5). Each
+    /// leaves the list once released: by the answer to a query of it showing it ended with its
+    /// cumulative fill, under a venue id it never held when an amend may have moved its id
+    /// ([`Registry::on_query_answer`], [`LadderResolution::Released`]), or by its fills, or the
+    /// venue's cumulative fill, reaching the most it may have filled, which leaves it nothing to
+    /// keep. A fill of it heard meanwhile takes its quantity off. No order event after its end,
+    /// snapshot, position check or time releases it, but a trustworthy resync showing an order
+    /// ended Lost open again registers it as a live order of ours, counting its whole total on
+    /// both caps, and it leaves the list (decision 0108).
+    ///
+    /// The consumer shows it as why that side's inventory headroom is smaller than its position
+    /// and resting orders explain, and keeps running the ladder's passes and sending the queries
+    /// they plan ([`LadderPlan::queries`]) so the answer that releases it comes. One the venue
+    /// cannot be asked about (no reference its `query_refs` declare names it) stays until its
+    /// fills reach that most or the process ends.
+    pub fn held_unheard(&self) -> Vec<HeldUnheard> {
+        let mut held: Vec<HeldUnheard> = self
+            .orders
+            .values()
+            .filter_map(|rec| {
+                let placed = rec.placed();
+                rec.held_unheard().map(|qty| HeldUnheard {
+                    cid: placed.cid,
+                    inst: placed.inst,
+                    side: placed.side,
+                    qty,
+                })
+            })
+            .collect();
+        held.sort_by_key(|h| h.cid);
+        held
+    }
+
     /// Records the request the ladder's query for `cid` was sent under, which its answer or
-    /// outcome names. For a client id within the span of the orders a retention pass forgot,
-    /// nothing is recorded: the order has left the ladder (decision 0157 item 6).
+    /// outcome names: the query of an order on the ladder in the step that queries it, awaited
+    /// until answered or given up, or the query a pass planned of a kept order and not yet
+    /// reported sent, awaited until answered, spent or given up (decision 0187 item 4). Any
+    /// other query is recorded nowhere, so the registry awaits nothing of it and ignores its
+    /// answer and outcome ([`LadderResolution::Ignored`]): one planned while the order was on
+    /// the ladder that it left before the query was reported sent, as when it ended kept (it
+    /// is no query a pass planned of it kept) or was resolved, one the ladder gave up for
+    /// resyncs before it was reported sent, and one planned of a kept order released before it
+    /// was reported sent. Nor is anything recorded for a client id within
+    /// the span of the orders a retention pass forgot: the order has left the ladder (decision
+    /// 0157 item 6). An error only for a client id the registry never held.
     pub fn query_sent(&mut self, cid: ClientOrderId, rpc: RpcId) -> Result<(), OmsError> {
         self.reap_dropped();
         if self.forgot_any(cid) {
             return Ok(());
         }
         let rec = self.orders.get_mut(&cid).ok_or(OmsError::UnknownCid(cid))?;
-        rec.set_query_rpc(Some(rpc));
+        if !rec.unheard_query_sent(rpc) {
+            if rec.ladder_step() != Some(LadderStep::Querying) {
+                return Ok(());
+            }
+            rec.set_query_rpc(Some(rpc));
+        }
         self.queries.insert(rpc, cid);
         Ok(())
+    }
+
+    /// Whether the registry awaits the answer to the query `rpc` it recorded
+    /// ([`Registry::query_sent`]): its order is on the ladder waiting for it, or is kept and
+    /// awaits it (decision 0187 item 4). The ladder's pass forgets one no longer awaited.
+    pub fn awaits_query(&self, rpc: RpcId) -> bool {
+        self.queries
+            .get(&rpc)
+            .is_some_and(|cid| self.orders[cid].awaits_query(rpc))
     }
 
     /// Applies the answer to a ladder query, under the key the consumer gives its envelope, on
@@ -316,6 +456,18 @@ impl Registry {
     /// another order of ours holds, in its target or in its snapshot) applies nothing to
     /// either order: the query is spent and resyncs decide
     /// ([`LadderResolution::TargetMismatch`]).
+    ///
+    /// The answer to a kept order's query (decision 0187 items 2 and 4) is judged by the same
+    /// guards. Showing the order ended (filled, canceled, rejected or expired), its cumulative
+    /// fill raises the fill the venue reported on the order, its ending unchanged, and the
+    /// order is released ([`LadderResolution::Released`]). But when an amend may have moved its
+    /// venue id (an amend of it unanswered as it ended, or one confirmed naming no new id, on a
+    /// venue whose amend gives the order a new id), one showing it ended under a venue id it
+    /// held may be the retired leg's: its cumulative fill counts and releases the order only by
+    /// reaching the most it may have filled, and otherwise the query is spent and the order
+    /// stays kept ([`LadderResolution::Inconclusive`]). Showing it open, not finding it, or
+    /// naming another order, it releases nothing and applies nothing: the query is spent and the
+    /// order stays kept, queried again a maximum time unknown after this query was planned.
     pub fn on_query_answer(
         &mut self,
         caps: &OrderCaps,
@@ -323,7 +475,7 @@ impl Registry {
         key: OrderKey,
     ) -> LadderResolution {
         self.reap_dropped();
-        let Some(cid) = self.ladder_query(answer.rpc()) else {
+        let Some((cid, asked)) = self.take_query(answer.rpc()) else {
             return LadderResolution::Ignored;
         };
         // Our queries always name the order by our client id, with a venue id it has. A venue
@@ -337,8 +489,18 @@ impl Registry {
             && target.venue().is_none_or(ours_or_free)
             && answer.found().is_none_or(|snap| ours_or_free(&snap.vid));
         if !names_it {
-            self.with_record(cid, |rec| rec.set_ladder_step(LadderStep::Resync));
+            if asked == Asked::Ladder {
+                self.with_record(cid, |rec| rec.set_ladder_step(LadderStep::Resync));
+            }
             return LadderResolution::TargetMismatch;
+        }
+        if asked == Asked::Kept {
+            return match answer.found() {
+                Some(snap) if self.with_record(cid, |rec| rec.release_on_answer(caps, snap)) => {
+                    LadderResolution::Released
+                }
+                _ => LadderResolution::Inconclusive,
+            };
         }
         match answer.found() {
             Some(snap) => {
@@ -361,16 +523,20 @@ impl Registry {
     }
 
     /// Applies the outcome of a ladder query's request: unanswered, not sent or refused, the
-    /// query was inconclusive and resyncs decide; accepted, its answer is still to come.
+    /// query was inconclusive and resyncs decide; accepted, its answer is still to come. A kept
+    /// order's query so answered is spent and releases nothing: the order stays kept, queried
+    /// again a maximum time unknown after this query was planned (decision 0187 item 4).
     pub fn on_query_outcome(&mut self, rpc: RpcId, outcome: &SubmitOutcome) -> LadderResolution {
         self.reap_dropped();
         if matches!(outcome, SubmitOutcome::Accepted { .. }) {
             return LadderResolution::Ignored;
         }
-        let Some(cid) = self.ladder_query(rpc) else {
+        let Some((cid, asked)) = self.take_query(rpc) else {
             return LadderResolution::Ignored;
         };
-        self.with_record(cid, |rec| rec.set_ladder_step(LadderStep::Resync));
+        if asked == Asked::Ladder {
+            self.with_record(cid, |rec| rec.set_ladder_step(LadderStep::Resync));
+        }
         LadderResolution::Inconclusive
     }
 
@@ -494,27 +660,40 @@ impl Registry {
         self.lost
     }
 
-    /// The order the ladder query `rpc` was for, forgotten once answered; `None` when it is no
-    /// ladder query of ours or the order is no longer on the ladder.
-    fn ladder_query(&mut self, rpc: RpcId) -> Option<ClientOrderId> {
+    /// The order the ladder query `rpc` was for, and whether it asked as the order's step on
+    /// the ladder or as a kept order's query, forgotten once answered; `None` when it is no
+    /// query of ours the order still awaits.
+    fn take_query(&mut self, rpc: RpcId) -> Option<(ClientOrderId, Asked)> {
         let cid = self.queries.remove(&rpc)?;
         let rec = self
             .orders
             .get_mut(&cid)
             .expect("a query is recorded for a held order");
+        if rec.spend_unheard_query(rpc) {
+            return Some((cid, Asked::Kept));
+        }
         if rec.unknown_since().is_none() || rec.query_rpc() != Some(rpc) {
             return None;
         }
         rec.set_query_rpc(None);
-        Some(cid)
+        Some((cid, Asked::Ladder))
     }
 
-    /// How many ladder queries are awaited: sent, and their order still on the ladder waiting
-    /// for them. A query whose order left the ladder, or was given up, is forgotten at the
-    /// ladder's next pass.
+    /// How many ladder queries are awaited: sent, and their order still on the ladder, or kept,
+    /// waiting for them. A query whose order left the ladder, or was given up or released, is
+    /// forgotten at the ladder's next pass.
     pub fn queries_awaited(&self) -> usize {
         self.queries.len()
     }
+}
+
+/// What a query recorded with [`Registry::query_sent`] asked as.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Asked {
+    /// The order's step on the Unknown ladder.
+    Ladder,
+    /// A kept order's query of what it may have filled unheard (decision 0187 item 4).
+    Kept,
 }
 
 /// Puts on the ladder at `now` an order whose placement, sent and unanswered, or whose amend or
@@ -554,11 +733,7 @@ fn step(
 ) {
     match rec.ladder_step() {
         Some(LadderStep::Query) => {
-            let query = QueryOrder {
-                target: rec.order_ref(caps),
-                inst: rec.placed().inst,
-                placement_nonce: rec.placement_nonce(),
-            };
+            let query = query_of(rec, caps);
             if query.reference(caps.query_refs).is_some() {
                 rec.set_ladder_step(LadderStep::Querying);
                 rec.set_queried_at(now);
@@ -580,6 +755,31 @@ fn step(
         }
         Some(LadderStep::Resync) => plan.resync = true,
         Some(LadderStep::Querying) | None => {}
+    }
+}
+
+/// The query of `rec` by the references it has on the venue `caps` describe; it names a
+/// reference the venue's `query_refs` declare only where [`QueryOrder::reference`] finds one.
+fn query_of(rec: &OrderRecord, caps: &OrderCaps) -> QueryOrder {
+    QueryOrder {
+        target: rec.order_ref(caps),
+        inst: rec.placed().inst,
+        placement_nonce: rec.placement_nonce(),
+    }
+}
+
+/// The query of a kept order `rec` (decision 0187 item 4): [`query_of`]'s, but by its client id
+/// alone, with no venue id or placement nonce, when its venue id may name a leg an amend retired
+/// as it ended ([`OrderRecord::kept_id_may_have_moved`]), so none is built where the venue's
+/// `query_refs` declare no client id.
+fn kept_query_of(rec: &OrderRecord, caps: &OrderCaps) -> QueryOrder {
+    if !rec.kept_id_may_have_moved(caps) {
+        return query_of(rec, caps);
+    }
+    QueryOrder {
+        target: OrderRef::Client(rec.cid()),
+        inst: rec.placed().inst,
+        placement_nonce: None,
     }
 }
 
@@ -625,8 +825,7 @@ impl OrderRecord {
     /// have replaced its venue id, or one confirmed without naming the new id did: a snapshot
     /// may then show it under an id the record does not know.
     pub(crate) fn id_may_have_moved(&self, caps: &OrderCaps) -> bool {
-        caps.amend.is_some_and(|a| !a.keeps_venue_id)
-            && (self.amend_unconfirmed() || self.vid_retired())
+        caps.amend.is_some_and(|a| !a.keeps_venue_id) && self.id_may_move()
     }
 
     /// Whether `snap` shows the order resting under another venue id than the one the record

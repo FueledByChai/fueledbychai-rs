@@ -2,15 +2,16 @@
 //! refinements).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use fbc_core::{
     AckLevel, CancelReason, Channel, ClientOrderId, Lots, MonoNs, NewOrder, NotSentReason,
-    OrderKind, OrderUpdate, RejectKind, RpcId, SubmitOutcome, Ticks, Tif, VenueOrderId,
+    OrderCaps, OrderKind, OrderUpdate, RejectKind, RpcId, SubmitOutcome, Ticks, Tif, VenueOrderId,
     VenueOrderSnapshot, VenueOrderState, WallNs,
 };
 
 use crate::ladder;
-use crate::retain::PinReason;
+use crate::retain::{self, PinReason};
 
 /// Where an order stands. The states are ranked ([`OrdState::rank`]) and a record's rank never
 /// falls; a terminal state is absorbing.
@@ -211,6 +212,29 @@ struct Built {
     wire: Option<Lots>,
 }
 
+/// What an order that ended with no final fill count from the venue (Lost by absence, Lost by
+/// a tombstone refused as already ended, or Canceled by a tombstone accepted) may have filled
+/// unheard keeps on its exposure until it is released (decision 0187 items 1 to 4): as it
+/// ended, the largest total the venue may have held ([`OrderRecord::ceiling`]) and the wire
+/// quantities of its remaining-quantity amends not settled ([`OrderRecord::wire_sum`]), which
+/// ending the order clears from its record; whether, as it ended, an amend of it was
+/// unconfirmed or one confirmed had named no new venue id, so that on a venue whose amend gives
+/// the order a new id its venue id may name a leg the amend retired
+/// ([`OrderRecord::id_may_have_moved`], item 4), which ending the order clears too; the
+/// ending's stamp, `None` until the Unknown ladder's first pass after an absence sets it; when
+/// the ladder last planned a query of it, and whether that query is still to be reported sent;
+/// and the request of the query of it awaited.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+struct Unheard {
+    ceiling: Lots,
+    wires: Lots,
+    moved: bool,
+    stamp: Option<MonoNs>,
+    planned: Option<MonoNs>,
+    unsent: bool,
+    awaited: Option<RpcId>,
+}
+
 /// A record's handle (decision 0157 items 3d and 3e): every command fbc-oms builds that names
 /// the order, the authorization and the handed form issued from it, and the execution planner's
 /// slot holding the order carry a share of it, and while one does the retention pass keeps the
@@ -351,6 +375,10 @@ pub struct OrderRecord {
     /// The Unknown ladder's tombstone cancel, accepted for good, ended it Canceled: no final
     /// cumulative fill came with that end (decision 0157 item 3b).
     tombstone_end: bool,
+    /// What it may have filled unheard, kept on its exposure: set as it ended with no final
+    /// fill count from the venue, until a query's answer or the fills heard release it
+    /// (decision 0187).
+    unheard: Option<Unheard>,
     /// Its place was authorized and not released unsent, and no outcome of the place has come
     /// (decision 0157 item 3d).
     place_owed: bool,
@@ -413,6 +441,7 @@ impl OrderRecord {
             ended_seen: None,
             built_here: false,
             tombstone_end: false,
+            unheard: None,
             place_owed: false,
             owed: Vec::new(),
             handle: Handle(Arc::new(())),
@@ -459,6 +488,7 @@ impl OrderRecord {
     /// after it. Ends a live order Filled when they cover it.
     pub(crate) fn set_cum_fills(&mut self, cum: Lots) {
         self.cum_fills = cum;
+        self.release_if_heard();
         self.complete_if_covered();
     }
 
@@ -705,24 +735,225 @@ impl OrderRecord {
     /// but the last lot of what rests, and the venue then rests the whole wire quantity on
     /// top of them, so the order may still add what rests now and every such wire quantity
     /// (FBC-w5n, decision 0064).
+    ///
+    /// An order that ended with no final fill count from the venue (Lost by absence, Lost by a
+    /// tombstone refused as already ended, or Canceled by a tombstone accepted) rests nothing,
+    /// but is kept: it keeps counting what it may have filled unheard as a resting order's
+    /// exposure counts it, the largest total the venue may have held as it ended, or the
+    /// venue's cumulative fill when larger, plus the wire quantities of the remaining-quantity
+    /// amends not settled as it ended, less the fills counted. Each fill counted takes as much
+    /// off it as it adds to the inventory. It is released, and drops to what the venue reported,
+    /// once the answer to a query of it shows it ended with its cumulative fill, under a venue
+    /// id it never held when an amend may have moved its id ([`Self::kept_id_may_have_moved`])
+    /// ([`Registry::on_query_answer`](crate::Registry::on_query_answer)), or once the fills
+    /// counted, or the venue's cumulative fill, reach that most it may have filled (decision 0187
+    /// items 1 and 2). No order event after its end, snapshot, position check or time releases
+    /// it, but a trustworthy resync showing an order ended Lost open again registers it as a
+    /// live order of ours, counting its whole total on both caps (decision 0108). The inventory
+    /// cap, Exit's admission and the planner's sizing read it until then.
     pub fn exposure(&self) -> Lots {
-        let held = if self.state.is_terminal() {
-            self.cum_venue
+        let (held, wires) = if let Some(kept) = self.unheard {
+            (self.kept_total(kept), Lots::ZERO)
+        } else if self.state.is_terminal() {
+            (self.cum_venue, self.wire_sum())
         } else {
-            self.ceiling().max(self.cum_venue)
+            (self.ceiling().max(self.cum_venue), self.wire_sum())
         };
         plus(
             held.checked_sub(self.cum_fills).unwrap_or(Lots::ZERO),
-            self.wire_sum(),
+            wires,
         )
     }
 
+    /// The most a kept order may have filled (decision 0187 item 1): the larger of the largest
+    /// total the venue may have held as it ended and the venue's cumulative fill, plus the wire
+    /// quantities of the remaining-quantity amends not settled as it ended.
+    fn kept_total(&self, kept: Unheard) -> Lots {
+        plus(kept.ceiling.max(self.cum_venue), kept.wires)
+    }
+
     /// What [`Self::exposure`] will be once the order is terminal with no further fill: the
-    /// fills the venue reported on its order updates that the ledger has not counted yet.
+    /// fills the venue reported on its order updates that the ledger has not counted yet. An
+    /// order already terminal is counted as it is, so a kept one keeps what it may have filled
+    /// unheard (decision 0187 item 1).
     pub(crate) fn exposure_once_ended(&self) -> Lots {
+        if self.state.is_terminal() {
+            return self.exposure();
+        }
         self.cum_venue
             .checked_sub(self.cum_fills)
             .unwrap_or(Lots::ZERO)
+    }
+
+    /// What the order may have filled that the inventory does not hold yet, beyond what it
+    /// rests: the fills the venue reported on its order updates that the ledger has not counted
+    /// yet, or, while it is kept, its whole [`Self::exposure`], every lot of which it may have
+    /// filled unheard (decision 0187 item 1).
+    pub(crate) fn fills_unaccounted(&self) -> Lots {
+        if self.unheard.is_some() {
+            return self.exposure();
+        }
+        self.cum_venue
+            .checked_sub(self.cum_fills)
+            .unwrap_or(Lots::ZERO)
+    }
+
+    /// Keeps what the order may have filled unheard as it ends with no final fill count from
+    /// the venue, stamped `stamp` (decision 0187 items 1 and 3), unless the fills already
+    /// cover it; called before [`Self::end`], which clears the amends it reads.
+    fn keep_unheard(&mut self, stamp: Option<MonoNs>) {
+        self.unheard = Some(Unheard {
+            ceiling: self.ceiling(),
+            wires: self.wire_sum(),
+            moved: self.id_may_move(),
+            stamp,
+            planned: None,
+            unsent: false,
+            awaited: None,
+        });
+        self.release_if_heard();
+    }
+
+    /// Whether a kept order's venue id may name a leg an amend retired (decision 0187 item 4):
+    /// on a venue whose amend gives the order a new id, an amend of it was unconfirmed as it
+    /// ended, or one confirmed had named no new id ([`Self::id_may_have_moved`], read as it
+    /// ended, before ending it cleared the amends). False when it is not kept.
+    pub(crate) fn kept_id_may_have_moved(&self, caps: &OrderCaps) -> bool {
+        self.unheard.is_some_and(|kept| kept.moved) && caps.amend.is_some_and(|a| !a.keeps_venue_id)
+    }
+
+    /// Releases a kept order once the fills counted, or the venue's cumulative fill, reach the
+    /// most it may have filled: it keeps nothing beyond what the venue reported (decision 0187
+    /// items 2 and 5). Every change to either count calls it, so a kept order always keeps
+    /// something.
+    fn release_if_heard(&mut self) {
+        if let Some(kept) = self.unheard
+            && self.cum_fills.max(self.cum_venue) >= self.kept_total(kept)
+        {
+            self.unheard = None;
+        }
+    }
+
+    /// Stamps a kept absence not yet stamped with `now`, the Unknown ladder's pass's time; a
+    /// later pass leaves the stamp as it is (decision 0187 item 3).
+    pub(crate) fn stamp_unheard(&mut self, now: MonoNs) {
+        if let Some(kept) = &mut self.unheard {
+            kept.stamp.get_or_insert(now);
+        }
+    }
+
+    /// Whether the Unknown ladder's pass at `now` plans a query of the order (decision 0187 item
+    /// 4): kept and stamped, with no query of it awaited, and either none planned yet and the
+    /// stamp at least `bound`, the venue's snapshot lag bound, before `now`, or the last
+    /// planned at least `every`, the ladder's maximum time unknown, before it. Each it returns
+    /// true for is recorded planned at `now` and still to be reported sent. Any query of it
+    /// still unanswered at least `give_up`, the ladder's intent timeout, after its planning is
+    /// given up first, acknowledged or not, as the ladder gives up an order's query on it, so
+    /// that pass may plan the next; one never reported sent awaits nothing, and the next
+    /// planned replaces it.
+    pub(crate) fn plan_unheard_query(
+        &mut self,
+        bound: Duration,
+        (every, give_up): (Duration, Duration),
+        now: MonoNs,
+    ) -> bool {
+        let Some(kept) = &mut self.unheard else {
+            return false;
+        };
+        if kept.awaited.is_some()
+            && kept
+                .planned
+                .is_some_and(|planned| retain::reached(now, planned, give_up))
+        {
+            kept.awaited = None;
+        }
+        let due = kept.awaited.is_none()
+            && match (kept.planned, kept.stamp) {
+                (Some(planned), _) => retain::reached(now, planned, every),
+                (None, Some(stamp)) => retain::reached(now, stamp, bound),
+                (None, None) => false,
+            };
+        if due {
+            kept.planned = Some(now);
+            kept.unsent = true;
+        }
+        due
+    }
+
+    /// Records `rpc` as the request of the query of a kept order awaited, against the query the
+    /// Unknown ladder last planned of it and not yet reported sent (decision 0187 item 4).
+    /// Whether it did: not for an order that is not kept, nor for one with no such query, as
+    /// for a query planned before it ended or one already reported sent.
+    pub(crate) fn unheard_query_sent(&mut self, rpc: RpcId) -> bool {
+        match &mut self.unheard {
+            Some(kept) if kept.unsent => {
+                kept.unsent = false;
+                kept.awaited = Some(rpc);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the order awaits the query `rpc`: the Unknown ladder's query of it, or, kept, the
+    /// query of what it may have filled unheard (decision 0187 item 4).
+    pub(crate) fn awaits_query(&self, rpc: RpcId) -> bool {
+        self.query_rpc == Some(rpc) || self.unheard.is_some_and(|kept| kept.awaited == Some(rpc))
+    }
+
+    /// Takes the query `rpc` of a kept order as answered or spent: no longer awaited. Whether
+    /// the order is kept and awaited it.
+    pub(crate) fn spend_unheard_query(&mut self, rpc: RpcId) -> bool {
+        match &mut self.unheard {
+            Some(kept) if kept.awaited == Some(rpc) => {
+                kept.awaited = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the order is kept: it ended with no final fill count from the venue and still
+    /// keeps what it may have filled unheard (decision 0187).
+    pub(crate) fn is_kept(&self) -> bool {
+        self.unheard.is_some()
+    }
+
+    /// Applies to a kept order the answer to its query, showing it as `snap` (decision 0187
+    /// item 2): shown ended (filled, canceled, rejected or expired), its cumulative fill raises
+    /// `cum_venue`, its ending unchanged, and it is released. Whether it was; shown open or
+    /// amended, nothing applies. When its venue id may name a leg an amend retired
+    /// ([`Self::kept_id_may_have_moved`], item 4), an answer showing it ended under a venue id
+    /// it held ([`Self::known_vids`]) may be that retired leg's: its cumulative fill counts
+    /// ([`Self::count_venue_fill`]), which releases the order only once it reaches the most the
+    /// order may have filled, and nothing else applies.
+    pub(crate) fn release_on_answer(
+        &mut self,
+        caps: &OrderCaps,
+        snap: &VenueOrderSnapshot,
+    ) -> bool {
+        if terminal_kind(&snap.state).is_none() {
+            return false;
+        }
+        // Counted first: a count that reaches the most it may have filled releases it, after
+        // which it is no longer kept and the answer releases it whatever venue id it names.
+        self.count_venue_fill(snap.cum_filled);
+        if self.kept_id_may_have_moved(caps) && self.known_vids().any(|held| *held == snap.vid) {
+            return false;
+        }
+        self.unheard = None;
+        true
+    }
+
+    /// What a kept order keeps on its exposure beyond the fills the venue reported that the
+    /// ledger has not counted yet: the most it may have filled less the larger of the fills
+    /// counted and the venue's cumulative fill, never zero, since reaching it releases the
+    /// order (decision 0187 items 2 and 5); `None` when it is not kept.
+    pub(crate) fn held_unheard(&self) -> Option<Lots> {
+        self.unheard.and_then(|kept| {
+            self.kept_total(kept)
+                .checked_sub(self.cum_fills.max(self.cum_venue))
+        })
     }
 
     /// What [`Self::exposure`] would be once an amend to the total `qty` is built: the larger
@@ -966,6 +1197,13 @@ impl OrderRecord {
         self.vid_retired
     }
 
+    /// Whether, on a venue whose amend gives the order a new id, the venue may know it by an id
+    /// the record has not learnt: an amend of it is unconfirmed ([`Self::amend_unconfirmed`]),
+    /// or one confirmed named no new id ([`Self::vid_retired`]).
+    pub(crate) fn id_may_move(&self) -> bool {
+        self.amend_unconfirmed() || self.vid_retired()
+    }
+
     /// Whether a cancel was asked for and waits for the order's acknowledgement, since no
     /// reference its venue's cancel can name was usable ([`crate::CancelChoice::AwaitAck`]).
     pub fn cancel_awaits_ack(&self) -> bool {
@@ -1062,10 +1300,12 @@ impl OrderRecord {
     /// applies nothing else ([`Registry::on_query_answer`](crate::Registry::on_query_answer),
     /// [`Registry::on_resync`](crate::Registry::on_resync)): `cum_venue` keeps the largest, as
     /// an order update's does, and an Open order something has filled is PartiallyFilled, as
-    /// a fill would leave it (Codex r4225165100 on PR #134). Nothing else moves: an amend in
-    /// flight stays in flight and the order stays on the ladder.
+    /// a fill would leave it (Codex r4225165100 on PR #134), and a kept order it brings to the
+    /// most it may have filled is released (decision 0187 item 2). Nothing else moves: an amend
+    /// in flight stays in flight and the order stays on the ladder.
     pub(crate) fn count_venue_fill(&mut self, cum: Lots) {
         self.cum_venue = self.cum_venue.max(cum);
+        self.release_if_heard();
         if self.state == OrdState::Open {
             self.state = self.live_state();
         }
@@ -1290,7 +1530,8 @@ impl OrderRecord {
     /// command in flight's, which leaves that command in flight; unanswered or not known to the venue, it is left
     /// to the Unknown ladder, its fate awaited ([`Self::fate_unanswered`]). The ladder's
     /// tombstone cancel, accepted for good, ends the order Canceled, and refused because the
-    /// order already ended, ends it Lost.
+    /// order already ended, ends it Lost; either end keeps what the order may have filled
+    /// unheard on its [`exposure`](Self::exposure), stamped `now` (decision 0187).
     pub fn on_outcome(
         &mut self,
         op: OrderOp,
@@ -1347,8 +1588,10 @@ impl OrderRecord {
                 _ => None,
             };
             if let Some(kind) = ended {
-                // Ended with no final cumulative fill from the venue (decision 0157 item 3b).
+                // Ended with no final cumulative fill from the venue (decision 0157 item 3b):
+                // what it may have filled unheard stays counted, stamped now (decision 0187).
                 self.tombstone_end = kind != TerminalKind::Lost;
+                self.keep_unheard(Some(now));
                 self.end(kind);
                 return OutcomeApplied::TombstoneResolved;
             }
@@ -1457,7 +1700,8 @@ impl OrderRecord {
     /// [`Self::cum_fills_with`]).
     ///
     /// The fill counts whatever the order's state, and `cum_after`, when reported, raises
-    /// `cum_venue`. A terminal order does not move. Otherwise
+    /// `cum_venue`; a kept order whose counts then reach the most it may have filled is
+    /// released (decision 0187 item 2). A terminal order does not move otherwise. Otherwise
     /// the record learns the fill's venue id when it has none; a PendingNew or Unknown order is
     /// promoted; and the order is Filled only when the fills alone cover every total the venue
     /// may hold (an amend's in flight included), never on the venue's cumulative count alone.
@@ -1471,6 +1715,7 @@ impl OrderRecord {
         if let Some(cum) = cum_after {
             self.cum_venue = self.cum_venue.max(cum);
         }
+        self.release_if_heard();
         if self.state.is_terminal() {
             return FillApplied::AfterEnd;
         }
@@ -1636,11 +1881,13 @@ impl OrderRecord {
     }
 
     /// Counts one more trustworthy snapshot that did not show the order; whether that makes
-    /// `needed` in a row, which ends it Lost.
+    /// `needed` in a row, which ends it Lost, keeping what it may have filled unheard,
+    /// unstamped until the Unknown ladder's next pass (decision 0187 items 1 and 3).
     pub(crate) fn absent_from_snapshot(&mut self, needed: u8) -> bool {
         self.absent = self.absent.saturating_add(1);
         let lost = self.absent >= needed;
         if lost {
+            self.keep_unheard(None);
             self.end(TerminalKind::Lost);
         }
         lost
@@ -2246,5 +2493,153 @@ mod tests {
         assert!(rec.amend_sent(Ticks(101), lots(3), RpcId(3), MonoNs(2)));
         assert_eq!(rec.apply_fill(None, None, lots(6)), FillApplied::Completed);
         assert_eq!(rec.intent(), Intent::None);
+    }
+
+    /// Decision 0187: an order ended with no final fill count keeps the largest total the venue
+    /// may have held as it ended, an amend in flight's included, though ending it clears the
+    /// amend; the ladder plans its query from the lag bound after its first stamp, never
+    /// unstamped, then each maximum time unknown after the last planned, never while one is
+    /// awaited but one given up at the intent timeout; it is released once its fills reach that
+    /// total; and the planner's measure of an order already terminal is its exposure as it
+    /// stands.
+    #[test]
+    fn an_order_ended_with_no_final_fill_count_keeps_the_largest_total_it_may_have_held() {
+        let mut rec = order(4);
+        assert!(rec.amend_sent(Ticks(101), lots(8), RpcId(3), MonoNs(2)));
+        assert_eq!(rec.exposure(), lots(8));
+        assert!(rec.absent_from_snapshot(1));
+        assert_eq!(rec.state(), OrdState::Terminal(TerminalKind::Lost));
+        assert_eq!(rec.intent(), Intent::None);
+        assert_eq!((rec.resting(), rec.exposure()), (Lots::ZERO, lots(8)));
+        assert_eq!(rec.exposure_once_ended(), lots(8));
+        assert_eq!(rec.fills_unaccounted(), lots(8));
+        assert_eq!(rec.held_unheard(), Some(lots(8)));
+        let (bound, every, give_up) = (
+            Duration::from_nanos(5),
+            Duration::from_nanos(100),
+            Duration::from_nanos(50),
+        );
+        let plan = |rec: &mut OrderRecord, at: u64| {
+            rec.plan_unheard_query(bound, (every, give_up), MonoNs(at))
+        };
+        assert!(!plan(&mut rec, u64::MAX));
+        rec.stamp_unheard(MonoNs(10));
+        rec.stamp_unheard(MonoNs(20));
+        assert!(!plan(&mut rec, 14));
+        assert!(plan(&mut rec, 15));
+        assert!(!plan(&mut rec, 114));
+        assert!(plan(&mut rec, 115));
+        assert!(rec.unheard_query_sent(RpcId(9)));
+        assert!(rec.awaits_query(RpcId(9)));
+        // Awaited: none planned, until it is given up the intent timeout after its planning.
+        assert!(!plan(&mut rec, 164));
+        assert!(rec.awaits_query(RpcId(9)));
+        assert!(!plan(&mut rec, 165));
+        assert!(!rec.awaits_query(RpcId(9)));
+        assert!(plan(&mut rec, 215));
+        assert!(rec.unheard_query_sent(RpcId(10)));
+        assert!(!rec.spend_unheard_query(RpcId(9)));
+        assert!(rec.spend_unheard_query(RpcId(10)));
+        assert!(!rec.spend_unheard_query(RpcId(10)));
+        assert!(!plan(&mut rec, 314));
+        assert!(plan(&mut rec, 315));
+        // Fills heard take as much off what it keeps, and reaching its total release it.
+        assert_eq!(rec.apply_fill(None, None, lots(7)), FillApplied::AfterEnd);
+        assert_eq!(
+            (rec.exposure(), rec.held_unheard()),
+            (lots(1), Some(lots(1)))
+        );
+        assert_eq!(rec.apply_fill(None, None, lots(8)), FillApplied::AfterEnd);
+        assert_eq!(
+            (
+                rec.exposure(),
+                rec.exposure_once_ended(),
+                rec.fills_unaccounted(),
+                rec.held_unheard(),
+                rec.is_kept()
+            ),
+            (Lots::ZERO, Lots::ZERO, Lots::ZERO, None, false)
+        );
+        assert!(!plan(&mut rec, u64::MAX));
+        assert!(!rec.unheard_query_sent(RpcId(11)));
+        assert!(!rec.awaits_query(RpcId(10)));
+        // A remaining-quantity amend in flight as it ends: its wire quantity, which the venue
+        // may rest whole on top of what it filled, stays counted too.
+        let mut wired = order(4);
+        wired.set_amend_built(lots(6), Some(lots(6)));
+        assert!(wired.amend_sent(Ticks(101), lots(6), RpcId(3), MonoNs(2)));
+        assert_eq!(wired.exposure(), lots(10));
+        assert!(wired.absent_from_snapshot(1));
+        assert_eq!(
+            (wired.resting(), wired.exposure(), wired.held_unheard()),
+            (Lots::ZERO, lots(10), Some(lots(10)))
+        );
+        // A fill heard after the end whose cumulative states more than any total the order
+        // was known by: the venue's count is the larger, so it states the order's whole fill,
+        // which releases it, and it stays counted beyond the fills as the venue reported it.
+        let mut over = order(4);
+        assert!(over.absent_from_snapshot(1));
+        assert_eq!(
+            over.apply_fill(None, Some(lots(6)), lots(2)),
+            FillApplied::AfterEnd
+        );
+        assert_eq!(
+            (over.exposure(), over.held_unheard(), over.is_kept()),
+            (lots(4), None, false)
+        );
+        // So does a fill the venue reported on its order updates before the end covering the
+        // order: it ends kept with nothing to keep, so it is not kept at all.
+        let mut covered = order(4);
+        assert_eq!(
+            covered.apply_update(&update(VenueOrderState::Open, 4), key(1)),
+            Applied::Advanced
+        );
+        assert!(covered.absent_from_snapshot(1));
+        assert_eq!(
+            (
+                covered.exposure(),
+                covered.held_unheard(),
+                covered.is_kept()
+            ),
+            (lots(4), None, false)
+        );
+        // As does a seed setting the fills counted to its total.
+        let mut seeded = order(4);
+        assert!(seeded.absent_from_snapshot(1));
+        seeded.set_cum_fills(lots(3));
+        assert_eq!(seeded.held_unheard(), Some(lots(1)));
+        seeded.set_cum_fills(lots(4));
+        assert_eq!(
+            (seeded.exposure(), seeded.held_unheard()),
+            (Lots::ZERO, None)
+        );
+        // The venue's count alone, raised after the end as a query's answer raises it, releases
+        // it once it reaches the most the order may have filled.
+        let mut counted = order(4);
+        assert!(counted.absent_from_snapshot(1));
+        counted.count_venue_fill(lots(3));
+        assert_eq!(counted.held_unheard(), Some(lots(1)));
+        counted.count_venue_fill(lots(4));
+        assert_eq!(
+            (counted.exposure(), counted.held_unheard()),
+            (lots(4), None)
+        );
+        // An order ended any other way keeps nothing of the kind.
+        let mut never_sent = order(4);
+        never_sent.on_outcome(
+            OrderOp::Place,
+            None,
+            &SubmitOutcome::NotSent(NotSentReason::Disconnected),
+            MonoNs(1),
+        );
+        assert!(never_sent.state().is_terminal());
+        assert_eq!(
+            (
+                never_sent.exposure(),
+                never_sent.exposure_once_ended(),
+                never_sent.held_unheard()
+            ),
+            (Lots::ZERO, Lots::ZERO, None)
+        );
     }
 }

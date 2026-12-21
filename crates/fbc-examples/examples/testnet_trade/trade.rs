@@ -707,7 +707,12 @@ pub fn asked_text(note: &LadderNote) -> Option<String> {
                 Some(LadderResolution::TargetMismatch) => {
                     "; the answer names another order, so nothing of it applies"
                 }
-                Some(LadderResolution::Resolved(_) | LadderResolution::Ignored) | None => "",
+                Some(
+                    LadderResolution::Resolved(_)
+                    | LadderResolution::Ignored
+                    | LadderResolution::Released,
+                )
+                | None => "",
             };
             let read = match read {
                 QueryRead::Shown(VenueOrderState::Canceled(why)) => {

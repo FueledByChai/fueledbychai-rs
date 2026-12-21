@@ -1963,6 +1963,101 @@ fn an_unflagged_crossing_intent_is_sized_against_every_order_on_its_side_at_its_
     }
 }
 
+/// Decision 0187 item 1 beside decision 0156 item 3: long 20, our sell of 11, classified
+/// reducing, goes unanswered and a trustworthy snapshot that leaves it out ends it Lost while the
+/// venue holds 9: it may have filled whole unheard. Its level is no longer wanted, and the cross
+/// is sized at what is left with the 11 it keeps counted, 9, in Quoting and in Exit alike.
+#[test]
+fn an_unflagged_crossing_intent_counts_an_order_kept_unheard_on_its_side() {
+    let caps = unflagged();
+    for mode in MODES {
+        let mut reg = quoting_unflagged(20);
+        let mut mint = mint();
+        let mut p = planner();
+        let ask = book().with(Side::Sell, 0, reducer(10_010, 11));
+        let plan = plan_and_send(&mut p, &ask, &mut reg, &caps, &mut mint, MonoNs(0));
+        let c = by_level(&plan)[0];
+        sent(plan);
+        reg.placement_sent(c, ms(1), WallNs(1)).unwrap();
+        let item = ItemRef {
+            idx: 0,
+            cid: Some(c),
+            vid: None,
+        };
+        reg.on_outcome(c, OrderOp::Place, &item, &SubmitOutcome::Unknown, ms(2))
+            .unwrap();
+        let snap = ResyncSnapshot {
+            watermark: WallNs(500_000_000),
+            requested_at: ms(500),
+            orders: vec![],
+            positions: vec![(INST, SignedLots(9))],
+        };
+        let report = reg.resync(&ladder_cfg(), &caps, &snap, key(2)).unwrap();
+        assert_eq!(report.ladder.lost, vec![c], "{mode:?}");
+        let rec = reg.get(c).unwrap();
+        assert!(rec.state().is_terminal());
+        assert_eq!((rec.resting(), rec.exposure()), (lots(0), lots(11)));
+        assert_eq!(reg.position(INST), Some(SignedLots(20)));
+        enter(&mut reg, mode);
+        let desired = book().with_crossing(Side::Sell, cross(9_900, 20, 1));
+        let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, LATER);
+        assert_eq!(
+            shape(&plan),
+            vec![(Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true)],
+            "{mode:?}"
+        );
+        assert_unflagged(placed(&plan.commands[0]), Side::Sell, 9_900, 9, Tif::Ioc);
+        assert!(plan.refused.is_empty(), "{mode:?}: {:?}", plan.refused);
+    }
+}
+
+/// Decision 0110's flagged crossing order beside an order kept unheard on its side (decision
+/// 0187 item 1). Long 20, our reduce-only ask of 11 goes Unknown and a trustworthy snapshot
+/// leaves it out: Lost, its fill unheard (the venue holds 9). The room left to reduce counts it
+/// as fills that may have happened, so a crossing of 20 is one reduce-only IOC of 9.
+#[test]
+fn a_flagged_crossing_intent_counts_an_order_kept_unheard_on_its_side() {
+    let caps = ioc_venue(&[]);
+    for mode in MODES {
+        let mut reg = quoting(20);
+        let mut mint = mint();
+        let mut p = planner();
+        let ask = book().with(Side::Sell, 0, reduce_only(limit(10_010, 11)));
+        let plan = plan_and_send(&mut p, &ask, &mut reg, &caps, &mut mint, MonoNs(0));
+        let c = by_level(&plan)[0];
+        sent(plan);
+        reg.placement_sent(c, ms(1), WallNs(1)).unwrap();
+        let item = ItemRef {
+            idx: 0,
+            cid: Some(c),
+            vid: None,
+        };
+        reg.on_outcome(c, OrderOp::Place, &item, &SubmitOutcome::Unknown, ms(2))
+            .unwrap();
+        let snap = ResyncSnapshot {
+            watermark: WallNs(500_000_000),
+            requested_at: ms(500),
+            orders: vec![],
+            positions: vec![(INST, SignedLots(9))],
+        };
+        let report = reg.resync(&ladder_cfg(), &caps, &snap, key(2)).unwrap();
+        assert_eq!(report.ladder.lost, vec![c], "{mode:?}");
+        let rec = reg.get(c).unwrap();
+        assert_eq!((rec.resting(), rec.exposure()), (lots(0), lots(11)));
+        assert_eq!(reg.position(INST), Some(SignedLots(20)));
+        enter(&mut reg, mode);
+        let desired = book().with_crossing(Side::Sell, cross(9_900, 20, 1));
+        let plan = plan_and_send(&mut p, &desired, &mut reg, &caps, &mut mint, LATER);
+        assert_eq!(
+            shape(&plan),
+            vec![(Stage::Reducing, "place", Side::Sell, CROSSING_LEVEL, true)],
+            "{mode:?}"
+        );
+        assert_crossing(placed(&plan.commands[0]), Side::Sell, 9_900, 9, Tif::Ioc);
+        assert!(plan.refused.is_empty(), "{mode:?}: {:?}", plan.refused);
+    }
+}
+
 /// Decision 0156 item 3 beside orders that do not reduce: on a venue with no flag every order of
 /// ours on the side counts, classified reducing or not, held by the planner or not. Long 10:
 /// ordinary asks for all of it leave nothing to cross; an ordinary ask of 2 leaves 8, crossed in

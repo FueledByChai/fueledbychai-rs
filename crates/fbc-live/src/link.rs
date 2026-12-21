@@ -1906,18 +1906,23 @@ impl Link {
 
     /// Forgets at `now` each query acknowledged whose answer is no longer awaited, since the
     /// answer may never come: a ladder query once fbc-oms's ladder no longer waits on its order's
-    /// query (it gave the query up for resyncs, or the order left the ladder), an unprotected
-    /// order's once the intent timeout has passed since it was sent, as fbc-oms gives a ladder
-    /// query up. One not acknowledged stays until its outcome, which its deadline brings.
+    /// query (it gave the query up for resyncs, or the order left the ladder) nor, a kept order's
+    /// query, awaits it ([`Registry::awaits_query`]: answered, released, or given up, acknowledged
+    /// or not, at a pass the intent timeout or more after its planning; decision 0187 item 4), an
+    /// unprotected order's once the intent timeout has passed since it was sent, as fbc-oms gives
+    /// a ladder query up. One not acknowledged stays until its outcome, which its deadline
+    /// brings.
     fn forget_unawaited(&mut self, now: MonoNs) {
         let reg = &self.reg;
         let timeout = self.ladder.intent_timeout();
-        self.queries.retain(|_, q| {
+        self.queries.retain(|rpc, q| {
             !q.accepted
                 || match q.of {
-                    Queried::Ladder => reg
-                        .get(q.cid)
-                        .is_some_and(|r| r.ladder_step() == Some(LadderStep::Querying)),
+                    Queried::Ladder => {
+                        reg.get(q.cid)
+                            .is_some_and(|r| r.ladder_step() == Some(LadderStep::Querying))
+                            || reg.awaits_query(*rpc)
+                    }
                     Queried::Unprotected => q.sent.is_some_and(|sent| now < sent + timeout),
                 }
         });

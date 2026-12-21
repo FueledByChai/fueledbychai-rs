@@ -76,7 +76,12 @@
 //! source that misses it the configured number of times in a row, past its sent time and the
 //! settle time, ends it [`TerminalKind::Lost`], counted ([`Registry::lost`]). While on the
 //! ladder it counts as fully resting and gets no [`Live`] permit; nothing places or amends it
-//! again (`tests/ladder.rs`).
+//! again (`tests/ladder.rs`). Ended by an absence or a tombstone, which carry no final fill
+//! count, it rests nothing but is kept: it keeps what it may have filled unheard on its
+//! exposure, and the ladder queries it, first the venue's lag bound after the ending's stamp,
+//! until an answer showing it ended with its cumulative fill (under a venue id it never held,
+//! when an amend may have moved its id), or its fills heard up to the most it may have filled,
+//! release it ([`Registry::held_unheard`], decision 0187, `tests/unheard.rs`).
 //!
 //! The pre-trade caps (0013 rule 2) are the consumer's [`PreTradeCaps`], per market, both
 //! required with no default (a [`MarketCapsConfig`] missing either is refused,
@@ -337,7 +342,9 @@ pub use entry::{
 pub use gates::{Batching, PlanVenue, RateScope, RateView};
 pub use gateway::{ControlCommand, ManagedGateway, OrderGateway};
 pub use grant::{Authorization, Handed, IssueRefusal, StaleAuthorization, StateGeneration};
-pub use ladder::{LadderConfig, LadderConfigError, LadderPlan, LadderResolution, ResyncApplied};
+pub use ladder::{
+    HeldUnheard, LadderConfig, LadderConfigError, LadderPlan, LadderResolution, ResyncApplied,
+};
 pub use ledger::{
     AcceptedFill, Admission, FillLedger, FillTime, Horizon, LedgerConfig, LedgerConfigError,
     ReplayCounts,
