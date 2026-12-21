@@ -1203,12 +1203,7 @@ impl Registry {
                 // another (an amend's new id, before the Amended update), so a later update
                 // naming only that id still reaches it.
                 if let Some(v) = fill.vid() {
-                    let held = *self.by_vid.entry(v.clone()).or_insert(cid);
-                    // Held as ours from now on, unless ended Lost or never sent (decision 0158
-                    // item 4): no order not ours rests under it.
-                    if held == cid && !counts_on_neither(self.orders[&cid].state()) {
-                        self.foreign.learnt(v);
-                    }
+                    self.index_vid(cid, v);
                 }
                 FillRouted::Ours(cid, applied)
             }
@@ -1756,14 +1751,28 @@ impl Registry {
             self.by_vid.entry(vid.clone()).or_insert(cid);
         }
         // Defensive: no `change` today gives a record ended Lost or never sent a venue id it did
-        // not know (a terminal record absorbs every update; the fill path indexes one apart,
-        // under its own guard), but should one, it lifts nothing (item 4).
+        // not know (a terminal record absorbs every update; the fill path and a kept order's
+        // query answer index one apart, under their own guard, `index_vid`), but should one, it
+        // lifts nothing (item 4).
         if !counts_on_neither(rec.state()) {
             for vid in rec.known_vids() {
                 self.foreign.learnt(vid);
             }
         }
         out
+    }
+
+    /// Indexes `vid` as naming the registered order `cid` from now on, unless another order of
+    /// ours learnt it first, without giving the record that id: a fill's venue id, or the one a
+    /// kept order's query answer names (decision 0187 item 4), even for a terminal record, so a
+    /// later fill or update naming only that id reaches the order. Held as ours from then on,
+    /// unless the order ended Lost or never sent (decision 0158 item 4): no order not ours rests
+    /// under it.
+    pub(crate) fn index_vid(&mut self, cid: ClientOrderId, vid: &VenueOrderId) {
+        let held = *self.by_vid.entry(vid.clone()).or_insert(cid);
+        if held == cid && !counts_on_neither(self.orders[&cid].state()) {
+            self.foreign.learnt(vid);
+        }
     }
 }
 
