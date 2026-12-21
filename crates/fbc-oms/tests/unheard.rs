@@ -6,7 +6,8 @@
 //! order, the first the venue's lag bound after the stamp, then each maximum time unknown after
 //! the last, never while one is awaited, by client id alone when an amend unanswered, or
 //! confirmed naming no new id, may have moved its venue id; a query planned before it ended is
-//! none of its. Only an answer showing the order ended with its cumulative fill (under a venue
+//! none of its unless reported sent after a pass planned its own, the registry telling an
+//! order's queries apart by the order of their reports alone. Only an answer showing the order ended with its cumulative fill (under a venue
 //! id it never held, when an amend may have moved its id), or its fills heard up to the most it
 //! may have filled, releases it: no order event after its end, snapshot, position check or time
 //! does, but a resync showing an order ended Lost open again registers it live (decision 0108).
@@ -1795,9 +1796,10 @@ fn a_moved_kept_order_shown_ended_under_a_venue_id_it_held_is_not_released() {
 #[test]
 fn a_ladder_query_reported_sent_after_its_order_ended_kept_is_recorded_nowhere() {
     // The ladder plans the query of our bid at 30 ms; before it is reported sent, an absence or
-    // a tombstone ends the bid, kept. That query is no query a pass planned of it kept (decision
-    // 0187 item 4): recorded nowhere, nothing awaits it, its answer and outcome are ignored and
-    // release nothing, and the kept order's own query comes the lag bound after its stamp.
+    // a tombstone ends the bid, kept. Reported before a pass plans the kept query, that query is
+    // no query a pass planned of it kept (decision 0187 item 4): recorded nowhere, nothing awaits
+    // it, its answer and outcome are ignored and release nothing, and the kept order's own query
+    // comes the lag bound after its stamp.
     for ending in ENDINGS {
         for how in READS {
             let why = format!("{ending:?} {how:?}");
@@ -1846,6 +1848,62 @@ fn a_ladder_query_reported_sent_after_its_order_ended_kept_is_recorded_nowhere()
             assert!(plans(&mut reg, c, at(1_000_000)), "{why}");
             assert_eq!(reg.queries_awaited(), 0, "{why}");
             assert!(!reg.awaits_query(RpcId(50)), "{why}");
+        }
+    }
+}
+
+#[test]
+fn a_ladder_query_reported_after_the_kept_query_is_planned_is_taken_as_it() {
+    // The registry tells an order's queries apart by the order of their reports alone (decision
+    // 0187 item 4). The ladder plans the query of our bid at 30 ms; before it is reported sent,
+    // the bid ends kept, and a later pass plans its kept query. Reported sent now, the first is
+    // taken as the kept query: awaited, and its answer, the venue's own statement of the order,
+    // judged as the kept query's would be. The kept query, reported next, is recorded nowhere.
+    for ending in ENDINGS {
+        for how in READS {
+            let why = format!("{ending:?} {how:?}");
+            let mut reg = quoting_wide();
+            let c = bid_on_ladder(&mut reg);
+            let plan = reg.ladder(&cfg(), &venue(), at(30));
+            assert_eq!(asked(&plan, c), Some(query_of_bid(c, "v-bid")), "{why}");
+            drop(plan);
+            end_unstamped(&mut reg, c, ending, how, 0);
+            let stamp = match ending {
+                Ending::Absence => {
+                    assert!(!plans(&mut reg, c, at(ABSENCE_STAMPED)), "{why}");
+                    at(ABSENCE_STAMPED)
+                }
+                Ending::TombstoneRefused | Ending::TombstoneAccepted => at(TOMBSTONE_ANSWERED),
+            };
+            let plan = reg.ladder(&cfg(), &venue(), due(stamp, 0));
+            assert_eq!(asked(&plan, c), Some(query_of_bid(c, "v-bid")), "{why}");
+            drop(plan);
+            assert_eq!(reg.query_sent(c, RpcId(50)), Ok(()), "{why}");
+            assert!(reg.awaits_query(RpcId(50)), "{why}");
+            assert_eq!(reg.query_sent(c, RpcId(51)), Ok(()), "{why}");
+            assert!(!reg.awaits_query(RpcId(51)), "{why}");
+            assert_eq!(reg.queries_awaited(), 1, "{why}");
+            let canceled = VenueOrderState::Canceled(CancelReason::Requested);
+            let reply = answer(RpcId(50), c, Some(shown(c, "v-bid", canceled, 3)));
+            assert_eq!(
+                reg.on_query_answer(&venue(), &reply, key()),
+                LadderResolution::Released,
+                "{why}"
+            );
+            assert!(reg.held_unheard().is_empty(), "{why}");
+            assert_eq!(reg.get(c).unwrap().cum_venue(), lots(3), "{why}");
+            let shows_again = shown(
+                c,
+                "v-bid",
+                VenueOrderState::Canceled(CancelReason::Requested),
+                3,
+            );
+            let late = answer(RpcId(51), c, Some(shows_again));
+            assert_eq!(
+                reg.on_query_answer(&venue(), &late, key()),
+                LadderResolution::Ignored,
+                "{why}"
+            );
         }
     }
 }

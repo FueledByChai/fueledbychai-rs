@@ -852,7 +852,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     id) first the venue's snapshot lag bound after the ending's stamp (the tombstone answer's
     `now`, or the first pass after the absence), then each maximum time unknown after the last,
     never while one is awaited, any unanswered the intent timeout after its planning given up,
-    acknowledged or not, a query planned before it ended and sent after recorded nowhere, and
+    acknowledged or not, a query planned before it ended and reported sent before a pass plans
+    the kept query recorded nowhere (reported after that plan, it is taken as the kept query,
+    the registry telling an order's queries apart by the order of their reports), and
     `Registry::held_unheard` names each such order (0187, `tests/unheard.rs`); resyncs (0055;
     `src/resync.rs`, `tests/resync.rs`): the first seeds each market's position once and registers
     our open orders it shows, the position unknown until then, a fill straddling the snapshot
