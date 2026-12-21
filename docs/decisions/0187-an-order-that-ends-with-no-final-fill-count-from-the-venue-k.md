@@ -121,6 +121,10 @@ trusted.
    Only a query the pass planned for a kept order is taken as one: a query of the order planned
    before it ended and sent after is not, and its answer releases nothing.
 
+   Whatever an answer naming the order shows, its venue id names the order from then on, as a
+   fill's does (0158 item 4's rule on an order ended Lost unchanged), so a later fill naming only
+   that id counts on the order and toward releasing it.
+
    The consumer sends each and records it with `Registry::query_sent`, and the answer and outcome
    go to `Registry::on_query_answer` and `Registry::on_query_outcome`, as for an order on the
    ladder. An order the venue cannot be asked about (a venue that queries by venue id only, for an
@@ -191,6 +195,9 @@ trusted.
     `max_unknown`, never while one is awaited, and none where no reference names it;
   - the fill, heard before or after the release, counts once, and fills or a venue count that
     reach the order's total release it;
+  - a fill naming only the venue id a query answer showed counts on the order, after an answer
+    showing it ended or open, for a place never acknowledged and for an order whose venue id an
+    amend may have moved, and fills reaching its total release it;
   - the room the planner gives an emulated reduce-only order, and an unflagged crossing order's
     size, count a kept order on their side.
 

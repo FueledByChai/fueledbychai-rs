@@ -466,8 +466,12 @@ impl Registry {
     /// held may be the retired leg's: its cumulative fill counts and releases the order only by
     /// reaching the most it may have filled, and otherwise the query is spent and the order
     /// stays kept ([`LadderResolution::Inconclusive`]). Showing it open, not finding it, or
-    /// naming another order, it releases nothing and applies nothing: the query is spent and the
-    /// order stays kept, queried again a maximum time unknown after this query was planned.
+    /// naming another order, it releases nothing and applies nothing to the record: the query is
+    /// spent and the order stays kept, queried again a maximum time unknown after this query was
+    /// planned. Whatever an answer naming the order shows, ended, open or amended, its venue id
+    /// names the order from then on, as a fill's does ([`Registry::apply_fill`]), so a later
+    /// fill or update naming only that id reaches it, a fill counting on it and toward its
+    /// release; the record's own venue id is unchanged.
     pub fn on_query_answer(
         &mut self,
         caps: &OrderCaps,
@@ -495,11 +499,18 @@ impl Registry {
             return LadderResolution::TargetMismatch;
         }
         if asked == Asked::Kept {
-            return match answer.found() {
-                Some(snap) if self.with_record(cid, |rec| rec.release_on_answer(caps, snap)) => {
-                    LadderResolution::Released
-                }
-                _ => LadderResolution::Inconclusive,
+            let Some(snap) = answer.found() else {
+                return LadderResolution::Inconclusive;
+            };
+            // Judged against the venue ids the order held before this answer, then its venue id
+            // names the order, as a fill's does, whatever it shows: the guard above refused one
+            // another order of ours holds.
+            let released = self.with_record(cid, |rec| rec.release_on_answer(caps, snap));
+            self.index_vid(cid, &snap.vid);
+            return if released {
+                LadderResolution::Released
+            } else {
+                LadderResolution::Inconclusive
             };
         }
         match answer.found() {

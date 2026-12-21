@@ -28,8 +28,8 @@ use fbc_core::{
     TerminalHint, Ticks, VenueOrderSnapshot, VenueOrderState, WallNs,
 };
 use fbc_oms::{
-    Admission, CapRefusal, ControlCommand, ExitRefusal, FillLedger, FillRouted, FillTime,
-    HeldUnheard, LadderConfig, LadderPlan, LadderResolution, Leases, LedgerConfig,
+    Admission, CapRefusal, ControlCommand, ExitRefusal, FillApplied, FillLedger, FillRouted,
+    FillTime, HeldUnheard, LadderConfig, LadderPlan, LadderResolution, Leases, LedgerConfig,
     MarketCapsConfig, OmsError, OrdState, OrderKey, OrderOp, OutcomeApplied, PositionCheck,
     PreTradeCaps, Registry, ResyncReport, ResyncSnapshot, StateRefusal, TerminalKind,
 };
@@ -1946,6 +1946,149 @@ fn a_kept_query_reported_sent_twice_for_one_planning_is_recorded_once() {
             "{ending:?}"
         );
         assert!(reg.held_unheard().is_empty(), "{ending:?}");
+    }
+}
+
+// ---- the venue id an answer shows names the order ----
+
+/// [`venue`] whose queries name a client id too.
+fn queried_by_client() -> OrderCaps {
+    OrderCaps {
+        query_refs: TagSet::of(&[RefKind::Venue, RefKind::Client]),
+        ..venue()
+    }
+}
+
+/// On the venue `caps` describe, our bid of `L0` sent and never answered, so with no venue id,
+/// ended by `ending`: kept at `L0`. The bid and the ending's stamp.
+fn unacked_kept(reg: &mut Registry, caps: &OrderCaps, ending: Ending) -> (ClientOrderId, MonoNs) {
+    let order = bid_with(L0);
+    let c = order.cid;
+    arm::place_issued(reg, order);
+    reg.placement_sent(c, at(10), wall(10)).unwrap();
+    unanswered(reg, c, OrderOp::Place);
+    assert_eq!(reg.get(c).unwrap().vid(), None);
+    let stamp = end_on(reg, caps, c, (ending, Read::Own), 0);
+    assert_eq!(reg.held_unheard(), vec![held_bid(c, L0)], "{ending:?}");
+    (c, stamp)
+}
+
+/// A buy fill of `qty` naming no client id, only the venue id `v`, named `fid`, bringing its
+/// order's cumulative fill to `cum`.
+fn by_vid_alone(v: &str, fid: &str, qty: i64, cum: i64) -> FillEvent {
+    let ident = FillIdent::Venue {
+        fill: fill_id(fid),
+        vid: Some(vid(v)),
+        cum_after: Some(lots(cum)),
+    };
+    fill(None, ident, Side::Buy, qty, false)
+}
+
+#[test]
+fn a_kept_place_never_acked_shown_ended_under_an_id_takes_a_fill_naming_that_id_alone() {
+    // Our bid of 11 is sent and never answered, so it has no venue id, and ends kept. Asked about
+    // by its client id, the venue shows it filled whole under v-new: released, the venue's 11 on
+    // its exposure. Its fill, naming v-new and no client id, then reaches it: ours, on the
+    // inventory once, nothing in view as not ours (decision 0187 item 4).
+    let caps = queried_by_client();
+    for ending in ENDINGS {
+        let why = format!("{ending:?}");
+        let mut reg = quoting_wide();
+        let (c, stamp) = unacked_kept(&mut reg, &caps, ending);
+        ask_by_client(&mut reg, &caps, c, due(stamp, 0), RpcId(60));
+        let filled = shown(c, "v-new", VenueOrderState::Filled, L0);
+        let reply = QueryAnswer::new(RpcId(60), OrderRef::Client(c), Some(filled)).unwrap();
+        assert_eq!(
+            reg.on_query_answer(&caps, &reply, key()),
+            LadderResolution::Released,
+            "{why}"
+        );
+        assert!(reg.held_unheard().is_empty(), "{why}");
+        counted(&reg, c, (0, 0, L0));
+        let mut l = ledger();
+        let f = by_vid_alone("v-new", "whole", L0, L0);
+        assert_eq!(
+            apply(&mut reg, &mut l, &f, None, at(5_000)),
+            FillRouted::Ours(c, FillApplied::AfterEnd),
+            "{why}"
+        );
+        counted(&reg, c, (L0, L0, 0));
+        assert!(!reg.foreign_in_view(INST), "{why}");
+        assert!(matches!(l.admit(&f, None, at(5_001)), Admission::Duplicate));
+        counted(&reg, c, (L0, L0, 0));
+        assert_eq!(reg.get(c).unwrap().state(), ending.state(), "{why}");
+    }
+}
+
+#[test]
+fn a_kept_place_never_acked_shown_open_under_an_id_is_released_by_fills_naming_that_id() {
+    // As above, but the venue shows the bid open under v-new: nothing released, the query spent.
+    // Its fills, naming v-new and no client id, reach it all the same, and the whole 11 heard
+    // releases it (decision 0187 items 2 and 4).
+    let caps = queried_by_client();
+    for ending in ENDINGS {
+        let why = format!("{ending:?}");
+        let mut reg = quoting_wide();
+        let (c, stamp) = unacked_kept(&mut reg, &caps, ending);
+        ask_by_client(&mut reg, &caps, c, due(stamp, 0), RpcId(60));
+        let open = shown(c, "v-new", VenueOrderState::Open, 0);
+        let reply = QueryAnswer::new(RpcId(60), OrderRef::Client(c), Some(open)).unwrap();
+        assert_eq!(
+            reg.on_query_answer(&caps, &reply, key()),
+            LadderResolution::Inconclusive,
+            "{why}"
+        );
+        assert!(!reg.awaits_query(RpcId(60)), "{why}: spent");
+        assert_eq!(reg.held_unheard(), vec![held_bid(c, L0)], "{why}");
+        let mut l = ledger();
+        let first = by_vid_alone("v-new", "first-6", 6, 6);
+        assert_eq!(
+            apply(&mut reg, &mut l, &first, None, at(5_000)),
+            FillRouted::Ours(c, FillApplied::AfterEnd),
+            "{why}"
+        );
+        assert_eq!(reg.held_unheard(), vec![held_bid(c, 5)], "{why}");
+        let last = by_vid_alone("v-new", "last-5", 5, L0);
+        assert_eq!(
+            apply(&mut reg, &mut l, &last, None, at(5_001)),
+            FillRouted::Ours(c, FillApplied::AfterEnd),
+            "{why}"
+        );
+        assert!(reg.held_unheard().is_empty(), "{why}");
+        counted(&reg, c, (L0, L0, 0));
+        assert!(!reg.foreign_in_view(INST), "{why}");
+        assert_eq!(reg.get(c).unwrap().state(), ending.state(), "{why}");
+    }
+}
+
+#[test]
+fn a_moved_kept_order_shown_ended_under_a_new_id_takes_a_fill_naming_that_id_alone() {
+    // Our bid, acknowledged as v-bid, confirmed amended as v-two, then amended to 20 unanswered,
+    // ends kept, its venue id possibly moved. Asked about by its client id alone, the venue
+    // shows it ended under v-new with 5 filled: released. Its fill, naming v-new and no client
+    // id, then reaches it: ours, on the inventory once (decision 0187 item 4).
+    let caps = moving(&[RefKind::Venue, RefKind::Client]);
+    for ending in TOMBSTONES {
+        let why = format!("{ending:?}");
+        let mut reg = quoting_wide();
+        let (c, stamp) = moved_kept(&mut reg, &caps, ending);
+        ask_by_client(&mut reg, &caps, c, due(stamp, 0), RpcId(60));
+        assert_eq!(
+            reg.on_query_answer(&caps, &ended_under(RpcId(60), c, "v-new", 5), key()),
+            LadderResolution::Released,
+            "{why}"
+        );
+        assert_eq!(reg.get(c).unwrap().vid(), Some(&vid("v-two")), "{why}");
+        counted(&reg, c, (0, 0, 5));
+        let mut l = ledger();
+        let f = by_vid_alone("v-new", "five", 5, 5);
+        assert_eq!(
+            apply(&mut reg, &mut l, &f, None, at(5_000)),
+            FillRouted::Ours(c, FillApplied::AfterEnd),
+            "{why}"
+        );
+        counted(&reg, c, (5, 5, 0));
+        assert!(!reg.foreign_in_view(INST), "{why}");
     }
 }
 
