@@ -1165,12 +1165,20 @@ pub(crate) fn page_rows<'n, 'a>(
         _ => None,
     }
     .ok_or("not one all_orders_response")?;
-    // Decision 0186: a member QFEX adds is passed over unless it may list open orders.
-    for (name, value) in top.iter().chain(page) {
-        match name.as_ref() {
-            "all_orders_response" | "orders" | "twaps" | "timestamp" => {}
-            _ if unknown::lists(value) => return Err("an undocumented page member"),
-            name => unknown::note("get_user_orders", name),
+    // Decision 0186: a member QFEX adds is passed over unless it may list open orders. Each level
+    // is judged by the members read at that level alone, so an `orders` or `twaps` list beside the
+    // envelope is an unread list, never taken for the page's own.
+    let levels: [(&[Member<'a>], &[&str]); 2] = [
+        (top, &["all_orders_response"]),
+        (page, &["orders", "twaps", "timestamp"]),
+    ];
+    for (members, read) in levels {
+        for (name, value) in members {
+            match name.as_ref() {
+                name if read.contains(&name) => {}
+                _ if unknown::lists(value) => return Err("an undocumented page member"),
+                name => unknown::note("get_user_orders", name),
+            }
         }
     }
     if json::get(page, "timestamp")
