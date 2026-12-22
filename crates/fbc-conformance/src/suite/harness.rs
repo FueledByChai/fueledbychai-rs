@@ -27,6 +27,9 @@ pub(crate) const RPC: RpcId = RpcId(1);
 /// The account and namespace the suite mints its client ids under, in a directory of its own.
 const ACCOUNT: AccountKey = AccountKey::new(1);
 pub(crate) const NAMESPACE: Namespace = Namespace::new(1);
+/// The most zero-length timers fired after one bootstrap reply: more than a sign-in of any length
+/// asks, and a codec that asks one from each never ends.
+const FIRINGS: usize = 100;
 /// The fixed encode time.
 pub(crate) const WALL: WallNs = WallNs(1_759_363_200_000_000_000);
 /// The stream a market-data codec the suite builds is on.
@@ -154,7 +157,8 @@ impl<'s> Harness<'s> {
     /// `codec` opened on the order-entry stream at the fixed encode time and handed each of
     /// `boot`'s replies in turn, in the decode scope the core lends for the venue's caps: a
     /// frame on that stream, an HTTP response answering the earliest request the codec asked
-    /// for that no reply has answered yet, the one its tag names or else the earliest. What it
+    /// for that no reply has answered yet, the one its tag names or else the earliest. After the
+    /// open and after each, the zero-length timers it asked for are fired (`follow`). What it
     /// pushes and asks for otherwise is dropped. A reply it refuses, a response with no such
     /// request to answer, and an open or a reply after which the codec reports a connection
     /// closed or asks for a reconnect break `Setup.bootstrap`, named by position and kind,
@@ -165,9 +169,17 @@ impl<'s> Harness<'s> {
         let mut fx = Effects::new();
         codec.on_open(stream, &ctx, &mut fx);
         let mut asked: VecDeque<HttpTag> = VecDeque::new();
-        if read(&mut fx, &mut asked) {
-            let what = "the codec, opened, asked for a reconnect";
-            return Err(self.fail("Setup.bootstrap", what));
+        let endless = |what: &str| {
+            let what = format!("{what} asked for more than {FIRINGS} zero-length timers in a row");
+            self.fail("Setup.bootstrap", what)
+        };
+        match self.follow(codec, &mut fx, &mut asked) {
+            Some(false) => {}
+            Some(true) => {
+                let what = "the codec, opened, asked for a reconnect";
+                return Err(self.fail("Setup.bootstrap", what));
+            }
+            None => return Err(endless("the codec, opened,")),
         }
         let specs = &self.specs;
         self.decode_scope(|scope| {
@@ -222,8 +234,11 @@ impl<'s> Harness<'s> {
                     let what = format!("reply {i} ({kind}) refused by the codec: {e}");
                     return Err(self.fail("Setup.bootstrap", what));
                 }
-                if read(&mut fx, &mut asked) || sink.0 {
-                    let kind = reply.kind();
+                let kind = reply.kind();
+                let Some(reconnects) = self.follow(codec, &mut fx, &mut asked) else {
+                    return Err(endless(&format!("after reply {i} ({kind}) the codec")));
+                };
+                if reconnects || sink.0 {
                     let what = format!(
                         "reply {i} ({kind}) closed the connection: the codec reported it closed \
                          or asked for a reconnect, so it never authenticated"
@@ -233,6 +248,38 @@ impl<'s> Harness<'s> {
             }
             Ok(())
         })
+    }
+
+    /// The HTTP requests `fx` asks for, their tags appended to `asked` in order, and those each
+    /// zero-length timer it asks for brings once fired, at the fixed encode time, in the order
+    /// asked; whether any of it asks for a reconnect. `None` past [`FIRINGS`] of them. The rest is
+    /// dropped.
+    fn follow(
+        &self,
+        codec: &mut dyn ExecCodec,
+        fx: &mut Effects,
+        asked: &mut VecDeque<HttpTag>,
+    ) -> Option<bool> {
+        let (mut reconnect, mut due, mut fired) = (false, VecDeque::new(), 0);
+        loop {
+            for effect in fx.take() {
+                match effect {
+                    Effect::Http { tag, .. } => asked.push_back(tag),
+                    Effect::Reconnect { .. } => reconnect = true,
+                    Effect::Timer { tag, after } if after.is_zero() => due.push_back(tag),
+                    _ => {}
+                }
+            }
+            let Some(tag) = due.pop_front().filter(|_| !reconnect) else {
+                return Some(reconnect);
+            };
+            fired += 1;
+            if fired > FIRINGS {
+                return None;
+            }
+            let ctx = self.ctx(codec.nonces_for(CtxCall::Timer(tag)));
+            codec.on_timer(tag, &ctx, fx);
+        }
     }
 
     /// A codec built fresh, for a venue whose caps declare order entry.
@@ -376,20 +423,6 @@ impl ExecSink for Watched {
             self.0 = true;
         }
     }
-}
-
-/// The HTTP requests `fx` asks for, their tags appended to `asked` in order; whether it asks
-/// for a reconnect. The rest is dropped.
-fn read(fx: &mut Effects, asked: &mut VecDeque<HttpTag>) -> bool {
-    let mut reconnect = false;
-    for effect in fx.take() {
-        match effect {
-            Effect::Http { tag, .. } => asked.push_back(tag),
-            Effect::Reconnect { .. } => reconnect = true,
-            _ => {}
-        }
-    }
-    reconnect
 }
 
 /// The parts of an order a venue's caps refuse or allow: its kind, time in force, channel and

@@ -15,8 +15,11 @@
 //! The test's own lines go at DEBUG and above: a workspace build that links fbc-runtime compiles
 //! TRACE out of the log facade (decision 0079).
 
+mod common;
+mod orders;
 mod sign_in;
 mod signing_vectors;
+mod wire;
 
 use std::collections::HashSet;
 use std::fmt::{Debug, Display};
@@ -667,5 +670,47 @@ fn the_search_finds_every_form_it_looks_for() {
     let other: Vec<u8> = (0..=u8::MAX).collect();
     for (_, text) in printed(&other) {
         assert!(!shows(&text));
+    }
+}
+
+/// The order-entry codec itself, and what it asks for and refuses (FBC-rpu3): through its sign-in,
+/// the handshake that a session key signs, a resync, an order and a session refused.
+#[test]
+fn no_printed_form_of_the_order_entry_codec_shows_them_either() {
+    install();
+    let mut wire = wire::Wire::new();
+    let mut requests: Vec<HttpRequest> = Vec::new();
+    let mut look = |wire: &mut wire::Wire, what: &str| {
+        requests.extend(wire.asked.iter().map(|asked| asked.req.clone()));
+        log::info!("{what}: {:?}", wire.exec);
+        log::debug!("{:?} {:?}", wire.events(), wire.reconnects);
+    };
+    look(&mut wire, "built");
+    wire.open();
+    look(&mut wire, "opened");
+    wire.sign_in();
+    look(&mut wire, "signed in");
+    // The account's own id and address, in a frame it cannot read.
+    let mut answered = wire::private("authenticated");
+    answered["type"] = json!("Order");
+    log::info!("{:?}", wire.try_frame(&answered));
+    wire.frame(&wire::private("authenticated"));
+    for name in ["orders_snapshot", "positions_snapshot", "account_snapshot"] {
+        wire.frame(&wire::private(name));
+    }
+    wire.resync();
+    look(&mut wire, "live");
+    wire.answer_lists(wire::flat);
+    let place = fbc_core::VenueCommand::Place(orders::order());
+    wire.ask(1, &place, 401, "Unauthorized");
+    look(&mut wire, "refused");
+
+    let hidden = Hidden::new(&wire.derived, &requests);
+    let lines = lines_of_this_thread();
+    assert!(lines.len() > 10, "{}", lines.len());
+    for line in lines {
+        hidden.no_secret(&line, "a log line");
+        // The account's other made-up ids share the owner's zeros, so only the id itself is told.
+        assert!(!line.contains(OWNER), "a log line shows the owner's id");
     }
 }

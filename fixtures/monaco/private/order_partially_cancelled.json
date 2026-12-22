@@ -1,0 +1,36 @@
+{
+  "type": "Event",
+  "channel": "orders:5f0e0000-0000-4000-8000-000000000001:MARGIN",
+  "data": {
+    "order_id": "0d0e0000-0000-4000-8000-000000000001",
+    "event_type": "OrderPartiallyCancelled",
+    "timestamp": "2026-09-21T14:13:21.5Z",
+    "data": {
+      "order_id": "0d0e0000-0000-4000-8000-000000000001",
+      "user_id": "0e0e0000-0000-4000-8000-000000000001",
+      "trading_pair": "BTC/USDC",
+      "trading_pair_id": "5f0e0000-0000-4000-8000-000000000001",
+      "trading_mode": "MARGIN",
+      "order_type": "LIMIT",
+      "side": "BUY",
+      "price": "62000.5",
+      "quantity": "0.001",
+      "quantity_raw": "100000",
+      "time_in_force": "GTC",
+      "client_order_id": "00SKtpk7pg2aj2IrCnsJ2",
+      "version": 918500,
+      "margin_account_id": "acc00000-0000-4000-8000-000000000001",
+      "origin": "USER",
+      "placement_taker_fee_bps": "4.5",
+      "placement_maker_fee_bps": "-0.5",
+      "application_id": "a9900000-0000-4000-8000-000000000001",
+      "status": "PARTIALLY_FILLED",
+      "filled_quantity": "0.0005",
+      "filled_quantity_raw": "50000",
+      "remaining_quantity": "0.0005",
+      "remaining_quantity_raw": "50000",
+      "reason": null,
+      "reduced_at": "2026-09-21T14:13:21.4Z"
+    }
+  }
+}

@@ -37,7 +37,7 @@ pub fn config() -> VenueConfig {
     cfg
 }
 
-/// Monaco's capabilities with order entry's beside them, as FBC-rpu3 will declare them.
+/// Monaco's capabilities with order entry's beside them, as the factory declares them where it is on.
 pub fn caps() -> VenueCaps {
     let mut caps = Monaco.caps(&common::config()).unwrap();
     caps.exec = Some(exec::caps());

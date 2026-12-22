@@ -1,0 +1,62 @@
+{
+  "trades": [
+    {
+      "tradeId": "7ade0000-0000-4000-8000-000000000003",
+      "tradingPairId": "5f0e0000-0000-4000-8000-000000000001",
+      "price": "62000.5",
+      "quantity": "0.0007",
+      "quoteVolume": "0",
+      "side": "Buy",
+      "fee": "0.0195302",
+      "feeToken": "0x5afe000000000000000000000000000000000001",
+      "executedAt": "2026-09-21T14:13:21.400000+00:00",
+      "tradingMode": "MARGIN",
+      "makerOrderId": "0d0e0000-0000-4000-8000-000000000903",
+      "takerOrderId": "0d0e0000-0000-4000-8000-000000000001",
+      "settlementStatus": "PENDING",
+      "monacoFee": "0.0195302",
+      "builderFee": "0",
+      "liquidityRole": "TAKER",
+      "marginAccountId": "acc00000-0000-4000-8000-000000000001"
+    },
+    {
+      "tradeId": "7ade0000-0000-4000-8000-000000000002",
+      "tradingPairId": "5f0e0000-0000-4000-8000-000000000001",
+      "price": "61999.5",
+      "quantity": "0.0003",
+      "quoteVolume": "0",
+      "side": "Buy",
+      "fee": "0.0083699",
+      "feeToken": "0x5afe000000000000000000000000000000000001",
+      "executedAt": "2026-09-21T14:13:21.400000+00:00",
+      "tradingMode": "MARGIN",
+      "makerOrderId": "0d0e0000-0000-4000-8000-000000000902",
+      "takerOrderId": "0d0e0000-0000-4000-8000-000000000001",
+      "settlementStatus": "PENDING",
+      "monacoFee": "0.0083699",
+      "builderFee": "0",
+      "liquidityRole": "TAKER",
+      "marginAccountId": "acc00000-0000-4000-8000-000000000001"
+    },
+    {
+      "tradeId": "7ade0000-0000-4000-8000-000000000001",
+      "tradingPairId": "5f0e0000-0000-4000-8000-000000000001",
+      "price": "61999",
+      "quantity": "0.0005",
+      "quoteVolume": "0",
+      "side": "Buy",
+      "fee": "0.0139498",
+      "feeToken": "0x5afe000000000000000000000000000000000001",
+      "executedAt": "2026-09-21T14:13:21.400000+00:00",
+      "tradingMode": "MARGIN",
+      "makerOrderId": "0d0e0000-0000-4000-8000-000000000901",
+      "takerOrderId": "0d0e0000-0000-4000-8000-000000000001",
+      "settlementStatus": "PENDING",
+      "monacoFee": "0.0139498",
+      "builderFee": "0",
+      "liquidityRole": "TAKER",
+      "marginAccountId": "acc00000-0000-4000-8000-000000000001"
+    }
+  ],
+  "nextPageToken": "made-up-token/1=="
+}

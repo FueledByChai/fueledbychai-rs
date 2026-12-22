@@ -1,0 +1,9 @@
+# Client ids another system could send Monaco, each of which must read as Unparseable, never as one
+# of ours. The Java library never traded Monaco. The shapes are a random (version 4) UUID, which
+# Monaco's own examples use, a short label, and the decimal millisecond counter that library's
+# other brokers write. Every value is made up here.
+6f1c2d30-5b7e-4a19-9c84-2e0d7a6b3f58
+my-order-001
+MM_BTC_BID_7
+1790000000001
+1790000000002

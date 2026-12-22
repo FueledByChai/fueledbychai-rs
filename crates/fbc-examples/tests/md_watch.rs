@@ -2360,19 +2360,29 @@ fn the_monaco_command_line_takes_documented_defaults_and_refuses_with_a_reason()
             timeout_ms: 5_000,
         })
     );
-    // The configuration states every key fbc-venue-monaco requires, the wait for a resubscribe's
-    // snapshot among them (2 s, as Hibachi's default retry).
+    // The configuration states every key fbc-venue-monaco's market data requires, the wait for a
+    // resubscribe's snapshot among them (2 s, as Hibachi's default retry), and none of order entry's.
     {
         use fbc_core::VenueFactory;
         let cfg = monaco::config(opts.monaco.as_ref().unwrap());
-        for field in fbc_venue_monaco::Monaco.config_schema() {
-            assert!(cfg.get(field.key).is_some(), "{}", field.key);
-        }
+        let schema = fbc_venue_monaco::Monaco.config_schema();
+        let mut stated: Vec<_> = schema.iter().map(|field| field.key).collect();
+        stated.retain(|key| cfg.get(key).is_some());
+        assert_eq!(
+            stated,
+            [
+                fbc_venue_monaco::KEY_REST_URL,
+                fbc_venue_monaco::KEY_REST_TIMEOUT,
+                fbc_venue_monaco::KEY_WS_URL,
+                fbc_venue_monaco::KEY_RESUBSCRIBE_WAIT,
+            ]
+        );
         assert_eq!(
             cfg.get(fbc_venue_monaco::KEY_RESUBSCRIBE_WAIT),
             Some("2000ms")
         );
-        assert!(fbc_venue_monaco::Monaco.caps(&cfg).is_ok());
+        let caps = fbc_venue_monaco::Monaco.caps(&cfg).unwrap();
+        assert!(caps.exec.is_none());
     }
     let Ok(Parsed::Watch(opts)) = args::parse(strings(&[
         "--monaco",

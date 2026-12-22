@@ -20,6 +20,7 @@ use fbc_core::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 
+use super::account::Origin;
 use super::order::{self, optional, venue_id};
 use super::{Asked, Awaited, MonacoOrders, ORDER_STREAM, ORDER_TAGS, push};
 use crate::auth::SessionNumber;
@@ -101,7 +102,7 @@ const CANCEL_ONLY: Meaning = Meaning::Refused(RejectKind::VenueMode(VenueMode::C
 /// cancelled again and its own events end it. `AlreadyTerminal` would be false of an order that
 /// rests, and `NotFound` would hand it to the Unknown ladder, where the planner stops cancelling
 /// it. Its events do not always come: Monaco replays no frame missed while the stream was down, so
-/// an order that ended meanwhile stays open here until FBC-rpu3's codec reads it by its id.
+/// the codec then reads the order by its id ([`MonacoExec`](super::MonacoExec)).
 ///
 /// Only [`RejectKind::Unsupported`] is the region's, so a consumer can tell it from any other.
 pub const REFUSALS: [Refusal; 52] = [
@@ -289,7 +290,8 @@ impl MonacoOrders {
             sink.push(VenueMeta::NONE, halted);
         }
         if resp.status == 429 {
-            hold(awaited.as_ref(), body.as_ref(), wait, fx);
+            let charge = awaited.as_ref().map(|a| a.charge);
+            hold(charge, body.as_ref(), wait, fx);
         }
         let Some(Awaited { session, asked, .. }) = awaited else {
             push(sink, rpc, None, SubmitOutcome::Unknown);
@@ -412,7 +414,7 @@ impl Asked {
             }
             Asked::Query { target, inst, pair } => {
                 let spec = specs.get(*inst)?;
-                let (meta, row) = order::read(body, pair, spec, scope).ok()?;
+                let (meta, row) = order::read(body, pair, spec, Origin::Account, scope).ok()?;
                 let answer = QueryAnswer::new(rpc, target.clone(), Some(row))?;
                 sink.push(meta, ExecEvent::QueryResult(answer));
             }
@@ -471,7 +473,7 @@ fn plain_text(body: &str) -> bool {
 /// none to read, each in whole seconds and at most [`LONGEST_WAIT`]. A block at the edge has only
 /// the second. A wait of zero holds nothing, so it is none: with no hint the limiter holds for the
 /// longest window it knows (decision 0030).
-fn retry_after(resp: &HttpResponse<'_>, body: Option<&Obj>) -> Option<Duration> {
+pub(super) fn retry_after(resp: &HttpResponse<'_>, body: Option<&Obj>) -> Option<Duration> {
     let header = resp
         .headers
         .iter()
@@ -491,10 +493,10 @@ fn details(body: Option<&Obj>) -> Option<&Obj> {
     body?.get("details")?.as_object()
 }
 
-/// Holds what a 429 says to: the budget of the request it answers, or every one when it is a block
+/// Holds what a 429 says to: the budget `spent` by the request it answers, or every one when it is a block
 /// at the edge, which is of the address whatever it sends, and which sending through it lengthens.
-fn hold(
-    awaited: Option<&Awaited>,
+pub(super) fn hold(
+    spent: Option<RateCharge>,
     body: Option<&Obj>,
     retry_after: Option<Duration>,
     fx: &mut Effects,
@@ -508,7 +510,7 @@ fn hold(
                 .map(|op| RateCharge::one(op, None))
                 .to_vec()
         }
-        _ => awaited.map(|a| a.charge).into_iter().collect(),
+        _ => spent.into_iter().collect(),
     };
     for charge in budgets {
         fx.push(Effect::RateLimited {

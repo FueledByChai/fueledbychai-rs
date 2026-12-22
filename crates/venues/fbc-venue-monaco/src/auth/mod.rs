@@ -1,6 +1,6 @@
 //! Monaco authentication (decision 0009: a review path; the owner reviews every change here):
 //! everything in this crate that reads a credential, builds a request carrying one, or reads the
-//! answer to one. Nothing uses it yet: the order-entry codec will (FBC-7pvr, FBC-rpu3).
+//! answer to one. The order-entry codec drives it ([`MonacoExec`](crate::exec::MonacoExec)).
 //!
 //! A Monaco session is an ed25519 public key that a sign-in registered. Its private half then
 //! signs every request, so there is no token to keep. We trade as a delegated agent (decision
@@ -28,10 +28,9 @@
 //! The credentials come from the consumer's [`Secrets`] (0043): the agent wallet's key
 //! ([`AGENT_WALLET_KEY`]) and the session seed ([`SESSION_SEED`]). The configuration is the
 //! owner's id, the client id and two waits, each required with no default, beside the REST
-//! origin and timeout the rest of the crate reads. The factory's
-//! [`config_schema`](fbc_core::VenueFactory::config_schema) does not list these six
-//! ([`FIELDS`]), and neither the capabilities, discovery nor market data reads them: order entry
-//! will list them when it is there to read them (FBC-rpu3).
+//! origin and timeout the rest of the crate reads. All six ([`FIELDS`]) are read only when order
+//! entry is turned on ([`KEY_EXEC_MODE`](crate::exec::KEY_EXEC_MODE)); discovery and market data
+//! read none.
 //!
 //! A wallet that Monaco has not admitted is refused with `INVITE_CODE_REQUIRED`. Redeeming a code
 //! is the owner's step, done once in Monaco's app.
@@ -78,8 +77,7 @@ pub const REFRESH_LEAD: &str = "monaco.session_refresh_lead";
 /// whole milliseconds (`5000ms`).
 pub const SIGN_IN_WAIT: &str = "monaco.sign_in_wait";
 
-/// The schema entries of the two credentials and the four settings, for order entry to list
-/// (FBC-rpu3); the factory does not list them while nothing reads them.
+/// The schema entries of the two credentials and the four settings.
 pub const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: AGENT_WALLET_KEY,

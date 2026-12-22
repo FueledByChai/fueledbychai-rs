@@ -381,8 +381,8 @@ pub(super) fn spans(body: &[u8], owner: &str, key: Option<&str>) -> Vec<Range<u3
 /// `message` (<https://docs.0xmonaco.com/reference/websockets.md>). Every value but `type`, and a
 /// `code` that looks like one. A frame that is not a JSON object is named whole.
 ///
-/// The order-entry codec will name it in [`ExecCodec::redact_inbound`](fbc_core::ExecCodec), where
-/// it knows which frame answers the handshake (FBC-rpu3).
+/// The order-entry codec names it in [`ExecCodec::redact_inbound`](fbc_core::ExecCodec), since it
+/// knows which frame answers the handshake.
 pub fn redact_handshake(frame: RawFrame<'_>) -> InboundSpans {
     let body = match frame {
         RawFrame::Text(text) => text.as_bytes(),

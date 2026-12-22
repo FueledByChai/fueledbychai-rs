@@ -1,6 +1,6 @@
 [package]
 name = "fbc-venue-monaco"
-description = "Monaco venue adapter: instrument discovery from its trading pairs; public market data from its WebSocket (book, touch, trades, mark, index, funding, stats and trading status); and the signer, delegated agent's sign-in and signed order requests that order entry will use. Order entry is not enabled."
+description = "Monaco venue adapter: instrument discovery from its trading pairs; public market data from its WebSocket (book, touch, trades, mark, index, funding, stats and trading status); and order entry for a delegated agent (signed HTTP requests, the private stream and the resync), on Monaco's testnet alone."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 fbc-core = { path = "../../fbc-core" }
 rust_decimal.workspace = true
+# Names a member Monaco adds, once (decision 0186).
+log.workspace = true
 serde_json.workspace = true
 # A trade's `executed_at` (FBC-e25h) and the end of a delegation (FBC-z72t), RFC 3339 times; already
 # in the lockfile, as fbc-venue-qfex reads its trade times with it.

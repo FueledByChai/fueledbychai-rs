@@ -1,18 +1,16 @@
 //! The Monaco venue adapter: its configuration, instrument discovery and public market data, and
-//! the signer, sign-in and order requests that order entry will use, which the factory does not
-//! offer yet (decision 0180).
+//! order entry for a delegated agent, off unless the configuration turns it on (decisions 0180 and
+//! 0190).
 //!
-//! Its capabilities declare `exec: None` (decision 0015) and
-//! [`Readiness::Record`](fbc_core::Readiness) (decision 0180 item 7): [`Monaco`] builds no
-//! order-entry codec, plans no order-entry connection and reads no credential. What the factory
-//! does:
+//! What the factory does:
 //!
 //! - [`caps`](VenueFactory::caps): the matching values Monaco documents, the market-data feeds
 //!   its WebSocket carries, and the limits on that connection, each value citing Monaco's pages
 //!   (decision 0003; the citations are in `caps.rs`).
 //! - [`config_schema`](VenueFactory::config_schema): the REST origin ([`KEY_REST_URL`]), its
-//!   timeout ([`KEY_REST_TIMEOUT`]) and the market-data WebSocket origin ([`KEY_WS_URL`]), each
-//!   required with no default, so no host is written in code.
+//!   timeout ([`KEY_REST_TIMEOUT`]), the WebSocket origin ([`KEY_WS_URL`]) and the wait for a
+//!   resubscribe's snapshot ([`KEY_RESUBSCRIBE_WAIT`]), each required with no default; and order
+//!   entry's keys, required only where it is turned on.
 //! - [`discover`](VenueFactory::discover): `GET /api/v1/market/pairs`, page by page (decision
 //!   0183), read into a draft per perpetual (`marketType` `MARGIN`), the pair's UUID its native
 //!   id ([`discover`](crate::discover) says what is read and how).
@@ -22,19 +20,22 @@
 //!   ([`BOOK_DEPTH`]), the touch ([`TOUCH_BBO`]), trades, mark, index, funding and stats, and
 //!   each subscribed market's trading status (decision 0130).
 //!
-//! # Signing in
+//! # Order entry
 //!
-//! [`sign`] signs Monaco's requests and its WebSocket's `Authenticate` with a session key, and
-//! the sign-in's message with the agent's wallet. [`auth`] runs the delegated agent's sign-in and
-//! refreshes as effects, and gives the session that signs as the owner (decision 0184).
+//! [`KEY_EXEC_MODE`](exec::KEY_EXEC_MODE) turns it on, and only on Monaco's testnet or a loopback
+//! host: a production origin is refused, naming its key, until a run on testnet has measured what
+//! the capabilities assume (FBC-u93h). Without it the capabilities declare `exec: None` (decision
+//! 0015), nothing is planned, and no credential and none of its keys is read.
 //!
-//! # Order requests
+//! - [`sign`] signs Monaco's requests and its WebSocket's `Authenticate` with a session key, and
+//!   the sign-in's message with the agent's wallet.
+//! - [`auth`] runs the delegated agent's sign-in and keeps the session it gives.
+//! - [`exec`] says what order entry can do, writes each command as one signed HTTP request, reads
+//!   what each answer means (decision 0181), and joins them with the private stream and the resync
+//!   in [`MonacoExec`](exec::MonacoExec), on one connection to `/ws`.
 //!
-//! [`exec`] says what Monaco's order entry can do, writes each command as one signed HTTP request
-//! and reads what each answer means (decision 0181). The codec that will drive it and the sign-in,
-//! with the private stream and the resync, is FBC-rpu3's. Until then the factory offers none of it,
-//! so it lists none of the keys [`auth`] and [`exec`] read ([`auth::FIELDS`], [`exec::FIELDS`]),
-//! and neither its capabilities, discovery nor market data reads one.
+//! The session acts for the owner the configuration names, and the sign-in checks that it does, so
+//! the codec is bound to no consumer account of its own (decision 0122).
 //!
 //! # Trading hours
 //!
@@ -49,19 +50,20 @@ pub mod discover;
 pub mod exec;
 mod md;
 pub mod sign;
+mod unread;
 
 use std::collections::BTreeSet;
 
 use fbc_core::{
     AccountSummary, AssetKey, BookId, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint,
     FieldSpec, HttpPlan, InstrumentSpecDraft, MdCodec, Secrets, SpecTable, Subscription,
-    SymbolError, TouchSourceId, VenueCaps, VenueConfig, VenueError, VenueFactory,
+    SymbolError, TouchSourceId, VenueCaps, VenueConfig, VenueError, VenueFactory, WireUrl,
 };
 
 pub use config::{KEY_REST_TIMEOUT, KEY_REST_URL, KEY_RESUBSCRIBE_WAIT, KEY_WS_URL};
 pub use md::{MonacoMd, MonacoMdCounts};
 
-use crate::config::Settings;
+use crate::config::{Settings, order_entry};
 
 /// The `depth` channel's book: the one book a market has.
 pub const BOOK_DEPTH: BookId = BookId(0);
@@ -69,8 +71,8 @@ pub const BOOK_DEPTH: BookId = BookId(0);
 /// The `bbo` channel's touch: the one touch source a market has.
 pub const TOUCH_BBO: TouchSourceId = TouchSourceId(0);
 
-/// The Monaco venue: configuration, discovery and public market data. It offers no order entry yet,
-/// though [`auth`], [`sign`] and [`exec`] hold the sign-in and the order requests it will use.
+/// The Monaco venue: configuration, discovery, public market data, and order entry where the
+/// configuration turns it on.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct Monaco;
 
@@ -83,9 +85,19 @@ impl VenueFactory for Monaco {
         config::SCHEMA
     }
 
-    /// Every key is read and checked; the capabilities depend on none of them.
+    /// Every key of market data is read and checked, and where order entry is turned on every key
+    /// of it but the sign-in's, which are read with the credentials. Order entry adds
+    /// [`exec::caps`] and [`exec::limits`]; the capabilities depend on nothing else.
     fn caps(&self, cfg: &VenueConfig) -> Result<VenueCaps, ConfigError> {
-        Settings::read(cfg).map(|_| caps::caps())
+        Settings::read(cfg)?;
+        let mut caps = caps::caps();
+        if order_entry(cfg)? {
+            exec::MonacoOrders::new(cfg)?;
+            config::millis(cfg, exec::KEY_RECHECK_WAIT)?;
+            caps.exec = Some(exec::caps());
+            caps.exec_limits = Some(exec::limits());
+        }
+        Ok(caps)
     }
 
     /// None: the Java library never traded Monaco, so no Java-era ticker names one of its
@@ -122,20 +134,37 @@ impl VenueFactory for Monaco {
         Box::new(MonacoMd::new(ep.stream, cfg))
     }
 
-    /// None: no order entry (decisions 0015 and 0180 item 7).
-    fn plan_exec(&self, _cfg: &VenueConfig) -> Result<Vec<ExecEndpoint>, VenueError> {
-        Ok(Vec::new())
+    /// One connection to `/ws` on the WebSocket origin, on [`exec::ORDER_STREAM`], where order
+    /// entry is turned on: the private channels, which the codec signs in to in its frames. Orders
+    /// go over HTTP.
+    fn plan_exec(&self, cfg: &VenueConfig) -> Result<Vec<ExecEndpoint>, VenueError> {
+        if !order_entry(cfg)? {
+            return Ok(Vec::new());
+        }
+        let origin = Settings::read(cfg)?.ws_origin;
+        Ok(vec![ExecEndpoint {
+            stream: exec::ORDER_STREAM,
+            url: WireUrl::plain(format!("{origin}{}", md::WS_PATH)),
+            handshake: Vec::new(),
+        }])
     }
 
-    /// None: no order entry (decisions 0015 and 0180 item 7); the credentials are dropped, and
-    /// so zeroed, unread. The codec that will drive [`auth::SignInCycle`] and
-    /// [`exec::MonacoOrders`] is FBC-rpu3's.
+    /// An [`exec::MonacoExec`] where order entry is turned on. Otherwise none, and the credentials
+    /// are dropped, and so zeroed, unread, as they are when the configuration is refused.
     fn exec_codec(
         &self,
-        _cfg: &VenueConfig,
-        _creds: Secrets,
+        cfg: &VenueConfig,
+        creds: Secrets,
     ) -> Option<Result<Box<dyn ExecCodec>, VenueError>> {
-        None
+        let codec = match order_entry(cfg) {
+            Ok(false) => return None,
+            Ok(true) => exec::MonacoExec::new(cfg, creds),
+            Err(err) => Err(err),
+        };
+        Some(match codec {
+            Ok(codec) => Ok(Box::new(codec)),
+            Err(err) => Err(err.into()),
+        })
     }
 
     /// None: no connection is tested yet, and the credentials are dropped, and so zeroed, unread.

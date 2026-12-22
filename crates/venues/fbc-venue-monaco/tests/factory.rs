@@ -1,11 +1,17 @@
-//! FBC-0b29's factory half: Monaco is declared with no order entry (`exec: None`,
-//! `Readiness::Record`, no order-entry codec, endpoint or credential; decision 0180 item 7), its
+//! FBC-0b29's factory half: a configuration that does not turn order entry on declares none
+//! (`exec: None`, `Readiness::Record`, no order-entry codec, endpoint or credential), the
 //! matching values as Monaco documents them; every configuration key is required with no default
 //! and checked. FBC-e25h's: the market-data feeds and limits its WebSocket has, and `plan_md`
 //! planning connections to `/ws` on the configured origin, each within the 1,024 channels a
 //! connection may hold, the codec it gives writing to the endpoint's stream.
+//! FBC-rpu3's: `monaco.exec.mode` turns order entry on, on Monaco's testnet or a loopback host
+//! alone, any other origin refused by its key (decision 0190).
 
 mod common;
+mod orders;
+mod sign_in;
+mod signing_vectors;
+mod wire;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -20,7 +26,8 @@ use fbc_core::{
     WireUrl,
 };
 use fbc_venue_monaco::{
-    BOOK_DEPTH, KEY_REST_TIMEOUT, KEY_REST_URL, KEY_RESUBSCRIBE_WAIT, KEY_WS_URL, Monaco, TOUCH_BBO,
+    BOOK_DEPTH, KEY_REST_TIMEOUT, KEY_REST_URL, KEY_RESUBSCRIBE_WAIT, KEY_WS_URL, Monaco,
+    TOUCH_BBO, auth, exec,
 };
 
 const CONFIG: [(&str, &str); 4] = [
@@ -55,7 +62,7 @@ fn sub(feed: Feed) -> Subscription {
 }
 
 #[test]
-fn the_factory_declares_no_order_entry_at_record_readiness() {
+fn without_the_mode_there_is_no_order_entry() {
     let cfg = config();
     let caps = Monaco.caps(&cfg).unwrap();
     assert_eq!(caps.exec, None);
@@ -156,8 +163,9 @@ fn the_caps_declare_the_public_feeds_and_monacos_matching() {
 fn the_schema_names_every_key_the_venue_reads() {
     let schema = Monaco.config_schema();
     let keys: Vec<_> = schema.iter().map(|f| f.key).collect();
+    let (market_data, order_entry) = keys.split_at(4);
     assert_eq!(
-        keys,
+        market_data,
         [
             KEY_REST_URL,
             KEY_REST_TIMEOUT,
@@ -165,6 +173,18 @@ fn the_schema_names_every_key_the_venue_reads() {
             KEY_RESUBSCRIBE_WAIT
         ]
     );
+    let sign_in = auth::FIELDS.iter().map(|f| f.key);
+    let all = sign_in.chain(exec::FIELDS.iter().map(|f| f.key));
+    assert!(all.eq(order_entry.iter().copied()));
+    let ours = exec::FIELDS.iter().map(|f| f.key);
+    assert!(ours.eq([
+        "monaco.exec.mode",
+        "monaco.recheck_wait",
+        "monaco.leverage",
+        "monaco.margin_mode",
+    ]));
+    let named: BTreeSet<_> = keys.iter().collect();
+    assert_eq!(named.len(), keys.len(), "each key once");
     assert_eq!(
         (
             KEY_REST_URL,
@@ -179,7 +199,7 @@ fn the_schema_names_every_key_the_venue_reads() {
             "monaco.resubscribe_wait"
         )
     );
-    let units: Vec<_> = schema.iter().map(|f| f.unit).collect();
+    let units: Vec<_> = schema[..4].iter().map(|f| f.unit).collect();
     assert_eq!(
         units,
         [
@@ -189,7 +209,7 @@ fn the_schema_names_every_key_the_venue_reads() {
             FieldUnit::Duration
         ]
     );
-    assert!(schema.iter().all(|f| f.scope == ConfigScope::Process));
+    assert!(schema[..4].iter().all(|f| f.scope == ConfigScope::Process));
     assert!(schema.iter().all(|f| !f.doc.is_empty()));
     // No host is written into the schema's text: the consumer configures it.
     assert!(schema.iter().all(|f| !f.doc.contains("apimonaco")));
@@ -458,4 +478,128 @@ fn the_codec_holds_no_credential() {
         codec.redact_inbound(Inbound::Http(HttpTag(1), response)),
         InboundSpans::NONE
     );
+}
+
+/// Everything an account needs, by the setup the order-entry tests share.
+fn creds() -> Secrets {
+    sign_in::secrets(&signing_vectors::Derived::read())
+}
+
+#[test]
+fn the_mode_turns_order_entry_on_and_nothing_else_does() {
+    let cfg = wire::config();
+    let caps = Monaco.caps(&cfg).unwrap();
+    assert_eq!(caps, orders::caps(), "market data's and order entry's");
+    assert_eq!(caps.readiness_ceiling, Readiness::Record);
+    let plans = Monaco.plan_exec(&cfg).unwrap();
+    let [plan] = &plans[..] else {
+        panic!("{plans:?}");
+    };
+    assert_eq!(plan.stream, exec::ORDER_STREAM);
+    assert_eq!(plan.url.as_str(), "wss://ws-staging.apimonaco.xyz/ws");
+    assert!(plan.handshake.is_empty());
+    assert!(matches!(Monaco.exec_codec(&cfg, creds()), Some(Ok(_))));
+    // The session acts for the owner the configuration names, not for a consumer's account, and no
+    // connection is tested yet.
+    assert_eq!(Monaco.exec_account_key(&cfg), Ok(None));
+    assert!(Monaco.test_connection(&cfg, creds()).is_none());
+
+    // Every key but the mode: nothing is on.
+    let mut off = common::config();
+    for field in Monaco.config_schema() {
+        if let Some(value) = cfg
+            .get(field.key)
+            .filter(|_| field.key != exec::KEY_EXEC_MODE)
+        {
+            off.insert(field.key, value);
+        }
+    }
+    assert_eq!(Monaco.caps(&off).unwrap().exec, None);
+    assert!(Monaco.exec_codec(&off, creds()).is_none());
+    let built = exec::MonacoExec::new(&off, creds()).unwrap_err();
+    assert_eq!(built, ConfigError::Missing(exec::KEY_EXEC_MODE));
+}
+
+/// What each call of order entry says of `cfg`, all the same.
+fn refused(cfg: &VenueConfig) -> ConfigError {
+    let why = Monaco.caps(cfg).unwrap_err();
+    let same = VenueError::Config(why);
+    assert_eq!(Monaco.exec_codec(cfg, creds()).unwrap().err(), Some(same));
+    why
+}
+
+#[test]
+fn order_entry_is_refused_on_a_production_origin_by_name() {
+    let invalid = |cfg: &VenueConfig| match refused(cfg) {
+        ConfigError::Invalid { key, .. } => key,
+        other => panic!("{other:?}"),
+    };
+    for (key, bad) in [
+        (
+            KEY_REST_URL,
+            [
+                "https://api.monaco.xyz",
+                "https://apimonaco.xyz",
+                "https://ws-staging.apimonaco.xyz",
+                "https://staging.apimonaco.xyz.example",
+                "https://xstaging.apimonaco.xyz",
+                "https://10.0.0.1",
+            ],
+        ),
+        (
+            KEY_WS_URL,
+            [
+                "wss://ws.monaco.xyz",
+                "wss://ws.apimonaco.xyz",
+                "wss://staging.apimonaco.xyz",
+                "wss://ws-staging.apimonaco.xyz.example",
+                "wss://xws-staging.apimonaco.xyz",
+                "wss://10.0.0.1",
+            ],
+        ),
+    ] {
+        for origin in bad {
+            let mut cfg = wire::config();
+            cfg.insert(key, origin);
+            assert_eq!(invalid(&cfg), key, "{origin}");
+            // Nor does the codec itself, built with no factory.
+            let built = exec::MonacoExec::new(&cfg, creds()).unwrap_err();
+            assert!(matches!(built, ConfigError::Invalid { key: named, .. } if named == key));
+            let planned = Monaco.plan_exec(&cfg);
+            assert!(planned.is_err(), "{origin}");
+            // Market data runs there.
+            let mut cfg = config();
+            cfg.insert(key, origin);
+            assert!(Monaco.caps(&cfg).is_ok(), "{origin}");
+        }
+    }
+    for (key, origin) in [
+        (KEY_REST_URL, "https://STAGING.apimonaco.xyz:443/"),
+        (KEY_REST_URL, "http://127.0.0.1:8080"),
+        (KEY_REST_URL, "https://localhost"),
+        (KEY_WS_URL, "wss://ws-staging.apimonaco.xyz:443"),
+        (KEY_WS_URL, "ws://[::1]:9000"),
+    ] {
+        let mut cfg = wire::config();
+        cfg.insert(key, origin);
+        assert!(Monaco.caps(&cfg).unwrap().exec.is_some(), "{origin}");
+    }
+}
+
+#[test]
+fn a_mode_or_wait_that_cannot_be_read_is_refused_by_its_key() {
+    for mode in ["", "Orders", "orders ", "true", "production"] {
+        let mut cfg = wire::config();
+        cfg.insert(exec::KEY_EXEC_MODE, mode);
+        let named =
+            matches!(refused(&cfg), ConfigError::Invalid { key, .. } if key == exec::KEY_EXEC_MODE);
+        assert!(named, "{mode:?}");
+        assert!(Monaco.plan_exec(&cfg).is_err());
+    }
+    for wait in ["", "0ms", "2s", "2000"] {
+        let mut cfg = wire::config();
+        cfg.insert(exec::KEY_RECHECK_WAIT, wait);
+        let named = matches!(refused(&cfg), ConfigError::Invalid { key, .. } if key == exec::KEY_RECHECK_WAIT);
+        assert!(named, "{wait:?}");
+    }
 }

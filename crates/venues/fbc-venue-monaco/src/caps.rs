@@ -1,7 +1,7 @@
 //! What Monaco offers, and the limits it enforces (decision 0003: each value cites its source;
-//! decision 0015: order and fill capabilities are declared together or not at all, and the factory
-//! declares none; decision 0180 item 7: `exec: None` and `Readiness::Record` until its order entry
-//! is built). What order entry will declare is [`exec::caps`](crate::exec::caps).
+//! decision 0015: order and fill capabilities are declared together or not at all). These are market
+//! data's; the factory adds [`exec::caps`](crate::exec::caps) where order entry is turned on, still
+//! at `Readiness::Record` (decision 0190).
 //!
 //! The market-data feeds are those the codec in `md/` decodes from the public WebSocket
 //! (FBC-e25h): the `depth` book, the `bbo` touch, `trades`, and `market_stats` (mark, index,
@@ -209,8 +209,8 @@ pub(crate) fn caps() -> VenueCaps {
                 units: CONNECTS_PER_MINUTE,
             },
         ],
-        // Recording only: no order path exists (0180 item 7).
         exec_limits: None,
+        // Until FBC-u93h's run on testnet.
         readiness_ceiling: Readiness::Record,
     }
 }

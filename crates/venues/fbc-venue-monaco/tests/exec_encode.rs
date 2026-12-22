@@ -517,20 +517,16 @@ const LEAK: &str = "made-up-value";
 fn each_setting_is_required_and_refused_by_its_key_alone() {
     let keys = [KEY_LEVERAGE, KEY_MARGIN_MODE];
     assert_eq!(keys, ["monaco.leverage", "monaco.margin_mode"]);
-    assert!(exec::FIELDS.iter().map(|f| f.key).eq(keys));
+    let listed = |f: &&fbc_core::FieldSpec| keys.contains(&f.key);
+    let fields: Vec<_> = exec::FIELDS.iter().filter(listed).collect();
+    assert_eq!(fields.len(), 2);
     assert!(
-        exec::FIELDS
+        fields
             .iter()
             .all(|f| f.scope == ConfigScope::Account && !f.doc.is_empty())
     );
-    // Not the factory's yet: it builds no order entry to read them (decision 0180 item 7).
-    assert!(
-        Monaco
-            .config_schema()
-            .iter()
-            .all(|f| !keys.contains(&f.key))
-    );
-    assert!(Monaco.caps(&common::config()).unwrap().exec.is_none());
+    let schema = Monaco.config_schema();
+    assert!(exec::FIELDS.iter().all(|f| schema.contains(f)));
 
     for key in [
         KEY_LEVERAGE,
@@ -617,11 +613,11 @@ fn the_capabilities_are_those_the_requests_have() {
     // The stream the private channels' connection is to be planned on.
     assert_eq!(exec::ORDER_STREAM, StreamId(0));
 
-    // An order a resync leaves out proves nothing, and neither does one asked for.
+    // An order a resync leaves out proves nothing. One asked mid-epoch is served.
     assert_eq!(order.snapshot_source, SnapshotSource::Untrustworthy);
     assert_eq!(order.snapshot_reads, SnapshotReads::Separate);
     assert_eq!(order.snapshot_lag_bound, Duration::from_secs(10));
-    assert_eq!(order.resync_on_demand, Support::Unsupported);
+    assert_eq!(order.resync_on_demand, Support::Native);
 
     let expected = FillCaps {
         source: FillSource::Native,
