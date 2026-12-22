@@ -81,6 +81,11 @@ impl Book {
         self.get(vid).map(|order| (order.cid, order.origin))
     }
 
+    /// Whose doing `vid` was, when it is held.
+    pub fn origin(&self, vid: &str) -> Option<Origin> {
+        self.get(vid).map(|order| order.origin)
+    }
+
     /// Takes what is stated of `vid`. What it filled only grows, and an order that ended stays
     /// ended.
     pub fn state(&mut self, vid: &str, stated: Stated) {

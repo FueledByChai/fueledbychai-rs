@@ -1778,18 +1778,18 @@ async fn a_place_whose_own_deadline_may_outlast_the_margin_is_unencodable() {
 /// Decision 0190: a venue that holds an order before it can rest may rest it that long after the
 /// request was over, so its declared hold counts toward the margin. With 50 ms of margin past the
 /// toy's 5 s request deadline, a hold of 50 ms is no longer than it and one of 51 ms is; one of
-/// takers alone does not hold the post-only place and batch, and an amend says nothing of its
-/// order's flag. A cancel goes out in each.
+/// takers alone does not hold the post-only place and batch, but does a batch with one order that is
+/// not post-only, and an amend says nothing of its order's flag. A cancel goes out in each.
 #[tokio::test(start_paused = true)]
 async fn a_place_the_venue_may_hold_past_the_margin_is_unencodable() {
     use SpeedBumpScope::{AllButCancels, Everything, TakersOnly};
     let no = Err(NotSentReason::Unencodable);
     for (held, scope, refused) in [
-        (ms(50), AllButCancels, [false; 3]),
-        (ms(51), AllButCancels, [true; 3]),
-        (ms(51), Everything, [true; 3]),
-        (ms(51), TakersOnly, [false, false, true]),
-        (secs(60), AllButCancels, [true; 3]),
+        (ms(50), AllButCancels, [false; 4]),
+        (ms(51), AllButCancels, [true; 4]),
+        (ms(51), Everything, [true; 4]),
+        (ms(51), TakersOnly, [false, false, true, true]),
+        (secs(60), AllButCancels, [true; 4]),
     ] {
         let thaw = freeze();
         let mut server = Stub::start().await;
@@ -1810,6 +1810,7 @@ async fn a_place_the_venue_may_hold_past_the_margin_is_unencodable() {
             let rpcs = [
                 orders.submit(oms.place()).unwrap(),
                 orders.submit(oms.batch(2)).unwrap(),
+                orders.submit(oms.batch_of(&[true, false])).unwrap(),
                 orders.submit(oms.amend()).unwrap(),
             ];
             let cancel = orders.submit(oms.cancel()).unwrap();
