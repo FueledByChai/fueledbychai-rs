@@ -1547,11 +1547,12 @@ impl Pages {
         scope: &DecodeScope<'_>,
         specs: &SpecTable,
     ) -> Result<(), DecodeError> {
-        whole_list(
+        // No list of open orders or positions, so nothing beside it refuses it (decision 0186).
+        note_others(
             "the trades list",
             body,
             &["trades", "nextPageToken", "total", "totalCapped"],
-        )?;
+        );
         let rows = optional(body, "trades", Value::as_array)?;
         let rows = rows.map_or(&[][..], Vec::as_slice);
         let (mut read, mut newest, mut reached) = (Vec::new(), self.newest, false);

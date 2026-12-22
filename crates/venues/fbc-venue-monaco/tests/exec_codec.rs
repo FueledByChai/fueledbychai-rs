@@ -1566,6 +1566,44 @@ fn a_failed_second_look_ends_no_resync() {
     }
 }
 
+/// Decision 0186: a list beside the trades is passed over, in the history and in an order's own,
+/// while one beside the open orders or positions may be more of them.
+#[test]
+fn a_list_beside_the_trades_is_passed_over() {
+    let beside = |mut body: Value| {
+        body["warnings"] = json!(["made up"]);
+        body
+    };
+    let mut wire = Wire::new();
+    wire.up();
+    wire.events();
+    wire.resync();
+    wire.answer(200, flat("/orders?"));
+    wire.answer(200, flat("/positions?"));
+    wire.answer(200, beside(page([])));
+    let pushed = wire.events();
+    assert!(
+        matches!(pushed.last(), Some(ExecEvent::ResyncEnd)),
+        "{pushed:?}"
+    );
+
+    let mut wire = Wire::ready();
+    wire.frame(&private("order_taker_fill_of_three"));
+    wire.events();
+    wire.answer(200, beside(private("trades_of_three")));
+    assert_eq!(fills(&wire.events()).len(), 3);
+
+    for list in ["/orders?", "/positions?"] {
+        let mut wire = Wire::ready();
+        wire.resync();
+        if list == "/positions?" {
+            wire.answer(200, flat("/orders?"));
+        }
+        let read = wire.try_answer(200, beside(flat(list)));
+        assert_eq!(read, Err(DecodeError::Malformed("a second list")), "{list}");
+    }
+}
+
 /// The consumer's own query may be the first to say of a fill or an end the stream missed.
 #[test]
 fn a_query_that_finds_more_filled_has_the_trades_read() {
