@@ -456,9 +456,15 @@ impl Oms {
     }
 
     /// A batch of `n` post-only buys of 5 lots each at successive prices, built and authorized.
-    pub fn batch(&mut self, n: i64) -> Authorization {
-        let orders = (0..n)
-            .map(|i| NewOrder {
+    pub fn batch(&mut self, n: usize) -> Authorization {
+        self.batch_of(&vec![true; n])
+    }
+
+    /// As [`batch`](Self::batch), one buy for each of `post_only`, which says whether it is.
+    pub fn batch_of(&mut self, post_only: &[bool]) -> Authorization {
+        let orders = (0..)
+            .zip(post_only)
+            .map(|(i, &post_only)| NewOrder {
                 cid: (self.cids)(),
                 inst: INST_A,
                 side: Side::Buy,
@@ -468,7 +474,7 @@ impl Oms {
                 qty: Lots::new(5).unwrap(),
                 tif: Tif::Gtc,
                 channel: Channel::Public,
-                post_only: true,
+                post_only,
                 reduce_only: false,
                 reducing: false,
             })

@@ -652,6 +652,28 @@ fn the_second_look_corrects_a_position_the_first_reading_had_from_before() {
     assert_eq!(positions(&wire.events()), []);
 }
 
+/// Nor by a row that lags, whether or not either says its version.
+#[test]
+fn no_late_row_opens_a_position_that_ended() {
+    for (closed, listed) in [
+        (json!({}), json!({"version": null})),
+        (json!({"version": null}), json!({"version": null})),
+        (json!({"version": null}), json!({"version": 918_900})),
+    ] {
+        let mut wire = Wire::new();
+        wire.again(flat);
+        wire.frame(&private("position_open"));
+        wire.frame(&event("position_closed", closed.clone()));
+        let pushed = wire.events();
+        assert_eq!(positions(&pushed).last(), Some(&(BTC, 0)), "{closed}");
+        wire.look(|path| match path {
+            p if p.contains("/positions?") => position_list([listed.clone()]),
+            p => flat(p),
+        });
+        assert_eq!(positions(&wire.events()), [], "{closed} {listed}");
+    }
+}
+
 #[test]
 fn the_balance_is_the_one_margin_accounts_newest_health() {
     let usdc = common::specs().get(BTC).unwrap().settle_ccy;
@@ -1364,10 +1386,9 @@ fn an_order_only_the_second_look_lists_is_reported_and_read() {
     assert!(wire.asked.is_empty());
 }
 
-/// Nobody waits for the second look, so one that fails is made again, and one an on-demand resync
-/// replaces is put off.
+/// Nobody waits for the second look, so one that fails is made again.
 #[test]
-fn a_second_look_that_fails_or_is_replaced_is_made_again() {
+fn a_second_look_that_fails_is_made_again() {
     for body in [None, Some("{")] {
         let mut wire = Wire::new();
         wire.again(flat);
@@ -1400,7 +1421,24 @@ fn a_second_look_that_fails_or_is_replaced_is_made_again() {
     assert!(wire.try_answer(200, page([])).is_err());
     wire.advance(RECHECK);
     assert_eq!(wire.reads().len(), 3);
+}
 
+/// The session may never write an on-demand resync's reads, for its rate, so no answer to them
+/// comes: the second look goes on beside one, and neither changes the other.
+#[test]
+fn the_second_look_waits_for_no_on_demand_resync() {
+    let mut wire = Wire::new();
+    wire.again(flat);
+    wire.events();
+    wire.resync();
+    wire.asked.clear();
+    wire.advance(LAG);
+    assert_eq!(wire.reads().len(), 3);
+    wire.answer_lists(flat);
+    assert!(wire.events().is_empty());
+    wire.advance(LAG * 3);
+    assert!(wire.asked.is_empty(), "made once");
+    // One asked while it runs.
     let mut wire = Wire::new();
     wire.again(flat);
     wire.events();
@@ -1408,18 +1446,69 @@ fn a_second_look_that_fails_or_is_replaced_is_made_again() {
     wire.resync();
     assert_eq!(wire.reads().len(), 5);
     wire.answer_lists(flat);
-    assert_eq!(wire.events().len(), 2);
+    assert_eq!(
+        wire.events().len(),
+        2,
+        "the on-demand one alone is reported"
+    );
+    wire.advance(LAG * 3);
+    assert!(wire.asked.is_empty());
+}
+
+/// A row that lags may say that an order rests whose end the stream brought meanwhile, so it is
+/// read until none can.
+#[test]
+fn a_late_row_leaves_no_ended_order_open() {
+    let mut wire = Wire::ready();
+    let place = VenueCommand::Place(orders::order());
+    wire.ask(1, &place, 200, &reply("place_resting"));
+    wire.try_send(2, &VenueCommand::Cancel(orders::cancel(both())))
+        .unwrap();
+    let cancel = wire.asked.back().unwrap().tag;
+    let plain = reply("refusal_plain");
+    wire.try_answer_to(cancel, orders::answer(400, plain.as_bytes()))
+        .unwrap();
+    assert_eq!(wire.reads(), [format!("/api/v1/orders/{OID}")]);
+    wire.frame(&event("order_cancelled", json!({"filled_quantity": "0"})));
+    wire.answer(200, row(json!({})));
+    wire.events();
     wire.advance(RECHECK);
-    assert_eq!(wire.reads().len(), 3);
-    // Due while one runs, it waits for it.
-    let mut wire = Wire::new();
-    wire.again(flat);
+    assert_eq!(wire.reads(), [format!("/api/v1/orders/{OID}")]);
+    wire.answer(200, row(json!({"status": "CANCELLED"})));
+    let pushed = wire.events();
+    assert!(matches!(
+        updates(&pushed)[0].state,
+        VenueOrderState::Canceled(_)
+    ));
+    wire.advance(LAG * 3);
+    assert!(wire.asked.is_empty());
+}
+
+/// The consumer's own query may be the first to say of a fill or an end the stream missed.
+#[test]
+fn a_query_that_finds_more_filled_has_the_trades_read() {
+    let mut wire = Wire::ready();
+    wire.frame(&private("order_placed"));
+    wire.events();
+    let query = VenueCommand::Query(orders::query(both()));
+    let filled = json!({"status": "FILLED", "filledQuantity": "0.00150", "version": 918_900});
+    wire.ask(1, &query, 200, &row(filled).to_string());
+    let pushed = wire.events();
+    assert!(
+        matches!(&pushed[..], [ExecEvent::QueryResult(_)]),
+        "{pushed:?}"
+    );
+    wire.answer(200, private("trades_of_three"));
+    assert_eq!(fills(&wire.events()).len(), 3);
+    // It ended, so no snapshot misses it.
     wire.resync();
-    wire.advance(LAG);
-    assert_eq!(wire.reads().len(), 2);
     wire.answer_lists(flat);
-    wire.advance(RECHECK);
-    assert_eq!(wire.reads().len(), 3);
+    assert!(wire.asked.is_empty());
+
+    // One found resting that nothing had said of is watched as any other is.
+    let mut wire = Wire::ready();
+    wire.ask(1, &query, 200, &row(json!({})).to_string());
+    assert_eq!(wire.reads(), [format!("/api/v1/orders/{OID}")]);
 }
 
 /// A read may lag as far as the snapshot does, so an order it says rests is read until one made
@@ -1711,9 +1800,11 @@ fn a_value_the_pages_do_not_list_is_refused() {
 #[test]
 fn a_venues_order_stays_the_venues() {
     let mut wire = Wire::ready();
-    let venues = json!({"origin": "LIQUIDATION", "client_order_id": null, "quantity": "0.0015"});
+    let venues = json!({"origin": "LIQUIDATION", "client_order_id": null, "quantity": "0.0015",
+        "price": "62000.505"});
     wire.frame(&event("order_placed", venues));
-    let unsaid = json!({"origin": null, "client_order_id": null});
+    // Its limit is off the grid still, as only the venue's may be.
+    let unsaid = json!({"origin": null, "client_order_id": null, "price": "62000.505"});
     wire.frame(&event("order_maker_fill", unsaid));
     let pushed = wire.events();
     assert_eq!(pushed.len(), 1, "{pushed:?}");

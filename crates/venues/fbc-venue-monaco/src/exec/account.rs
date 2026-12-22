@@ -48,6 +48,14 @@ impl Origin {
             _ => Origin::Account,
         })
     }
+
+    /// The venue's where that was `known` before, since a later word of the order may leave it out.
+    pub(super) fn or_known(self, known: Option<Origin>) -> Origin {
+        match known {
+            Some(venue @ Origin::Venue(_)) => venue,
+            _ => self,
+        }
+    }
 }
 
 /// One order as an event states it.
@@ -112,10 +120,11 @@ pub(super) fn id<'a>(m: &'a Obj, key: &'static str) -> Result<&'a str, DecodeErr
 }
 
 /// The order event `data` holds, `{"order_id","event_type","timestamp","data"}`, on `spec`'s
-/// market. `row` is its nested object.
+/// market. `row` is its nested object, and `known` whose doing the order was where that is held.
 pub(super) fn order_event(
     data: &Obj,
     row: &Obj,
+    known: Option<Origin>,
     spec: &InstrumentSpec,
     scope: &DecodeScope<'_>,
 ) -> Result<OrderEvent, DecodeError> {
@@ -163,7 +172,7 @@ pub(super) fn order_event(
         _ => return Err(malformed("event_type")),
     };
     let side = side(row, "side", ["BUY", "SELL"])?;
-    let origin = Origin::of(row)?;
+    let origin = Origin::of(row)?.or_known(known);
     let px = order::limit(row, spec, origin)?;
     let qty = positive_size(text(row, "quantity")?, spec, "quantity")?;
     if cum.is_some_and(|cum| cum > qty) {

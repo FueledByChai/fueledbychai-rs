@@ -34,7 +34,8 @@
 //! - an order held open that a snapshot leaves out, or whose cancel was refused: it may have ended
 //!   while the stream was down, and Monaco replays nothing. It is read until its row says that it
 //!   ended, or that it still rests in a read made the snapshot's lag bound after the first;
-//! - an order the second look lists that is not held: it ended here, or was never heard of;
+//! - an order not held that the second look, a read by its id or the consumer's query finds open: it
+//!   ended here, or was never heard of;
 //! - the order of a trade that names one not held, for whose it is.
 //!
 //! What a read does not settle is read again after [`KEY_RECHECK_WAIT`].
@@ -192,6 +193,14 @@ struct History {
     pages: Pages,
 }
 
+impl Resync {
+    /// Whether `tag` is a read of it.
+    fn asked(&self, tag: HttpTag) -> bool {
+        let paged = self.history.as_ref().and_then(|h| h.tag);
+        tag == self.orders.tag || tag == self.positions.tag || paged == Some(tag)
+    }
+}
+
 impl History {
     fn done(&self) -> bool {
         self.tag.is_none() && self.pages.next.is_none()
@@ -220,6 +229,9 @@ pub struct MonacoExec {
     /// The last known fill: the newest trade of the last history read, at first the first opening.
     known: Option<ExchNs>,
     resync: Option<Resync>,
+    /// The second look, apart from the resync, whose reads the session may never write: then no
+    /// answer to them comes, and nothing else may wait for one (decision 0171 item 2).
+    look: Option<Resync>,
     book: Book,
     /// Each position stated, by Monaco's id.
     positions: BTreeMap<String, Held>,
@@ -267,6 +279,7 @@ impl MonacoExec {
             tags: 0,
             known: None,
             resync: None,
+            look: None,
             book: Book::default(),
             positions: BTreeMap::new(),
             reading: None,
@@ -432,8 +445,17 @@ impl MonacoExec {
 
     /// Whether the history has a page to ask.
     fn page_due(&self) -> bool {
-        let history = self.resync.as_ref().and_then(|r| r.history.as_ref());
-        history.is_some_and(|h| h.tag.is_none() && h.pages.next.is_some())
+        let histories = [&self.resync, &self.look].map(|r| r.as_ref()?.history.as_ref());
+        let due = |h: &History| h.tag.is_none() && h.pages.next.is_some();
+        histories.into_iter().flatten().any(due)
+    }
+
+    /// Where a reading of `kind` is held.
+    fn lists(&mut self, kind: Kind) -> &mut Option<Resync> {
+        match kind {
+            Kind::Look => &mut self.look,
+            Kind::Epoch | Kind::OnDemand => &mut self.resync,
+        }
     }
 
     /// Ends each call: lets go of what is settled, and sets the timers for what is not.
@@ -473,19 +495,23 @@ impl MonacoExec {
         if !self.live() {
             return;
         }
-        let history = self.resync.as_mut().and_then(|r| r.history.as_mut());
-        if let Some(history) = history
-            && history.tag.is_none()
-            && let Some(token) = history.pages.next.take()
-        {
-            let tag = self.get(&history_path(None, &token), ctx, fx);
-            if let Some(history) = self.resync.as_mut().and_then(|r| r.history.as_mut()) {
-                history.tag = tag;
+        for kind in [Kind::Epoch, Kind::Look] {
+            let history = self.lists(kind).as_mut().and_then(|r| r.history.as_mut());
+            if let Some(history) = history
+                && history.tag.is_none()
+                && let Some(token) = history.pages.next.take()
+            {
+                let tag = self.get(&history_path(None, &token), ctx, fx);
+                if let Some(resync) = self.lists(kind)
+                    && let Some(history) = &mut resync.history
+                {
+                    history.tag = tag;
+                }
+                if tag.is_none() {
+                    self.drop_conn(SESSION_OVER, fx);
+                }
+                return;
             }
-            if tag.is_none() {
-                self.drop_conn(SESSION_OVER, fx);
-            }
-            return;
         }
         if self.reading.is_some() {
             return;
@@ -603,7 +629,7 @@ impl MonacoExec {
         specs: &SpecTable,
         sink: &mut dyn ExecSink,
     ) -> Result<bool, DecodeError> {
-        let Some((meta, row, origin)) = listed(body, scope, specs)? else {
+        let Some((meta, row, origin)) = listed(body, &self.book, scope, specs)? else {
             // On a market the consumer does not hold, so nothing here is of it.
             self.book.unpark(vid);
             return Ok(false);
@@ -617,7 +643,12 @@ impl MonacoExec {
         let cid = self.book.get(vid).and_then(|o| o.cid).or(row.cid);
         let fills = Book::fills(&rows, |_| Some((cid, origin)), true, scope)?;
 
+        let held = self.book.get(vid).is_some();
         self.book.state(vid, stated(&row, origin));
+        if !held {
+            // It may have ended, and been let go, since the reading this row lags behind.
+            self.book.doubt(vid);
+        }
         self.book.unpark(vid);
         rows.iter().for_each(|row| self.book.reported(row));
         if origin == Origin::Account {
@@ -674,21 +705,16 @@ impl MonacoExec {
         sink: &mut dyn ExecSink,
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
-        let Some(resync) = &mut self.resync else {
-            return Ok(());
-        };
-        let paged = resync.history.as_ref().and_then(|h| h.tag) == Some(tag);
-        if !paged && tag != resync.orders.tag && tag != resync.positions.tag {
+        let asked = [&self.resync, &self.look].into_iter().flatten();
+        let Some(resync) = asked.into_iter().find(|resync| resync.asked(tag)) else {
             // Of a resync that another replaced.
             return Ok(());
-        }
+        };
+        let (kind, watermark) = (resync.kind, resync.watermark);
         let body = match Self::answer(resp, fx) {
             Ok(body) => body,
             Err(unread) => {
-                let Resync {
-                    kind, watermark, ..
-                } = *resync;
-                self.resync = None;
+                *self.lists(kind) = None;
                 // The sign-in this starts ends the epoch, whichever read it was.
                 if matches!(unread, Unread::Session) {
                     self.session_refused(fx);
@@ -705,31 +731,36 @@ impl MonacoExec {
                 return Ok(());
             }
         };
-        let looks = resync.kind == Kind::Look;
-        let read = self.take_list(tag, body, scope, specs);
-        let read = read.and_then(|()| self.end_resync(scope, sink));
+        let read = self.take_list(kind, tag, body, scope, specs);
+        let read = read.and_then(|()| self.end_resync(kind, scope, sink));
         // As nobody waits for the second look, it is made again whole.
-        if read.is_err() && looks {
-            self.resync = None;
+        if read.is_err() && kind == Kind::Look {
+            self.look = None;
             self.look_after(self.recheck);
         }
         read
     }
 
-    /// Takes the list `body` is, which answers the resync's read `tag`.
+    /// Takes the list `body` is, which answers the read `tag` of the reading of `kind`.
     fn take_list(
         &mut self,
+        kind: Kind,
         tag: HttpTag,
         body: Result<Obj, DecodeError>,
         scope: &DecodeScope<'_>,
         specs: &SpecTable,
     ) -> Result<(), DecodeError> {
-        let (Some(resync), body) = (&mut self.resync, body?) else {
+        let body = body?;
+        let resync = match kind {
+            Kind::Look => &mut self.look,
+            Kind::Epoch | Kind::OnDemand => &mut self.resync,
+        };
+        let Some(resync) = resync else {
             return Ok(());
         };
         if tag == resync.orders.tag {
             let rows = whole_page("the orders list", &body, "orders")?;
-            let rows = rows.iter().map(|row| listed(row, scope, specs));
+            let rows = rows.iter().map(|row| listed(row, &self.book, scope, specs));
             resync.orders.read = Some(
                 rows.filter_map(Result::transpose)
                     .collect::<Result<_, _>>()?,
@@ -750,10 +781,11 @@ impl MonacoExec {
     /// Reports the resync whole once each of its reads is answered, or what the second look adds.
     fn end_resync(
         &mut self,
+        kind: Kind,
         scope: &DecodeScope<'_>,
         sink: &mut dyn ExecSink,
     ) -> Result<(), DecodeError> {
-        let done = self.resync.as_ref().is_some_and(|r| {
+        let done = self.lists(kind).as_ref().is_some_and(|r| {
             r.orders.read.is_some()
                 && r.positions.read.is_some()
                 && r.history.as_ref().is_none_or(History::done)
@@ -761,7 +793,7 @@ impl MonacoExec {
         if !done {
             return Ok(());
         }
-        let Some(resync) = self.resync.take() else {
+        let Some(resync) = self.lists(kind).take() else {
             return Ok(());
         };
         let orders = resync.orders.read.unwrap_or_default();
@@ -780,7 +812,7 @@ impl MonacoExec {
             .partition(|row| whose(&row.own).is_some());
         let fills = Book::fills(&held, whose, true, scope)?;
 
-        let looks = resync.kind == Kind::Look;
+        let looks = kind == Kind::Look;
         let mut push = |meta, event| sink.push(meta, event);
         if !looks {
             let watermark = resync.watermark;
@@ -818,7 +850,7 @@ impl MonacoExec {
         }
         self.read_positions(positions, looks, sink);
 
-        if let (Kind::Epoch, Some(conn)) = (resync.kind, &mut self.conn) {
+        if let (Kind::Epoch, Some(conn)) = (kind, &mut self.conn) {
             conn.resynced = since;
             conn.look = Some(super::caps::LAG);
         }
@@ -827,7 +859,7 @@ impl MonacoExec {
         }
         // Of an epoch's first list nothing newer is known. After that an order placed since is held
         // from the stream, so one that is not may have ended and been let go.
-        if resync.kind != Kind::Epoch {
+        if kind != Kind::Epoch {
             for vid in unheld {
                 self.doubt(&vid);
             }
@@ -870,14 +902,11 @@ impl MonacoExec {
         let Some(spec) = account::market(specs, text(row, "trading_pair_id")?) else {
             return Ok(());
         };
-        let event = account::order_event(data, row, spec, scope)?;
-        let vid = event.vid;
+        let known = self.book.origin(text(data, "order_id")?);
+        let event = account::order_event(data, row, known, spec, scope)?;
+        let (vid, origin) = (event.vid, event.origin);
         let mut update = event.update;
         let known = self.book.get(&vid);
-        let origin = match known.map(|o| o.origin) {
-            Some(origin @ Origin::Venue(_)) => origin,
-            _ => event.origin,
-        };
         update.cid = update.cid.or(known.and_then(|o| o.cid));
         if event.fill_unstated {
             update.cum_filled = known.map_or(Lots::ZERO, |o| o.filled);
@@ -1175,7 +1204,7 @@ impl ExecCodec for MonacoExec {
         self.positions.values_mut().for_each(|p| p.live = false);
         self.orders.on_new_connection();
         // The last epoch's answers and timers never come: what they were for is read again.
-        self.resync = None;
+        (self.resync, self.look) = (None, None);
         let reading = self.reading.take().map(|r| r.want);
         let more = self.more.take().map(|(want, _)| want);
         let later = core::mem::take(&mut self.later);
@@ -1326,9 +1355,7 @@ impl ExecCodec for MonacoExec {
             }
             LOOK_TIMER => {
                 let since = self.conn.as_ref().and_then(|conn| conn.resynced);
-                if self.resync.is_some() {
-                    self.look_after(self.recheck);
-                } else if since.is_some() {
+                if since.is_some() {
                     self.read_lists(Kind::Look, since, ctx, fx);
                 }
             }
@@ -1347,10 +1374,6 @@ impl ExecCodec for MonacoExec {
 
     fn resync(&mut self, ctx: &EncodeCtx, fx: &mut Effects) {
         if self.conn.as_ref().is_some_and(|c| c.resynced.is_some()) {
-            // One that replaces the second look puts it off.
-            if matches!(&self.resync, Some(resync) if resync.kind == Kind::Look) {
-                self.look_after(self.recheck);
-            }
             return self.read_lists(Kind::OnDemand, None, ctx, fx);
         }
         let known = self.known.unwrap_or(ExchNs(ctx.wall.0));
@@ -1389,7 +1412,7 @@ impl MonacoExec {
             since,
             pages: Pages::default(),
         });
-        self.resync = Some(Resync {
+        *self.lists(kind) = Some(Resync {
             kind,
             ask,
             watermark: ctx.wall,
@@ -1459,6 +1482,18 @@ impl MonacoExec {
                             ended: ended(&update.state),
                         };
                         self.book.state(vid.as_str(), stated);
+                    }
+                }
+                // It may say of a fill, or an end, that no event gave.
+                ExecEvent::QueryResult(answer) => {
+                    if let Some(row) = answer.found() {
+                        let vid = row.vid.as_str();
+                        let held = self.book.get(vid).is_some();
+                        self.book.state(vid, stated(row, Origin::Account));
+                        if !held && !ended(&row.state) {
+                            self.doubt(vid);
+                        }
+                        self.want_owed(vid);
                     }
                 }
                 _ => {}
@@ -1583,6 +1618,7 @@ fn whole_page<'a>(
 /// The order a REST row is, with whose doing it was; none on a market the consumer does not hold.
 fn listed(
     row: &Obj,
+    book: &Book,
     scope: &DecodeScope<'_>,
     specs: &SpecTable,
 ) -> Result<Option<Listed>, DecodeError> {
@@ -1593,7 +1629,7 @@ fn listed(
     let Some(spec) = account::market(specs, pair) else {
         return Ok(None);
     };
-    let origin = Origin::of(row)?;
+    let origin = Origin::of(row)?.or_known(book.origin(text(row, "id")?));
     let (meta, order) = order::read(row, pair, spec, origin, scope)?;
     Ok(Some((meta, order, origin)))
 }
