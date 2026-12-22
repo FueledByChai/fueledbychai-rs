@@ -8,14 +8,18 @@
 //! functions (decisions 0025, 0047): what its order entry is pointed at, the HTTP routes it reads
 //! (a login, a resync over REST), the answer to each frame the session writes as an epoch opens,
 //! the venue's answer to a request, each of its items answered as the check asks, and how its
-//! codec reports a batch's items refused or left unanswered ([`BatchFailures`]).
+//! codec reports a batch's items refused or left unanswered ([`BatchFailures`]). A venue that
+//! takes its orders over HTTP states the answer to a request carried so too, and, behind a
+//! dead-man timer, the consumer's settings the session refreshes it by ([`Replier::over_http`],
+//! [`Replier::dead_man`]; decision 0188).
 
 use core::fmt;
 use std::sync::Arc;
 
 use fbc_core::VenueConfig;
+use fbc_runtime::DeadManSettings;
 
-use crate::routes::HttpRouter;
+use crate::routes::{HttpReply, HttpRequest, HttpRouter};
 use crate::script::{Frame, Responded, Responder};
 use crate::server::StubServer;
 
@@ -40,28 +44,133 @@ pub enum Answer {
 
 type ReplyFn = dyn Fn(&Frame, &[Answer]) -> Responded + Send + Sync;
 
+type CarriesFn = dyn Fn(&HttpRequest) -> Option<Carried> + Send + Sync;
+
+type HttpReplyFn = dyn Fn(&HttpRequest, &[Answer]) -> Result<HttpAnswer, String> + Send + Sync;
+
 /// The venue's answer to an order-entry request frame, its items answered as the [`Answer`]s
 /// say, in the order the request named them: the frames to send (none where every item is
 /// [`Answer::Silent`]), or why the frame cannot be answered (a frame that is no request, or a
 /// count of answers that is not its count of items). A function that needs state across
 /// requests (the venue ids it assigned) keeps it itself (decision 0047).
+///
+/// A venue whose session carries its order-affecting commands and its dead-man refreshes over
+/// HTTP (decision 0181) answers them as [`Replier::over_http`] says, and a venue whose
+/// protection is a dead-man timer states the consumer's settings for it with
+/// [`Replier::dead_man`] (decision 0182).
 #[derive(Clone)]
-pub struct Replier(Arc<ReplyFn>);
+pub struct Replier {
+    frame: Arc<ReplyFn>,
+    http: Option<OverHttp>,
+    dead_man: Option<DeadManSettings>,
+}
+
+/// What a [`Replier`] answers over HTTP: which requests are the session's commands and
+/// refreshes, and the answer to each.
+#[derive(Clone)]
+pub(crate) struct OverHttp {
+    carries: Arc<CarriesFn>,
+    reply: Arc<HttpReplyFn>,
+}
+
+impl OverHttp {
+    /// What `request` carries, `None` for one the setup's [`HttpRouter`] answers.
+    pub(crate) fn carries(&self, request: &HttpRequest) -> Option<Carried> {
+        (self.carries)(request)
+    }
+
+    /// The answer to `request`, its items answered as `answers` says.
+    pub(crate) fn reply(
+        &self,
+        request: &HttpRequest,
+        answers: &[Answer],
+    ) -> Result<HttpAnswer, String> {
+        (self.reply)(request, answers)
+    }
+}
+
+/// What an HTTP request the session makes of the stub carries, as a [`Replier`] taking requests
+/// over HTTP reads it ([`Replier::over_http`]).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum Carried {
+    /// An order-affecting command a check sends (a placement, a batch, an amend), answered as
+    /// the check asks, as a frame carrying it would be.
+    Command,
+    /// A dead-man refresh, which the session sends on its own timer (decision 0182): answered
+    /// on its own whenever it comes, its one item [`Answer::Accept`] (decision 0188).
+    Refresh,
+}
+
+/// The venue's answer to a request carried over HTTP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpAnswer {
+    /// The response; `None` withholds it: the stub writes nothing and holds the connection open
+    /// until the session gives up on it, at its deadline. A first refresh on an epoch withheld
+    /// before the epoch takes places fails the check at once.
+    pub reply: Option<HttpReply>,
+    /// Frames the venue sends on the session's open order-entry connection with the answer (an
+    /// order's event), in order, each before the response: a refresh's on the connection the
+    /// stub took it on, none once the stub has closed that connection.
+    pub push: Vec<Frame>,
+}
 
 impl Replier {
     pub fn new(reply: impl Fn(&Frame, &[Answer]) -> Responded + Send + Sync + 'static) -> Replier {
-        Replier(Arc::new(reply))
+        Replier {
+            frame: Arc::new(reply),
+            http: None,
+            dead_man: None,
+        }
+    }
+
+    /// This replier, answering the requests the session carries over HTTP as well (decision
+    /// 0181): `carries` says what each HTTP request made of the stub carries, `None` leaving it
+    /// to [`OrderEntryStub::http`]; `reply` answers a command and a refresh, its items answered
+    /// as the [`Answer`]s say, or says why it cannot (a request that is no command, a count of
+    /// answers that is not its count of items). A check's requests are then each answered over
+    /// HTTP, as the frame carrying it would be by [`Replier::new`]'s function, each taken by the
+    /// stub before the check sends the next (decision 0188), and the frames the session writes
+    /// on its order-entry connection after the opening are none of them: they are recorded,
+    /// never answered.
+    pub fn over_http(
+        self,
+        carries: impl Fn(&HttpRequest) -> Option<Carried> + Send + Sync + 'static,
+        reply: impl Fn(&HttpRequest, &[Answer]) -> Result<HttpAnswer, String> + Send + Sync + 'static,
+    ) -> Replier {
+        let http = Some(OverHttp {
+            carries: Arc::new(carries),
+            reply: Arc::new(reply),
+        });
+        Replier { http, ..self }
+    }
+
+    /// This replier, behind a dead-man timer the session refreshes by `settings`, the
+    /// consumer's length, refresh interval and margin (decision 0182 item 3), for the
+    /// instrument the checks trade, the setup's first (decision 0188).
+    pub fn dead_man(self, settings: DeadManSettings) -> Replier {
+        let dead_man = Some(settings);
+        Replier { dead_man, ..self }
     }
 
     /// The frames answering `frame`, its items answered as `answers` says.
     pub fn reply(&self, frame: &Frame, answers: &[Answer]) -> Responded {
-        (self.0)(frame, answers)
+        (self.frame)(frame, answers)
     }
 
     /// A responder answering the frame it reads as `answers` says.
     pub(crate) fn responder(&self, answers: Vec<Answer>) -> Responder {
         let replier = self.clone();
         Responder::new(move |frame| replier.reply(frame, &answers))
+    }
+
+    /// What it answers over HTTP, if anything.
+    pub(crate) fn http(&self) -> Option<&OverHttp> {
+        self.http.as_ref()
+    }
+
+    /// The dead-man settings it states, if any.
+    pub(crate) fn dead_man_settings(&self) -> Option<DeadManSettings> {
+        self.dead_man
     }
 }
 
@@ -76,19 +185,23 @@ impl fmt::Debug for Replier {
 /// afresh with the rest of the setup for every run, so a function keeping state starts clean.
 pub struct OrderEntryStub {
     /// Points the venue's configuration (the setup's) at `stub`: its order-entry socket at
-    /// [`StubServer::ws_url`], any REST base at [`StubServer::http_url`].
+    /// [`StubServer::ws_url`], any REST base (the one it posts its orders under, for one taking
+    /// them over HTTP) at [`StubServer::http_url`].
     pub point: fn(&mut VenueConfig, &StubServer),
     /// The HTTP routes the venue serves the session: a login, a resync over REST. Empty for a
-    /// venue whose order entry reads nothing over HTTP.
+    /// venue whose order entry reads nothing over HTTP. The requests [`Replier::over_http`] says
+    /// carry a command or a refresh are answered by the replier, before these are tried.
     pub http: HttpRouter,
     /// The answer to each frame the session writes on its order-entry connection as an epoch
     /// opens, in the order written, until the epoch takes places: its authentication, the
     /// cancel-on-disconnect arm the session sends, and a resync showing the account flat with
     /// nothing of ours resting. Each answers one frame. Every epoch opens alike, the one after
     /// a reconnect too ([`resync_after_reconnect`](super::resync_after_reconnect)): the stub has
-    /// closed the connection, so cancel-on-disconnect has cancelled what rested on it.
+    /// closed the connection, so cancel-on-disconnect has cancelled what rested on it. Behind a
+    /// dead-man timer the session sends no arm; its first refresh goes over HTTP.
     pub opening: Vec<Responder>,
-    /// The venue's answer to an order-entry request.
+    /// The venue's answer to an order-entry request, over HTTP too where it says so, and the
+    /// consumer's dead-man settings where it states them.
     pub reply: Replier,
     /// How the venue's codec reports a batch's items the venue refuses or leaves unanswered,
     /// which [`mixed_batch`](super::mixed_batch) judges it by (decision 0089).

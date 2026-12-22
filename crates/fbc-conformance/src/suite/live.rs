@@ -13,6 +13,14 @@
 //! has read every frame of it, the session's report of a request sent, and its epoch taking
 //! places. Each wait is bounded by a wall-clock watchdog ([`WATCHDOG`], or the one
 //! [`with_watchdog`] sets for a test).
+//!
+//! A venue whose setup answers its requests over HTTP ([`Replier::over_http`]) is answered as
+//! `carried.rs` says, by events too: each command taken by the stub before the next is sent,
+//! and its response read, a withheld one at once (decision 0188). A venue whose protection is a
+//! dead-man timer (decision 0182) runs with the setup's settings ([`Replier::dead_man`]) and the
+//! consumer's authority for the setup's first instrument; an epoch the session reports ended by
+//! a failed first refresh or a lapsed protection fails the check, and so does a first refresh
+//! the stub withheld before the epoch took places, at once rather than at its deadline.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -34,14 +42,15 @@ use fbc_oms::{
     PreTradeCaps, Registry, ResyncSnapshot,
 };
 use fbc_runtime::{
-    AccountWideCodAuthority, BucketKey, Connector, ExecHandler, ExecOrders, ExecSession,
-    ExecSessionConfig, IngestClock, ProxyConfig, RateError, RateLimiter, RateUserKey,
-    ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
+    AccountWideCodAuthority, BucketKey, Connector, DeadManAuthority, EndCause, ExecHandler,
+    ExecOrders, ExecSession, ExecSessionConfig, IngestClock, ProxyConfig, RateError, RateLimiter,
+    RateUserKey, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
 };
 use futures_util::FutureExt;
 
+use super::carried::{self, Carrier};
 use super::harness::{Harness, NAMESPACE, Shape};
-use super::stub::Answer;
+use super::stub::{Answer, OrderEntryStub, Replier};
 use super::{Breach, Failure, Subject, Verdict};
 use crate::script::{Frame, Responder, Step, WsScript};
 use crate::server::StubServer;
@@ -106,7 +115,9 @@ pub(crate) struct Live<'s> {
 
 impl<'s> Live<'s> {
     /// The venue's order entry: [`Verdict::Skipped`] when it declares none, a failure when it
-    /// declares one and the setup states no [`OrderEntryStub`].
+    /// declares one and the setup states no [`OrderEntryStub`], or when its protection is a
+    /// dead-man timer and the setup's [`Replier`] states no settings for it or answers nothing
+    /// over HTTP.
     pub fn new(
         check: &'static str,
         subject: &'s Subject<'static>,
@@ -121,10 +132,13 @@ impl<'s> Live<'s> {
         let order = exec.order;
         let h = Harness::new(check, subject)?;
         h.sized()?;
-        if subject.setup().order_entry.is_none() {
+        let Some(stub) = subject.setup().order_entry else {
             let what = "the venue declares order entry, yet the setup states no OrderEntryStub \
                         for the stub server to answer it with";
             return Err(h.fail("Setup.order_entry", what));
+        };
+        if let CancelOnDisconnect::DeadMan { .. } = order.cancel_on_disconnect {
+            dead_man_stated(&h, &stub.reply)?;
         }
         Ok(Ok(Live {
             venue: subject.factory(),
@@ -146,9 +160,10 @@ impl<'s> Live<'s> {
     /// Runs the venue's order-entry session against the stub: the stub answers the frames the
     /// session writes as its epoch opens with the setup's opening responders, then each request
     /// in turn with the setup's reply, its items answered as the matching entry of `requests`
-    /// says. `scenario` drives the session meanwhile; its failure comes back with what the
-    /// session and the stub ended with.
-    pub fn run<T>(
+    /// says. `scenario` drives the session meanwhile; what it saw, or its failure, comes back
+    /// with what fails the check whatever it saw added to its breaches: the session's error, an
+    /// epoch ended by a failed or lapsed dead-man refresh, and the stub stopping.
+    pub fn run<T: Seen>(
         &self,
         requests: Vec<Vec<Answer>>,
         scenario: impl AsyncFnOnce(&mut Ctx<'_>) -> Result<T, Failure>,
@@ -162,8 +177,10 @@ impl<'s> Live<'s> {
     /// when another epoch follows, so the session reconnects (decision 0085). On a reconnect's
     /// connection a barrier also comes before the opening's last answer, so that answer is
     /// given only once the session has handled every frame before it, and an event heard after
-    /// it was given ([`Ctx::opened`]) came of it or of what followed (Codex r4226277849).
-    pub fn run_epochs<T>(
+    /// it was given ([`Ctx::opened`]) came of it or of what followed (Codex r4226277849). A
+    /// setup answering its requests over HTTP has them answered so, in the same order
+    /// (`carried.rs`).
+    pub fn run_epochs<T: Seen>(
         &self,
         epochs: Vec<Vec<Vec<Answer>>>,
         scenario: impl AsyncFnOnce(&mut Ctx<'_>) -> Result<T, Failure>,
@@ -171,46 +188,22 @@ impl<'s> Live<'s> {
         let setup = self.subject.setup();
         let stub = setup.order_entry.expect("Live::new saw an OrderEntryStub");
         let opening = stub.opening.len();
+        let (point, dead_man) = (stub.point, stub.reply.dead_man_settings());
         // How many of the opening's answers the stub has given, over every connection.
         let given = Arc::new(AtomicUsize::new(0));
-        let counted = |with: &Responder| {
-            let (with, given) = (with.clone(), given.clone());
-            Responder::new(move |frame| {
-                let answer = with.respond(frame);
-                given.fetch_add(1, Ordering::SeqCst);
-                answer
-            })
+        let (script, router, answering, venue) = match stub.reply.http().cloned() {
+            None => {
+                let (steps, replied) = steps(epochs, &stub, &given);
+                let script = WsScript::new(steps);
+                (script, stub.http, Answering::Frames(replied), None)
+            }
+            Some(http) => {
+                let (opening, router) = (stub.opening, stub.http);
+                let carried = carried::carried(epochs, opening, http, router, given.clone());
+                let (script, router, carrier, venue) = carried;
+                (script, router, Answering::Http(carrier), Some(venue))
+            }
         };
-        let mut steps = Vec::new();
-        // How many steps have played once the session has read each reply, in request order.
-        let mut replied = Vec::new();
-        for (conn, requests) in epochs.into_iter().enumerate() {
-            if let Some(before) = conn.checked_sub(1) {
-                steps.push(Step::Close { conn: before });
-            }
-            steps.push(Step::Accept);
-            let respond = |with| Step::Respond { conn, with };
-            for (i, with) in stub.opening.iter().enumerate() {
-                if conn > 0 && i + 1 == opening {
-                    steps.push(Step::Barrier { conn });
-                }
-                steps.push(respond(counted(with)));
-            }
-            // Each reply ends in a barrier: the step after it is played only once the session
-            // has read every frame of the reply, so a check waiting on the stub's position
-            // ([`Ctx::replied`]) reads what the reply brought, however late the host delivered
-            // its frames (FBC-pn85). The epoch's last barrier, after its last reply or, with
-            // none, its opening, ends its script once the session has read every frame the stub
-            // sent on it (FBC-3il).
-            for answers in requests {
-                steps.push(respond(stub.reply.responder(answers)));
-                steps.push(Step::Barrier { conn });
-                replied.push(steps.len());
-            }
-            if steps.last() != Some(&Step::Barrier { conn }) {
-                steps.push(Step::Barrier { conn });
-            }
-        }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
@@ -223,9 +216,12 @@ impl<'s> Live<'s> {
             // A blocked thread keeps the paused clock from moving on its own.
             let (thaw, frozen) = std::sync::mpsc::channel::<()>();
             tokio::task::spawn_blocking(move || frozen.recv());
-            let server = StubServer::start(WsScript::new(steps), stub.http).await;
+            let server = StubServer::start(script, router).await;
             let server = server.expect("the stub binds two loopback ports");
-            (stub.point)(&mut cfg, &server);
+            if let Some(venue) = venue {
+                tokio::spawn(venue.play());
+            }
+            point(&mut cfg, &server);
             let heard = Heard {
                 given: given.clone(),
                 ..Heard::default()
@@ -240,10 +236,10 @@ impl<'s> Live<'s> {
                     CancelOnDisconnect::AccountWide { .. }
                 )
                 .then(|| AccountWideCodAuthority::new(ACCT)),
-                // The suite's order-entry checks give no dead-man settings: a venue whose
-                // protection is a dead-man timer is refused here (decision 0182 item 3).
-                dead_man: None,
-                dead_man_authority: None,
+                // The setup's settings, behind a dead-man timer, and the authority for the
+                // market the checks trade (decision 0182 items 3 and 12).
+                dead_man,
+                dead_man_authority: dead_man.map(|_| DeadManAuthority::new(ACCT, [self.h.inst])),
                 rpc_ids: RpcIds::default(),
                 ns: NAMESPACE,
                 specs: self.h.specs().clone(),
@@ -278,7 +274,8 @@ impl<'s> Live<'s> {
                 oms: Oms::new(&self.h, self.venue.id(), &self.order, self.orders)?,
                 server: &server,
                 opening,
-                replied,
+                answering,
+                dead_man: dead_man.is_some(),
                 sent: Cell::new(0),
                 rates,
                 watchdog: self.watchdog,
@@ -288,29 +285,40 @@ impl<'s> Live<'s> {
                 drop(control);
                 out
             };
-            let (ran, out) = tokio::join!(session.run(), script);
+            let (ran, mut out) = tokio::join!(session.run(), script);
             drop(thaw);
-            // A session that ended with an error fails the check, whatever the scenario saw
-            // (Codex r4222138070).
-            let ended = ran.err().map(|e| {
-                let what = format!("the session ended with {e:?}");
-                Breach::new("ExecSession::run", what)
-            });
-            let mut failure = match out {
-                Ok(seen) => match ended {
-                    None => return Ok(seen),
-                    Some(breach) => self.h.fail(&breach.capability, breach.what),
-                },
-                Err(mut failure) => {
-                    failure.breaches.extend(ended);
-                    failure
-                }
-            };
-            if let Some(Err(e)) = server.finished().now_or_never() {
-                let what = format!("the stub's script stopped: {e}");
-                failure.breaches.push(Breach::new("OrderEntryStub", what));
+            // What fails the check whatever the scenario saw, added to what it saw: the session
+            // ending with an error (Codex r4222138070), an epoch ended by a failed or lapsed
+            // dead-man refresh, and the stub stopping. Over HTTP the stub may stop once the plan
+            // has played, a refresh's answer failing; a step script stops only before it has
+            // played, which a scenario that returns reports itself, so there it is read only
+            // when the check fails already.
+            let session_failed = ran.is_err();
+            let mut after: Vec<Breach> = ran
+                .err()
+                .map(|e| {
+                    let what = format!("the session ended with {e:?}");
+                    Breach::new("ExecSession::run", what)
+                })
+                .into_iter()
+                .collect();
+            after.extend(ctx.dead_man_failed());
+            let read =
+                matches!(ctx.answering, Answering::Http(_)) || out.is_err() || session_failed;
+            if let Some(stopped) = ctx.stopped().filter(|_| read) {
+                let what = format!("the stub's script stopped: {stopped}");
+                after.push(Breach::new("OrderEntryStub", what));
             }
-            Err(failure)
+            let breaches = match &mut out {
+                Ok(seen) => seen.breaches(),
+                Err(failure) => &mut failure.breaches,
+            };
+            for breach in after {
+                if !breaches.contains(&breach) {
+                    breaches.push(breach);
+                }
+            }
+            out
         })
     }
 
@@ -323,6 +331,121 @@ impl<'s> Live<'s> {
                 .fail(exec_limits_field(&self.h.caps), format!("refused: {e:?}"))
         })
     }
+}
+
+/// Whether a setup's [`Replier`] states what the order-entry checks need of a venue whose
+/// protection is a dead-man timer: the consumer's settings for it, and the answers over HTTP to
+/// the refreshes the session sends on its own timer, which no step of a frame's timeline
+/// expects, so the kit answers them over HTTP alone (decision 0188). A failure naming what it
+/// lacks otherwise.
+fn dead_man_stated(h: &Harness<'_>, reply: &Replier) -> Result<(), Failure> {
+    if reply.dead_man_settings().is_none() {
+        let what = "the venue's protection is a dead-man timer (OrderCaps.cancel_on_disconnect), \
+                    yet the setup's Replier states no dead-man settings, the timer's length, \
+                    refresh interval and margin the session refreshes it by (Replier::dead_man; \
+                    decision 0182 item 3)";
+        return Err(h.fail("OrderEntryStub.reply", what));
+    }
+    if reply.http().is_none() {
+        let what = "the venue's protection is a dead-man timer, yet the setup's Replier answers \
+                    nothing over HTTP: this kit answers the refreshes a session sends on its own \
+                    timer over HTTP alone, a limit of the kit, not of the venue, so the \
+                    order-entry checks cannot run on a venue refreshing in frames yet \
+                    (Replier::over_http; decision 0188)";
+        return Err(h.fail("OrderEntryStub.reply", what));
+    }
+    Ok(())
+}
+
+/// The capability a breach of a failed or lapsed dead-man refresh names: the command whose
+/// sending or answer failed, whatever failed it.
+const REFRESH: &str = "VenueCommand::RefreshDeadMan";
+
+/// The breach of connection epoch `key` ended by `cause`, where that is a failed first dead-man
+/// refresh ([`EndCause::ArmFailed`], behind a dead-man timer) or a lapsed protection
+/// ([`EndCause::DeadManLapsed`]): what the session reported and what may have caused it, the
+/// setup's reply being one cause among others (decision 0188).
+fn dead_man_breach(key: ConnKey, cause: &EndCause) -> Option<Breach> {
+    let (named, why) = match cause {
+        EndCause::ArmFailed => (
+            "EndCause::ArmFailed",
+            "its first dead-man refresh on that epoch was refused, went unanswered by its \
+             deadline, or was not sent, the codec refusing to encode it or the rate limits \
+             holding it",
+        ),
+        EndCause::DeadManLapsed => (
+            "EndCause::DeadManLapsed",
+            "no dead-man refresh was accepted before the protection the last accepted one gave \
+             ran out, as a refresh refused, unanswered or not sent leaves it",
+        ),
+        _ => return None,
+    };
+    let (conn, epoch) = (key.conn, key.epoch);
+    let what = format!(
+        "the session reported that connection {conn}'s epoch {epoch} ended with {named}: {why}. \
+         The stub answers each refresh as the setup's Replier does, asked to accept it, so a \
+         reply that refuses or withholds one is one possible cause"
+    );
+    Some(Breach::new(REFRESH, what))
+}
+
+/// The stub's step script answering `epochs` in frames, as [`Live::run_epochs`] says, and how
+/// many of its steps have played once the session has read each reply, in request order. Each
+/// opening answer counts in `given` once computed.
+fn steps(
+    epochs: Vec<Vec<Vec<Answer>>>,
+    stub: &OrderEntryStub,
+    given: &Arc<AtomicUsize>,
+) -> (Vec<Step>, Vec<usize>) {
+    let opening = stub.opening.len();
+    let counted = |with: &Responder| {
+        let (with, given) = (with.clone(), given.clone());
+        Responder::new(move |frame| {
+            let answer = with.respond(frame);
+            given.fetch_add(1, Ordering::SeqCst);
+            answer
+        })
+    };
+    let mut steps = Vec::new();
+    // How many steps have played once the session has read each reply, in request order.
+    let mut replied = Vec::new();
+    for (conn, requests) in epochs.into_iter().enumerate() {
+        if let Some(before) = conn.checked_sub(1) {
+            steps.push(Step::Close { conn: before });
+        }
+        steps.push(Step::Accept);
+        let respond = |with| Step::Respond { conn, with };
+        for (i, with) in stub.opening.iter().enumerate() {
+            if conn > 0 && i + 1 == opening {
+                steps.push(Step::Barrier { conn });
+            }
+            steps.push(respond(counted(with)));
+        }
+        // Each reply ends in a barrier: the step after it is played only once the session has
+        // read every frame of the reply, so a check waiting on the stub's position
+        // ([`Ctx::replied`]) reads what the reply brought, however late the host delivered its
+        // frames (FBC-pn85). The epoch's last barrier, after its last reply or, with none, its
+        // opening, ends its script once the session has read every frame the stub sent on it
+        // (FBC-3il).
+        for answers in requests {
+            steps.push(respond(stub.reply.responder(answers)));
+            steps.push(Step::Barrier { conn });
+            replied.push(steps.len());
+        }
+        if steps.last() != Some(&Step::Barrier { conn }) {
+            steps.push(Step::Barrier { conn });
+        }
+    }
+    (steps, replied)
+}
+
+/// How the stub answers the checks' requests.
+enum Answering {
+    /// In frames, by its step script: how many of the script's steps have played once the
+    /// session has read each reply, in request order.
+    Frames(Vec<usize>),
+    /// Over HTTP (`carried.rs`).
+    Http(Carrier),
 }
 
 /// The limits an order-entry session is charged under, as `ExecSession` checks its limiter
@@ -407,9 +530,28 @@ impl NonceSource for Counting {
     }
 }
 
+/// What a check's scenario returns, holding the breaches it found, to which [`Live::run`] adds
+/// what fails the check whatever the scenario saw.
+pub(crate) trait Seen {
+    /// The breaches the scenario found.
+    fn breaches(&mut self) -> &mut Vec<Breach>;
+}
+
+impl Seen for Vec<Breach> {
+    fn breaches(&mut self) -> &mut Vec<Breach> {
+        self
+    }
+}
+
+impl<P> Seen for (Vec<Breach>, P) {
+    fn breaches(&mut self) -> &mut Vec<Breach> {
+        &mut self.0
+    }
+}
+
 /// What the session told its handler: every event, the connection epoch each came on, how many
-/// of the opening's answers the stub had given when each was heard, and every submission's
-/// handle.
+/// of the opening's answers the stub had given when each was heard, every submission's handle,
+/// and why each epoch ended, with the epoch.
 #[derive(Clone, Default)]
 pub(crate) struct Heard {
     events: Rc<RefCell<Vec<ExecEvent>>>,
@@ -418,6 +560,7 @@ pub(crate) struct Heard {
     /// How many of the opening's answers the stub has given, over every connection.
     given: Arc<AtomicUsize>,
     handles: Rc<RefCell<Vec<SubmitHandle>>>,
+    causes: Rc<RefCell<Vec<(ConnKey, EndCause)>>>,
 }
 
 impl ExecHandler for Heard {
@@ -431,6 +574,10 @@ impl ExecHandler for Heard {
     fn on_submitted(&mut self, handle: SubmitHandle) {
         self.handles.borrow_mut().push(handle);
     }
+
+    fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
+        self.causes.borrow_mut().push((key, cause.clone()));
+    }
 }
 
 /// What a scenario drives the session with.
@@ -442,9 +589,10 @@ pub(crate) struct Ctx<'a> {
     server: &'a StubServer,
     /// How many frames the stub answers as the epoch opens, before the first request.
     opening: usize,
-    /// How many of the stub's steps have played once the session has read each reply, in
-    /// request order.
-    replied: Vec<usize>,
+    /// How the stub answers the requests.
+    answering: Answering,
+    /// Whether the session runs behind a dead-man timer.
+    dead_man: bool,
     /// How many requests the check has sent.
     sent: Cell<usize>,
     /// The session's buckets, shared with it: what each limit has counted.
@@ -469,27 +617,113 @@ impl Ctx<'_> {
         }
     }
 
+    /// How the stub's script ended, `None` while it plays: played to its end, or stopped and why.
+    /// Over HTTP, the venue's end, or the serving script's failure first.
+    fn end(&self) -> Option<Result<(), String>> {
+        let script = self.server.finished().now_or_never();
+        let script = script.map(|end| end.map_err(|e| e.to_string()));
+        match &self.answering {
+            Answering::Frames(_) => script,
+            Answering::Http(carrier) => script.filter(Result::is_err).or_else(|| carrier.end()),
+        }
+    }
+
     /// Whether the stub's script has ended: played to its end, or stopped.
     fn ended(&self) -> bool {
-        self.server.finished().now_or_never().is_some()
+        self.end().is_some()
+    }
+
+    /// Why the stub's script stopped, if it did.
+    fn stopped(&self) -> Option<String> {
+        self.end().and_then(Result::err)
+    }
+
+    /// How the stub's script ended so far, as a failure shows it.
+    fn finished(&self) -> String {
+        match &self.answering {
+            Answering::Frames(_) => format!("{:?}", self.server.finished().now_or_never()),
+            Answering::Http(_) => format!("{:?}", self.end()),
+        }
+    }
+
+    /// Behind a dead-man timer, a breach for each connection epoch the session reported ended by
+    /// a failed first refresh or a lapsed protection, in the order reported; none on a venue
+    /// with no timer.
+    fn dead_man_failed(&self) -> Vec<Breach> {
+        if !self.dead_man {
+            return Vec::new();
+        }
+        let causes = self.heard.causes.borrow();
+        let failed = causes
+            .iter()
+            .filter_map(|(key, cause)| dead_man_breach(*key, cause));
+        failed.collect()
+    }
+
+    /// A failure of the check with `breaches`, of which there is at least one.
+    fn failure(&self, breaches: Vec<Breach>) -> Failure {
+        let mut breaches = breaches.into_iter();
+        let first = breaches.next().expect("a failure has a breach");
+        let mut failure = self.h.fail(&first.capability, first.what);
+        failure.breaches.extend(breaches);
+        failure
+    }
+
+    /// The connection the stub took the first dead-man refresh it withheld on, if it withheld
+    /// one: over HTTP alone.
+    fn refresh_withheld(&self) -> Option<usize> {
+        match &self.answering {
+            Answering::Frames(_) => None,
+            Answering::Http(carrier) => carrier.withheld(),
+        }
     }
 
     /// Waits until the session's epoch takes places, as it does once the stub has answered
-    /// the opening; a failure when the stub's script ends first (a reply refused what it read)
-    /// or the watchdog passes.
+    /// the opening (and, behind a dead-man timer, accepted the epoch's first refresh); a failure
+    /// when the stub's script ends first (a reply refused what it read), when an epoch ends by a
+    /// failed or lapsed refresh, when the stub withholds the refresh the epoch waits for, which
+    /// fails at once and not at the refresh's deadline, or when the watchdog passes.
     pub async fn ready(&self) -> Result<(), Failure> {
-        if self.until(|c| c.orders.may_place() || c.ended()).await && self.orders.may_place() {
+        let done = |c: &Ctx<'_>| {
+            c.orders.may_place()
+                || c.ended()
+                || !c.dead_man_failed().is_empty()
+                || c.refresh_withheld().is_some()
+        };
+        if self.until(done).await && self.orders.may_place() {
             return Ok(());
         }
-        let what = "the session's epoch never took places: the opening the stub answered with \
-                    did not authenticate it, accept its cancel-on-disconnect arm and end its \
-                    resync";
+        let failed = self.dead_man_failed();
+        if !failed.is_empty() {
+            return Err(self.failure(failed));
+        }
+        if let Some(conn) = self.refresh_withheld() {
+            let what = format!(
+                "the setup's Replier withheld its answer to a dead-man refresh the session sent \
+                 on connection {conn} before its epoch took places (an HttpAnswer with no \
+                 reply): the session places nothing until the epoch's first refresh is \
+                 accepted, and ends the epoch at that refresh's deadline (EndCause::ArmFailed); \
+                 the stub asks the Replier to accept each refresh, so it must answer one"
+            );
+            return Err(self.h.fail("OrderEntryStub.reply", what));
+        }
+        let what = if self.dead_man {
+            "the session's epoch never took places: the opening the stub answered with did not \
+             authenticate it and end its resync, or its first dead-man refresh was never answered"
+        } else {
+            "the session's epoch never took places: the opening the stub answered with did not \
+             authenticate it, accept its cancel-on-disconnect arm and end its resync"
+        };
         Err(self.h.fail("OrderEntryStub.opening", what))
     }
 
     /// Submits `auth`, a request of `op`, to the session and waits until it reports the
     /// request sent: its request id, or a failure when the session refuses it, reports it not
-    /// sent, or never reports it. First, where a limit counting `op` has already counted as
+    /// sent, or never reports it. Over HTTP it waits, too, until the stub has taken the request,
+    /// so the stub takes the check's requests in the order sent, which nothing else holds
+    /// between two requests (decision 0181 item 7; decision 0188): a failure when the session
+    /// reports it not sent after all, or the stub never takes it; the stub stopping ends the
+    /// wait, for the next to report. First, where a limit counting `op` has already counted as
     /// many units as it allows in its bucket for this request, the clock moves on by that
     /// limit's window, so its bucket has room again (Codex r4222138060); and only then, so a
     /// keepalive the codec sends meanwhile is not read in a request's place (Codex
@@ -502,22 +736,54 @@ impl Ctx<'_> {
         let limits = exec_limits(&self.h.caps).iter().enumerate();
         let window = limits.filter(full).map(|(_, l)| l.per).max();
         self.advance(window.unwrap_or_default()).await;
-        self.sent.set(self.sent.get() + 1);
+        let sent = self.sent.get() + 1;
+        self.sent.set(sent);
         let rpc = self.orders.submit(auth);
         let handle = |c: &Ctx<'_>| {
             let rpc = rpc.as_ref().ok()?;
             let handles = c.heard.handles.borrow();
             handles.iter().find(|h| h.rpc == *rpc).cloned()
         };
-        self.until(|c| rpc.is_err() || handle(c).is_some()).await;
-        match (handle(self).map(|h| h.receipt), &rpc) {
-            (Some(Ok(_)), Ok(rpc)) => Ok(*rpc),
+        // Reported not sent after it was reported sent: its last check refused it, or its
+        // connection failed as it opened (decision 0181 items 2 and 5).
+        let unsent = |c: &Ctx<'_>| {
+            let rpc = rpc.as_ref().ok()?;
+            let outcomes = c.outcomes(*rpc);
+            let not_sent =
+                |(_, o): &&(Option<ItemRef>, SubmitOutcome)| matches!(o, SubmitOutcome::NotSent(_));
+            outcomes.iter().find(not_sent).map(|(_, o)| o.clone())
+        };
+        let taken = |c: &Ctx<'_>| match &c.answering {
+            Answering::Frames(_) => true,
+            Answering::Http(carrier) => carrier.taken() >= sent,
+        };
+        let done = |c: &Ctx<'_>| match handle(c).map(|h| h.receipt) {
+            Some(Ok(_)) => taken(c) || unsent(c).is_some() || c.ended(),
+            Some(Err(_)) => true,
+            None => rpc.is_err(),
+        };
+        self.until(done).await;
+        let rpc = match (handle(self).map(|h| h.receipt), &rpc) {
+            (Some(Ok(_)), Ok(rpc)) => *rpc,
             // Refused by the session, not sent for the reason given, or never reported.
             (receipt, rpc) => {
                 let what = format!("request {rpc:?} was not sent: {receipt:?}");
-                Err(self.h.fail("ExecCodec::encode", what))
+                return Err(self.h.fail("ExecCodec::encode", what));
             }
+        };
+        if taken(self) || self.ended() {
+            return Ok(rpc);
         }
+        if let Some(outcome) = unsent(self) {
+            let what = format!("request {rpc:?} was reported sent, then {outcome:?}");
+            return Err(self.h.fail("ExecCodec::encode", what));
+        }
+        let finished = self.finished();
+        let what = format!(
+            "the session reported request {rpc:?} sent, yet the stub never took it over HTTP as \
+             the setup's Replier::over_http reads a command: {finished}"
+        );
+        Err(self.h.fail("OrderEntryStub", what))
     }
 
     /// The units the `i`th declared limit, of `scope`, has counted in the bucket a request of
@@ -547,19 +813,27 @@ impl Ctx<'_> {
     /// sends only once it has read every frame before the barrier's ping (FBC-pn85). A failure
     /// when the script stops first (a reply refused what it read), or the watchdog passes (it
     /// waits for a request the session never wrote).
+    ///
+    /// Over HTTP, the stub has answered the request once the session has read every frame the
+    /// answer pushed and the client has closed the connection after reading the response, as it
+    /// does when its session takes it; a withheld answer at once (`carried.rs`).
     pub async fn replied(&self) -> Result<(), Failure> {
-        let last = self.sent.get().checked_sub(1);
-        let at = last.and_then(|i| self.replied.get(i)).copied();
-        let at = at.expect("a check waits for the reply to a request it sent and the stub answers");
-        if self.until(|c| c.server.played() >= at || c.ended()).await && self.server.played() >= at
-        {
+        let sent = self.sent.get();
+        let reached = |c: &Ctx<'_>| match &c.answering {
+            Answering::Frames(replied) => {
+                let at = sent.checked_sub(1).and_then(|i| replied.get(i)).copied();
+                let at = at.expect(
+                    "a check waits for the reply to a request it sent and the stub answers",
+                );
+                c.server.played() >= at
+            }
+            Answering::Http(carrier) => carrier.answered() >= sent,
+        };
+        if self.until(|c| reached(c) || c.ended()).await && reached(self) {
             return Ok(());
         }
-        let finished = self.server.finished().now_or_never();
-        let what = format!(
-            "the stub never answered request {} and saw it read: {finished:?}",
-            self.sent.get()
-        );
+        let finished = self.finished();
+        let what = format!("the stub never answered request {sent} and saw it read: {finished}");
         Err(self.h.fail("OrderEntryStub", what))
     }
 
@@ -570,12 +844,15 @@ impl Ctx<'_> {
     /// answers reached the session after the turns had run), or the watchdog passes.
     pub async fn answered(&self) -> Result<(), Failure> {
         self.until(|c| c.ended()).await;
-        match self.server.finished().now_or_never() {
+        match self.end() {
             Some(Ok(())) => Ok(()),
             // The script stopped (a reply refused what it read), or (`None`) still waits for a
             // request the session never wrote.
-            other => {
-                let what = format!("the stub's script did not play to its end: {other:?}");
+            _ => {
+                let what = format!(
+                    "the stub's script did not play to its end: {}",
+                    self.finished()
+                );
                 Err(self.h.fail("OrderEntryStub", what))
             }
         }
@@ -588,12 +865,15 @@ impl Ctx<'_> {
     /// clock moved.
     pub async fn played(&self) -> Result<Duration, Failure> {
         let moved = self.advance_until(|c| c.ended()).await;
-        match (moved, self.server.finished().now_or_never()) {
+        match (moved, self.end()) {
             (Some(moved), Some(Ok(()))) => Ok(moved),
             // The script stopped (a reply refused what it read), or still waits for a
             // connection or a frame the session never opened or wrote.
-            (_, other) => {
-                let what = format!("the stub's script did not play to its end: {other:?}");
+            _ => {
+                let what = format!(
+                    "the stub's script did not play to its end: {}",
+                    self.finished()
+                );
                 Err(self.h.fail("OrderEntryStub", what))
             }
         }
@@ -673,19 +953,26 @@ impl Ctx<'_> {
         self.opening
     }
 
-    /// Whether the session made any HTTP request of the stub: a venue doing so may resync over
-    /// REST, whose answer the stub does not order against its socket's.
+    /// Whether the session made an HTTP request of the stub that the stub's router answered, in
+    /// no order with what the stub sends on the session's socket: a venue doing so may resync
+    /// over REST. Answering in frames, any HTTP request; answering over HTTP, one the setup's
+    /// router answered, not a command or a refresh, whose answers the stub orders with its
+    /// frames (decision 0188, reading such a request as 0085 does).
     pub fn over_http(&self) -> bool {
-        !self.server.http_requests().is_empty()
+        match &self.answering {
+            Answering::Frames(_) => !self.server.http_requests().is_empty(),
+            Answering::Http(carrier) => carrier.routed() > 0,
+        }
     }
 
-    /// How many frames the stub received on every connection of the session that carry `cid` as
-    /// the venue's wire spells it (Codex r4222138042: a request rebuilt and signed again is
-    /// another frame carrying the same order); where none does, the venue does not send our
-    /// id as text, and the frames equal to the first request's (the first frame after the
-    /// opening, the one request a check sends that carries `cid`) are counted instead.
+    /// How many requests the stub received that carry `cid` as the venue's wire spells it
+    /// (Codex r4222138042: a request rebuilt and signed again is another frame carrying the same
+    /// order): the frames on every connection of the session, and over HTTP each command's body
+    /// too; where none does, the venue does not send our id as text, and the requests equal to
+    /// the first the check sent (the first frame after the opening, or over HTTP the first
+    /// command, the one request a check sends that carries `cid`) are counted instead.
     pub fn written(&self, cid: ClientOrderId) -> usize {
-        let frames = self.frames();
+        let (frames, first) = self.requests();
         let wire = encode_cid(&self.oms.order.client_id, cid).ok();
         let carries = |f: &Frame| {
             let bytes = match f {
@@ -697,19 +984,35 @@ impl Ctx<'_> {
         };
         match frames.iter().filter(|f| carries(f)).count() {
             0 => {
-                let request = frames.get(self.opening);
+                let request = frames.get(first);
                 frames.iter().filter(|f| Some(*f) == request).count()
             }
             times => times,
         }
     }
 
-    /// How many frames the stub received beyond the opening's and one for each request the
-    /// check sent: frames the session wrote that no step of the check asked for, which a check
-    /// that never moves the clock after its last request expects none of (Codex r4224021315).
+    /// How many requests the stub received beyond the opening's frames and one for each request
+    /// the check sent: frames, and commands over HTTP, the session wrote that no step of the
+    /// check asked for, which a check that never moves the clock after its last request expects
+    /// none of (Codex r4224021315). A dead-man refresh is the session's own, and none.
     pub fn unasked(&self) -> usize {
         let asked = self.opening + self.sent.get();
-        self.frames().len().saturating_sub(asked)
+        self.requests().0.len().saturating_sub(asked)
+    }
+
+    /// Every frame the stub received, then over HTTP each command's body as a binary frame, and
+    /// where the first request the check sent is among them.
+    fn requests(&self) -> (Vec<Frame>, usize) {
+        let mut frames = self.frames();
+        let first = match &self.answering {
+            Answering::Frames(_) => self.opening,
+            Answering::Http(carrier) => {
+                let first = frames.len();
+                frames.extend(carrier.commands().into_iter().map(Frame::Binary));
+                first
+            }
+        };
+        (frames, first)
     }
 
     /// Every frame the stub received, on every connection the session opened, in accept order

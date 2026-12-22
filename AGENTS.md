@@ -1070,9 +1070,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     panicking failing that answer alone, one the stub's drop ends computing nothing, and a step
     script refusing such a responder; and TCP_NODELAY set on every socket either endpoint
     accepts, which no order rests on); and an HTTP/1.1 endpoint with fixed
-    responses by path; the reconnect-storm script and a check of connection attempts against
-    `ReconnectPacing`; the duplicate-ack and silence-after-subscription scripts; venue crates
-    take it as a dev-dependency instead of writing their own servers;
+    responses by path, or answers the order-entry checks give later (a response, or none, the
+    connection then held until the client gives it up); the reconnect-storm script and a check
+    of connection attempts against `ReconnectPacing`; the duplicate-ack and
+    silence-after-subscription scripts; venue crates take it as a dev-dependency instead of
+    writing their own servers;
     and `src/toy/`, the conformance toy venue BT-502 means (0044), public and includable by path
     from another crate's tests, so far its order entry: every command kind encoded through
     `ExecCodec`, each declared order capability checked before signing; and its order updates,
@@ -1123,9 +1125,26 @@ holds two of them for one pull request. The rules after the three roles bind all
     `unknown_on_timeout`, `resync_after_reconnect` (the stub closes the connection; the
     reconnect resyncs and re-places nothing), `two_phase_ack` and `reject_coverage` (each code of
     `<fixtures>/reject_coverage/table.txt` refused by the stub maps to the kind listed), which
-    run `ExecSession` against the stub as the setup's `OrderEntryStub` says, on a paused clock
-    the check moves, fbc-oms authorizing every order command (0083, 0085), `mixed_batch` reading a refused and an unanswered batch item as the stub's `BatchFailures` declares (0089); still planned: the suite's other checks and the rest of the conformance
-    toy).
+    run `ExecSession` against the stub as the setup's `OrderEntryStub` says, on a paused clock the
+    check moves, fbc-oms authorizing every order command (0083, 0085), `mixed_batch` reading a
+    refused and an unanswered batch item as the stub's `BatchFailures` declares (0089); for a venue
+    whose session carries its commands and dead-man refreshes over HTTP (0181, 0188), its `Replier`
+    saying so (`Replier::over_http`: which requests are commands and which refreshes, and each
+    one's `HttpAnswer`, a response or none and frames sent on the session's socket before it), each
+    command taken by the stub before the check sends the next and answered in the order the check
+    plans, counted answered once the session has read its frames and closed the connection after
+    its response, or at once when withheld, and each refresh answered on its own, accepted,
+    whenever sent, its frames sent on the epoch it was taken on, the frames written after the
+    opening recorded and never answered (`src/suite/carried.rs`); and behind a dead-man timer
+    (0182) the setup's settings (`Replier::dead_man`) handed to the session with an authority for
+    the first instrument, a setup stating none, or answering nothing over HTTP (a limit of this
+    kit), failing each check saying so, an epoch the session reports ended by a failed first
+    refresh or a lapsed protection, on any connection epoch, failing it naming that epoch, and a
+    first refresh withheld before its epoch places failing it at once; the conformance toy so
+    declared and so answered passing all six, and failing the check that reads it when twisted to
+    post a placement or an amend again or to make up a resync, a proxy holding back what the stub
+    sends or takes showing each of the stub's waits holds (`tests/suite_dead_man.rs`); still
+    planned: the suite's other checks and the rest of the conformance toy).
   - `crates/fbc-live` (0155): the order-safety glue a live consumer runs beside its order-entry
     sessions, depending on `fbc-core`, `fbc-oms` and `fbc-runtime` only, never on a venue crate
     (`fbc-conformance`, `fbc-journal`, `fbc-sim`, tokio and `rust_decimal` dev-dependencies, its

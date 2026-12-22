@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
 use fbc_runtime::http::Method;
 
-use crate::routes::{HttpReply, HttpRequest, HttpRouter};
+use crate::routes::{HttpReply, HttpRequest, HttpRouter, Later};
 use crate::script::{Frame, Responder, Step, WsScript};
 use crate::serving::{self, Link, Records};
 
@@ -705,13 +705,32 @@ async fn serve_http(
     let reply = match read_request(&mut stream).await {
         Some((line, request)) => {
             lock(requests)[slot] = Some(line);
-            routes.answer(request)
+            match routes.take(&request) {
+                Some(later) => return answer_later(stream, later).await,
+                None => routes.answer(request),
+            }
         }
         None => HttpReply {
             status: 400,
             body: Vec::new(),
         },
     };
+    write_reply(&mut stream, &reply).await;
+}
+
+/// Answers a request taken from the rules once its answer comes, and tells `later` when the
+/// client has closed the connection. A withheld answer writes nothing: the connection is held
+/// until the client gives up on it.
+async fn answer_later(mut stream: TcpStream, later: Later) {
+    match later.reply.await {
+        Ok(Some(reply)) => write_reply(&mut stream, &reply).await,
+        _ => drain(&mut stream).await,
+    }
+    let _ = later.closed.send(());
+}
+
+/// Writes `reply` on `stream`, then closes it.
+async fn write_reply(stream: &mut TcpStream, reply: &HttpReply) {
     let head = format!(
         "HTTP/1.1 {} \r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reply.status,
@@ -722,7 +741,12 @@ async fn serve_http(
     let _ = stream.shutdown().await;
     // A lingering close: what the client sent past what was read is drained, so closing does
     // not reset the connection under a response it has not read yet.
-    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+    drain(stream).await;
+}
+
+/// Reads `stream` until the client closes it.
+async fn drain(stream: &mut TcpStream) {
+    let _ = tokio::io::copy(stream, &mut tokio::io::sink()).await;
 }
 
 /// Reads a request's head and body: its method and target as recorded, and the request, or
