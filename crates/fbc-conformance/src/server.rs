@@ -738,7 +738,7 @@ async fn answer_later(mut stream: TcpStream, later: Later, exchange: Exchange) {
             drop(exchange);
         }
         None => {
-            let withheld = exchange.withhold();
+            let withheld = exchange.withhold(later.epoch);
             drain(&mut stream).await;
             drop(withheld);
         }

@@ -27,13 +27,17 @@
 //! Every HTTP exchange, a command's, a refresh's and one the setup's router answers alike, is
 //! open from its connection's accept until the client has closed the connection after reading
 //! the response, or until the answer is withheld, and a withheld one is counted until the client
-//! closes its connection. The check moves the clock only once none is open
-//! ([`Carrier::on_their_way`]) and the session holds no request in flight but those withheld
-//! ([`Carrier::withheld_open`]), besides those of an ended epoch (`live.rs`), so no deadline
-//! passes while an answer is on its way, however late the host or a proxy delivers it, the
-//! request included (decision 0188). A request the setup's router answers (a resync over REST)
-//! takes no place among the session's requests in flight, so only its exchange is waited for: a
-//! delay before the stub accepts its connection is not seen.
+//! closes its connection, under the session's connection epoch it was taken in: the check tells
+//! the stub each epoch's end as its handler hears it ([`Ends`]). The check moves the clock only
+//! once none is open ([`Carrier::on_their_way`]) and the session holds no request of its current
+//! epoch in flight but those withheld in that epoch ([`Carrier::withheld_open`]), those of an
+//! ended epoch counted apart (`live.rs`), so no deadline passes while an answer is on its way,
+//! however late the host or a proxy delivers it, the request included (decision 0188). A request
+//! the setup's router answers (a resync over REST) takes no place among the session's requests
+//! in flight, so only its exchange is waited for: a delay before the stub accepts its connection
+//! is not seen. A request of an ended epoch the stub takes only after that epoch's end counts as
+//! the next epoch's, which can let the clock move with one of the next epoch's still on its way,
+//! never hold it.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,6 +67,10 @@ struct State {
     current: usize,
     /// The connection the stub took the first refresh it withheld on, if it withheld one.
     withheld: Option<usize>,
+    /// How many of the session's connection epochs have ended, as the check's handler heard them
+    /// end: an answer the stub withholds to a request it takes now counts under the epoch after
+    /// them.
+    ended: usize,
     /// The venue's end: played to its end, or stopped and why.
     end: Option<Result<(), String>>,
 }
@@ -121,10 +129,30 @@ impl Carrier {
         self.exchanges.open()
     }
 
-    /// How many requests the stub took and withholds the answer to whose connection the client
-    /// has not closed yet: each one the session holds in flight until its deadline.
+    /// How many requests the stub took in the session's current connection epoch and withholds
+    /// the answer to whose connection the client has not closed yet: each one the session holds
+    /// in flight until its deadline.
     pub(crate) fn withheld_open(&self) -> usize {
-        self.exchanges.withheld()
+        let epoch = lock(&self.state).ended;
+        self.exchanges.withheld(epoch)
+    }
+
+    /// What tells the stub each end of the session's connection epochs.
+    pub(crate) fn ends(&self) -> Ends {
+        Ends(self.state.clone())
+    }
+}
+
+/// Tells the stub answering over HTTP that one of the session's connection epochs has ended, as
+/// the check's handler hears it, before the session takes a place for a request of the next: an
+/// answer the stub withholds from then on counts under the next epoch.
+#[derive(Clone)]
+pub(crate) struct Ends(Arc<Mutex<State>>);
+
+impl Ends {
+    /// The session's current connection epoch has ended.
+    pub(crate) fn epoch_ended(&self) {
+        lock(&self.0).ended += 1;
     }
 }
 
@@ -216,7 +244,8 @@ impl Take {
     /// The answer to come to `request`, or `None` for one the setup's router answers. A command
     /// is recorded and handed to the venue; a refresh is answered by a task of its own, on the
     /// epoch current as it is taken. One whose kind cannot be told is withheld and stops the
-    /// venue.
+    /// venue. Its answer, should it be withheld, counts under the session's connection epoch
+    /// current as it is taken.
     fn take(&self, request: &HttpRequest) -> Option<Later> {
         let carried = catch_unwind(AssertUnwindSafe(|| self.http.carries(request)));
         let (reply, response) = oneshot::channel();
@@ -269,6 +298,7 @@ impl Take {
             reply: response,
             closed,
             what,
+            epoch: lock(&self.state).ended,
         })
     }
 }

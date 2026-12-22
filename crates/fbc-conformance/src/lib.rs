@@ -81,7 +81,7 @@
 //!   twisted to write a request in a frame, which the stub never answers, it fails the check
 //!   naming it; and a proxy holding back what the stub sends or takes shows each of its waits
 //!   holds, the clock moved only once every HTTP exchange the stub accepted is over and the
-//!   session holds no request in flight but those the stub withholds, besides those of an ended
+//!   session holds no request of its current epoch in flight but those the stub withholds in that
 //!   epoch, and a wait still unmet at the watchdog failing the check naming what is held
 //!   (`tests/suite_dead_man.rs`, FBC-7z00).
 //!

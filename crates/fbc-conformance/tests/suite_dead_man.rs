@@ -17,14 +17,17 @@
 //! what a request carries that panics.
 //!
 //! And that a check moves the clock only once every HTTP exchange the stub accepted is over and
-//! the session holds no request in flight but those whose answer the stub withholds, besides
-//! those of an ended epoch: a proxy holding back, by the wall clock, the answers to refreshes,
-//! their requests before or after the stub accepts their connections, or the answers to resyncs
-//! over REST, fails no check; one holding a refresh's answer past the watchdog fails the check
-//! naming it, and a request the toy writes in a frame, which the session holds in flight and the
-//! stub never answers, fails the check naming what the session holds, each without hanging; and
-//! that request, still in flight as its epoch ends, holds the clock no longer. A refresh's answer
-//! pushing a frame sends it on the connection the stub took the refresh on.
+//! the session holds no request of its current epoch in flight but those whose answer the stub
+//! withholds in that epoch: a proxy holding back, by the wall clock, the answers to refreshes,
+//! their requests before or after the stub accepts their connections, the answers to resyncs
+//! over REST, or a placement's answer while the check moves the clock to bring a reconnect,
+//! fails no check; one holding a refresh's answer past the watchdog fails the check naming it,
+//! and a request the toy writes in a frame, which the session holds in flight and the stub never
+//! answers, fails the check naming what the session holds, each without hanging; that request,
+//! still in flight as its epoch ends, holds the clock no longer; and the reconnect's first
+//! refresh, held before the stub sees it, is waited for once such a request has been given back,
+//! and beside an answer withheld across the epoch's end. A refresh's answer pushing a frame sends
+//! it on the connection the stub took the refresh on.
 //!
 //! And what pins the stub's answering over HTTP (decision 0188): toys twisted to post a placement
 //! again on a reconnect, to post an amend again, or to make up a resync on a reconnect, each
@@ -114,6 +117,11 @@ const LATER: Duration = Duration::from_secs(1);
 /// The most a check failing by an event, not at its watchdog, may take by the wall clock.
 const FAST: Duration = Duration::from_secs(10);
 
+/// The most a check whose waits end at a [`SHORT_WATCHDOG`] may take by the wall clock: about
+/// 6 s alone, and 14 s with three copies of these tests running at once, while one moving the
+/// clock only as each of its waits ran out took over 100 s.
+const UNHUNG: Duration = Duration::from_secs(30);
+
 /// The watchdog of the check a proxy holds a refresh's answer back from past it.
 const SHORT_WATCHDOG: Duration = Duration::from_secs(2);
 
@@ -145,7 +153,37 @@ enum Twist {
     /// It writes each placement, single or batched, in a frame, its body the one it would post,
     /// in place of the request: the stub records it and never takes it as a command.
     PlacesInFrames,
+    /// On each connection, once it has read the answer to the connection's first dead-man
+    /// refresh, it writes [`TOLD`] in a frame, which the opening of [`telling`]'s setup answers
+    /// with nothing, so the stub ends no epoch before that refresh is answered; on its first
+    /// connection, right after that frame, it also makes the extra request named.
+    TellsRefreshes(Extra),
 }
+
+/// The request a toy telling its refreshes ([`Twist::TellsRefreshes`]) makes of its own on its
+/// first connection.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Extra {
+    /// One written in a frame under a request id no check uses and a deadline of [`SOON`]: the
+    /// stub never answers it, so the session holds it in flight until that deadline, which only
+    /// the clock brings.
+    Framed,
+    /// The refresh posted again under a request id no check uses and a deadline of [`HELD_ON`],
+    /// its body changed as [`again`] changes one: a request of the session's own, which the
+    /// stub reads as a refresh.
+    RefreshAgain,
+}
+
+/// What a toy telling its refreshes writes once it has read a connection's first refresh's
+/// answer.
+const TOLD: &str = "refreshed";
+
+/// The deadline of the request [`Extra::Framed`] writes: past at the clock's first step.
+const SOON: Duration = Duration::from_millis(1);
+
+/// The deadline of the refresh [`Extra::RefreshAgain`] posts again: longer than any check moves
+/// its clock after its first epoch ends.
+const HELD_ON: Duration = Duration::from_secs(30);
 
 /// The conformance toy in its dead-man form, its orders and refreshes carried over HTTP
 /// (`ToyExec::dead_man`, `ToyExec::orders_over_http`), and in every other way the toy's
@@ -233,6 +271,8 @@ impl VenueFactory for DeadManToy {
                 place: None,
                 amend: None,
                 framed: false,
+                refreshes: Vec::new(),
+                told: false,
             }),
         }))
     }
@@ -262,6 +302,10 @@ struct Twisted {
     amend: Option<Effect>,
     /// Whether it wrote its request in a frame, for [`Twist::FramesARequest`].
     framed: bool,
+    /// Each dead-man refresh it posted, for [`Twist::TellsRefreshes`].
+    refreshes: Vec<Effect>,
+    /// Whether it has written [`TOLD`] on its current connection, for [`Twist::TellsRefreshes`].
+    told: bool,
 }
 
 /// `posted` posted again under a tag of its own, no request of a check's, its body changed as a
@@ -290,6 +334,43 @@ fn again(posted: &Effect) -> Option<Effect> {
     })
 }
 
+/// `posted`, a request posted again ([`again`]), held in flight under a request id no check uses
+/// until its deadline, [`HELD_ON`], when unanswered.
+fn in_flight(posted: Effect) -> Effect {
+    match posted {
+        Effect::Http {
+            tag,
+            req,
+            class,
+            charge,
+            ..
+        } => Effect::Http {
+            tag,
+            req,
+            rpc: Some(RpcId(AGAIN)),
+            timeout: HELD_ON,
+            class,
+            charge,
+        },
+        other => other,
+    }
+}
+
+/// A frame of the toy's own under a request id no check uses, with `timeout` its deadline: the
+/// stub records it and never answers it, so the session holds it in flight until its deadline.
+fn framed(timeout: Duration) -> Effect {
+    Effect::Send {
+        stream: toy::EXEC_STREAM,
+        frame: WireSlice::plain(b"framed|rpc=1".to_vec()),
+        rpc: Some(RpcCall {
+            id: RpcId(AGAIN),
+            timeout,
+        }),
+        class: TrafficClass::Normal,
+        charge: RateCharge::one(OpKind::Control, None),
+    }
+}
+
 impl Twisted {
     /// Whether the stray resync twists apply: on a connection after the first.
     fn strays(&self) -> bool {
@@ -308,6 +389,7 @@ impl ExecCodec for Twisted {
 
     fn on_open(&mut self, stream: StreamId, ctx: &EncodeCtx, fx: &mut Effects) {
         self.opens += 1;
+        self.told = false;
         self.inner.on_open(stream, ctx, fx);
         let later = self.opens > 1;
         if later && self.twist == Twist::ReplacesOnReconnect {
@@ -364,6 +446,7 @@ impl ExecCodec for Twisted {
                 match cmd {
                     VenueCommand::Place(_) => self.place = Some(effect.clone()),
                     VenueCommand::Amend(_) => self.amend = Some(effect.clone()),
+                    VenueCommand::RefreshDeadMan { .. } => self.refreshes.push(effect.clone()),
                     _ => {}
                 }
             }
@@ -414,16 +497,30 @@ impl ExecCodec for Twisted {
         let decoded = self.inner.on_http(tag, resp, scope, specs, sink, fx);
         if self.twist == Twist::FramesARequest && !self.framed {
             self.framed = true;
+            fx.push(framed(Duration::from_secs(5)));
+        }
+        let refreshed = self
+            .refreshes
+            .iter()
+            .find(|e| matches!(e, Effect::Http { tag: t, .. } if *t == tag));
+        if let (Twist::TellsRefreshes(extra), false, Some(refresh)) =
+            (self.twist, self.told, refreshed)
+        {
+            self.told = true;
             fx.push(Effect::Send {
                 stream: toy::EXEC_STREAM,
-                frame: WireSlice::plain(b"framed|rpc=1".to_vec()),
-                rpc: Some(RpcCall {
-                    id: RpcId(AGAIN),
-                    timeout: Duration::from_secs(5),
-                }),
+                frame: WireSlice::plain(TOLD.as_bytes().to_vec()),
+                rpc: None,
                 class: TrafficClass::Normal,
                 charge: RateCharge::one(OpKind::Control, None),
             });
+            if self.opens == 1 {
+                let extra = match extra {
+                    Extra::Framed => Some(framed(SOON)),
+                    Extra::RefreshAgain => again(refresh).map(in_flight),
+                };
+                extra.into_iter().for_each(|e| fx.push(e));
+            }
         }
         decoded
     }
@@ -692,7 +789,13 @@ fn dead_man() -> Setup {
 /// The dead-man toy resyncing over REST: its opening the authentication alone, the resync
 /// answered by the router.
 fn dead_man_rest() -> Setup {
-    let mut stub = order_entry(http_side(accepted, never).dead_man(SETTINGS));
+    setup_with(rest_stub(http_side(accepted, never)))
+}
+
+/// The dead-man toy's order entry resyncing over REST, answered by `reply` behind its timer: its
+/// opening the authentication alone, the resync answered by the router.
+fn rest_stub(reply: Replier) -> OrderEntryStub {
+    let mut stub = order_entry(reply.dead_man(SETTINGS));
     stub.point = point_rest;
     stub.opening = vec![authenticated()];
     let resync = |request: &HttpRequest| {
@@ -702,6 +805,17 @@ fn dead_man_rest() -> Setup {
     };
     let resyncs = PathPattern::exact("/resync");
     stub.http = HttpRouter::new().route_fn(Method::GET, resyncs, resync);
+    stub
+}
+
+/// The dead-man toy resyncing over REST, telling each connection's first refresh answered
+/// ([`Twist::TellsRefreshes`]): its opening the authentication and [`TOLD`], which it answers
+/// with nothing, so that it ends no epoch before the epoch's first refresh is answered; each
+/// refresh answered as `refreshes` says; pointed at the stub by `point`.
+fn telling(refreshes: Refreshes, point: fn(&mut VenueConfig, &StubServer)) -> Setup {
+    let mut stub = rest_stub(http_side(refreshes, never));
+    stub.opening.push(record(TOLD, |_| Ok(Vec::new())));
+    stub.point = point;
     setup_with(stub)
 }
 
@@ -952,6 +1066,38 @@ fn rest_resyncs_late() -> Setup {
     setup
 }
 
+/// Through a proxy holding back each placement's answer by [`LATER`].
+fn placement_answers_later() -> Setup {
+    through(point_answering_placements_later)
+}
+
+/// Telling its refreshes, through proxies holding back each resync's answer by [`LATE`] and the
+/// reconnect's first refresh by [`LATER`] before it connects it to the stub.
+fn ended_request_given_back() -> Setup {
+    telling(accepted, point_ended_request_given_back)
+}
+
+/// Telling its refreshes, the one the toy posts again withheld, through a proxy holding back
+/// the placement until the stub has withheld it and the reconnect's first refresh by [`LATER`]
+/// before it connects it to the stub.
+fn withheld_across_the_end() -> Setup {
+    telling(again_withheld, point_withheld_across_the_end)
+}
+
+/// How many refreshes posted again the venue of [`withheld_across_the_end`] withheld, over every
+/// run, each counted as the stub takes it.
+static AGAIN_WITHHELD: AtomicUsize = AtomicUsize::new(0);
+
+/// The second refresh the stub takes, the one the toy posts again, withheld and counted in
+/// [`AGAIN_WITHHELD`]; every other accepted.
+fn again_withheld(before: usize) -> Refresh {
+    if before != 1 {
+        return Refresh::Accept;
+    }
+    AGAIN_WITHHELD.fetch_add(1, Ordering::SeqCst);
+    Refresh::Withhold
+}
+
 /// Points the toy at the stub with its socket through a proxy holding back each `Open` event.
 fn point_holding_opens(cfg: &mut VenueConfig, stub: &StubServer) {
     point(cfg, stub);
@@ -1188,6 +1334,90 @@ fn point_rest_answering_late(cfg: &mut VenueConfig, stub: &StubServer) {
         held
     };
     http_through_proxy(cfg, stub, toy::REST_URL_KEY, hold);
+}
+
+/// How many placement answers the proxy of [`placement_answers_later`] held back, over every run.
+static PLACEMENT_ANSWERS_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// How many reconnect refreshes the proxy of [`ended_request_given_back`] held back, over every
+/// run.
+static GIVEN_BACK_REFRESHES_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// How many reconnect refreshes the proxy of [`withheld_across_the_end`] held back, over every
+/// run.
+static ACROSS_THE_END_REFRESHES_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Points the toy at the stub with the base it posts under through a proxy holding back the
+/// answer to each placement by [`LATER`] once it forwarded it.
+fn point_answering_placements_later(cfg: &mut VenueConfig, stub: &StubServer) {
+    point(cfg, stub);
+    let hold = |read: &[u8]| {
+        let mut held = Held::default();
+        if contains(read, b"\r\n\r\nplace|") {
+            PLACEMENT_ANSWERS_HELD.fetch_add(1, Ordering::SeqCst);
+            held.answering = LATER;
+        }
+        held
+    };
+    http_through_proxy(cfg, stub, ORDERS_URL_KEY, hold);
+}
+
+/// Points the toy at the stub, its resync over REST, through two proxies: one holding back each
+/// resync's answer by [`LATE`] once it forwarded it, so the reconnect's first refresh comes only
+/// once the check has looked at the session's places after the clock's first step, and one
+/// holding back that refresh, the second, by [`LATER`] before it connects it to the stub.
+fn point_ended_request_given_back(cfg: &mut VenueConfig, stub: &StubServer) {
+    point_rest(cfg, stub);
+    let resyncs = |read: &[u8]| {
+        let mut held = Held::default();
+        if read.starts_with(b"GET /resync") {
+            held.answering = LATE;
+        }
+        held
+    };
+    http_through_proxy(cfg, stub, toy::REST_URL_KEY, resyncs);
+    let late = nth_refresh_later(1, &GIVEN_BACK_REFRESHES_HELD);
+    http_through_proxy(cfg, stub, ORDERS_URL_KEY, late);
+}
+
+/// Points the toy at the stub, its resync over REST, through a proxy that connects the placement
+/// to the stub only once the stub has taken the refresh the toy posts again and withheld its
+/// answer, so the first epoch ends with it withheld, and holds back the reconnect's first
+/// refresh, the third request it reads as a refresh, by [`LATER`] before it connects it.
+fn point_withheld_across_the_end(cfg: &mut VenueConfig, stub: &StubServer) {
+    point_rest(cfg, stub);
+    let before = AGAIN_WITHHELD.load(Ordering::SeqCst);
+    let late = nth_refresh_later(2, &ACROSS_THE_END_REFRESHES_HELD);
+    let hold = move |read: &[u8]| {
+        if contains(read, b"\r\n\r\nplace|") {
+            // Bounded, so a toy that never posts it fails the test rather than hanging it.
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while AGAIN_WITHHELD.load(Ordering::SeqCst) == before && Instant::now() < give_up {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        late(read)
+    };
+    http_through_proxy(cfg, stub, ORDERS_URL_KEY, hold);
+}
+
+/// [`LATER`] before connecting for the refresh a proxy reads `n`th, from 0, counted in `count`,
+/// and nothing held for any other request.
+fn nth_refresh_later(
+    n: usize,
+    count: &'static AtomicUsize,
+) -> impl Fn(&[u8]) -> Held + Send + Sync + 'static {
+    let refreshes = AtomicUsize::new(0);
+    move |read| {
+        if !refresh(read) || refreshes.fetch_add(1, Ordering::SeqCst) != n {
+            return Held::default();
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        Held {
+            connecting: LATER,
+            ..Held::default()
+        }
+    }
 }
 
 /// Whether the request read so far is a dead-man refresh.
@@ -1672,8 +1902,19 @@ fn the_stub_takes_the_checks_commands_in_the_order_sent_however_late_the_first_r
 /// Runs `check` under `setup`, which must pass, and says how many requests its proxy held back,
 /// as `count` counts them.
 fn passes_holding(check: Check, setup: fn() -> Setup, count: &AtomicUsize) -> usize {
+    passes_holding_on(&TOY, check, setup, count)
+}
+
+/// Runs `check` on `toy` under `setup`, which must pass, and says how many requests its proxy
+/// held back, as `count` counts them.
+fn passes_holding_on(
+    toy: &'static DeadManToy,
+    check: Check,
+    setup: fn() -> Setup,
+    count: &AtomicUsize,
+) -> usize {
     let before = count.load(Ordering::SeqCst);
-    let passed = run(check, setup);
+    let passed = run_on(toy, check, setup);
     assert!(matches!(passed, Ok(Verdict::Passed { .. })), "{passed:?}");
     count.load(Ordering::SeqCst) - before
 }
@@ -1731,14 +1972,14 @@ fn a_refresh_answer_unread_past_the_watchdog_fails_the_check_naming_it_without_h
         run(suite::unknown_on_timeout, refresh_answer_past_the_watchdog)
     });
     let took = started.elapsed();
-    assert!(took < FAST, "{took:?}");
+    assert!(took < UNHUNG, "{took:?}");
     let Err(failure) = outcome else {
         panic!("{outcome:?}");
     };
     // Named by what it is and the connection the stub took it on, beside what the session held.
     let named = "the session still held 1 beside any of an ended connection epoch, the stub \
-                 withholding its answer to 0 and having this on its way: a dead-man refresh the \
-                 stub took on connection 0.";
+                 withholding its answer to 0 of this epoch and having this on its way: a dead-man \
+                 refresh the stub took on connection 0.";
     let stalled = failure
         .breaches
         .iter()
@@ -1758,7 +1999,7 @@ fn a_request_written_in_a_frame_after_the_opening_fails_the_check_naming_it_with
         run_on(&FRAMING, suite::mixed_batch, dead_man)
     });
     let took = started.elapsed();
-    assert!(took < FAST, "{took:?}");
+    assert!(took < UNHUNG, "{took:?}");
     let Err(failure) = outcome else {
         panic!("{outcome:?}");
     };
@@ -1768,7 +2009,7 @@ fn a_request_written_in_a_frame_after_the_opening_fails_the_check_naming_it_with
     // The session holds it in flight, and the stub has nothing on its way.
     let what = &breaches[0].what;
     let held = "the session still held 1 beside any of an ended connection epoch, the stub \
-                withholding its answer to 0 and having this on its way: nothing.";
+                withholding its answer to 0 of this epoch and having this on its way: nothing.";
     assert!(what.contains(held), "{what}");
     assert!(
         what.contains("written in a frame after the opening"),
@@ -1788,6 +2029,49 @@ fn a_request_in_flight_as_its_epoch_ends_holds_the_clock_no_longer() {
     assert!(matches!(passed, Ok(Verdict::Passed { .. })), "{passed:?}");
     let took = started.elapsed();
     assert!(took < FAST, "{took:?}");
+}
+
+#[test]
+fn a_placements_answer_late_is_read_before_the_clock_moves_on_to_bring_the_reconnect() {
+    // The check moves the clock on until the stub has played its script, so the session
+    // reconnects as its pacing says. Without the wait before each of those steps, the
+    // placement's deadline passes before its answer is read, and it is reported Unknown.
+    let late = placement_answers_later;
+    let held = passes_holding(suite::resync_after_reconnect, late, &PLACEMENT_ANSWERS_HELD);
+    assert_eq!(held, 1);
+}
+
+#[test]
+fn once_an_ended_epochs_request_is_given_back_a_later_epochs_refresh_holds_the_clock() {
+    // The request the toy writes in a frame is still in flight as the stub ends the first
+    // epoch, and its deadline passes at the clock's first step after, so the ended epoch then
+    // holds no place. Counted as still holding one, the reconnect's first refresh, held before
+    // the stub sees it, would not be waited for, and the clock, moved on until the stub reads
+    // the toy's word that refresh was answered, would pass its deadline: the reconnect's epoch
+    // would end EndCause::ArmFailed.
+    static FRAMING_SOON: DeadManToy = DeadManToy {
+        twist: Twist::TellsRefreshes(Extra::Framed),
+    };
+    let (check, late) = (suite::resync_after_reconnect, ended_request_given_back);
+    let held = passes_holding_on(&FRAMING_SOON, check, late, &GIVEN_BACK_REFRESHES_HELD);
+    assert_eq!(held, 1);
+}
+
+#[test]
+fn an_answer_withheld_across_an_epochs_end_lets_no_later_epochs_request_pass_unseen() {
+    // The refresh the toy posts again is withheld, its exchange still held, as the stub ends
+    // the first epoch. Counted withheld in the reconnect's epoch too, it would let the
+    // reconnect's first refresh, held before the stub sees it, go unwaited for, and the clock,
+    // moved on until the stub reads the toy's word that refresh was answered, would pass its
+    // deadline: the reconnect's epoch would end EndCause::ArmFailed.
+    static POSTING_AGAIN: DeadManToy = DeadManToy {
+        twist: Twist::TellsRefreshes(Extra::RefreshAgain),
+    };
+    let withheld = AGAIN_WITHHELD.load(Ordering::SeqCst);
+    let (check, late) = (suite::resync_after_reconnect, withheld_across_the_end);
+    let held = passes_holding_on(&POSTING_AGAIN, check, late, &ACROSS_THE_END_REFRESHES_HELD);
+    assert_eq!(held, 1);
+    assert_eq!(AGAIN_WITHHELD.load(Ordering::SeqCst) - withheld, 1);
 }
 
 #[test]

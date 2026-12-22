@@ -188,6 +188,10 @@ pub(crate) struct Later {
     pub(crate) closed: oneshot::Sender<()>,
     /// What the request is, as a breach names its exchange ([`Exchanges::open`]).
     pub(crate) what: String,
+    /// The connection epoch the request counts under should its answer be withheld
+    /// ([`Exchanges::withheld`]): the order-entry checks' count of the session's epochs that had
+    /// ended when the stub took it.
+    pub(crate) epoch: usize,
 }
 
 /// What an exchange is until its request is read.
@@ -195,20 +199,20 @@ const UNREAD: &str = "a request on a connection the stub accepted, not yet read 
 
 /// The HTTP exchanges the stub has accepted and not finished: each from its connection's accept
 /// until the client has closed the connection after reading the response, or until the answer
-/// to come is withheld, and from then on counted withheld until the client closes the
-/// connection. The order-entry checks over HTTP move the clock only once none is open and the
-/// session holds no request in flight but those withheld (decision 0188); nothing else reads
-/// them.
+/// to come is withheld, and from then on counted withheld, under the connection epoch its request
+/// counts under, until the client closes the connection. The order-entry checks over HTTP move the
+/// clock only once none is open and the session holds no request of its current epoch in flight
+/// but those withheld under that epoch (decision 0188); nothing else reads them.
 #[derive(Clone, Default)]
 pub(crate) struct Exchanges(Arc<Mutex<Open>>);
 
 /// The open exchanges, by the order accepted, each with what it is, and how many withheld ones
-/// the client has not closed yet.
+/// the client has not closed yet, by the connection epoch each counts under.
 #[derive(Default)]
 struct Open {
     next: u64,
     what: BTreeMap<u64, String>,
-    withheld: usize,
+    withheld: BTreeMap<usize, usize>,
 }
 
 impl Exchanges {
@@ -229,9 +233,10 @@ impl Exchanges {
         lock(&self.0).what.values().cloned().collect()
     }
 
-    /// How many exchanges whose answer is withheld the client has not closed yet.
-    pub(crate) fn withheld(&self) -> usize {
-        lock(&self.0).withheld
+    /// How many exchanges whose answer is withheld under connection epoch `epoch` the client has
+    /// not closed yet.
+    pub(crate) fn withheld(&self, epoch: usize) -> usize {
+        lock(&self.0).withheld.get(&epoch).copied().unwrap_or(0)
     }
 }
 
@@ -248,16 +253,16 @@ impl Exchange {
     }
 
     /// The exchange's answer is withheld: it is no longer open, nothing being on its way, and
-    /// counted withheld, in the same step, until the [`Withheld`] given is dropped, as the client
-    /// closes the connection.
-    pub(crate) fn withhold(self) -> Withheld {
+    /// counted withheld under connection epoch `epoch`, in the same step, until the [`Withheld`]
+    /// given is dropped, as the client closes the connection.
+    pub(crate) fn withhold(self, epoch: usize) -> Withheld {
         let exchanges = self.exchanges.clone();
         {
             let mut open = lock(&exchanges.0);
             open.what.remove(&self.id);
-            open.withheld += 1;
+            *open.withheld.entry(epoch).or_default() += 1;
         }
-        Withheld(exchanges)
+        Withheld(exchanges, epoch)
     }
 }
 
@@ -267,12 +272,12 @@ impl Drop for Exchange {
     }
 }
 
-/// An exchange whose answer is withheld, counted until dropped.
-pub(crate) struct Withheld(Exchanges);
+/// An exchange whose answer is withheld, counted under its connection epoch until dropped.
+pub(crate) struct Withheld(Exchanges, usize);
 
 impl Drop for Withheld {
     fn drop(&mut self) {
-        lock(&(self.0).0).withheld -= 1;
+        *lock(&(self.0).0).withheld.entry(self.1).or_default() -= 1;
     }
 }
 
