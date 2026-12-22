@@ -27,7 +27,7 @@ was built.
     the session has reported that one not sent, or the stub has stopped. Requests in flight may
     still overlap.
   - A refresh is answered on its own whenever it comes, and the stub is asked to accept it. Its
-    frames go on the epoch it was taken on, or nowhere once that epoch has ended.
+    frames go on the connection the stub took it on.
   - A withheld response holds the connection until the session gives it up.
 - **What "answered" means over HTTP.** The client closes the connection once it has read the
   response, and that close stands in for 0083's barrier. This holds because fbc-runtime opens
@@ -36,15 +36,24 @@ was built.
   whose response is withheld counts as answered once the stub has read it, so the check may move
   the clock to its deadline. The check moves the clock only once every request the stub has
   accepted, a refresh included, has been answered and read: each is on its way from its
-  connection's accept until the client's close, unless its response is withheld. One still on
-  its way at the watchdog fails the check.
+  connection's accept until the client's close, unless its response is withheld.
+- **The clock also waits for requests in flight.** The check waits until the session's table of
+  requests in flight (fbc-runtime's `InFlight`) holds no more than the requests whose response
+  the stub withholds, so a request not yet at the stub holds the clock too. A request of an
+  ended epoch keeps its place until its deadline, which only the clock brings, so the places held
+  as an epoch ends are not waited for. A request the setup's routes answer, such as a resync
+  over REST, takes no place, so a delay before the stub accepts one is not seen. A wait still
+  unmet at the watchdog fails the check, and the clock then moves without waiting.
 - **A dead-man venue states an HTTP side.** The kit answers refreshes over HTTP alone, because the
   session sends them on its own timer, which no step of a frame's timeline expects. This is a
   limit of the kit, not of 0181 or 0182. A venue refreshing in frames fails each of the six checks
   naming the limit. No venue refreshes in frames today.
-- **A refresh failed or lapsed on any epoch fails the check.** The breach names the epoch and the
-  cause, `EndCause::ArmFailed` or `EndCause::DeadManLapsed`, whatever else the check saw. A first
-  refresh withheld before its epoch places fails at once, not at the watchdog.
+- **An epoch ended by its refreshes fails the check.** That is an epoch, on any connection, that
+  the session ends `EndCause::ArmFailed` (its first refresh refused, unanswered or not sent) or
+  `EndCause::DeadManLapsed` (its protection run out). The breach names the epoch and the cause,
+  whatever else the check saw. A later refresh refused or unanswered fails nothing while one
+  accepted after it keeps the protection from running out. A first refresh withheld before its
+  epoch places fails at once, not at the watchdog.
 - **The authority covers the instrument the checks trade**, the setup's first.
 - **`over_http()` means a request the router answered.** That is 0085's reading: such a request
   is answered in no order with the socket. A command or a refresh does not count.
@@ -70,5 +79,6 @@ was built.
 
 - fbc-runtime keeping a connection for several requests, so a close no longer shows a response
   read.
+- fbc-runtime's `InFlight` no longer counting a refresh or a command until it is answered.
 - A venue that refreshes in frames.
 - A check that needs two commands in flight before the stub takes the first.

@@ -73,13 +73,17 @@
 //!   (`tests/suite_bootstrap.rs`). A venue taking its orders over HTTP behind a dead-man timer
 //!   (decisions 0181, 0182) states how the stub answers them and the timer's settings in its
 //!   [`suite::Replier`] (decision 0188): the toy so declared passes every order-entry check, and
-//!   fails each with its first refresh refused or withheld, a later refresh refused or withheld
-//!   where the check's epoch outlives it, no settings stated, no answer over HTTP, and, where the
-//!   check needs it, a command's answer withheld; twisted to post a placement or an amend again
-//!   or to make up a resync, it fails the check that reads it, and a proxy holding back what the
-//!   stub sends or takes shows each of its waits holds, the clock moved only once every HTTP
-//!   exchange the stub accepted is over, and one still open at the watchdog failing the check
-//!   naming it (`tests/suite_dead_man.rs`, FBC-7z00).
+//!   fails each with its first refresh refused or withheld, every later refresh refused or
+//!   withheld where the check's epoch outlives the protection, no settings stated, no answer over
+//!   HTTP, and, where the check needs it, a command's answer withheld, while a later refresh
+//!   refused or withheld with one accepted after it in time fails nothing; twisted to post a
+//!   placement or an amend again or to make up a resync, it fails the check that reads it, and
+//!   twisted to write a request in a frame, which the stub never answers, it fails the check
+//!   naming it; and a proxy holding back what the stub sends or takes shows each of its waits
+//!   holds, the clock moved only once every HTTP exchange the stub accepted is over and the
+//!   session holds no request in flight but those the stub withholds, besides those of an ended
+//!   epoch, and a wait still unmet at the watchdog failing the check naming what is held
+//!   (`tests/suite_dead_man.rs`, FBC-7z00).
 //!
 //! Not here yet: the suite's other checks, and the rest of the conformance toy venue.
 

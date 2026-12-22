@@ -195,16 +195,20 @@ const UNREAD: &str = "a request on a connection the stub accepted, not yet read 
 
 /// The HTTP exchanges the stub has accepted and not finished: each from its connection's accept
 /// until the client has closed the connection after reading the response, or until the answer
-/// to come is withheld. The order-entry checks over HTTP move the clock only once none is open
-/// (decision 0188); nothing else reads them.
+/// to come is withheld, and from then on counted withheld until the client closes the
+/// connection. The order-entry checks over HTTP move the clock only once none is open and the
+/// session holds no request in flight but those withheld (decision 0188); nothing else reads
+/// them.
 #[derive(Clone, Default)]
 pub(crate) struct Exchanges(Arc<Mutex<Open>>);
 
-/// The open exchanges, by the order accepted, each with what it is.
+/// The open exchanges, by the order accepted, each with what it is, and how many withheld ones
+/// the client has not closed yet.
 #[derive(Default)]
 struct Open {
     next: u64,
     what: BTreeMap<u64, String>,
+    withheld: usize,
 }
 
 impl Exchanges {
@@ -224,6 +228,11 @@ impl Exchanges {
     pub(crate) fn open(&self) -> Vec<String> {
         lock(&self.0).what.values().cloned().collect()
     }
+
+    /// How many exchanges whose answer is withheld the client has not closed yet.
+    pub(crate) fn withheld(&self) -> usize {
+        lock(&self.0).withheld
+    }
 }
 
 /// An HTTP exchange the stub accepted, open until dropped.
@@ -237,11 +246,33 @@ impl Exchange {
     pub(crate) fn is(&self, what: String) {
         lock(&self.exchanges.0).what.insert(self.id, what);
     }
+
+    /// The exchange's answer is withheld: it is no longer open, nothing being on its way, and
+    /// counted withheld, in the same step, until the [`Withheld`] given is dropped, as the client
+    /// closes the connection.
+    pub(crate) fn withhold(self) -> Withheld {
+        let exchanges = self.exchanges.clone();
+        {
+            let mut open = lock(&exchanges.0);
+            open.what.remove(&self.id);
+            open.withheld += 1;
+        }
+        Withheld(exchanges)
+    }
 }
 
 impl Drop for Exchange {
     fn drop(&mut self) {
         lock(&self.exchanges.0).what.remove(&self.id);
+    }
+}
+
+/// An exchange whose answer is withheld, counted until dropped.
+pub(crate) struct Withheld(Exchanges);
+
+impl Drop for Withheld {
+    fn drop(&mut self) {
+        lock(&(self.0).0).withheld -= 1;
     }
 }
 

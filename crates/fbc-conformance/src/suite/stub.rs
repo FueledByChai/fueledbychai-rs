@@ -110,7 +110,8 @@ pub struct HttpAnswer {
     pub reply: Option<HttpReply>,
     /// Frames the venue sends on the session's open order-entry connection with the answer (an
     /// order's event), in order, each before the response: a refresh's on the connection the
-    /// stub took it on, none once the stub has closed that connection.
+    /// stub took it on, whatever connection the session is on by then, and none once the stub
+    /// has closed that connection.
     pub push: Vec<Frame>,
 }
 

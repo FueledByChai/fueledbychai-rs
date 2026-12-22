@@ -20,14 +20,20 @@
 //! writes after the opening are recorded and never answered.
 //!
 //! A refresh is answered by a task of its own, so no wait of the venue's holds it: the frames
-//! its answer brings are pushed on the connection of the epoch the stub took it on, and dropped
-//! once the venue has moved on to another, then the response is given.
+//! its answer brings are pushed on the connection the stub took it on, whatever connection the
+//! venue's epoch is on by then, and a frame the stub cannot send there, that connection closed,
+//! is not sent; then the response is given.
 //!
 //! Every HTTP exchange, a command's, a refresh's and one the setup's router answers alike, is
 //! open from its connection's accept until the client has closed the connection after reading
-//! the response, or until the answer is withheld. The check moves the clock only once none is
-//! open ([`Carrier::on_their_way`]), so no deadline passes while an answer is on its way, however
-//! late the host or a proxy delivers it (decision 0188).
+//! the response, or until the answer is withheld, and a withheld one is counted until the client
+//! closes its connection. The check moves the clock only once none is open
+//! ([`Carrier::on_their_way`]) and the session holds no request in flight but those withheld
+//! ([`Carrier::withheld_open`]), besides those of an ended epoch (`live.rs`), so no deadline
+//! passes while an answer is on its way, however late the host or a proxy delivers it, the
+//! request included (decision 0188). A request the setup's router answers (a resync over REST)
+//! takes no place among the session's requests in flight, so only its exchange is waited for: a
+//! delay before the stub accepts its connection is not seen.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -113,6 +119,12 @@ impl Carrier {
     /// the session; none whose answer is withheld.
     pub(crate) fn on_their_way(&self) -> Vec<String> {
         self.exchanges.open()
+    }
+
+    /// How many requests the stub took and withholds the answer to whose connection the client
+    /// has not closed yet: each one the session holds in flight until its deadline.
+    pub(crate) fn withheld_open(&self) -> usize {
+        self.exchanges.withheld()
     }
 }
 
@@ -261,10 +273,10 @@ impl Take {
     }
 }
 
-/// Gives a refresh taken on connection `conn` its `answer`: its frames pushed on `conn` while
-/// the venue's epoch is still on it, and dropped once it has moved on, then its response. A
-/// failed answer stops the venue and withholds the response. A push that does not go (the
-/// connection closing) fails nothing: the refresh is the session's, not the check's.
+/// Gives a refresh taken on connection `conn` its `answer`: its frames pushed on `conn`, then
+/// its response. A failed answer stops the venue and withholds the response. A push that does
+/// not go (`conn` closed) fails nothing, and the frames after it are not sent: the refresh is the
+/// session's, not the check's.
 async fn refreshed(
     answer: Result<HttpAnswer, String>,
     conn: usize,
@@ -274,9 +286,7 @@ async fn refreshed(
 ) {
     match answer {
         Ok(answer) => {
-            if lock(&state).current == conn {
-                let _ = pushed(&pusher, conn, answer.push).await;
-            }
+            let _ = pushed(&pusher, conn, answer.push).await;
             let _ = reply.send(answer.reply);
         }
         Err(reason) => lock(&state).fail(format!("the answer to a refresh failed: {reason}")),

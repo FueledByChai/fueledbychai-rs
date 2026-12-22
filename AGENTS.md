@@ -1136,19 +1136,26 @@ holds two of them for one pull request. The rules after the three roles bind all
     command taken by the stub before the check sends the next and answered in the order the check
     plans, counted answered once the session has read its frames and closed the connection after
     its response, or at once when withheld, and each refresh answered on its own, accepted,
-    whenever sent, its frames sent on the epoch it was taken on, the frames written after the
-    opening recorded and never answered (`src/suite/carried.rs`), and each step of the clock
-    waiting until no HTTP exchange the stub accepted is open, one still open at the watchdog
-    failing the check naming it; and behind a dead-man timer
+    whenever sent, its frames sent on the connection the stub took it on, the frames written after
+    the opening recorded and never answered (`src/suite/carried.rs`), and each step of the clock
+    waiting until no HTTP exchange the stub accepted is open and the session's `InFlight` table
+    holds no request but those whose answer the stub withholds, besides the places it held as an
+    epoch ended, which it gives back only at their deadlines (a request the setup's routes
+    answer, a REST resync, takes no place, so a delay before the stub accepts one is not seen), a
+    wait still unmet at the watchdog failing the check naming what the session holds and what
+    the stub has open; and behind a dead-man timer
     (0182) the setup's settings (`Replier::dead_man`) handed to the session with an authority for
     the first instrument, a setup stating none, or answering nothing over HTTP (a limit of this
-    kit), failing each check saying so, an epoch the session reports ended by a failed first
-    refresh or a lapsed protection, on any connection epoch, failing it naming that epoch, and a
-    first refresh withheld before its epoch places failing it at once; the conformance toy so
-    declared and so answered passing all six, and failing the check that reads it when twisted to
-    post a placement or an amend again or to make up a resync, a proxy holding back what the stub
-    sends or takes showing each of the stub's waits holds, refreshes' requests and answers and
-    REST resyncs' answers included (`tests/suite_dead_man.rs`); still
+    kit), failing each check saying so, an epoch the session ends `ArmFailed` (its first refresh
+    refused, unanswered or not sent) or `DeadManLapsed`, on any connection epoch, failing it
+    naming that epoch, a later refresh refused or unanswered failing nothing while one accepted
+    after it keeps the protection from running out, and a first refresh withheld before its epoch
+    places failing it at once; the conformance toy so declared and so answered passing all six,
+    and failing the check that reads it when twisted to post a placement or an amend again, to
+    make up a resync, or to write a request or a placement in a frame, a proxy holding back what
+    the stub sends or takes showing each of the stub's waits holds, refreshes' requests before
+    and after the stub accepts them, their answers and REST resyncs' answers included
+    (`tests/suite_dead_man.rs`); still
     planned: the suite's other checks and the rest of the conformance toy).
   - `crates/fbc-live` (0155): the order-safety glue a live consumer runs beside its order-entry
     sessions, depending on `fbc-core`, `fbc-oms` and `fbc-runtime` only, never on a venue crate

@@ -18,13 +18,17 @@
 //! `carried.rs` says, by events too: each command taken by the stub before the next is sent,
 //! and its response read, a withheld one at once (decision 0188). There each step of the clock
 //! waits until every HTTP exchange the stub accepted is over, its request read and its response
-//! read by the session, a withheld one excepted, so a dead-man refresh the session sends on its
-//! own timer is read before its deadline however late the host delivers its answer; a venue
-//! answered in frames steps at once, as before. A venue whose protection is a
-//! dead-man timer (decision 0182) runs with the setup's settings ([`Replier::dead_man`]) and the
-//! consumer's authority for the setup's first instrument; an epoch the session reports ended by
-//! a failed first refresh or a lapsed protection fails the check, and so does a first refresh
-//! the stub withheld before the epoch took places, at once rather than at its deadline.
+//! read by the session, a withheld one excepted, and until the session's table of requests in
+//! flight holds none but those the stub withholds, besides those of an ended epoch, so a
+//! dead-man refresh the session sends on its own timer is read before its deadline however late
+//! the host delivers its request or its answer; a venue answered in frames steps at once, as
+//! before. A venue whose protection is a dead-man timer (decision 0182) runs with the setup's
+//! settings ([`Replier::dead_man`]) and the consumer's authority for the setup's first
+//! instrument. An epoch the session ends [`EndCause::ArmFailed`] (its first refresh refused,
+//! unanswered or not sent) or [`EndCause::DeadManLapsed`] fails the check, on any connection
+//! epoch; a later refresh refused or unanswered fails nothing while one accepted after it keeps
+//! the protection from running out. A first refresh the stub withheld before the epoch took
+//! places fails the check too, at once rather than at its deadline.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -47,8 +51,8 @@ use fbc_oms::{
 };
 use fbc_runtime::{
     AccountWideCodAuthority, BucketKey, Connector, DeadManAuthority, EndCause, ExecHandler,
-    ExecOrders, ExecSession, ExecSessionConfig, IngestClock, ProxyConfig, RateError, RateLimiter,
-    RateUserKey, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
+    ExecOrders, ExecSession, ExecSessionConfig, InFlight, IngestClock, ProxyConfig, RateError,
+    RateLimiter, RateUserKey, ReconnectPacing, ReservedBound, RpcIds, SafetyReserve, WriteStall,
 };
 use futures_util::FutureExt;
 
@@ -166,7 +170,8 @@ impl<'s> Live<'s> {
     /// in turn with the setup's reply, its items answered as the matching entry of `requests`
     /// says. `scenario` drives the session meanwhile; what it saw, or its failure, comes back
     /// with what fails the check whatever it saw added to its breaches: the session's error, an
-    /// epoch ended by a failed or lapsed dead-man refresh, and the stub stopping.
+    /// epoch ended by a failed first dead-man refresh or a lapsed protection, and the stub
+    /// stopping.
     pub fn run<T: Seen>(
         &self,
         requests: Vec<Vec<Answer>>,
@@ -226,10 +231,11 @@ impl<'s> Live<'s> {
                 tokio::spawn(venue.play());
             }
             point(&mut cfg, &server);
-            let heard = Heard {
-                given: given.clone(),
-                ..Heard::default()
-            };
+            // The session's table of requests in flight, read as each epoch ends and before each
+            // step of the clock over HTTP (decision 0188).
+            let in_flight = InFlight::new(ReservedBound::new(64, 64).unwrap());
+            let places = Places::new(in_flight.clone());
+            let heard = Heard::new(given.clone(), places.clone());
             let config = ExecSessionConfig {
                 venue: self.venue,
                 cfg,
@@ -261,10 +267,8 @@ impl<'s> Live<'s> {
                 liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1))
                     .expect("a window"),
                 http_max_body: 1 << 20,
-                outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
-                in_flight: fbc_runtime::InFlight::new(
-                    fbc_runtime::ReservedBound::new(64, 64).unwrap(),
-                ),
+                outbound: ReservedBound::new(64, 64).unwrap(),
+                in_flight,
             };
             let built = ExecSession::new(config, heard.clone());
             let (mut session, control) = built.map_err(|e| {
@@ -284,6 +288,7 @@ impl<'s> Live<'s> {
                 rates,
                 watchdog: self.watchdog,
                 stalled: RefCell::new(None),
+                places,
             };
             let script = async {
                 let out = scenario(&mut ctx).await;
@@ -557,8 +562,9 @@ impl<P> Seen for (Vec<Breach>, P) {
 
 /// What the session told its handler: every event, the connection epoch each came on, how many
 /// of the opening's answers the stub had given when each was heard, every submission's handle,
-/// and why each epoch ended, with the epoch.
-#[derive(Clone, Default)]
+/// and why each epoch ended, with the epoch; and, as each epoch ended, the places its table of
+/// requests in flight held.
+#[derive(Clone)]
 pub(crate) struct Heard {
     events: Rc<RefCell<Vec<ExecEvent>>>,
     epochs: Rc<RefCell<Vec<u32>>>,
@@ -567,6 +573,64 @@ pub(crate) struct Heard {
     given: Arc<AtomicUsize>,
     handles: Rc<RefCell<Vec<SubmitHandle>>>,
     causes: Rc<RefCell<Vec<(ConnKey, EndCause)>>>,
+    places: Places,
+}
+
+impl Heard {
+    /// Nothing heard yet, `given` counting the opening's answers and `places` the session's
+    /// requests in flight.
+    fn new(given: Arc<AtomicUsize>, places: Places) -> Heard {
+        Heard {
+            events: Rc::default(),
+            epochs: Rc::default(),
+            opened: Rc::default(),
+            given,
+            handles: Rc::default(),
+            causes: Rc::default(),
+            places,
+        }
+    }
+}
+
+/// The places the session's requests hold in its table of requests in flight (fbc-runtime's
+/// [`InFlight`]), as the check reads them before each step of the clock over HTTP (decision
+/// 0188). The session takes a place for each command it sends and each request of its own (a
+/// dead-man refresh), and gives it back in the poll that hands on its answer or its timeout, the
+/// poll that closes its connection; but the result of a request whose epoch has ended goes to no
+/// codec and gives nothing back, so such a request holds its place until its deadline, which
+/// only the clock brings. Those are counted apart: every place held as an epoch ends is one, and
+/// the count goes down only as the table does, so it never falls below how many of them are
+/// still held. It can stay above it: one of them given back in the turn the session takes
+/// another place for the new epoch's request leaves that request uncounted until the table
+/// next goes down.
+#[derive(Clone)]
+struct Places {
+    table: InFlight,
+    /// At least how many places requests of an ended epoch still hold.
+    ended: Rc<Cell<u32>>,
+}
+
+impl Places {
+    fn new(table: InFlight) -> Places {
+        Places {
+            table,
+            ended: Rc::default(),
+        }
+    }
+
+    /// An epoch has just ended: every place held now is a request of an ended epoch.
+    fn epoch_ended(&self) {
+        self.ended.set(self.table.held());
+    }
+
+    /// At least how many places requests of the current epoch hold: those held less those of an
+    /// ended epoch, which count no more than the table holds now.
+    fn current(&self) -> u32 {
+        let held = self.table.held();
+        let ended = self.ended.get().min(held);
+        self.ended.set(ended);
+        held - ended
+    }
 }
 
 impl ExecHandler for Heard {
@@ -583,6 +647,12 @@ impl ExecHandler for Heard {
 
     fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
         self.causes.borrow_mut().push((key, cause.clone()));
+    }
+
+    /// Called once the session has made the deadlines of the epoch's requests stand, before it
+    /// takes any place for the next.
+    fn on_epoch_end(&mut self, _key: ConnKey) {
+        self.places.epoch_ended();
     }
 }
 
@@ -608,6 +678,8 @@ pub(crate) struct Ctx<'a> {
     /// Over HTTP, the breach of what was still on its way when a clock step had waited the
     /// watchdog for it ([`Ctx::settled`]); the clock steps without waiting from then on.
     stalled: RefCell<Option<Breach>>,
+    /// The places the session's requests hold in flight.
+    places: Places,
 }
 
 impl Ctx<'_> {
@@ -790,7 +862,9 @@ impl Ctx<'_> {
         let finished = self.finished();
         let what = format!(
             "the session reported request {rpc:?} sent, yet the stub never took it over HTTP as \
-             the setup's Replier::over_http reads a command: {finished}"
+             the setup's Replier::over_http reads a command: a request it does not read as one, \
+             or a command written in a frame, which the stub records and never answers: \
+             {finished}"
         );
         Err(self.h.fail("OrderEntryStub", what))
     }
@@ -928,36 +1002,57 @@ impl Ctx<'_> {
     }
 
     /// Over HTTP, waits without moving the clock until no HTTP exchange the stub accepted is on
-    /// its way: a request it has not read whole, or an answer to come or not yet read by the
-    /// session, but for one it withholds (`carried.rs`). A deadline then passes only when the
-    /// check moves the clock past it, never while an answer is on its way, however late the host
-    /// or a proxy delivers it (decision 0188). Past the watchdog, what is still on its way is a
+    /// its way (a request it has not read whole, or an answer to come or not yet read by the
+    /// session, but for one it withholds: `carried.rs`), and the session holds no request in
+    /// flight but those whose answer the stub withholds, besides those of an ended epoch
+    /// ([`Places`]): a request still on its way to the stub holds the clock too. A deadline then
+    /// passes only when the check moves the clock past it, never while an answer is on its way,
+    /// however late the host or a proxy delivers it (decision 0188). A request the setup's routes
+    /// answer (a resync over REST) takes no place in flight, so only its exchange is waited for.
+    /// Past the watchdog, what the session still holds and what the stub has on its way is a
     /// breach of the check, and every step from then on moves at once, so the check never hangs.
     /// A venue answered in frames does not wait.
     async fn settled(&self) {
         let Answering::Http(carrier) = &self.answering else {
             return;
         };
-        let stalled = self.stalled.borrow().is_some();
-        // What was on its way when last looked at, for the breach.
+        if self.stalled.borrow().is_some() {
+            return;
+        }
+        // What the session held and the stub withheld and had on its way when last looked at,
+        // for the breach.
+        let counts = Cell::new((0, 0));
         let seen = RefCell::new(Vec::new());
-        let over = |_: &Ctx<'_>| {
+        let over = |c: &Ctx<'_>| {
+            let (held, withheld) = (c.places.current(), carrier.withheld_open());
             let open = carrier.on_their_way();
-            let over = open.is_empty();
+            let over = open.is_empty() && u64::from(held) <= withheld as u64;
+            counts.set((held, withheld));
             seen.replace(open);
             over
         };
-        if stalled || self.until(over).await {
+        if self.until(over).await {
             return;
         }
-        let (open, watchdog) = (seen.take().join("; "), self.watchdog);
+        let ((held, withheld), watchdog) = (counts.get(), self.watchdog);
+        let open = seen.take();
+        let open = if open.is_empty() {
+            "nothing".to_owned()
+        } else {
+            open.join("; ")
+        };
         let what = format!(
             "before moving the clock on, the check waited the watchdog's {watchdog:?} by the wall \
-             clock for every HTTP exchange the stub accepted to be over, and this was still on \
-             its way: {open}. It moves the clock only once every such exchange is over, its \
-             request read and its response read by the session, but one whose answer the stub \
-             withholds, so that no deadline passes while an answer is on its way (decision \
-             0188); from here on it moved the clock without waiting"
+             clock for every request the session held in flight to be answered, and the session \
+             still held {held} beside any of an ended connection epoch, the stub withholding its \
+             answer to {withheld} and having this on its way: {open}. A request the session holds \
+             that the stub neither has on its way nor withholds is still on its way to the stub, \
+             or was written in a frame after the opening, which the stub records and never \
+             answers. The check moves the clock only once every HTTP exchange the stub accepted \
+             is over, its request read and its response read by the session, and the session \
+             holds no request in flight but those whose answer the stub withholds, so that no \
+             deadline passes while an answer is on its way (decision 0188); from here on it \
+             moved the clock without waiting"
         );
         let breach = Breach::new("OrderEntryStub", what);
         self.stalled.replace(Some(breach));
