@@ -8,9 +8,9 @@ Date: 2026-12-22
 `signing_golden` (0009, 0025) held each golden command to the exact bytes of one frame, and
 breached a command written as an HTTP request. A venue whose orders go over HTTP (0181) could not
 pass it: the conformance toy's HTTP form, and Monaco once FBC-rpu3 gives it order entry. 0188 left
-this to FBC-gyzx. A request is not one run of bytes, and it can carry credentials the journal and
-exact replay compare only by their place and length (0024, 0142 item 2), so the kit has to say
-what its golden file holds.
+this to FBC-gyzx. A request is not one run of bytes, and it can carry credentials, which the
+journal reads back blanked (0024) and exact replay compares only by their place and length (0142
+item 2). So the kit has to say what its golden file holds.
 
 ## Decision
 
@@ -40,8 +40,10 @@ what its golden file holds.
 - The credentials verbatim, since goldens are synthetic: rejected. The kit would then compare a
   request otherwise than exact replay does, and a golden would hold key-shaped values it need not.
 - The body alone: rejected. A wrong path, method or header would pass.
-- A golden file of another extension for a request: rejected. The file's first line already tells
-  the two apart, and one name for each command keeps the check for goldens nothing names simple.
+- A golden file of another extension for a request: rejected. One name for each command keeps the
+  check for goldens nothing names simple. The check does not read which form a file holds: a frame
+  whose bytes were a request's golden text would pass, but no venue's frame starts with a method
+  and a URL.
 
 ## Consequences
 
