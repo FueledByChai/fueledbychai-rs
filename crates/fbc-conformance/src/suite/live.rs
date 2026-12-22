@@ -19,7 +19,7 @@
 //! and its response read, a withheld one at once (decision 0188). There each step of the clock
 //! waits until every HTTP exchange the stub accepted is over, its request read and its response
 //! read by the session, a withheld one excepted, and until the session's table of requests in
-//! flight holds none but those the stub withholds, besides those of an ended epoch, so a
+//! flight holds none of the current epoch's but those the stub withholds in that epoch, so a
 //! dead-man refresh the session sends on its own timer is read before its deadline however late
 //! the host delivers its request or its answer; a venue answered in frames steps at once, as
 //! before. A venue whose protection is a dead-man timer (decision 0182) runs with the setup's
@@ -234,7 +234,11 @@ impl<'s> Live<'s> {
             // The session's table of requests in flight, read as each epoch ends and before each
             // step of the clock over HTTP (decision 0188).
             let in_flight = InFlight::new(ReservedBound::new(64, 64).unwrap());
-            let places = Places::new(in_flight.clone());
+            let stub = match &answering {
+                Answering::Frames(_) => None,
+                Answering::Http(carrier) => Some(carrier.ends()),
+            };
+            let places = Places::new(in_flight.clone(), stub);
             let heard = Heard::new(given.clone(), places.clone());
             let config = ExecSessionConfig {
                 venue: self.venue,
@@ -602,28 +606,41 @@ impl Heard {
 /// the count goes down only as the table does, so it never falls below how many of them are
 /// still held. It can stay above it: one of them given back in the turn the session takes
 /// another place for the new epoch's request leaves that request uncounted until the table
-/// next goes down.
+/// next goes down, since the table does not say which epoch holds a place.
+///
+/// The count assumes the session drives one order-entry connection, as the stub serves one at a
+/// time: an epoch's end on another connection would count the first connection's live places as
+/// an ended epoch's. Either way the count of the current epoch's places is never above what they
+/// hold, so the check may wait too little, never too long.
 #[derive(Clone)]
 struct Places {
     table: InFlight,
     /// At least how many places requests of an ended epoch still hold.
     ended: Rc<Cell<u32>>,
+    /// Over HTTP, what tells the stub each epoch's end, so that an answer it withholds from then
+    /// on counts under the next epoch (`carried.rs`).
+    stub: Option<carried::Ends>,
 }
 
 impl Places {
-    fn new(table: InFlight) -> Places {
+    fn new(table: InFlight, stub: Option<carried::Ends>) -> Places {
         Places {
             table,
             ended: Rc::default(),
+            stub,
         }
     }
 
-    /// An epoch has just ended: every place held now is a request of an ended epoch.
+    /// An epoch has just ended: every place held now is a request of an ended epoch, and the stub
+    /// is told.
     fn epoch_ended(&self) {
         self.ended.set(self.table.held());
+        if let Some(stub) = &self.stub {
+            stub.epoch_ended();
+        }
     }
 
-    /// At least how many places requests of the current epoch hold: those held less those of an
+    /// At most how many places requests of the current epoch hold: those held less those of an
     /// ended epoch, which count no more than the table holds now.
     fn current(&self) -> u32 {
         let held = self.table.held();
@@ -650,7 +667,7 @@ impl ExecHandler for Heard {
     }
 
     /// Called once the session has made the deadlines of the epoch's requests stand, before it
-    /// takes any place for the next.
+    /// takes any place for the next. Whatever connection's epoch it is, as [`Places`] assumes one.
     fn on_epoch_end(&mut self, _key: ConnKey) {
         self.places.epoch_ended();
     }
@@ -1003,15 +1020,15 @@ impl Ctx<'_> {
 
     /// Over HTTP, waits without moving the clock until no HTTP exchange the stub accepted is on
     /// its way (a request it has not read whole, or an answer to come or not yet read by the
-    /// session, but for one it withholds: `carried.rs`), and the session holds no request in
-    /// flight but those whose answer the stub withholds, besides those of an ended epoch
-    /// ([`Places`]): a request still on its way to the stub holds the clock too. A deadline then
-    /// passes only when the check moves the clock past it, never while an answer is on its way,
-    /// however late the host or a proxy delivers it (decision 0188). A request the setup's routes
-    /// answer (a resync over REST) takes no place in flight, so only its exchange is waited for.
-    /// Past the watchdog, what the session still holds and what the stub has on its way is a
-    /// breach of the check, and every step from then on moves at once, so the check never hangs.
-    /// A venue answered in frames does not wait.
+    /// session, but for one it withholds: `carried.rs`), and the session holds no request of its
+    /// current epoch in flight but those whose answer the stub withholds in that epoch, those of
+    /// an ended epoch counted apart ([`Places`]): a request still on its way to the stub holds the
+    /// clock too. A deadline then passes only when the check moves the clock past it, never while
+    /// an answer is on its way, however late the host or a proxy delivers it (decision 0188). A
+    /// request the setup's routes answer (a resync over REST) takes no place in flight, so only
+    /// its exchange is waited for. Past the watchdog, what the session still holds and what the
+    /// stub has on its way is a breach of the check, and every step from then on moves at once,
+    /// so the check never hangs. A venue answered in frames does not wait.
     async fn settled(&self) {
         let Answering::Http(carrier) = &self.answering else {
             return;
@@ -1045,14 +1062,14 @@ impl Ctx<'_> {
             "before moving the clock on, the check waited the watchdog's {watchdog:?} by the wall \
              clock for every request the session held in flight to be answered, and the session \
              still held {held} beside any of an ended connection epoch, the stub withholding its \
-             answer to {withheld} and having this on its way: {open}. A request the session holds \
+             answer to {withheld} of this epoch and having this on its way: {open}. A request the session holds \
              that the stub neither has on its way nor withholds is still on its way to the stub, \
              or was written in a frame after the opening, which the stub records and never \
              answers. The check moves the clock only once every HTTP exchange the stub accepted \
              is over, its request read and its response read by the session, and the session \
-             holds no request in flight but those whose answer the stub withholds, so that no \
-             deadline passes while an answer is on its way (decision 0188); from here on it \
-             moved the clock without waiting"
+             holds no request of its current epoch in flight but those whose answer the stub \
+             withholds in that epoch, so that no deadline passes while an answer is on its way \
+             (decision 0188); from here on it moved the clock without waiting"
         );
         let breach = Breach::new("OrderEntryStub", what);
         self.stalled.replace(Some(breach));

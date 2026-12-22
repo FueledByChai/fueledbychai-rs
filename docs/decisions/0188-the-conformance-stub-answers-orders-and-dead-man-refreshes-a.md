@@ -38,12 +38,17 @@ was built.
   accepted, a refresh included, has been answered and read: each is on its way from its
   connection's accept until the client's close, unless its response is withheld.
 - **The clock also waits for requests in flight.** The check waits until the session's table of
-  requests in flight (fbc-runtime's `InFlight`) holds no more than the requests whose response
-  the stub withholds, so a request not yet at the stub holds the clock too. A request of an
-  ended epoch keeps its place until its deadline, which only the clock brings, so the places held
-  as an epoch ends are not waited for. A request the setup's routes answer, such as a resync
-  over REST, takes no place, so a delay before the stub accepts one is not seen. A wait still
-  unmet at the watchdog fails the check, and the clock then moves without waiting.
+  requests in flight (fbc-runtime's `InFlight`) holds no more of the current connection epoch's
+  requests than the stub withholds responses to in that epoch, so a request not yet at the stub
+  holds the clock too. A request of an ended epoch keeps its place until its deadline, which
+  only the clock brings, so the places held as an epoch ends are not waited for. Neither the
+  table nor a request names its epoch, so the wait is a bound, never too long but sometimes too
+  short: an ended epoch's place given back in the step the new epoch takes one, or an ended
+  epoch's request the stub takes after that end, can hide a new request. The count assumes one
+  order-entry connection, as the stub serves one at a time. A request the setup's routes answer,
+  such as a resync over REST, takes no place, so a delay before the stub accepts one is not
+  seen. A wait still unmet at the watchdog fails the check, and the clock then moves without
+  waiting.
 - **A dead-man venue states an HTTP side.** The kit answers refreshes over HTTP alone, because the
   session sends them on its own timer, which no step of a frame's timeline expects. This is a
   limit of the kit, not of 0181 or 0182. A venue refreshing in frames fails each of the six checks

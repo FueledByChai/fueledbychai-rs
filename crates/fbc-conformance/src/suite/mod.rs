@@ -142,9 +142,9 @@
 //! on; the frames the session writes after an epoch's opening are recorded and never answered
 //! (decision 0188). The check moves the clock only once every HTTP exchange the stub accepted is
 //! over, its request read and its response read by the session, but one whose answer is
-//! withheld, and the session holds no request in flight (fbc-runtime's `InFlight`) but those
-//! whose answer the stub withholds, besides those of an ended epoch, so no deadline passes while
-//! a request or its answer is on its way. A request the setup's routes answer (a resync over
+//! withheld, and the session holds no request of its current epoch in flight (fbc-runtime's
+//! `InFlight`) but those whose answer the stub withholds in that epoch, so no deadline passes
+//! while a request or its answer is on its way. A request the setup's routes answer (a resync over
 //! REST) takes no place in flight, so a delay before the stub accepts one is not seen. A wait
 //! still unmet at the watchdog fails the check naming what the session holds and what the stub
 //! has on its way. A venue whose protection is a dead-man timer (decision 0182) states the

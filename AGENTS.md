@@ -1139,8 +1139,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     whenever sent, its frames sent on the connection the stub took it on, the frames written after
     the opening recorded and never answered (`src/suite/carried.rs`), and each step of the clock
     waiting until no HTTP exchange the stub accepted is open and the session's `InFlight` table
-    holds no request but those whose answer the stub withholds, besides the places it held as an
-    epoch ended, which it gives back only at their deadlines (a request the setup's routes
+    holds no request but those whose answer the stub withholds in the current connection epoch,
+    besides the places it held as an epoch ended, which it gives back only at their deadlines,
+    the count assuming one order-entry connection (a request the setup's routes
     answer, a REST resync, takes no place, so a delay before the stub accepts one is not seen), a
     wait still unmet at the watchdog failing the check naming what the session holds and what
     the stub has open; and behind a dead-man timer
