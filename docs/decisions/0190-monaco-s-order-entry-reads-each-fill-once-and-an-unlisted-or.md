@@ -53,11 +53,12 @@ https://docs.0xmonaco.com/developers/market-maker-runbook.md and its OpenAPI doc
    once more. This second look reports no resync: each order it lists is an order update, a trade not yet
    reported is a replayed fill, and a position it changes is a position. One that fails is made again after
    `monaco.recheck_wait` and ends no epoch. It runs beside a resync the consumer asks for and never waits
-   for one, since the session may never write that one's reads (0171 item 2).
+   for one, since the session may never write that one's reads (0171 item 2). One asked before the look and
+   answered after it changes no position, since it may be from before the stream was live.
 5. **An order in doubt is read by its id.** That is each order held open that a snapshot leaves out, each
    whose cancel Monaco refused other than for its rate, and each not held that a reading after the epoch's
-   first lists, or that a read by its id or the consumer's own query finds open. Its row is pushed as an order update. A row
-   that says it ended ends it. One that says it rests leaves it resting, and it is read again until a read
+   first lists, or that a read by its id or the consumer's own query finds open. Its row is pushed as an
+   order update. A row that says it ended ends it. One that says it rests leaves it resting, and it is read again until a read
    made at least the declared snapshot lag bound after the first says the same. No row, or a failed read,
    proves nothing and is read again. These reads go one at a time, and what one leaves unsettled waits
    `monaco.recheck_wait`, the consumer's number, with no default.
