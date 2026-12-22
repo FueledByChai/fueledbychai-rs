@@ -728,7 +728,8 @@ async fn serve_http(
 /// Answers a request taken from the rules once its answer comes, and tells `later` when the
 /// client has closed the connection. A withheld answer writes nothing: the connection is held
 /// until the client gives up on it, and its `exchange` closes at once, since nothing is on its
-/// way; a given one's closes as the client closes the connection.
+/// way, counted withheld until the client closes the connection; a given one's closes as the
+/// client closes the connection.
 async fn answer_later(mut stream: TcpStream, later: Later, exchange: Exchange) {
     exchange.is(later.what);
     match later.reply.await.ok().flatten() {
@@ -737,8 +738,9 @@ async fn answer_later(mut stream: TcpStream, later: Later, exchange: Exchange) {
             drop(exchange);
         }
         None => {
-            drop(exchange);
+            let withheld = exchange.withhold();
             drain(&mut stream).await;
+            drop(withheld);
         }
     }
     let _ = later.closed.send(());
