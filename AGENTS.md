@@ -2539,8 +2539,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     until a read made the snapshot's lag bound (10 s) after the first says that it rests; a closed
     position flat and never opened again, one a reading leaves out closed unless the stream stated it
     on this connection, a market's position the sum of its open ones; a balance only with one margin
-    account and one settlement asset; ids and refusal messages kept in clear; no Test Connection
-    and no consumer account bound; its test driver `tests/wire/`, held in `tests/exec_codec.rs` (the
+    account and one settlement asset; ids and refusal messages kept in clear; a frame of a kind not
+    read counted and passed over unless it names an order, a trade, a position, a request or an
+    error (0186); no Test Connection and no consumer account bound; its test driver `tests/wire/`, held in `tests/exec_codec.rs` (the
     margin rule of 0190 through the kit's `two_phase_ack` among them) to
     `fixtures/monaco/private/`, and in `tests/no_leak.rs`; the named suite passes but
     `amend_ack`, `mixed_batch` and `legacy_symbols`, which its caps leave nothing to check, its live

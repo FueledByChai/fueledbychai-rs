@@ -429,15 +429,6 @@ fn an_order_event_not_as_documented_is_refused_and_one_not_ours_to_read_passed_o
     let mut unknown = private("order_placed");
     unknown["data"]["event_type"] = "OrderAddedLater".into();
     assert!(wire.try_frame(&unknown).is_err());
-    // A frame of a kind added later is refused only when it may say something of the account.
-    assert!(
-        wire.try_frame(&json!({"type": "Later", "of": [{"order_id": 1}]}))
-            .is_err()
-    );
-    assert!(
-        wire.try_frame(&json!({"type": "Event", "channel": "balances", "data": {}}))
-            .is_err()
-    );
     assert!(wire.try_text("[]").is_err());
     let binary = dispatch(&orders::caps(), orders::OWN, |scope| {
         let (mut sink, mut fx) = (orders::Sink::default(), fbc_core::Effects::new());
@@ -447,7 +438,6 @@ fn an_order_event_not_as_documented_is_refused_and_one_not_ours_to_read_passed_o
     });
     assert!(binary.is_err());
 
-    wire.frame(&json!({"type": "Later", "of": [{"n": 1}]}));
     wire.frame(&event("order_placed", json!({"trading_mode": "SPOT"})));
     let unheld = "5f0e0000-0000-4000-8000-00000000beef";
     wire.frame(&event("order_placed", json!({"trading_pair_id": unheld})));
@@ -1888,6 +1878,47 @@ fn a_row_read_by_its_id_must_be_that_orders() {
     assert!(wire.events().is_empty());
     wire.advance(RECHECK);
     assert!(wire.asked.is_empty());
+}
+
+/// Decision 0186 item 4: a frame of a kind not read, whether its type, its channel or its event is
+/// new, is passed over and counted, unless it may say of an order, a position or a request.
+#[test]
+fn a_frame_of_a_kind_added_later_is_refused_only_for_what_it_names() {
+    let of = |inner: Value| {
+        let mut kinds = vec![json!({"type": "Later", "of": [inner.clone()]})];
+        for (kind, channel) in [
+            ("Event", "balances"),
+            ("Snapshot", "balances"),
+            ("Event", "account"),
+            ("Event", "positions:made-up"),
+            ("Event", "orders:made-up:MARGIN"),
+        ] {
+            let data = json!({"event_type": "added_later", "data": inner.clone()});
+            kinds.push(json!({"type": kind, "channel": channel, "data": data}));
+        }
+        kinds
+    };
+    let mut wire = Wire::ready();
+    for (counted, frame) in (1..).zip(of(json!({"n": 1, "trading_pair_id": "made up"}))) {
+        wire.frame(&frame);
+        assert_eq!(wire.exec.unknown_frames(), counted, "{frame}");
+    }
+    for name in [
+        "order_id",
+        "trades",
+        "position_id",
+        "last_fill",
+        "request_id",
+        "error",
+        "rejected",
+    ] {
+        for frame in of(json!({name: "made up"})) {
+            assert!(wire.try_frame(&frame).is_err(), "{frame}");
+        }
+    }
+    assert!(wire.events().is_empty());
+    assert_eq!(wire.exec.unknown_frames(), 6);
+    assert!(wire.reconnects.is_empty());
 }
 
 /// What Monaco does not document is refused where it may say something of an order or a position.
