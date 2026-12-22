@@ -54,7 +54,8 @@
 //!   `subscriptions_idempotent`, `no_exch_ts_synthesized` and `book_channels` (FBC-vmw); the
 //!   conformance toy passes all sixteen, a deliberately broken toy fails `caps_truthful`
 //!   (`tests/suite_broken.rs`), a toy whose signer changes one signed byte fails
-//!   `signing_golden` (`tests/suite_golden.rs`), toys that flip a fee's sign or decode
+//!   `signing_golden`, which the toy's HTTP form passes on goldens of its own (decision 0189;
+//!   `tests/suite_golden.rs`), toys that flip a fee's sign or decode
 //!   nondeterministically fail `fee_sign` and `decoder_deterministic` (`tests/suite_frames.rs`),
 //!   a toy whose encode reads the real time fails `encode_deterministic`
 //!   (`tests/suite_ids_grid.rs`), and a toy variant that ignores a sequence break fails

@@ -26,7 +26,8 @@
 //! (`<fixtures>/<check>/`), which that check's documentation describes:
 //!
 //! - `signing_golden/`: one `<name>.golden` file per [`Golden`] command the [`Setup`] lists,
-//!   holding the exact bytes of the frame it encodes to, and a `SYNTHETIC` file saying where
+//!   holding the exact bytes of the frame it encodes to, or the one HTTP request in the form
+//!   that check documents (decision 0189), and a `SYNTHETIC` file saying where
 //!   the credentials and values come from (decision 0009: golden signing vectors live in a
 //!   directory marked synthetic). The commands themselves are typed Rust values in the
 //!   [`Setup`], as fault scripts are (decision 0025).
@@ -172,7 +173,8 @@
 //!   the spec table alone, with a freshly built codec (decisions 0005, 0014 item 5), taken
 //!   through the setup's [`Bootstrap`] where it has one.
 //! - [`signing_golden`]: every [`Golden`] command, encoded with its own [`EncodeCtx`] by a
-//!   freshly built codec, gives exactly the committed golden bytes, signatures included.
+//!   freshly built codec, is one frame or one HTTP request equal to its committed golden,
+//!   signatures included; a request's credentials by their place and length (decision 0189).
 //! - [`legacy_symbols`]: every Java-era ticker in the fixtures parses through the factory's
 //!   [`parse_fbc_common_symbol`](VenueFactory::parse_fbc_common_symbol) (design §4.4).
 //! - [`fee_sign`]: a rebate fill decodes to a fee below zero and a fill we paid for to one
@@ -379,7 +381,8 @@ impl fmt::Debug for Bootstrap {
 }
 
 /// A command whose encoding is committed as golden bytes: [`signing_golden`] encodes it as
-/// request `rpc` under `ctx` with a freshly built codec, and its one frame must equal
+/// request `rpc` under `ctx` with a freshly built codec, and the one frame it writes, or the one
+/// HTTP request in its golden form (decision 0189), must equal
 /// `<fixtures>/signing_golden/<name>.golden` byte for byte.
 #[derive(Clone, Debug)]
 pub struct Golden {

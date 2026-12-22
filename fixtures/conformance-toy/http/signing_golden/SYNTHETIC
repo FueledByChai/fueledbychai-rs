@@ -1,0 +1,14 @@
+Synthetic signing fixtures (decision 0009). Nothing in this directory belongs to an account.
+
+The conformance toy (crates/fbc-conformance/src/toy/) describes no real venue, and its signer
+holds no key: a signature here is an FNV-1a hash, in hexadecimal, of the request's signed fields.
+The orders, prices, sizes, nonces, request ids and the signing time are made-up inputs, stated in
+crates/fbc-conformance/tests/toy_setup/mod.rs (goldens() and over_http()), and the host is under
+.invalid, which no one can hold. Each <name>.golden file holds the one HTTP request the toy's HTTP
+form (decision 0181) encodes that command to, in the form
+fbc_conformance::suite::signing_golden reads (decision 0189).
+
+None was copied from what that form wrote: each is the request line, an empty line, then the frame
+of the same name in fixtures/conformance-toy/signing_golden/. cancel-batch.golden's second cancel
+names its order by venue id, not placement nonce, and its signature was computed apart from the
+toy's code.

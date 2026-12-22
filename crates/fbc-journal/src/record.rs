@@ -262,7 +262,10 @@ pub struct HttpRequestRec {
 }
 
 impl HttpRequestRec {
-    fn blanked(&self) -> HttpRequestRec {
+    /// The request as the reader returns it ([`Record::blanked`]): every redaction span of its
+    /// URL and body and every secret header's value replaced by [`BLANK`] at the same place and
+    /// length, and those headers marked `redact`.
+    pub fn blanked(&self) -> HttpRequestRec {
         HttpRequestRec {
             method: self.method,
             url: blank_url(&self.url),
