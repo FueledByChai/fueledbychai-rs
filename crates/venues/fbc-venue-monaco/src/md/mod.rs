@@ -147,9 +147,9 @@ use crate::{BOOK_DEPTH, TOUCH_BBO};
 pub(crate) const WS_PATH: &str = "/ws";
 
 /// The client's keepalive frame [WS].
-const PING: &[u8] = br#"{"type":"Ping"}"#;
+pub(crate) const PING: &[u8] = br#"{"type":"Ping"}"#;
 /// How often it is sent: every 10 s, as Monaco's examples ping [WS].
-const PING_EVERY: Duration = Duration::from_secs(10);
+pub(crate) const PING_EVERY: Duration = Duration::from_secs(10);
 
 /// The endpoints `subs` take: each a connection to `/ws` on the origin, carrying whole markets
 /// in instrument order, a market's channels counted as the codec subscribes them, until the next

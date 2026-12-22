@@ -76,12 +76,15 @@
 //! frame to [`on_frame`](fbc_core::ExecCodec::on_frame) on that stream, an HTTP response to
 //! [`on_http`](fbc_core::ExecCodec::on_http) as the answer to an HTTP request the codec asked
 //! for and no reply has answered yet (the one its tag names, or the earliest), each in the
-//! decode scope the core lends for the venue's caps. What the codec pushes and asks for
-//! meanwhile is dropped: only the state it reaches matters. A reply the codec refuses, an HTTP
-//! response with no such request to answer, and an open or a reply after which the codec
-//! reports its connection closed or asks for a reconnect (a refused login it decoded; Codex
-//! r4226499484) fail the check naming `Setup.bootstrap` and the reply's position, never its
-//! bytes.
+//! decode scope the core lends for the venue's caps. After the opening and after each reply, a
+//! zero-length timer the codec asked for is fired, at the same encode time, before the next
+//! reply, as the runtime fires one: a codec builds there a request that needs an [`EncodeCtx`]
+//! (the next round of a sign-in; decision 0190). What the codec pushes and asks for otherwise,
+//! a longer timer included, is dropped: only the state it reaches matters. A reply the codec
+//! refuses, an HTTP response with no such request to answer, an open or a reply after which the
+//! codec reports its connection closed or asks for a reconnect (a refused login it decoded; Codex
+//! r4226499484), and one after which it never stops asking for zero-length timers fail the check
+//! naming `Setup.bootstrap` and the reply's position, never its bytes.
 //! An authenticated session holds no order state, so a bootstrapped codec has still seen
 //! nothing of any order. Without a bootstrap the codec is used as built, never opened.
 //!

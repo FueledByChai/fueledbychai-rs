@@ -1,0 +1,33 @@
+{
+  "type": "Event",
+  "channel": "orders:5f0e0000-0000-4000-8000-000000000001:MARGIN",
+  "data": {
+    "order_id": "0d0e0000-0000-4000-8000-000000000001",
+    "event_type": "OrderExpired",
+    "timestamp": "2026-09-21T14:13:21.5Z",
+    "data": {
+      "order_id": "0d0e0000-0000-4000-8000-000000000001",
+      "user_id": "0e0e0000-0000-4000-8000-000000000001",
+      "trading_pair": "BTC/USDC",
+      "trading_pair_id": "5f0e0000-0000-4000-8000-000000000001",
+      "trading_mode": "MARGIN",
+      "order_type": "LIMIT",
+      "side": "BUY",
+      "price": "62000.5",
+      "quantity": "0.0015",
+      "quantity_raw": "150000",
+      "client_order_id": "00SKtpk7pg2aj2IrCnsJ2",
+      "version": 918700,
+      "margin_account_id": "acc00000-0000-4000-8000-000000000001",
+      "origin": "USER",
+      "placement_taker_fee_bps": "4.5",
+      "placement_maker_fee_bps": "-0.5",
+      "reason": "GTC order reached custom expiration date",
+      "filled_quantity": "0.0005",
+      "filled_quantity_raw": "50000",
+      "remaining_quantity": "0.001",
+      "remaining_quantity_raw": "100000",
+      "average_fill_price": "62000.5"
+    }
+  }
+}

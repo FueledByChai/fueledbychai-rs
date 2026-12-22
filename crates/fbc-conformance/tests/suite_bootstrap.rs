@@ -3,7 +3,9 @@
 //! `caps_truthful`, `commands_selfcontained` and `signing_golden` with the setup's
 //! [`Bootstrap`] and fails each without it. Two variants: one authenticated by the toy's own
 //! acknowledgement frame, one that also needs an HTTP login answered first (Paradex's shape).
-//! A third asks for two logins at once, so its replies can answer them out of order by tag.
+//! A third asks for two logins at once, so its replies can answer them out of order by tag, and a
+//! fourth for its second login only at the zero-length timer the first one's answer sets, as
+//! Monaco's sign-in builds each round (decision 0190).
 //! Around them: the bootstrap reaches every codec the suite builds (the frame-reading checks
 //! and the other encoding checks pass with it), and a bootstrap the codec refuses, or whose
 //! HTTP response answers no request, or that closes the connection (a refused login decoded as
@@ -34,6 +36,8 @@ use toy_setup::{FIXTURES, assumed};
 
 /// The tag of the gated variant's login request.
 const LOGIN: HttpTag = HttpTag(900);
+/// The timer of a variant that asks for its next login from one.
+const NEXT: TimerTag = TimerTag(900);
 /// The tag of the second login a variant asks for alongside [`LOGIN`].
 const SECOND: HttpTag = HttpTag(901);
 
@@ -47,27 +51,61 @@ struct Gated {
     logins: &'static [HttpTag],
     /// Whether opening the stream asks for a reconnect at once.
     restless: bool,
+    /// How it asks for its logins.
+    asks: Asks,
+}
+
+/// How a variant asks for its logins.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Asks {
+    AtOnce,
+    /// The first as the stream opens, and each other at a timer this long, set by the answer to
+    /// the one before it.
+    InTurn(Duration),
+    /// As [`Asks::AtOnce`], and at a zero-length timer that sets itself again without end.
+    Endlessly,
 }
 
 /// The toy authenticated by its acknowledgement frame alone.
 const BY_FRAME: Gated = Gated {
     logins: &[],
     restless: false,
+    asks: Asks::AtOnce,
 };
 /// The toy that logs in over HTTP, then is authenticated by its acknowledgement frame.
 const BY_LOGIN: Gated = Gated {
     logins: &[LOGIN],
     restless: false,
+    asks: Asks::AtOnce,
 };
 /// The toy that asks for two logins at once.
 const BY_TWO: Gated = Gated {
     logins: &[LOGIN, SECOND],
     restless: false,
+    asks: Asks::AtOnce,
 };
 /// The toy that asks for a reconnect as soon as it is opened.
 const RESTLESS: Gated = Gated {
     logins: &[],
     restless: true,
+    asks: Asks::AtOnce,
+};
+/// The toy whose second login follows its first, from a zero-length timer.
+const IN_TURN: Gated = Gated {
+    logins: &[LOGIN, SECOND],
+    restless: false,
+    asks: Asks::InTurn(Duration::ZERO),
+};
+/// The same from a timer that is not zero-length, which no bootstrap fires.
+const IN_TIME: Gated = Gated {
+    asks: Asks::InTurn(Duration::from_nanos(1)),
+    ..IN_TURN
+};
+/// The toy whose zero-length timer never ends.
+const ENDLESS: Gated = Gated {
+    logins: &[LOGIN],
+    restless: false,
+    asks: Asks::Endlessly,
 };
 
 impl VenueFactory for Gated {
@@ -124,6 +162,7 @@ impl VenueFactory for Gated {
             inner,
             logins: self.logins,
             restless: self.restless,
+            asks: self.asks,
             pending: Vec::new(),
             opened: None,
             acknowledged: false,
@@ -150,6 +189,7 @@ struct GatedExec {
     inner: Box<dyn ExecCodec>,
     logins: &'static [HttpTag],
     restless: bool,
+    asks: Asks,
     /// The logins asked for and not yet answered 200.
     pending: Vec<HttpTag>,
     opened: Option<StreamId>,
@@ -159,6 +199,22 @@ struct GatedExec {
 impl GatedExec {
     fn authenticated(&self) -> bool {
         self.opened.is_some() && self.acknowledged && self.pending.is_empty()
+    }
+
+    fn login(tag: HttpTag, fx: &mut Effects) {
+        fx.push(Effect::Http {
+            tag,
+            req: HttpRequest {
+                method: HttpMethod::Post,
+                url: WireUrl::plain("https://toy.invalid/login"),
+                headers: Vec::new(),
+                body: WireSlice::plain(Vec::new()),
+            },
+            rpc: None,
+            timeout: Duration::from_secs(5),
+            class: TrafficClass::Safety,
+            charge: RateCharge::one(OpKind::Rest, None),
+        });
     }
 }
 
@@ -193,20 +249,16 @@ impl ExecCodec for GatedExec {
         self.opened = Some(stream);
         self.acknowledged = false;
         self.pending = self.logins.to_vec();
-        for &tag in self.logins {
-            fx.push(Effect::Http {
-                tag,
-                req: HttpRequest {
-                    method: HttpMethod::Post,
-                    url: WireUrl::plain("https://toy.invalid/login"),
-                    headers: Vec::new(),
-                    body: WireSlice::plain(Vec::new()),
-                },
-                rpc: None,
-                timeout: Duration::from_secs(5),
-                class: TrafficClass::Safety,
-                charge: RateCharge::one(OpKind::Rest, None),
-            });
+        let at_once = match self.asks {
+            Asks::InTurn(_) => 1,
+            Asks::AtOnce | Asks::Endlessly => self.logins.len(),
+        };
+        for &tag in self.logins.iter().take(at_once) {
+            GatedExec::login(tag, fx);
+        }
+        if self.asks == Asks::Endlessly {
+            let after = Duration::ZERO;
+            fx.push(Effect::Timer { tag: NEXT, after });
         }
         self.inner.on_open(stream, ctx, fx);
         if self.restless {
@@ -263,6 +315,9 @@ impl ExecCodec for GatedExec {
             return match status {
                 Ok((200, true)) => {
                     self.pending.retain(|&t| t != tag);
+                    if let (Asks::InTurn(after), false) = (self.asks, self.pending.is_empty()) {
+                        fx.push(Effect::Timer { tag: NEXT, after });
+                    }
                     Ok(())
                 }
                 Ok((401, _)) => {
@@ -284,6 +339,16 @@ impl ExecCodec for GatedExec {
     }
 
     fn on_timer(&mut self, tag: TimerTag, ctx: &EncodeCtx, fx: &mut Effects) {
+        if tag == NEXT {
+            match self.asks {
+                Asks::Endlessly => {
+                    let after = Duration::ZERO;
+                    fx.push(Effect::Timer { tag, after });
+                }
+                _ => GatedExec::login(self.pending[0], fx),
+            }
+            return;
+        }
         self.inner.on_timer(tag, ctx, fx);
     }
 
@@ -612,6 +677,33 @@ fn http_replies_answer_the_logins_their_tags_name_in_any_order() {
     assert!(
         what.starts_with("reply 0 (HTTP response) refused by the codec"),
         "{what}"
+    );
+}
+
+/// The bootstrap that authenticates [`IN_TURN`].
+fn in_turn() -> Setup {
+    booting(vec![
+        answered(None, 200, LOGIN),
+        answered(None, 200, SECOND),
+        acknowledged(),
+    ])
+}
+
+#[test]
+fn a_zero_length_timer_is_fired_before_the_next_reply_and_no_longer_one_is() {
+    for (name, check) in THREE {
+        passed(name, run(check, &IN_TURN, in_turn));
+        let what = bootstrap_breach(&failed(name, run(check, &IN_TIME, in_turn)));
+        assert!(what.starts_with("reply 1 is an HTTP response"), "{what}");
+    }
+}
+
+#[test]
+fn a_codec_that_never_stops_asking_for_zero_length_timers_fails_naming_the_bootstrap() {
+    let failure = failed("caps_truthful", run(caps_truthful, &ENDLESS, by_login));
+    assert_eq!(
+        bootstrap_breach(&failure),
+        "the codec, opened, asked for more than 100 zero-length timers in a row"
     );
 }
 

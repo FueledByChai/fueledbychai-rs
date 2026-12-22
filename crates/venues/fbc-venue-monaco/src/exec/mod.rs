@@ -1,8 +1,6 @@
-//! Monaco's order entry, as far as it is built (FBC-7pvr): what it can do ([`caps`], [`limits`]),
-//! each command as one signed HTTP request, and what each answer means ([`MonacoOrders`]).
-//! Nothing uses it yet. The codec that will (its private stream, its resync and the factory's
-//! order entry) is FBC-rpu3's, and until then the factory declares `exec: None` (decision 0180
-//! item 7).
+//! Monaco's order entry: what it can do ([`caps`], [`limits`]), each command as one signed HTTP
+//! request and what each answer means ([`MonacoOrders`]), and the codec that joins them to the
+//! sign-in, the private stream and the resync ([`MonacoExec`], decision 0190).
 //!
 //! # Requests
 //!
@@ -40,10 +38,14 @@
 //!
 //! # Configuration
 //!
-//! [`KEY_LEVERAGE`] and [`KEY_MARGIN_MODE`] ([`FIELDS`]), each required, beside the REST timeout
-//! the rest of the crate reads. The origin comes with the session.
+//! [`KEY_EXEC_MODE`] turns order entry on. With it, [`KEY_LEVERAGE`], [`KEY_MARGIN_MODE`] and
+//! [`KEY_RECHECK_WAIT`] are required ([`FIELDS`]), beside the sign-in's settings and the origins
+//! and REST timeout the rest of the crate reads.
 
+mod account;
+mod book;
 mod caps;
+mod codec;
 mod encode;
 mod order;
 mod reply;
@@ -56,15 +58,19 @@ use fbc_core::{
     VenueOrderId,
 };
 
-pub use crate::config::{KEY_LEVERAGE, KEY_MARGIN_MODE, ORDER_FIELDS as FIELDS};
+pub use crate::config::{
+    KEY_EXEC_MODE, KEY_LEVERAGE, KEY_MARGIN_MODE, KEY_RECHECK_WAIT, MODE_ORDERS,
+    ORDER_FIELDS as FIELDS,
+};
 pub use caps::{caps, limits};
+pub use codec::MonacoExec;
 pub use reply::{Meaning, REFUSALS, Refusal};
 
 use crate::auth::SessionNumber;
 use crate::config::OrderSettings;
 
 /// The stream of the order-entry connection, which carries the private channels: the one a 429's
-/// hold is reported on, and the one the codec's endpoint is to be planned on (FBC-rpu3).
+/// hold is reported on, and the one the codec's endpoint is planned on.
 pub const ORDER_STREAM: StreamId = StreamId(0);
 
 /// The bit every order request's tag has beside its request id. The sign-in's tags have the bit
@@ -153,6 +159,18 @@ impl MonacoOrders {
     /// Whether `tag` is of a request of ours, and so never one of the sign-in's.
     pub fn owns_request(tag: HttpTag) -> bool {
         tag.0 >> 62 == 1
+    }
+
+    /// What the request `tag` names asked for, while it is not answered.
+    fn asked(&self, tag: HttpTag) -> Option<&Asked> {
+        let rpc = RpcId(tag.0 & !ORDER_TAGS);
+        self.awaited.get(&rpc).map(|awaited| &awaited.asked)
+    }
+
+    /// Whether the place of `cid` is still to be answered.
+    fn awaits_place(&self, cid: ClientOrderId) -> bool {
+        let places = |a: &Awaited| matches!(a.asked, Asked::Place { cid: ours, .. } if ours == cid);
+        self.awaited.values().any(places)
     }
 
     /// Whether Monaco has refused a request with `REGION_RESTRICTED`. From then on every place is

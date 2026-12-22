@@ -1,5 +1,5 @@
 //! One order as Monaco's order reads give it (`GetOrderResponse` in its OpenAPI document), read
-//! exactly: for an order query now, and for the resync FBC-rpu3 builds.
+//! exactly: for an order query, the resync and the codec's own reads.
 //!
 //! Every property of it is nullable, and `null` is read as a property left out: one the snapshot
 //! needs refuses the row, and one it can do without is not stated. Statuses and terminal reasons
@@ -8,10 +8,11 @@
 
 use fbc_core::{
     CancelReason, DecodeError, DecodeScope, InstrumentSpec, RejectKind, Side, TerminalReject,
-    VenueMeta, VenueOrderId, VenueOrderSnapshot, VenueOrderState,
+    Ticks, VenueMeta, VenueOrderId, VenueOrderSnapshot, VenueOrderState,
 };
 use serde_json::Value;
 
+use super::account::Origin;
 use crate::md::canonical_uuid;
 use crate::md::json::{Obj, malformed, positive_size, price, size, text};
 
@@ -69,13 +70,31 @@ pub(super) fn venue_id(
     scope.venue_order_id(id).map_err(|_| malformed(key))
 }
 
-/// The order `row` is, and its `version` as the sequence it is stated at. Refused unless it is a
+/// The limit price `row` states, on `spec`'s grid; none where it states none, or for an order of the
+/// venue's own that is off the grid. Such an order is none of ours, and its fills state their own
+/// price, so refusing it for this one would only lose them.
+pub(super) fn limit(
+    row: &Obj,
+    spec: &InstrumentSpec,
+    origin: Origin,
+) -> Result<Option<Ticks>, DecodeError> {
+    let Some(px) = optional(row, "price", Value::as_str)? else {
+        return Ok(None);
+    };
+    match (price(px, spec, "price"), origin) {
+        (Err(_), Origin::Venue(_)) => Ok(None),
+        (px, _) => px.map(Some),
+    }
+}
+
+/// The order `row` is, placed by `origin`, and its `version` as the sequence it is stated at. Refused unless it is a
 /// perpetual's order on `pair`, the pair of `spec`, with each value exact: a price on its grid, a
 /// quantity in its steps and no more filled than that.
 pub(super) fn read(
     row: &Obj,
     pair: &str,
     spec: &InstrumentSpec,
+    origin: Origin,
     scope: &DecodeScope<'_>,
 ) -> Result<(VenueMeta, VenueOrderSnapshot), DecodeError> {
     if text(row, "tradingPairId")? != pair {
@@ -89,12 +108,10 @@ pub(super) fn read(
         "SELL" => Side::Sell,
         _ => return Err(malformed("side")),
     };
-    let px = optional(row, "price", Value::as_str)?
-        .map(|px| price(px, spec, "price"))
-        .transpose()?;
+    let px = limit(row, spec, origin)?;
     // A limit order states its price and a market order has none.
-    match (text(row, "orderType")?, px) {
-        ("LIMIT", Some(_)) | ("MARKET", None) => {}
+    match (text(row, "orderType")?, px, origin) {
+        ("LIMIT", Some(_), _) | ("LIMIT", None, Origin::Venue(_)) | ("MARKET", None, _) => {}
         _ => return Err(malformed("orderType")),
     }
     let qty = positive_size(text(row, "quantity")?, spec, "quantity")?;

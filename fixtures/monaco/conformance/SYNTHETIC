@@ -1,11 +1,15 @@
-Synthetic market-data frames (decision 0009). Nothing in this directory was received from
-Monaco or belongs to an account.
+Synthetic market-data frames, private frames and answers (decision 0009). Nothing in this directory
+was received from Monaco or belongs to an account.
 
-- Every frame is a copy of one in fixtures/monaco/md/, hand-built in the shapes Monaco
-  publishes for its public WebSocket market data; that directory's README.md cites the source
-  of each shape and its SYNTHETIC file where the values come from. A few have their book_seq,
-  prev_book_seq or timestamp_ms changed to place them in a case's sequence.
-- Every price, size, sequence number and timestamp is a made-up value.
-- No file holds an account id, a wallet address, a key or any other key-shaped value.
+- Every market-data frame is a copy of one in fixtures/monaco/md/, and every private frame and
+  answer of one in fixtures/monaco/private/ or fixtures/monaco/exec/replies/, hand-built in the
+  shapes Monaco publishes; those directories' README.md files cite the source of each shape and
+  their SYNTHETIC files say where the values come from. A few have a sequence number, a time, an
+  id, a side, a price or a size changed to fit a case.
+- The client ids in restart_cid/ and decoder_deterministic/ that are ours are the third and the
+  eighth fbc-core gives the suite's namespace 1 at the instant 0. Those in
+  ids_roundtrip/java_era.txt are made up.
+- Every price, size, fee, balance, sequence number and timestamp is a made-up value.
+- signing_golden/ holds a SYNTHETIC file of its own.
 
 This marker covers fixtures/monaco/conformance/ only. Recorded Monaco frames never go here.

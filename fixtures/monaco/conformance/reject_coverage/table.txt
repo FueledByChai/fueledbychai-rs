@@ -1,0 +1,44 @@
+# What Monaco's documented refusals of an order read as (decision 0181; its errors and error-codes
+# pages, cited in fixtures/monaco/exec/README.md). A refusal with no code is named by its class.
+#
+# Left out, each held in tests/exec_replies.rs: those that leave the order Unknown (a conflict, a
+# request too large, a 5xx that may have been applied), the refusals with a 401, of the session,
+# which ends the connection, and of another account's order, the rate limit's, which holds back the
+# placements after it, and the coded form of one whose code is its class's name. The region's comes
+# last, since no place is sent after it.
+BAD_REQUEST                          Other
+INVALID_ORDER                        Other
+INSUFFICIENT_BALANCE                 Margin
+INSUFFICIENT_LOCKED_BALANCE          Margin
+BALANCE_NOT_FOUND                    Margin
+INSUFFICIENT_LIQUIDITY               Other
+POST_ONLY_WOULD_CROSS                PostOnlyWouldCross
+SELF_TRADE_NOT_ALLOWED               Other
+MARGIN_MODE_CONFLICT                 Other
+CROSS_MARGIN_NOT_ALLOWED             Other
+ORDER_CAP_EXCEEDED                   Other
+INVALID_TRADING_PAIR                 Other
+INVALID_UUID                         Other
+EXCEEDS_LIMIT                        InvalidQty
+EXCEEDS_DAILY_LIMIT                  InvalidQty
+QUANTITY_EXCEEDED                    InvalidQty
+ORDER_EXPIRED                        Other
+PRICE_MISMATCH                       InvalidPrice
+LIQUIDATION_ACCOUNT_NOT_LIQUIDATING  Other
+FORBIDDEN                            Other
+APPLICATION_INACTIVE                 VenueMode(ReduceOnly)
+ACCOUNT_DEACTIVATED                  VenueMode(Halted)
+ADDRESS_RESTRICTED                   VenueMode(Halted)
+ACCOUNT_RESTRICTED                   VenueMode(Halted)
+NOT_FOUND                            Other
+ORDER_NOT_FOUND                      NotFound
+TRADING_PAIR_NOT_FOUND               Other
+USER_NOT_FOUND                       Other
+APPLICATION_NOT_FOUND                Other
+COPY_RELATIONSHIP_NOT_FOUND          Other
+VALIDATION_ERROR                     Other
+MARKET_UNAVAILABLE                   VenueMode(Halted)
+OVERLOADED                           RateLimited { retry_after: None }
+ORDER_SUBMISSION_CAPACITY_EXCEEDED   RateLimited { retry_after: None }
+OPERATIONS_BLOCKED                   VenueMode(CancelOnly)
+REGION_RESTRICTED                    Unsupported

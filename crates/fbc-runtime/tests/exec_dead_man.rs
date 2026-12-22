@@ -79,9 +79,9 @@ use fbc_core::{
     EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, FieldSpec, HttpFailure,
     HttpPlan, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentSpecDraft,
     LimitScope, MdCodec, NonceBlock, NonceSource, NotSentReason, OpKind, PathStamps, RateLimit,
-    RawFrame, RpcId, Secrets, SpecTable, StreamId, SubmitHandle, Subscription, SymbolError, TagSet,
-    TimerTag, VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta,
-    VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl, encode_cid,
+    RawFrame, RpcId, Secrets, SpecTable, SpeedBump, SpeedBumpScope, StreamId, SubmitHandle,
+    Subscription, SymbolError, TagSet, TimerTag, VenueCaps, VenueCommand, VenueConfig, VenueError,
+    VenueFactory, VenueMeta, VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl, encode_cid,
 };
 use fbc_journal::{
     JournalReader, JournalWriter, Record, RedactionKey, SinkConfig, WriterThread, journal_queue,
@@ -149,6 +149,7 @@ enum Ending {
 struct DeadManToy {
     limits: Option<Vec<RateLimit>>,
     lifetime: Option<Duration>,
+    bump: Option<SpeedBump>,
     fault: Option<Fault>,
     calls: Arc<Mutex<Vec<Call>>>,
     plans: AtomicUsize,
@@ -173,6 +174,14 @@ impl DeadManToy {
     fn living(lifetime: Duration) -> &'static DeadManToy {
         Box::leak(Box::new(DeadManToy {
             lifetime: Some(lifetime),
+            ..DeadManToy::default()
+        }))
+    }
+
+    /// The venue holding the orders `applies_to` says for `delay` before they can rest.
+    fn holding(delay: Duration, applies_to: SpeedBumpScope) -> &'static DeadManToy {
+        Box::leak(Box::new(DeadManToy {
+            bump: Some(SpeedBump { delay, applies_to }),
             ..DeadManToy::default()
         }))
     }
@@ -219,6 +228,7 @@ impl VenueFactory for DeadManToy {
         let exec = caps.exec.as_mut().unwrap();
         exec.order.cancel_on_disconnect = dead_man.cancel_on_disconnect;
         exec.max_conn_lifetime = self.lifetime;
+        caps.matching.speed_bump = self.bump;
         if let Some(limits) = &self.limits {
             caps.limits.clone_from(limits);
         }
@@ -1763,6 +1773,65 @@ async fn a_place_whose_own_deadline_may_outlast_the_margin_is_unencodable() {
     run.unwrap();
     drop(thaw);
     assert_eq!(session.counters().margin_refusals, 0);
+}
+
+/// Decision 0190: a venue that holds an order before it can rest may rest it that long after the
+/// request was over, so its declared hold counts toward the margin. With 50 ms of margin past the
+/// toy's 5 s request deadline, a hold of 50 ms is no longer than it and one of 51 ms is; one of
+/// takers alone does not hold the post-only place and batch, and an amend says nothing of its
+/// order's flag. A cancel goes out in each.
+#[tokio::test(start_paused = true)]
+async fn a_place_the_venue_may_hold_past_the_margin_is_unencodable() {
+    use SpeedBumpScope::{AllButCancels, Everything, TakersOnly};
+    let no = Err(NotSentReason::Unencodable);
+    for (held, scope, refused) in [
+        (ms(50), AllButCancels, [false; 3]),
+        (ms(51), AllButCancels, [true; 3]),
+        (ms(51), Everything, [true; 3]),
+        (ms(51), TakersOnly, [false, false, true]),
+        (secs(60), AllButCancels, [true; 3]),
+    ] {
+        let thaw = freeze();
+        let mut server = Stub::start().await;
+        let venue = DeadManToy::holding(held, scope);
+        let dead_man = settings(secs(30), secs(10), ms(5_050));
+        let config = config(
+            venue,
+            &server.url(),
+            Some(dead_man),
+            Some(authority(&[INST_A])),
+        );
+        let (mut session, control, orders, keep) = keep_session(config);
+        let log = Rc::clone(&keep.log);
+        let mut oms = Oms::armed();
+        let script = async move {
+            let mut peer = server.accept().await;
+            ready(&mut peer, &orders, 1, &[]).await;
+            let rpcs = [
+                orders.submit(oms.place()).unwrap(),
+                orders.submit(oms.batch(2)).unwrap(),
+                orders.submit(oms.amend()).unwrap(),
+            ];
+            let cancel = orders.submit(oms.cancel()).unwrap();
+            let got = receipts(&log, &rpcs).await;
+            for (got, refused) in got.iter().zip(refused) {
+                assert_eq!(*got == no, refused, "{held:?} {scope:?} {got:?}");
+                assert!(refused || got.is_ok(), "{held:?} {scope:?} {got:?}");
+            }
+            for _ in refused.iter().filter(|refused| !**refused) {
+                peer.recv().await;
+            }
+            let written = peer.recv().await;
+            assert!(is(&written, "cancel", cancel), "{written}");
+            churn().await;
+            assert!(peer.quiet());
+            drop(control);
+            while peer.next().await.is_some() {}
+        };
+        let (run, ()) = tokio::join!(session.run(), script);
+        run.unwrap();
+        drop(thaw);
+    }
 }
 
 /// Clause 10, the authority: one naming only the second market, a place, a batch and an amend on

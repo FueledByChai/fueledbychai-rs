@@ -277,7 +277,8 @@
 //! the nonce source and the codec may take their time: one held only then is refused and counted
 //! the same way, charged nothing and not written, its nonces left reserved. A place, a batch item
 //! or an amend on a market the authority does not name, or whose own request deadline may be
-//! longer than the margin, is `NotSent(Unencodable)`. Cancels are never held. An accepted refresh
+//! longer than the margin, the time the venue declares it may hold the order added (decision
+//! 0190), is `NotSent(Unencodable)`. Cancels are never held. An accepted refresh
 //! covers every order on its market, so an order resting from an earlier epoch on a market the
 //! authority names holds nothing; one on a market it does not name is covered by no timer, and the
 //! handler is told it as unprotected (FBC-nvxn's quarantine, below).
@@ -510,9 +511,9 @@ use fbc_core::{
     EncodeCtx, EncodeReceipt, Envelope, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpResponse,
     HttpTag, Inbound, InboundSpans, KernelRxNs, MonoNs, Namespace, NonceBlock, NonceRefused,
     NonceSource, NotSentReason, OrderCaps, PathStamps, RawFrame, RpcCall, RpcId, Secrets,
-    SpecTable, Stamp, StreamId, SubmitHandle, Support, TimerTag, TrafficClass, VenueCaps,
-    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderSnapshot, WallNs,
-    dispatch,
+    SpecTable, SpeedBumpScope, Stamp, StreamId, SubmitHandle, Support, TimerTag, TrafficClass,
+    VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderSnapshot,
+    WallNs, dispatch,
 };
 use fbc_journal::{ControlEvent, NonceSourceId, Record};
 use futures_util::stream::FuturesUnordered;
@@ -2413,15 +2414,16 @@ impl<H: ExecHandler> ExecSession<H> {
                 .on_submitted(not_sent(NotSentReason::RateBudget));
             return Ok(true);
         }
-        // Behind a dead-man timer a place, a batch or an amend whose own request deadline may
-        // outlast the margin is not sent (decision 0182 item 5).
+        // Behind a dead-man timer a place, a batch or an amend whose own request deadline, with
+        // the venue's hold after it, may outlast the margin is not sent (decisions 0182 item 5
+        // and 0190).
         let bounds = Bounds {
             at: None,
             longest: self
                 .dead_man
                 .as_ref()
                 .filter(|_| places(cmd))
-                .map(|plan| plan.margin),
+                .map(|plan| plan.margin.saturating_sub(bumped(cmd, &self.caps))),
         };
         let http = over_http(cmd, covers_any_connection(&self.caps));
         let encoded = self.encode(cmd, class, http, rpc, key, bounds);
@@ -3497,6 +3499,26 @@ fn outlasts(fx: &Effects, rpc: RpcId, longest: Option<Duration>) -> bool {
         Effect::Http { timeout, .. } => *timeout > longest,
         _ => false,
     })
+}
+
+/// How long the venue may hold `cmd`, a place, a batch or an amend, before it can rest: its
+/// declared speed bump, unless that holds takers alone and `cmd` can only rest. An order held is on
+/// no book, so a cancel or a dead-man timer that acts meanwhile does not reach it, and it comes to
+/// rest after them (decision 0190).
+fn bumped(cmd: &VenueCommand, caps: &VenueCaps) -> Duration {
+    let Some(bump) = caps.matching.speed_bump else {
+        return Duration::ZERO;
+    };
+    let rests = match cmd {
+        VenueCommand::Place(order) => order.post_only,
+        VenueCommand::PlaceBatch(orders) => orders.iter().all(|order| order.post_only),
+        // It does not say whether its order is post-only.
+        _ => false,
+    };
+    if bump.applies_to == SpeedBumpScope::TakersOnly && rests {
+        return Duration::ZERO;
+    }
+    bump.delay
 }
 
 /// Whether `cmd` may be carried as one HTTP request (decisions 0081 and 0181 item 1). A place, a

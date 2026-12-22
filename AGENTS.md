@@ -395,9 +395,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   ingest stamp to write done, off Linux read from the session's journal and labelled so),
   `crates/venues/fbc-venue-hibachi` with its market-data-only factory, discovery, caps,
   `/ws/market` codec (0129) and status poll (0130) and its offline signer (`src/sign`, built
-  from `Secrets` by `src/auth`), `crates/venues/fbc-venue-monaco` with its market-data-only
-  factory, discovery and public `/ws` codec (0180) and its signer and delegated agent's sign-in
-  (`src/sign`, `src/auth`, 0184), which nothing uses yet, `crates/fbc-live` with its link, its
+  from `Secrets` by `src/auth`), `crates/venues/fbc-venue-monaco` with its factory, discovery and
+  public `/ws` codec (0180), its signer and delegated agent's sign-in (`src/sign`, `src/auth`,
+  0184) and its order entry, on Monaco's testnet alone (`src/exec`, 0190), `crates/fbc-live` with its link, its
   classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
   check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
   `src/reconcile.rs`, the samples' glue moved there, 0155) and its Exit path (`src/exit.rs`,
@@ -683,7 +683,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     market's protection has ended, a place, a batch with an item there or an amend is
     `NotSent(Disconnected)`, counted (`ExecCounters::unready_refusals`, `margin_refusals`;
     `ExecOrders::may_place` and `may_place_on` read the same), one on a market the authority
-    does not name or whose own request deadline may outlast the margin `NotSent(Unencodable)`,
+    does not name, or whose own request deadline with the venue's declared `speed_bump.delay` after
+    it may outlast the margin, `NotSent(Unencodable)` (0190; a post-only place or batch exempt where
+    the hold is of takers alone),
     the market judged as the command's turn comes, before its nonce is reserved, and again once
     it is encoded, so one whose nonce source or codec took until the margin is refused and
     counted the same way, charged nothing and not written, its nonce left reserved, while the
@@ -2375,8 +2377,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     and hands over an initialized `HibachiSigner` (`auth::order_signer`), which no codec calls
     yet (FBC-x7bi); held to the Java oracle's vectors and the docs' worked examples in
     `fixtures/hibachi/signing/`, with no key or signed payload in a log line or error
-    (`tests/no_leak.rs`)), and `crates/venues/fbc-venue-monaco` (market data only, FBC-0b29 and
-    FBC-e25h, decision 0180: `exec: None` and `Readiness::Record` caps in `src/caps.rs` citing
+    (`tests/no_leak.rs`)), and `crates/venues/fbc-venue-monaco` (market data, FBC-0b29 and
+    FBC-e25h, decision 0180, and order entry where `monaco.exec.mode` turns it on, FBC-rpu3, below:
+    `Readiness::Record` caps in `src/caps.rs`, `exec: None` without that key, citing
     Monaco's pages: the `depth` book (1,000 levels a side, `Capped` at its 100 ms batches, `PrevId`
     continuity, not windowed, no REST anchor, bracket-only), the `bbo` touch (`Cadence::Unknown`,
     its own sequence, `ExchTsKind::MatchingEngine`, its `timestamp_ms` the exchange's time of the
@@ -2388,13 +2391,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     deployment maximum, 100 ms (50 ms today, set per deployment and reported by no endpoint), as
     `SpeedBumpScope::AllButCancels`, which overstates it since post-only orders, RFQ and the
     operator's closes are not held either; self-trade prevention across a wallet's accounts
-    (`StpScope::Owner`); no rate limit for its public reads; of the six
-    keys `src/config.rs` reads, the four in the factory's schema (the other two are order entry's,
-    below), `monaco.rest_url` (`https://`, or `http://` to a loopback host only, then
-    `host[:port]` and nothing more), `monaco.rest_timeout` (whole milliseconds, zero refused),
+    (`StpScope::Owner`); no rate limit for its public reads; of the
+    keys `src/config.rs` reads, the four of market data, `monaco.rest_url` (`https://`, or
+    `http://` to a loopback host only, then `host[:port]` and nothing more), `monaco.rest_timeout` (whole milliseconds, zero refused),
     `monaco.ws_url`
     (`wss://`, or `ws://` to a loopback host only, the same shape) and `monaco.resubscribe_wait`
-    (whole milliseconds, zero refused), each required with no default and no host in its source;
+    (whole milliseconds, zero refused), each required with no default, no host in its source but the testnet's;
     `plan_md` (`src/md/`, FBC-e25h) one connection to `/ws` on that origin, nothing for an empty
     set, a set past 341 subscriptions or 1,024 channels split by whole markets, every subscription
     checked first; and the codec `MonacoMd`, each market named by its pair's UUID:
@@ -2465,8 +2467,7 @@ holds two of them for one pull request. The rules after the three roles bind all
     `tests/md_topics.rs`), the named conformance suite on `fixtures/monaco/conformance/`
     (`tests/conformance.rs`), and a stub test on a paused clock with decoder replay of its journal
     (`tests/md_stub.rs`, `fbc-runtime`, `fbc-conformance`, `fbc-journal`, `fbc-book` and tokio as
-    dev-dependencies); and, for order entry, which nothing the factory builds uses yet (FBC-rpu3's
-    will; `src/exec`, below, signs with `auth::Session`), its signer and its sign-in (FBC-z72t,
+    dev-dependencies); and, for order entry (`src/exec`, below, signs with `auth::Session`), its signer and its sign-in (FBC-z72t,
     0184), both review paths: `src/sign`, pure, the session seed (refused when it is zeros or the
     wallet's key) and the ed25519 session key it derives per
     role and sign-in instant (`ed25519-dalek`, pinned exactly), the agent wallet's secp256k1 key
@@ -2475,8 +2476,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     signature or address in a `Debug`; and `src/auth`, which reads the two credentials from
     `Secrets` and four settings of its own (`auth::FIELDS`: the owner's id, the client id, the
     refresh lead, longer than the REST timeout and the wait together, and the wait before another
-    try; none in the factory's schema, which will list them with order entry), and whose
-    `SignInCycle` an `ExecCodec` will drive: the four rounds (challenge, verify, owners, delegated
+    try; in the factory's schema), and whose
+    `SignInCycle` `src/exec`'s codec drives: the four rounds (challenge, verify, owners, delegated
     session) and the refresh as `Effect::Http`, each built from the context of a timer's firing or
     of the opening, one request or timer waited for at a time under tags with the top bit set; the
     wallet signing only a message of at most 4,096 bytes that names the sign-in's own session key,
@@ -2495,8 +2496,7 @@ holds two of them for one pull request. The rules after the three roles bind all
     (`tests/signing.rs`) and `fixtures/monaco/auth/` (`tests/auth.rs`, a replay on blanked answers
     included), with no secret, signature, key, address or nonce in a log line, error or printed
     form, and the owner's id in one printed request alone (`tests/no_leak.rs`); and, in `src/exec`
-    (FBC-7pvr, 0180 to 0182), used by nothing yet, since the factory keeps `exec: None` until
-    FBC-rpu3's codec, private stream and resync: what its order entry will declare (`exec::caps`:
+    (FBC-7pvr, 0180 to 0182): what its order entry declares (`exec::caps`:
     limit orders, GTC or IOC, post-only and reduce-only, no amend, batch or cancel-all, cancels and
     queries by venue id alone and never before the acknowledgement, a `DeadMan` timer of 5 s to
     900 s; `exec::limits`: the account's place, risk-reduction and read budgets and the client's
@@ -2517,7 +2517,34 @@ holds two of them for one pull request. The rules after the three roles bind all
     every later place and nothing else, which no later answer lifts; and a 401 naming the session
     refused unless the order is another account's; held to `fixtures/monaco/exec/`
     (`tests/exec_encode.rs`, its goldens matched byte for byte, and `tests/exec_replies.rs`, through
-    an fbc-oms registry and a real `RateLimiter`, `fbc-oms` a dev-dependency)).
+    an fbc-oms registry and a real `RateLimiter`, `fbc-oms` a dev-dependency); and the codec that
+    joins them (FBC-rpu3, 0190), `exec::MonacoExec`, which the factory builds only where
+    `monaco.exec.mode` is `orders` and each origin is Monaco's testnet host or a loopback one,
+    any other refused by its key (`config::order_entry`, `tests/factory.rs`), with a second key of
+    its own, `monaco.recheck_wait`: one connection to `/ws`, on one session an epoch, authenticated
+    once `orders`, `positions` and `account` each have a snapshot or Monaco's word that it cannot
+    read one, a refused or replaced session or a sign-in that will not pass asking for a reconnect;
+    each trade reported once by its id (`exec/book.rs`), live from an event of one trade, and
+    read from the trade history by the order's id, replayed, for an event of several or any an order
+    states filled that no event gave, one between two orders of ours counting once; origin
+    LIQUIDATION and ADL the venue's own fills (0120); a resync of the open orders, the open positions
+    and, the epoch's first, the trade history to a minute before the last known fill, page by page,
+    an on-demand one served without the history (0171), a list that fills its page or states a longer
+    total refused, and the three lists read once more the snapshot's lag bound after the epoch's
+    first, reporting no resync, only what they add, since the first may be from before the stream was
+    live; what an order whose placement was not heard still lacks in a read that long after the first
+    taken for what it carried over from one it replaced; each order held open that a snapshot leaves
+    out, not held that a later reading lists, or whose cancel was refused but for its rate, read by its
+    id one read at a time, ended only by its row, and read again after `monaco.recheck_wait`
+    until a read made the snapshot's lag bound (10 s) after the first says that it rests; a closed
+    position flat and never opened again, one a reading leaves out closed unless the stream stated it
+    on this connection, a market's position the sum of its open ones; a balance only with one margin
+    account and one settlement asset; ids and refusal messages kept in clear; no Test Connection
+    and no consumer account bound; its test driver `tests/wire/`, held in `tests/exec_codec.rs` (the
+    margin rule of 0190 through the kit's `two_phase_ack` among them) to
+    `fixtures/monaco/private/`, and in `tests/no_leak.rs`; the named suite passes but
+    `amend_ack`, `mixed_batch` and `legacy_symbols`, which its caps leave nothing to check, its live
+    checks over the stub's HTTP orders behind the dead-man timer).
   - Dependency direction (design §3): `fbc-core`, `fbc-book`, `fbc-oms`, `fbc-journal` and
     `fbc-sim` never depend on a venue crate; a venue crate depends on `fbc-core` and protocol
     crates only. Nothing here depends on the private consumer. `scripts/check-deps.sh` holds
@@ -2561,7 +2588,11 @@ holds two of them for one pull request. The rules after the three roles bind all
   `fixtures/monaco/md/` (marked `SYNTHETIC`) holds hand-built `/ws` frames, one per file, in the
   shapes Monaco's WebSocket and market-data channel pages give, on the pairs of
   `fixtures/monaco/rest/`, its README citing each shape; and `fixtures/monaco/conformance/`
-  (marked `SYNTHETIC`) the conformance suite's cases built from them.
+  (marked `SYNTHETIC`) the conformance suite's cases built from them and from the private frames,
+  its `signing_golden/` (a `SYNTHETIC` of its own) written by `oracle.py` in 0189's form.
+  `fixtures/monaco/private/` (marked `SYNTHETIC`) holds hand-built private frames and the trade
+  and position lists, one per file, in the shapes of Monaco's account-channel page and OpenAPI
+  document, its README citing each.
   `fixtures/monaco/signing/` (marked `SYNTHETIC`) holds the published vectors Monaco's signer is
   held to (Monaco's worked example, RFC 8032's ed25519 vectors, web3.js's EIP-191 signature and
   EIP-55's addresses) and 0184's derivation on a synthetic seed, written by `oracle.py` with

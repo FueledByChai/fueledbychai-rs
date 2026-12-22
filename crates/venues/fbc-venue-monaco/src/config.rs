@@ -1,13 +1,11 @@
 //! The configuration Monaco reads: where its REST API is, how long a request to it waits, where
-//! its market-data WebSocket is, and how long the market-data codec waits for the snapshot a
-//! resubscribe of its own asks for. Every key is required and none has a default, so no host is
-//! written in the crate's source: Monaco's testnet and mainnet hosts are named in the fixture
-//! READMEs (`fixtures/monaco/rest/README.md`, `fixtures/monaco/md/README.md`) and used as
-//! configuration values in the tests.
+//! its WebSocket is, and how long the market-data codec waits for the snapshot a resubscribe of
+//! its own asks for. Each of these is required and none has a default. The only hosts written in
+//! the crate's source are the testnet's, for the guard below.
 //!
-//! The two settings of an order, its leverage and margin mode, are read here too
-//! ([`OrderSettings`]), for [`exec`](crate::exec) alone: the factory's schema lists neither while
-//! it builds no order entry (decision 0180 item 7).
+//! Order entry is off unless [`KEY_EXEC_MODE`] turns it on. Then an order's settings are required
+//! too ([`OrderSettings`]), and both origins must be Monaco's testnet or this machine
+//! ([`order_entry`]).
 
 use core::time::Duration;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -26,9 +24,9 @@ pub const KEY_REST_URL: &str = "monaco.rest_url";
 /// How long a request to the REST API waits for its answer, in whole milliseconds (`5000ms`;
 /// zero refused).
 pub const KEY_REST_TIMEOUT: &str = "monaco.rest_timeout";
-/// The market-data WebSocket origin: scheme, host and optional port, nothing more. `wss://`, or
-/// plain `ws://` to a loopback host for a test stub. The one market-data connection is `/ws` on
-/// it (Monaco's WebSocket API page, <https://docs.0xmonaco.com/reference/websockets.md>,
+/// The WebSocket origin: scheme, host and optional port, nothing more. `wss://`, or plain `ws://`
+/// to a loopback host for a test stub. Every connection, market data's and order entry's, is to
+/// `/ws` on it (Monaco's WebSocket API page, <https://docs.0xmonaco.com/reference/websockets.md>,
 /// Endpoint, and its testnet page, <https://docs.0xmonaco.com/testnet.md>, Endpoints).
 pub const KEY_WS_URL: &str = "monaco.ws_url";
 /// How long the market-data codec waits, after it unsubscribes and subscribes a book, touch or
@@ -38,7 +36,8 @@ pub const KEY_WS_URL: &str = "monaco.ws_url";
 /// runtime's rate limiter may drop the resubscribe itself, so the wait is the consumer's.
 pub const KEY_RESUBSCRIBE_WAIT: &str = "monaco.resubscribe_wait";
 
-pub(crate) const SCHEMA: &[FieldSpec] = &[
+/// Every key but the sign-in's and an order's.
+const MARKET_DATA: &[FieldSpec] = &[
     FieldSpec {
         key: KEY_REST_URL,
         scope: ConfigScope::Process,
@@ -57,8 +56,8 @@ pub(crate) const SCHEMA: &[FieldSpec] = &[
         key: KEY_WS_URL,
         scope: ConfigScope::Process,
         unit: FieldUnit::Dimensionless,
-        doc: "market-data WebSocket origin (wss://host[:port], or ws:// to a loopback host for a \
-              test stub); the market-data connection is /ws on it",
+        doc: "WebSocket origin (wss://host[:port], or ws:// to a loopback host for a test stub); \
+              every connection, market data's and order entry's, is to /ws on it",
     },
     FieldSpec {
         key: KEY_RESUBSCRIBE_WAIT,
@@ -84,9 +83,33 @@ pub const KEY_LEVERAGE: &str = "monaco.leverage";
 /// each margin account (the same page).
 pub const KEY_MARGIN_MODE: &str = "monaco.margin_mode";
 
-/// The schema entries of the two order settings, for order entry to list (FBC-rpu3); the factory
-/// does not list them while nothing it builds reads them.
+/// Turns order entry on: [`MODE_ORDERS`], and no other value. Without it the adapter is market data
+/// alone and reads no other key of order entry.
+pub const KEY_EXEC_MODE: &str = "monaco.exec.mode";
+/// The one value of [`KEY_EXEC_MODE`]: orders are sent.
+pub const MODE_ORDERS: &str = "orders";
+/// How long the codec waits before it reads again what a read did not settle, in whole
+/// milliseconds (`2000ms`; zero refused). Monaco's reads lag what it has done, by a time no page
+/// bounds.
+pub const KEY_RECHECK_WAIT: &str = "monaco.recheck_wait";
+
+/// The schema entries of order entry, beside the sign-in's
+/// ([`auth::FIELDS`](crate::auth::FIELDS)).
 pub const ORDER_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        key: KEY_EXEC_MODE,
+        scope: ConfigScope::Account,
+        unit: FieldUnit::Dimensionless,
+        doc: "orders: order entry on, on Monaco's testnet or a loopback host alone; left out: \
+              market data only, no other order-entry key read",
+    },
+    FieldSpec {
+        key: KEY_RECHECK_WAIT,
+        scope: ConfigScope::Process,
+        unit: FieldUnit::Duration,
+        doc: "how long, in whole milliseconds (e.g. 2000ms; zero refused), order entry waits \
+              before it reads again what a read did not settle",
+    },
     FieldSpec {
         key: KEY_LEVERAGE,
         scope: ConfigScope::Account,
@@ -101,6 +124,63 @@ pub const ORDER_FIELDS: &[FieldSpec] = &[
         doc: "the margin mode of every order: isolated or cross",
     },
 ];
+
+/// Every key: market data's, the sign-in's and an order's.
+pub(crate) const SCHEMA: &[FieldSpec] = &{
+    const PARTS: [&[FieldSpec]; 3] = [MARKET_DATA, crate::auth::FIELDS, ORDER_FIELDS];
+    const COUNT: usize = PARTS[0].len() + PARTS[1].len() + PARTS[2].len();
+    let mut all = [MARKET_DATA[0]; COUNT];
+    let (mut part, mut at) = (0, 0);
+    while part < PARTS.len() {
+        let mut i = 0;
+        while i < PARTS[part].len() {
+            all[at] = PARTS[part][i];
+            at += 1;
+            i += 1;
+        }
+        part += 1;
+    }
+    all
+};
+
+/// Monaco's testnet, by key: its REST and WebSocket hosts
+/// (<https://docs.0xmonaco.com/testnet.md>, Endpoints).
+const TESTNET: [(&str, &str); 2] = [
+    (KEY_REST_URL, "staging.apimonaco.xyz"),
+    (KEY_WS_URL, "ws-staging.apimonaco.xyz"),
+];
+
+/// Whether `cfg` turns order entry on. Refused, naming the key, when it does so on an origin that is
+/// neither Monaco's testnet nor this machine: no order goes to production until FBC-u93h's run on
+/// testnet has measured what the capabilities assume (decision 0190).
+pub(crate) fn order_entry(cfg: &VenueConfig) -> Result<bool, ConfigError> {
+    match cfg.get(KEY_EXEC_MODE) {
+        None => return Ok(false),
+        Some(MODE_ORDERS) => {}
+        Some(_) => {
+            return Err(ConfigError::Invalid {
+                key: KEY_EXEC_MODE,
+                reason: "not `orders`; leave it out for market data alone",
+            });
+        }
+    }
+    let settings = Settings::read(cfg)?;
+    for ((key, testnet), origin) in TESTNET
+        .into_iter()
+        .zip([&settings.rest_origin, &settings.ws_origin])
+    {
+        let host = origin.split_once("://").and_then(|(_, rest)| host_of(rest));
+        let ours = |host: &str| host.eq_ignore_ascii_case(testnet) || is_loopback(host);
+        if !host.is_some_and(ours) {
+            return Err(ConfigError::Invalid {
+                key,
+                reason: "order entry is on, and this is neither Monaco's testnet nor a loopback \
+                         host",
+            });
+        }
+    }
+    Ok(true)
+}
 
 /// The order settings and the REST timeout, read and checked.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -151,7 +231,7 @@ pub(crate) struct Settings {
     pub rest_origin: String,
     /// How long a REST request waits.
     pub rest_timeout: Duration,
-    /// The market-data WebSocket origin, without a trailing slash.
+    /// The WebSocket origin, without a trailing slash.
     pub ws_origin: String,
     /// How long the market-data codec waits for a resubscribe's snapshot.
     pub resubscribe_wait: Duration,

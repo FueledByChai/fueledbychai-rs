@@ -1,0 +1,11 @@
+Synthetic order requests (decision 0009). Nothing in this directory was sent to Monaco or belongs to
+an account.
+
+- Every id is one of fixtures/monaco/exec/requests/, whose SYNTHETIC file says where it comes from;
+  prices, sizes and the instant are made up.
+- The session's public key and every signature are blanked to `2`s, as the journal keeps them, so no
+  file here holds one. The key they stand for derives from the synthetic seed of
+  fixtures/monaco/signing/.
+- oracle.py writes the files; README.md in the directory above says how it was run.
+
+This marker covers fixtures/monaco/conformance/signing_golden/ only.

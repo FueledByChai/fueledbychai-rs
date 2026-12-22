@@ -1,0 +1,26 @@
+{
+  "positions": [
+    {
+      "positionId": "90500000-0000-4000-8000-000000000001",
+      "marginAccountId": "acc00000-0000-4000-8000-000000000001",
+      "tradingPairId": "5f0e0000-0000-4000-8000-000000000001",
+      "side": "SHORT",
+      "size": "0.002",
+      "entryPrice": "62000.5",
+      "markPrice": "62010",
+      "indexPrice": "62009",
+      "unrealizedPnl": "-0.019",
+      "isolatedMargin": "12.4",
+      "leverage": "10",
+      "status": "OPEN",
+      "updatedAt": "2026-09-21T14:13:21.4Z",
+      "riskBucketId": "b0c00000-0000-4000-8000-000000000001",
+      "marginMode": "ISOLATED",
+      "version": 918400,
+      "openedAt": "2026-09-21T14:13:21.4Z",
+      "lifetimeTotalsStatus": "LIFETIME_TOTALS_STATUS_COMPLETE"
+    }
+  ],
+  "nextPageToken": "made-up-token/3==",
+  "total": 1
+}

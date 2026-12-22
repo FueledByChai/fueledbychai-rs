@@ -1,0 +1,17 @@
+Synthetic private frames and account reads (decision 0009). Nothing in this directory was received
+from Monaco or belongs to an account.
+
+- Every file is hand-built in the shape Monaco publishes for it; README.md cites the source of each.
+- Every id is made up and patterned: the owner is 0e0e0000-0000-4000-8000-000000000001, the agent
+  a9e00000-0000-4000-8000-000000000001, orders 0d0e0000-0000-4000-8000-<n>, trades
+  7ade0000-0000-4000-8000-<n>, the position 90500000-0000-4000-8000-000000000001, the margin
+  account acc00000-0000-4000-8000-000000000001, its risk bucket b0c00000-0000-4000-8000-<n> and the
+  application a9900000-0000-4000-8000-<n>. The pairs and the token contract are those of
+  fixtures/monaco/rest/.
+- The address in authenticated.json is that of the synthetic wallet key in
+  fixtures/monaco/signing/derived.tsv.
+- The client id is the one fbc-core gives the first order of the made-up namespace 7 at the instant
+  fixtures/monaco/exec/ is signed at.
+- The prices, sizes, fees, balances, versions and instants are made up.
+
+This marker covers fixtures/monaco/private/ only. Recorded Monaco frames never go here.

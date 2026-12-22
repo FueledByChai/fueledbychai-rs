@@ -1896,9 +1896,9 @@ fn a_setting_or_credential_missing_or_malformed_is_refused_by_its_key() {
     }
 }
 
-/// Order entry will list them (FBC-rpu3); until then the factory neither lists nor reads them.
+/// They are listed always, and read only where order entry is turned on.
 #[test]
-fn the_factory_does_not_list_what_the_sign_in_reads() {
+fn the_factory_lists_what_the_sign_in_reads() {
     use FieldUnit::{Dimensionless, Duration};
     let listed: Vec<_> = FIELDS.iter().map(|f| (f.key, f.scope, f.unit)).collect();
     let expected = [
@@ -1922,9 +1922,10 @@ fn the_factory_does_not_list_what_the_sign_in_reads() {
             field.key
         );
         assert!(field.key.starts_with("monaco."));
-        let listed = Monaco.config_schema().iter().any(|f| f.key == field.key);
-        assert!(!listed, "{}", field.key);
+        let listed = Monaco.config_schema().iter().any(|f| f == field);
+        assert!(listed, "{}", field.key);
     }
+    // They alone turn nothing on.
     assert!(
         Monaco
             .exec_codec(&config(), secrets(&Derived::read()))

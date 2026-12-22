@@ -1,0 +1,21 @@
+{
+  "type": "Event",
+  "channel": "account",
+  "data": {
+    "event_type": "account_update",
+    "user_id": "0e0e0000-0000-4000-8000-000000000001",
+    "data": {
+      "margin_account_id": "acc00000-0000-4000-8000-000000000001",
+      "equity": "1000.00475",
+      "collateral": "1000",
+      "free_collateral": "996.9",
+      "margin_ratio": "0",
+      "maintenance_requirement": "0",
+      "initial_margin_required": "0",
+      "withdrawable_collateral": "1000",
+      "realized_pnl": "0",
+      "updated_at": "2026-09-21T14:13:22Z",
+      "sequence": 42
+    }
+  }
+}

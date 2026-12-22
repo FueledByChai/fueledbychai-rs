@@ -33,7 +33,9 @@ pub struct DeadManSettings {
     /// [`ExecSessionError::RefreshOutlastsInterval`](crate::ExecSessionError::RefreshOutlastsInterval).
     pub interval: Duration,
     /// How long before a market's protection ends it takes no place, batch or amend (item 5): a
-    /// command whose own request deadline is longer is `NotSent(Unencodable)`.
+    /// command whose own request deadline is longer is `NotSent(Unencodable)`, and so is one the
+    /// venue may hold before it rests, where that deadline and the caps' `speed_bump.delay`
+    /// together are longer (decision 0190). Such a refusal is in no count of the session's.
     pub margin: Duration,
 }
 

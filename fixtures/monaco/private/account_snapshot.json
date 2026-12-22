@@ -1,0 +1,19 @@
+{
+  "type": "Snapshot",
+  "channel": "account",
+  "data": [
+    {
+      "margin_account_id": "acc00000-0000-4000-8000-000000000001",
+      "equity": "1000",
+      "collateral": "1000",
+      "free_collateral": "1000",
+      "margin_ratio": "0",
+      "maintenance_requirement": "0",
+      "initial_margin_required": "0",
+      "withdrawable_collateral": "1000",
+      "realized_pnl": "0",
+      "updated_at": "2026-09-21T14:00:00Z"
+    }
+  ],
+  "timestamp": "2026-09-21T14:13:20.9Z"
+}

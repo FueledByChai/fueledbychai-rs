@@ -37,8 +37,11 @@ pub(super) const CLIENT_ID: ClientIdFormat = ClientIdFormat::Alnum {
     charset: Charset::Alphanumeric,
 };
 
-/// What Monaco's order entry can do. The factory declares none of it yet (decision 0180 item 7):
-/// FBC-rpu3 will, once its codec is built on this module.
+/// How far a read may lag what Monaco has done.
+pub(super) const LAG: Duration = Duration::from_secs(10);
+
+/// What Monaco's order entry can do. The factory declares it when order entry is configured
+/// ([`KEY_EXEC_MODE`](super::KEY_EXEC_MODE)).
 pub fn caps() -> ExecCaps {
     let [min_ttl, max_ttl] = TIMER;
     ExecCaps {
@@ -53,11 +56,11 @@ pub fn caps() -> ExecCaps {
             // together, so nothing here can say "GTC with post-only alone", and refusing a form
             // these values declare would make them untrue.
             //
-            // A consumer that sends one must allow for Monaco's hold. A place that is not post-only
-            // waits 50 ms before it is queued, and "a cancel, cancel-all or `cancelAllAfter` that
-            // runs during its hold does not cancel it" [RUNBOOK]. So it can come to rest after the
-            // timer fired, and the dead-man margin must outlast the REST timeout by more than the
-            // hold.
+            // Monaco holds a place that is not post-only before it is queued, for the declared
+            // `matching.speed_bump`, and "a cancel, cancel-all or `cancelAllAfter` that runs during
+            // its hold does not cancel it" [RUNBOOK]. So a place could come to rest after the timer
+            // fired: the session refuses one whose request, with that hold after it, may outlast
+            // the dead-man margin (decision 0190).
             tifs: TagSet::of(&[TifTag::Gtc, TifTag::Ioc]),
             // One public book; no other channel is documented.
             channels: TagSet::of(&[Channel::Public]),
@@ -109,9 +112,9 @@ pub fn caps() -> ExecCaps {
             snapshot_reads: SnapshotReads::Separate,
             // An inference: no page bounds the lag. Ten seconds is well past the second or so the
             // runbook's "retry shortly" suggests, until FBC-u93h measures it.
-            snapshot_lag_bound: Duration::from_secs(10),
-            // FBC-rpu3's, whose codec will serve the resync (decision 0171 item 2).
-            resync_on_demand: Support::Unsupported,
+            snapshot_lag_bound: LAG,
+            // `MonacoExec` serves one asked mid-epoch (decision 0171 item 2).
+            resync_on_demand: Support::Native,
             // `post_only` is "Present only as `true`", and `reduce_only` is on `OrderPlaced`
             // alone [ACCOUNT], so an event without one says nothing of the flag.
             events_echo_flags: false,
