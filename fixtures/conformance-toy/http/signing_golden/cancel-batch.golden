@@ -1,0 +1,5 @@
+POST https://conformance.invalid/order
+
+cancels|rpc=25|n=2
+cancel|i=0|vid=toy-7002|sym=TOYA-PERP|side=B|ts=1759363200000000000|nonce=505|sig=79ee25446e79503a
+cancel|i=1|vid=toy-7003|sym=TOYA-PERP|side=B|ts=1759363200000000000|nonce=506|sig=1d5da04cea7ffaa0

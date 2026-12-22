@@ -12,6 +12,10 @@ A check that reads recorded data reads it from a subdirectory named after the ch
   (`crates/fbc-conformance/tests/toy_setup/mod.rs`, `goldens()`), holding the exact bytes of
   the frame the toy encodes it to, signature included, and the `SYNTHETIC` marker decision 0009
   asks of golden signing vectors. The toy's signer holds no key; its signature is a hash.
+- `http/signing_golden/`: the same for the toy's HTTP form (decision 0181), whose fixture
+  directory is `http/`: each golden holds the one HTTP request the toy encodes the command to, in
+  the form decision 0189 gives (`over_http()` in the same file,
+  `crates/fbc-conformance/tests/suite_golden.rs`).
 - `legacy_symbols/tickers.txt`: Java-era ticker values the toy's own made-up rule reads
   (`X/USDT`); the Java stack never traded the toy, so these stand in for the values a real
   venue's fixtures list from exported Java configurations.

@@ -36,10 +36,8 @@
 //! frames, an epoch's end, a reconnect's last opening answer) held to by a proxy that delivers
 //! the frames it waits for late.
 //!
-//! The checks are run through their public functions rather than `suite!`, whose
-//! `signing_golden` takes each golden command to be written as one frame, which the toy's HTTP
-//! form writes as a request's body instead: a command written over HTTP is not modelled there yet
-//! (FBC-gyzx).
+//! The checks are run through their public functions rather than `suite!`; the toy's HTTP form is
+//! held to its goldens in `tests/suite_golden.rs` (decision 0189).
 //!
 //! And, beside them, settings for a timer stated for the WebSocket toy, which has none, are
 //! refused as its session is built.

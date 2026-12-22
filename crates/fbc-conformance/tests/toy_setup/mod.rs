@@ -1,7 +1,8 @@
 //! What the conformance toy's fixtures (`fixtures/conformance-toy`) assume, shared by the suite's
 //! tests on the toy: its two instruments, a configuration naming only its anchored book
 //! channel's REST base ([`ANCHOR_URL`], FBC-fhk4), no credentials, the golden
-//! commands whose encodings `signing_golden/` holds, its order-entry stream, which the case
+//! commands whose encodings `signing_golden/` holds, and `http/signing_golden/` for its HTTP
+//! form ([`over_http`]), its order-entry stream, which the case
 //! files' frames are handed on, how its order entry answers over the stub server
 //! ([`order_entry`]), no bootstrap: the toy's codec encodes as built, and venue order ids as
 //! its stub spells them ([`venue_order_ids`]).
@@ -33,6 +34,16 @@ pub const FIXTURES: &str = concat!(
 /// `http` lines (FBC-fhk4). It holds no credential.
 pub const ANCHOR_URL: &str = "https://conformance.invalid/anchor";
 
+/// The fixture directory of the toy's HTTP form (decision 0181), holding its `signing_golden`.
+pub const HTTP_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/conformance-toy/http"
+);
+
+/// The REST base the toy's HTTP form posts its golden commands under, never opened. It holds no
+/// credential.
+pub const ORDERS_URL: &str = "https://conformance.invalid";
+
 /// The wall time the goldens are signed at.
 const WALL: i64 = 1_759_363_200_000_000_000;
 
@@ -48,6 +59,18 @@ pub fn assumed() -> Setup {
         bootstrap: None,
         venue_order_ids,
     }
+}
+
+/// What the HTTP form's fixtures assume: the toy's, its batch cancel naming both its orders by
+/// venue id, since an HTTP venue takes no cancel by placement nonce (decision 0181 item 7).
+pub fn over_http() -> Setup {
+    let mut setup = assumed();
+    let batch = setup.goldens.iter_mut().find(|g| g.name == "cancel-batch");
+    batch.expect("the toy's batch cancel").cmd = VenueCommand::CancelMany(vec![
+        cancel(OrderRef::Venue(vid("toy-7002")), None),
+        cancel(OrderRef::Venue(vid("toy-7003")), None),
+    ]);
+    setup
 }
 
 /// The toy's configuration: its anchored book channel's REST base, so its market-data codec

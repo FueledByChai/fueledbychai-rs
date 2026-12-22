@@ -3,8 +3,13 @@
 //! on a ticker the toy's hook cannot parse, naming it. Around them, every other way the two
 //! checks fail or are skipped: no order entry, no golden command, a fixture directory missing
 //! its goldens, its SYNTHETIC marker or a golden file, a stray golden, a bad or repeated
-//! name, a refused command, a command written as two frames or as an HTTP request; and for
-//! tickers, a venue without a rule, a missing, empty or unreadable ticker file.
+//! name, a refused command, a command written as two frames; and for tickers, a venue without a
+//! rule, a missing, empty or unreadable ticker file.
+//!
+//! And FBC-gyzx's (decision 0189): the toy's HTTP form passes `signing_golden` against goldens of
+//! its own, each holding one request; a changed body, path, signature, method or header breaches
+//! every one of them; a credential is held by its place and length alone; and a command written
+//! as a frame and a request, or as two requests, breaches.
 
 mod toy_setup;
 
@@ -13,16 +18,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fbc_conformance::suite::{self, Failure, Golden, Setup, Subject, Verdict};
-use fbc_conformance::toy::{ToyExec, ToyFactory, ToySigner};
+use fbc_conformance::toy::{self, ToyExec, ToyFactory, ToySigner};
 use fbc_core::{
     AccountSummary, AmendWire, AssetKey, CancelWire, ConfigError, CtxCall, DecodeError, Effect,
     Effects, EncodeCtx, EncodeReceipt, EndpointPlan, ExecCodec, ExecEndpoint, ExecSink, FieldSpec,
-    HttpFailure, HttpPlan, HttpTag, Inbound, InboundSpans, InstrumentSpecDraft, MdCodec,
-    NotSentReason, OrderKind, OrderSigner, PathStamps, PlaceWire, RawFrame, RpcId, Secrets, Sig,
-    SignError, SpecTable, StreamId, Subscription, SymbolError, TimerTag, VenueCaps, VenueCommand,
-    VenueConfig, VenueError, VenueFactory,
+    Header, HttpFailure, HttpMethod, HttpPlan, HttpTag, Inbound, InboundSpans, InstrumentSpecDraft,
+    MdCodec, NotSentReason, OrderKind, OrderSigner, PathStamps, PlaceWire, RawFrame, RpcCall,
+    RpcId, Secrets, Sig, SignError, SpecTable, StreamId, Subscription, SymbolError, TimerTag,
+    VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, WireSlice, WireUrl,
 };
-use toy_setup::{FIXTURES, assumed};
+use toy_setup::{FIXTURES, HTTP_FIXTURES, ORDERS_URL, assumed, over_http};
 
 /// Every golden the toy's fixtures hold.
 const GOLDENS: [&str; 5] = ["place", "place-batch", "amend", "cancel", "cancel-batch"];
@@ -38,10 +43,34 @@ enum Codec {
     OneByte,
     /// The toy's codec, writing each frame twice.
     Twice,
-    /// The toy's codec, writing each frame as the body of an HTTP request.
-    OverHttp,
+    /// The toy's HTTP form (decision 0181), each request it writes rewritten.
+    OverHttp(Request),
     /// No codec at all.
     Nothing,
+}
+
+/// How a variant's HTTP form departs from the toy's.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Request {
+    /// The toy's request as it is.
+    Plain,
+    /// The last byte of every signature changed by the signer.
+    OneByte,
+    /// One byte of the body outside its signature changed.
+    Body,
+    /// Another path.
+    Path,
+    /// Another method.
+    Method,
+    /// A header the golden does not hold.
+    Header,
+    /// A key in the path, a session id in the body and a key in a header, each marked and
+    /// written with the character given at the length given.
+    Secrets(char, usize),
+    /// Written twice.
+    Twice,
+    /// Written beside a frame of the same bytes, sent first.
+    AndFrame,
 }
 
 /// The toy with its caps edited by `caps`, its order-entry codec departing as `codec` says,
@@ -64,6 +93,18 @@ impl Variant {
     const fn twisted(codec: Codec) -> Variant {
         Variant {
             codec: Some(codec),
+            ..Variant::TOY
+        }
+    }
+
+    /// The toy's HTTP form, each request rewritten as `how` says.
+    const fn over_http(how: Request) -> Variant {
+        Variant {
+            caps: |caps| {
+                let exec = caps.exec.as_mut().expect("the toy has order entry");
+                exec.order = toy::http_order_caps(exec.order.clone());
+            },
+            codec: Some(Codec::OverHttp(how)),
             ..Variant::TOY
         }
     }
@@ -128,10 +169,20 @@ impl VenueFactory for Variant {
         let codec: Box<dyn ExecCodec> = match codec {
             Codec::Nothing => return None,
             Codec::OneByte => Box::new(ToyExec::new(Box::new(OneByte))),
-            Codec::Twice | Codec::OverHttp => Box::new(Rewritten {
+            Codec::Twice => Box::new(Rewritten {
                 inner: ToyExec::new(Box::new(ToySigner)),
                 how: codec,
             }),
+            Codec::OverHttp(how) => {
+                let signer: Box<dyn OrderSigner> = match how {
+                    Request::OneByte => Box::new(OneByte),
+                    _ => Box::new(ToySigner),
+                };
+                Box::new(Rewritten {
+                    inner: ToyExec::new(signer).orders_over_http(WireUrl::plain(ORDERS_URL)),
+                    how: codec,
+                })
+            }
         };
         Some(Ok(codec))
     }
@@ -173,7 +224,67 @@ impl OrderSigner for OneByte {
     }
 }
 
-/// The toy's codec, its frames rewritten as `how` says.
+/// `effect`, an HTTP request of the toy's, as `how` rewrites it.
+fn rewritten(effect: Effect, how: Request) -> Vec<Effect> {
+    let mut changed = effect.clone();
+    let Effect::Http {
+        req,
+        rpc,
+        timeout,
+        class,
+        charge,
+        ..
+    } = &mut changed
+    else {
+        unreachable!("the toy's HTTP form writes one request");
+    };
+    match how {
+        Request::Plain | Request::OneByte => {}
+        Request::Body => {
+            let mut body = req.body.bytes().to_vec();
+            body[0] = b'X';
+            req.body = WireSlice::plain(body);
+        }
+        Request::Path => req.url = WireUrl::plain(format!("{ORDERS_URL}/orders")),
+        Request::Method => req.method = HttpMethod::Put,
+        Request::Header => req.headers.push(Header {
+            name: "X-Extra",
+            value: "1".to_owned(),
+            redact: false,
+        }),
+        Request::Secrets(c, len) => {
+            let secret = c.to_string().repeat(len);
+            let end = u32::try_from(len).unwrap();
+            let at = u32::try_from(ORDERS_URL.len()).unwrap() + 1;
+            let url = format!("{ORDERS_URL}/{secret}/order");
+            req.url = WireUrl::redacted(url, std::iter::once(at..at + end).collect()).unwrap();
+            let body = [secret.as_bytes(), b"|", req.body.bytes()].concat();
+            req.body = WireSlice::redacted(body, std::iter::once(0..end).collect()).unwrap();
+            req.headers.push(Header {
+                name: "X-Key",
+                value: secret,
+                redact: true,
+            });
+        }
+        Request::Twice => return vec![effect, changed],
+        Request::AndFrame => {
+            let frame = Effect::Send {
+                stream: toy::EXEC_STREAM,
+                frame: req.body.clone(),
+                rpc: rpc.map(|id| RpcCall {
+                    id,
+                    timeout: *timeout,
+                }),
+                class: *class,
+                charge: *charge,
+            };
+            return vec![frame, effect];
+        }
+    }
+    vec![changed]
+}
+
+/// The toy's codec, what it writes rewritten as `how` says.
 struct Rewritten {
     inner: ToyExec,
     how: Codec,
@@ -199,6 +310,12 @@ impl ExecCodec for Rewritten {
     ) -> Result<EncodeReceipt, NotSentReason> {
         let receipt = self.inner.encode(cmd, rpc, specs, ctx, t, fx)?;
         for effect in fx.take() {
+            if let Codec::OverHttp(how) = self.how {
+                for effect in rewritten(effect, how) {
+                    fx.push(effect);
+                }
+                continue;
+            }
             let Effect::Send {
                 stream,
                 frame,
@@ -209,22 +326,6 @@ impl ExecCodec for Rewritten {
             else {
                 unreachable!("the toy writes one frame");
             };
-            if self.how == Codec::OverHttp {
-                fx.push(Effect::Http {
-                    tag: HttpTag(1),
-                    req: fbc_core::HttpRequest {
-                        method: fbc_core::HttpMethod::Post,
-                        url: fbc_core::WireUrl::plain("https://toy.invalid/orders"),
-                        headers: Vec::new(),
-                        body: frame,
-                    },
-                    rpc: rpc.map(|call| call.id),
-                    timeout: core::time::Duration::from_secs(5),
-                    class,
-                    charge,
-                });
-                continue;
-            }
             let send = Effect::Send {
                 stream,
                 frame,
@@ -300,11 +401,16 @@ impl Scratch {
 
     /// A copy of the toy's fixture directory named after `test`.
     fn toy(test: &str) -> Scratch {
+        Scratch::copy(test, FIXTURES, &["signing_golden", "legacy_symbols"])
+    }
+
+    /// A copy of `subs` of the fixture directory `from`, named after `test`.
+    fn copy(test: &str, from: &str, subs: &[&str]) -> Scratch {
         let scratch = Scratch::empty(test);
-        for sub in ["signing_golden", "legacy_symbols"] {
+        for sub in subs {
             let to = scratch.0.join(sub);
             fs::create_dir_all(&to).unwrap();
-            for entry in fs::read_dir(Path::new(FIXTURES).join(sub)).unwrap() {
+            for entry in fs::read_dir(Path::new(from).join(sub)).unwrap() {
                 let from = entry.unwrap().path();
                 fs::copy(&from, to.join(from.file_name().unwrap())).unwrap();
             }
@@ -488,16 +594,124 @@ fn signing_golden_fails_a_golden_command_the_venue_refuses() {
 }
 
 #[test]
-fn signing_golden_fails_a_command_written_as_two_frames_or_over_http() {
-    for codec in [Codec::Twice, Codec::OverHttp] {
-        let variant = Variant::twisted(codec);
-        let failure = failed(signing_golden(&variant, Path::new(FIXTURES), assumed));
+fn signing_golden_fails_a_command_written_as_two_frames_two_requests_or_one_of_each() {
+    for (variant, fixtures, setup) in [
+        (
+            Variant::twisted(Codec::Twice),
+            FIXTURES,
+            assumed as fn() -> Setup,
+        ),
+        (Variant::over_http(Request::Twice), HTTP_FIXTURES, over_http),
+        (
+            Variant::over_http(Request::AndFrame),
+            HTTP_FIXTURES,
+            over_http,
+        ),
+        // Nor does the frame of the two pass for the golden it equals.
+        (Variant::over_http(Request::AndFrame), FIXTURES, over_http),
+    ] {
+        let failure = failed(signing_golden(&variant, Path::new(fixtures), setup));
+        let codec = variant.codec;
         assert_eq!(failure.breaches.len(), GOLDENS.len(), "{codec:?}");
+        for breach in &failure.breaches {
+            assert_eq!(
+                breach.what,
+                "not sent as exactly one frame or exactly one HTTP request, and nothing else \
+                 written",
+                "{codec:?}"
+            );
+        }
+    }
+}
+
+/// FBC-gyzx's done line, its first part.
+#[test]
+fn signing_golden_passes_the_toys_http_form_against_goldens_of_its_own() {
+    let variant = Variant::over_http(Request::Plain);
+    let verdict = signing_golden(&variant, Path::new(HTTP_FIXTURES), over_http).unwrap();
+    let Verdict::Passed { probed, .. } = verdict else {
+        panic!("{verdict:?}");
+    };
+    assert_eq!(probed, GOLDENS.map(|g| format!("golden {g}")));
+}
+
+/// FBC-gyzx's done line, its second part: what a request may not change.
+#[test]
+fn signing_golden_fails_an_http_request_changed_anywhere_naming_every_golden() {
+    let place = fs::read(Path::new(HTTP_FIXTURES).join("signing_golden/place.golden")).unwrap();
+    let head = format!("POST {ORDERS_URL}/order\n\n").len();
+    for (how, at) in [
+        (Request::OneByte, place.len() - 1),
+        (Request::Body, head),
+        // `/order` and `/orders` part where the line ends.
+        (Request::Path, head - 2),
+        // `POST` and `PUT` part at their second letter.
+        (Request::Method, 1),
+        // The header stands where the empty line was.
+        (Request::Header, head - 1),
+    ] {
+        let variant = Variant::over_http(how);
+        let failure = failed(signing_golden(
+            &variant,
+            Path::new(HTTP_FIXTURES),
+            over_http,
+        ));
+        assert_eq!(
+            named(&failure),
+            GOLDENS.map(|g| format!("golden {g}")),
+            "{how:?}"
+        );
+        let place = said(&failure, "golden place");
+        assert!(place.starts_with("as one HTTP request, "), "{place}");
         assert!(
-            said(&failure, "golden cancel").contains("not modelled by signing_golden"),
-            "{codec:?}"
+            place.ends_with(&format!(" at byte {at}")),
+            "{how:?}: {place}"
+        );
+        assert!(!failure.to_string().contains("sig="), "{failure}");
+    }
+}
+
+/// A frame and a request of the same bytes are not one another's golden.
+#[test]
+fn signing_golden_tells_a_frame_from_a_request() {
+    let http = Variant::over_http(Request::Plain);
+    let failure = failed(signing_golden(&http, Path::new(FIXTURES), over_http));
+    assert_eq!(failure.breaches.len(), GOLDENS.len());
+    let failure = failed(signing_golden(
+        &Variant::TOY,
+        Path::new(HTTP_FIXTURES),
+        over_http,
+    ));
+    assert_eq!(failure.breaches.len(), GOLDENS.len());
+}
+
+/// A credential in the URL, a header or the body is held by its place and length: another value
+/// passes, another length does not, and no breach shows it.
+#[test]
+fn signing_golden_holds_a_requests_credentials_by_their_length() {
+    let scratch = Scratch::copy("secrets", HTTP_FIXTURES, &["signing_golden"]);
+    let at = ORDERS_URL.len() + 1;
+    for name in GOLDENS {
+        let file = format!("signing_golden/{name}.golden");
+        let text = fs::read_to_string(scratch.at(&file)).unwrap();
+        let (_, body) = text.split_once("\n\n").unwrap();
+        scratch.write(
+            &file,
+            &format!(
+                "POST {ORDERS_URL}/2222/order\n[redacted url {at}..{}]\n[redacted body 0..4]\n\
+                 [redacted] X-Key: 2222\n\n2222|{body}",
+                at + 4
+            ),
         );
     }
+    for c in ['a', 'b'] {
+        let variant = Variant::over_http(Request::Secrets(c, 4));
+        signing_golden(&variant, &scratch.0, over_http).unwrap();
+    }
+    let variant = Variant::over_http(Request::Secrets('a', 5));
+    let failure = failed(signing_golden(&variant, &scratch.0, over_http));
+    assert_eq!(failure.breaches.len(), GOLDENS.len());
+    assert!(!failure.to_string().contains("aaaaa"), "{failure}");
 }
 
 #[test]

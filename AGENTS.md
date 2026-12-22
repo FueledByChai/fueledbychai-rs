@@ -1119,9 +1119,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     other protection a refresh refused, 0182) and
     `commands_selfcontained` (every amend, cancel and query by each declared reference encoded
     by a fresh codec, alike after it saw the placement), `signing_golden` (each golden command
-    the setup lists, encoded under its own `EncodeCtx` by a fresh codec, is one frame equal to
-    `<fixtures>/signing_golden/<name>.golden`, a directory marked SYNTHETIC with no golden no
-    command names) and `legacy_symbols` (every ticker in
+    the setup lists, encoded under its own `EncodeCtx` by a fresh codec, is one frame or one
+    HTTP request equal to `<fixtures>/signing_golden/<name>.golden`, a request held there as the
+    journal reads it back, its credentials by place and length alone, 0189, the toy's HTTP form
+    passing on goldens of its own in `fixtures/conformance-toy/http/`, `tests/suite_golden.rs`; a
+    directory marked SYNTHETIC with no golden no command names) and `legacy_symbols` (every ticker in
     `<fixtures>/legacy_symbols/tickers.txt` parses through `parse_fbc_common_symbol`; the toy
     reads `X/USDT` by a rule of its own); and the order-entry checks `amend_ack`, `mixed_batch`,
     `unknown_on_timeout`, `resync_after_reconnect` (the stub closes the connection; the
