@@ -139,14 +139,18 @@
 //! before it). The stub then answers each command over HTTP in the order the check plans, as it
 //! would a frame carrying it, taking each before the check sends the next, and each refresh on
 //! its own whenever the session sends one; the frames the session writes after an epoch's
-//! opening are recorded and never answered (decision 0188). A venue whose protection is a
-//! dead-man timer (decision 0182) states the consumer's settings for it ([`Replier::dead_man`]),
-//! which each check hands the session with an authority for the first instrument. One that
-//! states none fails each check saying so, and so does one answering nothing over HTTP, a limit
-//! of this kit, which answers refreshes over HTTP alone. An epoch the session reports ended by a
-//! failed first refresh or a lapsed protection, on any connection epoch, fails the check naming
-//! that epoch, and a first refresh the stub withheld before its epoch took places fails it at
-//! once. Settings stated for a venue with no timer are refused by the session as it is built.
+//! opening are recorded and never answered (decision 0188). The check moves the clock only once
+//! every HTTP exchange the stub accepted is over, its request read and its response read by the
+//! session, but one whose answer is withheld, so no deadline passes while an answer is on its
+//! way; one still on its way at the watchdog fails the check naming it. A venue whose
+//! protection is a dead-man timer (decision 0182) states the consumer's settings for it
+//! ([`Replier::dead_man`]), which each check hands the session with an authority for the first
+//! instrument. One that states none fails each check saying so, and so does one answering
+//! nothing over HTTP, a limit of this kit, which answers refreshes over HTTP alone. An epoch the
+//! session reports ended by a failed first refresh or a lapsed protection, on any connection
+//! epoch, fails the check naming that epoch, and a first refresh the stub withheld before its
+//! epoch took places fails it at once. Settings stated for a venue with no timer are refused by
+//! the session as it is built.
 //! [`caps_truthful`] probes a dead-man venue's refreshes as it probes every other command.
 //! These checks take the venue for the program's life, as fbc-runtime's session does
 //! ([`Subject<'static>`](Subject), which the macro's factory, a constant, gives), build a runtime

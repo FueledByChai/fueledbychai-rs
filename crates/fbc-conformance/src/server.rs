@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
 use fbc_runtime::http::Method;
 
-use crate::routes::{HttpReply, HttpRequest, HttpRouter, Later};
+use crate::routes::{Exchange, HttpReply, HttpRequest, HttpRouter, Later};
 use crate::script::{Frame, Responder, Step, WsScript};
 use crate::serving::{self, Link, Records};
 
@@ -679,35 +679,42 @@ async fn accept_http(
         };
         let Ok((stream, _)) = stream else { return };
         // The connection's slot is taken now, so a slow request keeps its place (Codex
-        // r4177464418).
+        // r4177464418), and its exchange is open from now on, its request still to be read.
         let slot = {
             let mut requests = lock(&requests);
             requests.push(None);
             requests.len() - 1
         };
+        let exchange = routes.exchange();
         let (routes, requests, mut stop) = (routes.clone(), requests.clone(), stop.clone());
         tokio::spawn(async move {
             tokio::select! {
-                _ = serve_http(stream, &routes, &requests, slot) => {}
+                _ = serve_http(stream, &routes, &requests, slot, exchange) => {}
                 _ = stop.changed() => {}
             }
         });
     }
 }
 
-/// Answers one request on `stream`, then closes it.
+/// Answers one request on `stream`, then closes it: its `exchange` open until the client has
+/// closed the connection after reading the response.
 async fn serve_http(
     mut stream: TcpStream,
     routes: &HttpRouter,
     requests: &Mutex<Vec<Option<String>>>,
     slot: usize,
+    exchange: Exchange,
 ) {
     let reply = match read_request(&mut stream).await {
         Some((line, request)) => {
-            lock(requests)[slot] = Some(line);
+            lock(requests)[slot] = Some(line.clone());
             match routes.take(&request) {
-                Some(later) => return answer_later(stream, later).await,
-                None => routes.answer(request),
+                Some(later) => return answer_later(stream, later, exchange).await,
+                None => {
+                    let routed = format!("the request {line}, answered by the setup's routes");
+                    exchange.is(routed);
+                    routes.answer(request)
+                }
             }
         }
         None => HttpReply {
@@ -720,11 +727,19 @@ async fn serve_http(
 
 /// Answers a request taken from the rules once its answer comes, and tells `later` when the
 /// client has closed the connection. A withheld answer writes nothing: the connection is held
-/// until the client gives up on it.
-async fn answer_later(mut stream: TcpStream, later: Later) {
-    match later.reply.await {
-        Ok(Some(reply)) => write_reply(&mut stream, &reply).await,
-        _ => drain(&mut stream).await,
+/// until the client gives up on it, and its `exchange` closes at once, since nothing is on its
+/// way; a given one's closes as the client closes the connection.
+async fn answer_later(mut stream: TcpStream, later: Later, exchange: Exchange) {
+    exchange.is(later.what);
+    match later.reply.await.ok().flatten() {
+        Some(reply) => {
+            write_reply(&mut stream, &reply).await;
+            drop(exchange);
+        }
+        None => {
+            drop(exchange);
+            drain(&mut stream).await;
+        }
     }
     let _ = later.closed.send(());
 }

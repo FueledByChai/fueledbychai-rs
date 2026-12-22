@@ -5,10 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fbc_runtime::http::Method;
 use tokio::sync::oneshot;
+
+use crate::server::lock;
 
 /// A fixed HTTP response.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +186,63 @@ pub(crate) struct Later {
     /// Told once the client has closed the connection: after it read the response, or, for one
     /// withheld, after it gave up on it.
     pub(crate) closed: oneshot::Sender<()>,
+    /// What the request is, as a breach names its exchange ([`Exchanges::open`]).
+    pub(crate) what: String,
+}
+
+/// What an exchange is until its request is read.
+const UNREAD: &str = "a request on a connection the stub accepted, not yet read whole";
+
+/// The HTTP exchanges the stub has accepted and not finished: each from its connection's accept
+/// until the client has closed the connection after reading the response, or until the answer
+/// to come is withheld. The order-entry checks over HTTP move the clock only once none is open
+/// (decision 0188); nothing else reads them.
+#[derive(Clone, Default)]
+pub(crate) struct Exchanges(Arc<Mutex<Open>>);
+
+/// The open exchanges, by the order accepted, each with what it is.
+#[derive(Default)]
+struct Open {
+    next: u64,
+    what: BTreeMap<u64, String>,
+}
+
+impl Exchanges {
+    /// An exchange the stub has just accepted the connection of, open until dropped.
+    fn accepted(&self) -> Exchange {
+        let mut open = lock(&self.0);
+        let id = open.next;
+        open.next += 1;
+        open.what.insert(id, UNREAD.to_owned());
+        Exchange {
+            exchanges: self.clone(),
+            id,
+        }
+    }
+
+    /// What each open exchange is, in the order accepted.
+    pub(crate) fn open(&self) -> Vec<String> {
+        lock(&self.0).what.values().cloned().collect()
+    }
+}
+
+/// An HTTP exchange the stub accepted, open until dropped.
+pub(crate) struct Exchange {
+    exchanges: Exchanges,
+    id: u64,
+}
+
+impl Exchange {
+    /// Says what the exchange is, once its request is read.
+    pub(crate) fn is(&self, what: String) {
+        lock(&self.exchanges.0).what.insert(self.id, what);
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        lock(&self.exchanges.0).what.remove(&self.id);
+    }
 }
 
 type TakeFn = dyn Fn(&HttpRequest) -> Option<Later> + Send + Sync;
@@ -197,6 +256,8 @@ pub struct HttpRouter {
     /// What takes a request before the rules are tried, answering it later: the order-entry
     /// checks' requests carried over HTTP (`suite/carried.rs`).
     take: Option<Arc<TakeFn>>,
+    /// The exchanges of the stub serving it that are open.
+    exchanges: Exchanges,
 }
 
 impl HttpRouter {
@@ -235,6 +296,16 @@ impl HttpRouter {
     /// The answer to come to `request`, when it is taken from the rules.
     pub(crate) fn take(&self, request: &HttpRequest) -> Option<Later> {
         self.take.as_ref().and_then(|take| take(request))
+    }
+
+    /// An exchange the stub serving it has just accepted the connection of, open until dropped.
+    pub(crate) fn exchange(&self) -> Exchange {
+        self.exchanges.accepted()
+    }
+
+    /// The exchanges of the stub serving it that are open.
+    pub(crate) fn exchanges(&self) -> Exchanges {
+        self.exchanges.clone()
     }
 
     fn rule(mut self, method: Option<Method>, pattern: PathPattern, answer: Answer) -> HttpRouter {
@@ -280,7 +351,7 @@ impl From<HttpRoutes> for HttpRouter {
         };
         HttpRouter {
             rules: routes.into_iter().map(fixed).collect(),
-            take: None,
+            ..HttpRouter::default()
         }
     }
 }
