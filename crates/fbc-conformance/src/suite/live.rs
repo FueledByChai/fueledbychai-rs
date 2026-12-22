@@ -16,7 +16,11 @@
 //!
 //! A venue whose setup answers its requests over HTTP ([`Replier::over_http`]) is answered as
 //! `carried.rs` says, by events too: each command taken by the stub before the next is sent,
-//! and its response read, a withheld one at once (decision 0188). A venue whose protection is a
+//! and its response read, a withheld one at once (decision 0188). There each step of the clock
+//! waits until every HTTP exchange the stub accepted is over, its request read and its response
+//! read by the session, a withheld one excepted, so a dead-man refresh the session sends on its
+//! own timer is read before its deadline however late the host delivers its answer; a venue
+//! answered in frames steps at once, as before. A venue whose protection is a
 //! dead-man timer (decision 0182) runs with the setup's settings ([`Replier::dead_man`]) and the
 //! consumer's authority for the setup's first instrument; an epoch the session reports ended by
 //! a failed first refresh or a lapsed protection fails the check, and so does a first refresh
@@ -279,6 +283,7 @@ impl<'s> Live<'s> {
                 sent: Cell::new(0),
                 rates,
                 watchdog: self.watchdog,
+                stalled: RefCell::new(None),
             };
             let script = async {
                 let out = scenario(&mut ctx).await;
@@ -303,6 +308,7 @@ impl<'s> Live<'s> {
                 .into_iter()
                 .collect();
             after.extend(ctx.dead_man_failed());
+            after.extend(ctx.stalled.take());
             let read =
                 matches!(ctx.answering, Answering::Http(_)) || out.is_err() || session_failed;
             if let Some(stopped) = ctx.stopped().filter(|_| read) {
@@ -599,6 +605,9 @@ pub(crate) struct Ctx<'a> {
     rates: RateLimiter,
     /// How long, by the wall clock, a wait lasts before the check fails.
     watchdog: Duration,
+    /// Over HTTP, the breach of what was still on its way when a clock step had waited the
+    /// watchdog for it ([`Ctx::settled`]); the clock steps without waiting from then on.
+    stalled: RefCell<Option<Breach>>,
 }
 
 impl Ctx<'_> {
@@ -881,10 +890,12 @@ impl Ctx<'_> {
 
     /// Moves the clock on, in [`STEP`]s and after [`FINE`] in [`COARSE`] ones, letting the
     /// session run after each, until `done` holds or [`WAIT`] has passed: how far it moved, or
-    /// `None` when `done` never held.
+    /// `None` when `done` never held. Before each step, and before `done` is read, it waits
+    /// until nothing is on its way ([`Ctx::settled`]).
     pub async fn advance_until(&self, done: impl Fn(&Ctx<'_>) -> bool) -> Option<Duration> {
         let mut moved = Duration::ZERO;
         while moved < WAIT {
+            self.settled().await;
             if done(self) {
                 return Some(moved);
             }
@@ -899,19 +910,57 @@ impl Ctx<'_> {
     }
 
     /// Moves the clock on by `by`, in [`STEP`]s and after [`FINE`] in [`COARSE`] ones, letting
-    /// the session run after each.
+    /// the session run after each, and waiting before each until nothing is on its way
+    /// ([`Ctx::settled`]).
     pub async fn advance(&self, by: Duration) {
         let mut moved = Duration::ZERO;
         while moved < by {
             // No further than `by` (Codex r4223839090): a timer due just past it stays unfired.
             let step = if moved < FINE { STEP } else { COARSE };
             let step = step.min(by - moved);
+            self.settled().await;
             tokio::time::advance(step).await;
             moved += step;
             for _ in 0..CHURN {
                 tokio::task::yield_now().await;
             }
         }
+    }
+
+    /// Over HTTP, waits without moving the clock until no HTTP exchange the stub accepted is on
+    /// its way: a request it has not read whole, or an answer to come or not yet read by the
+    /// session, but for one it withholds (`carried.rs`). A deadline then passes only when the
+    /// check moves the clock past it, never while an answer is on its way, however late the host
+    /// or a proxy delivers it (decision 0188). Past the watchdog, what is still on its way is a
+    /// breach of the check, and every step from then on moves at once, so the check never hangs.
+    /// A venue answered in frames does not wait.
+    async fn settled(&self) {
+        let Answering::Http(carrier) = &self.answering else {
+            return;
+        };
+        let stalled = self.stalled.borrow().is_some();
+        // What was on its way when last looked at, for the breach.
+        let seen = RefCell::new(Vec::new());
+        let over = |_: &Ctx<'_>| {
+            let open = carrier.on_their_way();
+            let over = open.is_empty();
+            seen.replace(open);
+            over
+        };
+        if stalled || self.until(over).await {
+            return;
+        }
+        let (open, watchdog) = (seen.take().join("; "), self.watchdog);
+        let what = format!(
+            "before moving the clock on, the check waited the watchdog's {watchdog:?} by the wall \
+             clock for every HTTP exchange the stub accepted to be over, and this was still on \
+             its way: {open}. It moves the clock only once every such exchange is over, its \
+             request read and its response read by the session, but one whose answer the stub \
+             withholds, so that no deadline passes while an answer is on its way (decision \
+             0188); from here on it moved the clock without waiting"
+        );
+        let breach = Breach::new("OrderEntryStub", what);
+        self.stalled.replace(Some(breach));
     }
 
     /// Every outcome the session reported for request `rpc`, in order.

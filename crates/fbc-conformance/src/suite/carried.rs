@@ -22,6 +22,12 @@
 //! A refresh is answered by a task of its own, so no wait of the venue's holds it: the frames
 //! its answer brings are pushed on the connection of the epoch the stub took it on, and dropped
 //! once the venue has moved on to another, then the response is given.
+//!
+//! Every HTTP exchange, a command's, a refresh's and one the setup's router answers alike, is
+//! open from its connection's accept until the client has closed the connection after reading
+//! the response, or until the answer is withheld. The check moves the clock only once none is
+//! open ([`Carrier::on_their_way`]), so no deadline passes while an answer is on its way, however
+//! late the host or a proxy delivers it (decision 0188).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
 use super::stub::{Answer, Carried, HttpAnswer, OverHttp};
-use crate::routes::{HttpReply, HttpRequest, HttpRouter, Later};
+use crate::routes::{Exchanges, HttpReply, HttpRequest, HttpRouter, Later};
 use crate::script::{Frame, Responder, WsScript};
 use crate::server::{lock, panic_text, respond};
 use crate::serving::Pusher;
@@ -68,6 +74,7 @@ impl State {
 /// What the checks read of the stub answering over HTTP.
 pub(crate) struct Carrier {
     state: Arc<Mutex<State>>,
+    exchanges: Exchanges,
 }
 
 impl Carrier {
@@ -99,6 +106,13 @@ impl Carrier {
     /// How many HTTP requests the setup's router answered.
     pub(crate) fn routed(&self) -> usize {
         lock(&self.state).routed
+    }
+
+    /// What each HTTP exchange still on its way is, in the order the stub accepted them: one
+    /// whose request the stub has not read whole, or whose answer is to come or not yet read by
+    /// the session; none whose answer is withheld.
+    pub(crate) fn on_their_way(&self) -> Vec<String> {
+        self.exchanges.open()
     }
 }
 
@@ -163,6 +177,7 @@ pub(crate) fn carried(
     let router = router.taking(move |request| take.take(request));
     let carrier = Carrier {
         state: state.clone(),
+        exchanges: router.exchanges(),
     };
     let venue = Venue {
         epochs,
@@ -194,7 +209,7 @@ impl Take {
         let carried = catch_unwind(AssertUnwindSafe(|| self.http.carries(request)));
         let (reply, response) = oneshot::channel();
         let (closed, heard) = oneshot::channel();
-        match carried {
+        let what = match carried {
             Ok(None) => {
                 lock(&self.state).routed += 1;
                 return None;
@@ -214,6 +229,7 @@ impl Take {
                 };
                 // Once the venue has played to its end nothing receives it: it is withheld.
                 let _ = self.ask.send(asked);
+                format!("command {n}")
             }
             Ok(Some(Carried::Refresh)) => {
                 let answer = answer(&self.http, request, &[Answer::Accept]);
@@ -228,16 +244,19 @@ impl Take {
                 };
                 let (pusher, state) = (self.pusher.clone(), self.state.clone());
                 tokio::spawn(refreshed(answer, conn, reply, pusher, state));
+                format!("a dead-man refresh the stub took on connection {conn}")
             }
             Err(panic) => {
                 let text = panic_text(&*panic);
                 let why = format!("telling what an HTTP request carries panicked: {text}");
                 lock(&self.state).fail(why);
+                "a request whose kind could not be told".to_owned()
             }
-        }
+        };
         Some(Later {
             reply: response,
             closed,
+            what,
         })
     }
 }

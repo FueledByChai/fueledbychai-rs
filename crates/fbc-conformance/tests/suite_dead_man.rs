@@ -13,6 +13,11 @@
 //! no answer over HTTP, an opening answer it refuses, a reply that cannot answer a refresh or a
 //! command, and a reading of what a request carries that panics.
 //!
+//! And that a check moves the clock only once every HTTP exchange the stub accepted is over: a
+//! proxy holding back, by the wall clock, the answers to refreshes, their requests once the stub
+//! has accepted their connections, or the answers to resyncs over REST, fails no check, and one
+//! holding a refresh's answer past the watchdog fails the check naming it, without hanging.
+//!
 //! And what pins the stub's answering over HTTP (decision 0188): toys twisted to post a placement
 //! again on a reconnect, to post an amend again, or to make up a resync on a reconnect, each
 //! failing the check that reads it; the stub taking the check's commands in the order sent
@@ -99,6 +104,12 @@ const LATER: Duration = Duration::from_secs(1);
 
 /// The most a check failing by an event, not at its watchdog, may take by the wall clock.
 const FAST: Duration = Duration::from_secs(10);
+
+/// The watchdog of the check a proxy holds a refresh's answer back from past it.
+const SHORT_WATCHDOG: Duration = Duration::from_secs(2);
+
+/// How long, by the wall clock, a proxy holds back a refresh's answer past [`SHORT_WATCHDOG`].
+const PAST_WATCHDOG: Duration = Duration::from_secs(5);
 
 /// How a toy variant's codec departs from the dead-man toy's.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -828,6 +839,33 @@ fn first_place_late() -> Setup {
     through(point_holding_first_place)
 }
 
+/// Through a proxy holding back the answers to the second, third and fourth refreshes by
+/// [`LATE`].
+fn refresh_answers_late() -> Setup {
+    through(point_answering_refreshes_late)
+}
+
+/// Through a proxy holding back the requests of the second, third and fourth refreshes by
+/// [`LATE`], once the stub has accepted their connections.
+fn refresh_requests_late() -> Setup {
+    through(point_forwarding_refreshes_late)
+}
+
+/// Through a proxy holding back the answer to the second refresh by [`PAST_WATCHDOG`].
+fn refresh_answer_past_the_watchdog() -> Setup {
+    through(point_answering_a_refresh_past_the_watchdog)
+}
+
+/// The dead-man toy resyncing over REST, through a proxy holding back each resync's answer by
+/// [`LATE`].
+fn rest_resyncs_late() -> Setup {
+    let mut setup = dead_man_rest();
+    if let Some(stub) = setup.order_entry.as_mut() {
+        stub.point = point_rest_answering_late;
+    }
+    setup
+}
+
 /// Points the toy at the stub with its socket through a proxy holding back each `Open` event.
 fn point_holding_opens(cfg: &mut VenueConfig, stub: &StubServer) {
     point(cfg, stub);
@@ -952,48 +990,174 @@ fn contains(bytes: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Points the toy at the stub with the base it posts under through a proxy that forwards each
-/// request at once, but for the first placement's, which it forwards [`LATE`] after it read it:
-/// every request after it reaches the stub first unless the check waits for it.
+/// request at once, but for the first placement's, which it connects to the stub only [`LATE`]
+/// after it read it: every request after it reaches the stub first unless the check waits for
+/// it.
 fn point_holding_first_place(cfg: &mut VenueConfig, stub: &StubServer) {
     point(cfg, stub);
+    let held = AtomicBool::new(false);
+    let hold = move |read: &[u8]| {
+        let mut late = Held::default();
+        if contains(read, b"\r\n\r\nplace|") && !held.swap(true, Ordering::SeqCst) {
+            late.connecting = LATE;
+        }
+        late
+    };
+    http_through_proxy(cfg, stub, ORDERS_URL_KEY, hold);
+}
+
+/// How many refresh answers the proxy of [`refresh_answers_late`] held back, over every run.
+static REFRESH_ANSWERS_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// How many refresh requests the proxy of [`refresh_requests_late`] held back, over every run.
+static REFRESH_REQUESTS_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// How many resync answers the proxy of [`rest_resyncs_late`] held back, over every run.
+static RESYNC_ANSWERS_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Points the toy at the stub with the base it posts under through a proxy holding back the
+/// answers to the second, third and fourth refreshes by [`LATE`] once it forwarded them.
+fn point_answering_refreshes_late(cfg: &mut VenueConfig, stub: &StubServer) {
+    point(cfg, stub);
+    let late = Held {
+        answering: LATE,
+        ..Held::default()
+    };
+    let hold = later_refreshes(late, &REFRESH_ANSWERS_HELD);
+    http_through_proxy(cfg, stub, ORDERS_URL_KEY, hold);
+}
+
+/// Points the toy at the stub with the base it posts under through a proxy holding back the
+/// requests of the second, third and fourth refreshes by [`LATE`] once it connected them to the
+/// stub.
+fn point_forwarding_refreshes_late(cfg: &mut VenueConfig, stub: &StubServer) {
+    point(cfg, stub);
+    let late = Held {
+        forwarding: LATE,
+        ..Held::default()
+    };
+    let hold = later_refreshes(late, &REFRESH_REQUESTS_HELD);
+    http_through_proxy(cfg, stub, ORDERS_URL_KEY, hold);
+}
+
+/// Points the toy at the stub with the base it posts under through a proxy holding back the
+/// answer to the second refresh by [`PAST_WATCHDOG`] once it forwarded it.
+fn point_answering_a_refresh_past_the_watchdog(cfg: &mut VenueConfig, stub: &StubServer) {
+    point(cfg, stub);
+    let refreshes = AtomicUsize::new(0);
+    let hold = move |read: &[u8]| {
+        let mut held = Held::default();
+        if refresh(read) && refreshes.fetch_add(1, Ordering::SeqCst) == 1 {
+            held.answering = PAST_WATCHDOG;
+        }
+        held
+    };
+    http_through_proxy(cfg, stub, ORDERS_URL_KEY, hold);
+}
+
+/// Points the toy at the stub, its resync over REST, with its REST base through a proxy holding
+/// back each resync's answer by [`LATE`] once it forwarded it.
+fn point_rest_answering_late(cfg: &mut VenueConfig, stub: &StubServer) {
+    point_rest(cfg, stub);
+    let hold = |read: &[u8]| {
+        let mut held = Held::default();
+        if read.starts_with(b"GET /resync") {
+            RESYNC_ANSWERS_HELD.fetch_add(1, Ordering::SeqCst);
+            held.answering = LATE;
+        }
+        held
+    };
+    http_through_proxy(cfg, stub, toy::REST_URL_KEY, hold);
+}
+
+/// Whether the request read so far is a dead-man refresh.
+fn refresh(read: &[u8]) -> bool {
+    contains(read, b"\r\n\r\ndeadman|")
+}
+
+/// `held` for the second, third and fourth refreshes a proxy reads, each counted in `count`, and
+/// nothing held for any other request: three refreshes in a row unanswered by their deadlines
+/// leave the first one's protection to lapse.
+fn later_refreshes(
+    held: Held,
+    count: &'static AtomicUsize,
+) -> impl Fn(&[u8]) -> Held + Send + Sync + 'static {
+    let refreshes = AtomicUsize::new(0);
+    move |read| {
+        if !refresh(read) || !(1..=3).contains(&refreshes.fetch_add(1, Ordering::SeqCst)) {
+            return Held::default();
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        held
+    }
+}
+
+/// What a request proxy holds back of one request, by the wall clock.
+#[derive(Copy, Clone, Default)]
+struct Held {
+    /// Before it connects to the stub, which sees nothing of the request meanwhile.
+    connecting: Duration,
+    /// Once connected, before it forwards the request: the stub has accepted the connection and
+    /// read nothing of it.
+    forwarding: Duration,
+    /// Once it forwarded the request, before it forwards the response back: the stub has
+    /// answered, and the session read nothing of the answer.
+    answering: Duration,
+}
+
+/// Points the configuration's `key` at a proxy in front of the stub's HTTP endpoint that
+/// forwards each request and its response, holding back of each what `hold` says by what it read
+/// of the request: its head and the start of its body.
+fn http_through_proxy(
+    cfg: &mut VenueConfig,
+    stub: &StubServer,
+    key: &str,
+    hold: impl Fn(&[u8]) -> Held + Send + Sync + 'static,
+) {
     let url = stub.http_url("");
     let upstream: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
-    let held = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(hold);
     thread::spawn(move || {
         for client in listener.incoming() {
             let Ok(client) = client else { return };
-            let held = held.clone();
-            thread::spawn(move || request_proxy(client, upstream, &held));
+            let hold = hold.clone();
+            thread::spawn(move || request_proxy(client, upstream, &*hold));
         }
     });
-    cfg.insert(ORDERS_URL_KEY, &format!("http://{at}"));
+    cfg.insert(key, &format!("http://{at}"));
 }
 
-/// Forwards one request from `client` to `upstream`, and its response back: the first placement
-/// `held` has not seen yet held back by [`LATE`] once read, before it is forwarded.
-fn request_proxy(mut client: TcpStream, upstream: SocketAddr, held: &AtomicBool) {
-    // The request's head and the start of its body, enough to tell a placement.
+/// Whether `read` holds a request's head and enough of its body to tell what it is: its first
+/// eight bytes, or all of it where it is shorter.
+fn told(read: &[u8]) -> bool {
+    let Some(at) = read.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&read[..at]).to_ascii_lowercase();
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length:"));
+    let length: usize = length.and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+    read.len() >= at + 4 + length.min(b"deadman|".len())
+}
+
+/// Forwards one request from `client` to `upstream`, and its response back, holding back what
+/// `hold` says of it once read.
+fn request_proxy(mut client: TcpStream, upstream: SocketAddr, hold: &dyn Fn(&[u8]) -> Held) {
     let mut read = Vec::new();
     let mut chunk = [0u8; 4096];
-    let told = |read: &[u8]| {
-        let at = read.windows(4).position(|w| w == b"\r\n\r\n");
-        at.is_some_and(|at| read.len() >= at + 4 + b"place|".len())
-    };
     while !told(&read) {
         match client.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => read.extend_from_slice(&chunk[..n]),
         }
     }
-    let placement = contains(&read, b"\r\n\r\nplace|");
-    if placement && !held.swap(true, Ordering::SeqCst) {
-        thread::sleep(LATE);
-    }
+    let held = hold(&read);
+    thread::sleep(held.connecting);
     let Ok(mut server) = TcpStream::connect(upstream) else {
         return;
     };
+    thread::sleep(held.forwarding);
     if server.write_all(&read).is_err() {
         return;
     }
@@ -1002,6 +1166,7 @@ fn request_proxy(mut client: TcpStream, upstream: SocketAddr, held: &AtomicBool)
         let _ = io::copy(&mut up_from, &mut up_to);
         let _ = up_to.shutdown(Shutdown::Write);
     });
+    thread::sleep(held.answering);
     let _ = io::copy(&mut server, &mut client);
     let _ = client.shutdown(Shutdown::Both);
 }
@@ -1366,6 +1531,66 @@ fn a_resync_made_up_on_a_reconnect_is_not_taken_for_one() {
 fn the_stub_takes_the_checks_commands_in_the_order_sent_however_late_the_first_reaches_it() {
     let passed = run(suite::reject_coverage, first_place_late);
     assert!(matches!(passed, Ok(Verdict::Passed { .. })), "{passed:?}");
+}
+
+/// Runs `check` under `setup`, which must pass, and says how many requests its proxy held back,
+/// as `count` counts them.
+fn passes_holding(check: Check, setup: fn() -> Setup, count: &AtomicUsize) -> usize {
+    let before = count.load(Ordering::SeqCst);
+    let passed = run(check, setup);
+    assert!(matches!(passed, Ok(Verdict::Passed { .. })), "{passed:?}");
+    count.load(Ordering::SeqCst) - before
+}
+
+#[test]
+fn refresh_answers_late_by_the_wall_clock_are_read_before_the_clock_moves_on() {
+    // Without the wait, the three refreshes after the first go unanswered by their deadlines, and
+    // the protection the first gave lapses (EndCause::DeadManLapsed).
+    for check in [suite::mixed_batch, suite::unknown_on_timeout] {
+        let held = passes_holding(check, refresh_answers_late, &REFRESH_ANSWERS_HELD);
+        assert_eq!(held, 3);
+    }
+}
+
+#[test]
+fn refresh_requests_late_once_accepted_are_waited_for_before_the_clock_moves_on() {
+    // The stub has accepted each connection, and not read the request on it yet.
+    for check in [suite::mixed_batch, suite::unknown_on_timeout] {
+        let held = passes_holding(check, refresh_requests_late, &REFRESH_REQUESTS_HELD);
+        assert_eq!(held, 3);
+    }
+}
+
+#[test]
+fn resync_answers_over_rest_late_are_read_before_the_clock_moves_on() {
+    // Without the wait, the reconnect's resync goes unanswered by its deadline, again and again,
+    // as the check moves the clock on before it counts what the reconnect brought.
+    let held = passes_holding(
+        suite::resync_after_reconnect,
+        rest_resyncs_late,
+        &RESYNC_ANSWERS_HELD,
+    );
+    assert!(held >= 2, "{held}");
+}
+
+#[test]
+fn a_refresh_answer_unread_past_the_watchdog_fails_the_check_naming_it_without_hanging() {
+    let started = Instant::now();
+    let outcome = suite::with_watchdog(SHORT_WATCHDOG, || {
+        run(suite::unknown_on_timeout, refresh_answer_past_the_watchdog)
+    });
+    let took = started.elapsed();
+    assert!(took < FAST, "{took:?}");
+    let Err(failure) = outcome else {
+        panic!("{outcome:?}");
+    };
+    // Named by what it is and the connection the stub took it on.
+    let named = "still on its way: a dead-man refresh the stub took on connection 0.";
+    let stalled = failure
+        .breaches
+        .iter()
+        .any(|b| b.capability == "OrderEntryStub" && b.what.contains(named));
+    assert!(stalled, "{:#?}", failure.breaches);
 }
 
 #[test]

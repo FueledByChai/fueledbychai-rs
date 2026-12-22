@@ -1071,7 +1071,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     script refusing such a responder; and TCP_NODELAY set on every socket either endpoint
     accepts, which no order rests on); and an HTTP/1.1 endpoint with fixed
     responses by path, or answers the order-entry checks give later (a response, or none, the
-    connection then held until the client gives it up); the reconnect-storm script and a check
+    connection then held until the client gives it up), each exchange open from its connection's
+    accept until the client closes it after reading the response, or until its answer is
+    withheld; the reconnect-storm script and a check
     of connection attempts against `ReconnectPacing`; the duplicate-ack and
     silence-after-subscription scripts; venue crates take it as a dev-dependency instead of
     writing their own servers;
@@ -1135,7 +1137,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     plans, counted answered once the session has read its frames and closed the connection after
     its response, or at once when withheld, and each refresh answered on its own, accepted,
     whenever sent, its frames sent on the epoch it was taken on, the frames written after the
-    opening recorded and never answered (`src/suite/carried.rs`); and behind a dead-man timer
+    opening recorded and never answered (`src/suite/carried.rs`), and each step of the clock
+    waiting until no HTTP exchange the stub accepted is open, one still open at the watchdog
+    failing the check naming it; and behind a dead-man timer
     (0182) the setup's settings (`Replier::dead_man`) handed to the session with an authority for
     the first instrument, a setup stating none, or answering nothing over HTTP (a limit of this
     kit), failing each check saying so, an epoch the session reports ended by a failed first
@@ -1143,7 +1147,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     first refresh withheld before its epoch places failing it at once; the conformance toy so
     declared and so answered passing all six, and failing the check that reads it when twisted to
     post a placement or an amend again or to make up a resync, a proxy holding back what the stub
-    sends or takes showing each of the stub's waits holds (`tests/suite_dead_man.rs`); still
+    sends or takes showing each of the stub's waits holds, refreshes' requests and answers and
+    REST resyncs' answers included (`tests/suite_dead_man.rs`); still
     planned: the suite's other checks and the rest of the conformance toy).
   - `crates/fbc-live` (0155): the order-safety glue a live consumer runs beside its order-entry
     sessions, depending on `fbc-core`, `fbc-oms` and `fbc-runtime` only, never on a venue crate

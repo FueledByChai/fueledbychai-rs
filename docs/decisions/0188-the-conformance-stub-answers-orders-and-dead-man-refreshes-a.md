@@ -34,7 +34,10 @@ was built.
   one connection for each request and hands the response on in the poll that drops it. A
   command's frames still go before a barrier, and only then is the response given. A command
   whose response is withheld counts as answered once the stub has read it, so the check may move
-  the clock to its deadline.
+  the clock to its deadline. The check moves the clock only once every request the stub has
+  accepted, a refresh included, has been answered and read: each is on its way from its
+  connection's accept until the client's close, unless its response is withheld. One still on
+  its way at the watchdog fails the check.
 - **A dead-man venue states an HTTP side.** The kit answers refreshes over HTTP alone, because the
   session sends them on its own timer, which no step of a frame's timeline expects. This is a
   limit of the kit, not of 0181 or 0182. A venue refreshing in frames fails each of the six checks

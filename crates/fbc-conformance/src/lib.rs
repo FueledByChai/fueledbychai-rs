@@ -77,7 +77,9 @@
 //!   where the check's epoch outlives it, no settings stated, no answer over HTTP, and, where the
 //!   check needs it, a command's answer withheld; twisted to post a placement or an amend again
 //!   or to make up a resync, it fails the check that reads it, and a proxy holding back what the
-//!   stub sends or takes shows each of its waits holds (`tests/suite_dead_man.rs`, FBC-7z00).
+//!   stub sends or takes shows each of its waits holds, the clock moved only once every HTTP
+//!   exchange the stub accepted is over, and one still open at the watchdog failing the check
+//!   naming it (`tests/suite_dead_man.rs`, FBC-7z00).
 //!
 //! Not here yet: the suite's other checks, and the rest of the conformance toy venue.
 
