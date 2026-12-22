@@ -247,6 +247,7 @@ pub struct MonacoExec {
     /// Whether each timer is set.
     now_set: bool,
     later_set: bool,
+    unknown_frames: u64,
 }
 
 /// What an epoch ends for.
@@ -290,7 +291,13 @@ impl MonacoExec {
             later: BTreeSet::new(),
             now_set: false,
             later_set: false,
+            unknown_frames: 0,
         })
+    }
+
+    /// Frames of a kind this codec does not read, passed over (decision 0186).
+    pub fn unknown_frames(&self) -> u64 {
+        self.unknown_frames
     }
 
     /// A number no request or deadline had before, below the bits the order requests' and the
@@ -1111,7 +1118,21 @@ impl MonacoExec {
         Ok(())
     }
 
-    /// A live event on `channel`.
+    /// A frame of a kind not read here: refused where it may say of an order, a position or a
+    /// request, or refuse something, and passed over otherwise (decision 0186 item 4).
+    fn on_other(&mut self, frame: &Obj) -> Result<(), DecodeError> {
+        if names_state(frame) {
+            return Err(malformed("a frame of a kind not read"));
+        }
+        self.unknown_frames += 1;
+        note_others("a frame not read", frame, &["type", "channel", "data"]);
+        if let Some(data) = frame.get("data").and_then(Value::as_object) {
+            note_others("a frame not read", data, &["event_type", "data"]);
+        }
+        Ok(())
+    }
+
+    /// A live event on `channel`. Whether it is of a kind read here.
     fn on_event(
         &mut self,
         channel: &str,
@@ -1119,21 +1140,22 @@ impl MonacoExec {
         scope: &DecodeScope<'_>,
         specs: &SpecTable,
         sink: &mut dyn ExecSink,
-    ) -> Result<(), DecodeError> {
-        let kind = text(data, "event_type")?;
-        match (channel, kind) {
-            ("orders", _) => self.on_order(data, scope, specs, sink),
+    ) -> Result<bool, DecodeError> {
+        match (channel, text(data, "event_type")?) {
+            ("orders", kind) if kind.starts_with("Order") => {
+                self.on_order(data, scope, specs, sink)?;
+            }
             ("positions", "position_update") => {
-                self.on_position(account::nested(data)?, specs, sink)
+                self.on_position(account::nested(data)?, specs, sink)?;
             }
             // The mark, and no size.
-            ("positions", "position_valuation") => Ok(()),
+            ("positions", "position_valuation") => {}
             ("account", "account_update") => {
-                self.on_health(&[account::nested(data)?], true, specs, sink)
+                self.on_health(&[account::nested(data)?], true, specs, sink)?;
             }
-            // One added later on these channels may state an order or a position.
-            _ => Err(malformed("event_type")),
+            _ => return Ok(false),
         }
+        Ok(true)
     }
 
     /// Monaco's `Error` frame: why the epoch ends on it, if it does.
@@ -1264,22 +1286,29 @@ impl ExecCodec for MonacoExec {
         };
         let frame: Obj = serde_json::from_str(frame).map_err(|_| malformed("frame"))?;
         // `orders`, or `positions:{trading_pair_id}` on a live frame.
-        let channel = |frame: &Obj| {
+        let channel = |frame: &Obj| -> Result<_, DecodeError> {
             let channel = text(frame, "channel")?;
             let bare = channel.split(':').next().unwrap_or(channel);
-            let ours = CHANNELS.into_iter().find(|ours| *ours == bare);
-            ours.ok_or(malformed("channel"))
+            Ok(CHANNELS.into_iter().find(|ours| *ours == bare))
         };
         match text(&frame, "type")? {
             "Event" => {
-                note_others("an event", &frame, &["type", "channel", "data"]);
+                let Some(channel) = channel(&frame)? else {
+                    return self.on_other(&frame);
+                };
                 let data = object(&frame, "data")?;
-                self.on_event(channel(&frame)?, data, scope, specs, sink)?;
+                if !self.on_event(channel, data, scope, specs, sink)? {
+                    return self.on_other(&frame);
+                }
+                note_others("an event", &frame, &["type", "channel", "data"]);
             }
             "Snapshot" => {
+                let Some(channel) = channel(&frame)? else {
+                    return self.on_other(&frame);
+                };
                 let read = ["type", "channel", "data", "timestamp"];
                 note_others("a snapshot", &frame, &read);
-                let (channel, rows) = (channel(&frame)?, array(&frame, "data")?);
+                let rows = array(&frame, "data")?;
                 match channel {
                     "positions" => self.on_positions(rows, specs, sink)?,
                     "account" => {
@@ -1304,9 +1333,7 @@ impl ExecCodec for MonacoExec {
                 }
             }
             "Subscribed" | "Unsubscribed" | "Pong" => {}
-            // A kind added later is passed over unless it may say something of the account.
-            _ if names_state(&frame) => return Err(malformed("type")),
-            _ => {}
+            _ => return self.on_other(&frame),
         }
         self.settle(fx);
         Ok(())
@@ -1721,7 +1748,7 @@ fn push_fills(fills: Vec<(VenueMeta, fbc_core::FillEvent)>, sink: &mut dyn ExecS
     }
 }
 
-/// Whether a frame names an order, a trade or a position, at any depth.
+/// Whether a frame names an order, a trade, a position, a request or an error, at any depth.
 fn names_state(m: &Obj) -> bool {
     fn within(v: &Value) -> bool {
         match v {
@@ -1731,9 +1758,11 @@ fn names_state(m: &Obj) -> bool {
         }
     }
     m.iter().any(|(name, v)| {
-        ["order", "trade", "position", "fill"]
-            .iter()
-            .any(|state| name.contains(state))
+        [
+            "order", "trade", "position", "fill", "request", "error", "reject",
+        ]
+        .iter()
+        .any(|state| name.contains(state))
             || within(v)
     })
 }
