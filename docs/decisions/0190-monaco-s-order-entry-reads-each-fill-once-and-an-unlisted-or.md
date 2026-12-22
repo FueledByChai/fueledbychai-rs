@@ -64,7 +64,7 @@ https://docs.0xmonaco.com/developers/market-maker-runbook.md and its OpenAPI doc
    `monaco.recheck_wait`, the consumer's number, with no default.
 6. **Positions and balance.** A closed position is flat, whatever size it states. A market's position is
    the sum of its positions there, one for each margin account and mode. A reading that leaves a position
-   out closes it, unless the stream stated it on this connection. One that ended is never opened again.
+   out closes it, unless the stream stated it on this connection. One stated ended is never opened again.
    On a connection whose stream could give no positions snapshot, none is reported until the resync has
    read them. A balance is reported while the
    account has one margin account and its markets settle in one asset; otherwise none is.
