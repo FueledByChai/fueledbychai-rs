@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use fbc_runtime::http::Method;
+use tokio::sync::oneshot;
 
 /// A fixed HTTP response.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,12 +177,26 @@ struct Rule {
     answer: Answer,
 }
 
+/// The answer to a request taken from the rules ([`HttpRouter::taking`]), given once it is known:
+/// the response, or `None`, or the sender dropped, to withhold it.
+pub(crate) struct Later {
+    pub(crate) reply: oneshot::Receiver<Option<HttpReply>>,
+    /// Told once the client has closed the connection: after it read the response, or, for one
+    /// withheld, after it gave up on it.
+    pub(crate) closed: oneshot::Sender<()>,
+}
+
+type TakeFn = dyn Fn(&HttpRequest) -> Option<Later> + Send + Sync;
+
 /// The stub's HTTP rules, tried in the order they were added; the first whose method and
 /// pattern match answers. A request no rule matches is answered 404 with an empty body, and one
 /// the stub cannot read 400.
 #[derive(Default)]
 pub struct HttpRouter {
     rules: Vec<Rule>,
+    /// What takes a request before the rules are tried, answering it later: the order-entry
+    /// checks' requests carried over HTTP (`suite/carried.rs`).
+    take: Option<Arc<TakeFn>>,
 }
 
 impl HttpRouter {
@@ -203,6 +218,23 @@ impl HttpRouter {
         reply: impl Fn(&HttpRequest) -> HttpReply + Send + Sync + 'static,
     ) -> HttpRouter {
         self.rule(Some(method), pattern, Answer::Computed(Arc::new(reply)))
+    }
+
+    /// This router, handing each request to `take` first: a request it takes is answered when
+    /// the answer it gives comes, and any other by the rules.
+    pub(crate) fn taking(
+        self,
+        take: impl Fn(&HttpRequest) -> Option<Later> + Send + Sync + 'static,
+    ) -> HttpRouter {
+        HttpRouter {
+            take: Some(Arc::new(take)),
+            ..self
+        }
+    }
+
+    /// The answer to come to `request`, when it is taken from the rules.
+    pub(crate) fn take(&self, request: &HttpRequest) -> Option<Later> {
+        self.take.as_ref().and_then(|take| take(request))
     }
 
     fn rule(mut self, method: Option<Method>, pattern: PathPattern, answer: Answer) -> HttpRouter {
@@ -248,6 +280,7 @@ impl From<HttpRoutes> for HttpRouter {
         };
         HttpRouter {
             rules: routes.into_iter().map(fixed).collect(),
+            take: None,
         }
     }
 }

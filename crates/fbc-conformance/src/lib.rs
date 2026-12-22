@@ -70,7 +70,14 @@
 //!   codec the suite builds to its authenticated state before a check uses it (FBC-648o): a toy
 //!   variant refusing `NotSent(Disconnected)` until authenticated passes `caps_truthful`,
 //!   `commands_selfcontained` and `signing_golden` with one and fails each without
-//!   (`tests/suite_bootstrap.rs`).
+//!   (`tests/suite_bootstrap.rs`). A venue taking its orders over HTTP behind a dead-man timer
+//!   (decisions 0181, 0182) states how the stub answers them and the timer's settings in its
+//!   [`suite::Replier`] (decision 0188): the toy so declared passes every order-entry check, and
+//!   fails each with its first refresh refused or withheld, a later refresh refused or withheld
+//!   where the check's epoch outlives it, no settings stated, no answer over HTTP, and, where the
+//!   check needs it, a command's answer withheld; twisted to post a placement or an amend again
+//!   or to make up a resync, it fails the check that reads it, and a proxy holding back what the
+//!   stub sends or takes shows each of its waits holds (`tests/suite_dead_man.rs`, FBC-7z00).
 //!
 //! Not here yet: the suite's other checks, and the rest of the conformance toy venue.
 

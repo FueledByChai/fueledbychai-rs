@@ -131,9 +131,23 @@
 //! as an [`Answer`] says (decision 0083). Each check builds a fresh setup, so a replier keeping state starts
 //! clean. The session runs on a paused clock the check moves itself, every order command built
 //! and authorized by an fbc-oms registry armed on the first instrument, as a live consumer's are.
-//! A [`Setup`] states no dead-man settings or authority yet, so the order-entry checks cannot run
-//! on a venue whose protection is a dead-man timer (decision 0182): its session is refused as it
-//! is built, and each of them fails saying so. [`caps_truthful`] probes such a venue's refreshes.
+//!
+//! A venue that takes its orders over HTTP (decision 0181) states how it answers them too
+//! ([`Replier::over_http`]): which of the session's HTTP requests are the checks' commands and
+//! which its dead-man refreshes, and the answer to each, an [`HttpAnswer`] (a response, or none,
+//! withheld until the session gives up at its deadline, and frames sent on the session's socket
+//! before it). The stub then answers each command over HTTP in the order the check plans, as it
+//! would a frame carrying it, taking each before the check sends the next, and each refresh on
+//! its own whenever the session sends one; the frames the session writes after an epoch's
+//! opening are recorded and never answered (decision 0188). A venue whose protection is a
+//! dead-man timer (decision 0182) states the consumer's settings for it ([`Replier::dead_man`]),
+//! which each check hands the session with an authority for the first instrument. One that
+//! states none fails each check saying so, and so does one answering nothing over HTTP, a limit
+//! of this kit, which answers refreshes over HTTP alone. An epoch the session reports ended by a
+//! failed first refresh or a lapsed protection, on any connection epoch, fails the check naming
+//! that epoch, and a first refresh the stub withheld before its epoch took places fails it at
+//! once. Settings stated for a venue with no timer are refused by the session as it is built.
+//! [`caps_truthful`] probes a dead-man venue's refreshes as it probes every other command.
 //! These checks take the venue for the program's life, as fbc-runtime's session does
 //! ([`Subject<'static>`](Subject), which the macro's factory, a constant, gives), build a runtime
 //! of their own, and so are not called from inside one.
@@ -201,6 +215,7 @@
 pub mod book_cases;
 mod book_channels;
 mod caps_truthful;
+mod carried;
 mod continuity;
 mod decoded;
 mod deterministic;
@@ -246,7 +261,10 @@ pub use orders::{amend_ack, mixed_batch, unknown_on_timeout};
 pub use reconnect::resync_after_reconnect;
 pub use rejects::reject_coverage;
 pub use selfcontained::commands_selfcontained;
-pub use stub::{Answer, BatchFailures, OrderEntryStub, RefusedItem, Replier, UnansweredItem};
+pub use stub::{
+    Answer, BatchFailures, Carried, HttpAnswer, OrderEntryStub, RefusedItem, Replier,
+    UnansweredItem,
+};
 pub use two_phase::two_phase_ack;
 
 /// What the fixtures assume: the instruments, the configuration and the credentials the

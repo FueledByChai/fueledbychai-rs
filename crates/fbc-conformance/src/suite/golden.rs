@@ -6,8 +6,9 @@
 //! built fresh from the factory, against the setup's spec table. It must be sent as one frame
 //! ([`Effect::Send`]) and nothing else that writes to the venue, and that frame's bytes must
 //! equal `<fixtures>/signing_golden/<name>.golden`. A command that writes more than one frame
-//! or an HTTP request is not modelled here and is a breach, not a pass: no venue in this
-//! workspace signs that way yet.
+//! or an HTTP request is a breach, not a pass: a command written over HTTP, as the toy's HTTP
+//! form and Monaco's order requests write theirs, is not modelled here yet (FBC-gyzx; decision
+//! 0188).
 //!
 //! The fixture directory `signing_golden/` must hold a `SYNTHETIC` file, as decision 0009
 //! requires of golden signing vectors, and no `.golden` file that no command names, so a
