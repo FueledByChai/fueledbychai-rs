@@ -1484,6 +1484,88 @@ fn a_late_row_leaves_no_ended_order_open() {
     assert!(wire.asked.is_empty());
 }
 
+/// An on-demand resync asked just before the second look and answered after it may be from before
+/// the stream was live, so it opens no position that the look showed closed.
+#[test]
+fn a_resync_older_than_the_second_look_changes_no_position() {
+    let open = |path: &str| match path {
+        p if p.contains("/positions?") => position_list([json!({})]),
+        p => flat(p),
+    };
+    let mut wire = Wire::new();
+    wire.again(open);
+    let ms = Duration::from_millis(50);
+    wire.advance(LAG - ms);
+    wire.resync();
+    let late: Vec<_> = wire.asked.drain(..).collect();
+    wire.events();
+    wire.advance(ms);
+    wire.answer_lists(flat);
+    assert_eq!(positions(&wire.events()), [(BTC, 0)]);
+    wire.asked.extend(late);
+    wire.answer_lists(open);
+    let pushed = wire.events();
+    assert_eq!(positions(&pushed), []);
+    assert!(matches!(pushed.last(), Some(ExecEvent::ResyncEnd)));
+    // One asked after it is as new as any.
+    wire.resync();
+    wire.answer_lists(open);
+    assert_eq!(positions(&wire.events()), [(BTC, 50)]);
+}
+
+/// The second look's history is read page by page too, and is let go with its connection.
+#[test]
+fn the_second_look_follows_its_history_on_its_own_connection_alone() {
+    let looking = || {
+        let mut wire = Wire::new();
+        wire.again(flat);
+        wire.events();
+        wire.advance(LAG);
+        wire.answer(200, order_list([json!({})]));
+        wire.answer(200, flat("/positions?"));
+        wire
+    };
+    let next = "/api/v1/accounts/trades?pageSize=1000&pageToken=made-up-token%2F5%3D%3D";
+    let mut wire = looking();
+    wire.answer(200, page([json!({"orderId": OID, "makerOrderId": OID})]));
+    assert_eq!(wire.reads(), [next]);
+    wire.answer(200, page([]));
+    assert_eq!(fills(&wire.events()).len(), 1);
+    // Its page came as the connection was ending.
+    let mut wire = looking();
+    let history = wire.asked[0].tag;
+    let error = json!({"type": "Error", "code": "SESSION_INVALID", "message": "made up"});
+    wire.frame(&error);
+    let body = page([json!({})]).to_string();
+    wire.try_answer_to(history, orders::answer(200, body.as_bytes()))
+        .unwrap();
+    wire.drop_connection();
+    wire.up();
+    assert!(wire.asked.is_empty(), "{:?}", wire.reads());
+}
+
+/// A second look that fails leaves the consumer's own resync as it is.
+#[test]
+fn a_failed_second_look_ends_no_resync() {
+    for body in [None, Some("{")] {
+        let mut wire = Wire::new();
+        wire.again(flat);
+        wire.events();
+        wire.advance(LAG);
+        wire.resync();
+        match body {
+            None => wire.answer(503, reply("refusal_plain")),
+            Some(body) => assert!(wire.try_answer(200, body).is_err()),
+        }
+        wire.answer_lists(flat);
+        let pushed = wire.events();
+        assert!(
+            matches!(pushed.last(), Some(ExecEvent::ResyncEnd)),
+            "{pushed:?}"
+        );
+    }
+}
+
 /// The consumer's own query may be the first to say of a fill or an end the stream missed.
 #[test]
 fn a_query_that_finds_more_filled_has_the_trades_read() {
@@ -1809,6 +1891,13 @@ fn a_venues_order_stays_the_venues() {
     let pushed = wire.events();
     assert_eq!(pushed.len(), 1, "{pushed:?}");
     assert!(matches!(fills(&pushed)[0].origin, FillOrigin::Venue { .. }));
+    // Nor does a row that leaves it out change that.
+    wire.resync();
+    let unsaid = json!({"origin": null, "clientOrderId": null, "price": "62000.505"});
+    wire.answer(200, order_list([unsaid]));
+    wire.answer_lists(flat);
+    let listed = |e: &ExecEvent| matches!(e, ExecEvent::ResyncOrder(_));
+    assert!(wire.events().iter().any(listed));
 }
 
 /// A post-only order Monaco took and then refused, with no code to say why.

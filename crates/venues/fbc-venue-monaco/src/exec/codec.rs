@@ -107,6 +107,8 @@ struct Conn {
     resynced: Option<ExchNs>,
     /// How long until its second look, where the timer for it is still to be set.
     look: Option<Duration>,
+    /// The number of its second look, once that has ended.
+    looked: Option<u64>,
     /// It has had its open positions, from the stream or a resync: until then what is held of them
     /// is from before it, and none is reported.
     positioned: bool,
@@ -848,11 +850,22 @@ impl MonacoExec {
         if !looks {
             sink.push(VenueMeta::NONE, ExecEvent::ResyncEnd);
         }
-        self.read_positions(positions, looks, sink);
+        // One asked before a second look that has ended may be from before the stream was live, and
+        // the look and the stream since say all it could.
+        let looked = self.conn.as_ref().and_then(|conn| conn.looked);
+        if looked.is_none_or(|look| resync.ask > look) {
+            self.read_positions(positions, looks, sink);
+        }
 
-        if let (Kind::Epoch, Some(conn)) = (kind, &mut self.conn) {
-            conn.resynced = since;
-            conn.look = Some(super::caps::LAG);
+        if let Some(conn) = &mut self.conn {
+            match kind {
+                Kind::Epoch => {
+                    conn.resynced = since;
+                    conn.look = Some(super::caps::LAG);
+                }
+                Kind::OnDemand => {}
+                Kind::Look => conn.looked = Some(resync.ask),
+            }
         }
         for vid in &listed {
             self.want_owed(vid);
@@ -1198,6 +1211,7 @@ impl ExecCodec for MonacoExec {
             deadline: None,
             resynced: None,
             look: None,
+            looked: None,
             positioned: false,
             accounts: BTreeMap::new(),
         });
