@@ -1911,9 +1911,28 @@ fn a_frame_of_a_kind_added_later_is_refused_only_for_what_it_names() {
         "request_id",
         "error",
         "rejected",
+        // As Monaco's `rfq` frames and REST answers write a name.
+        "clientOrderId",
+        "openPositions",
+        "makerTrades",
+        "ownFills",
+        "clientRequestId",
+        "lastError",
+        "autoRejected",
     ] {
         for frame in of(json!({name: "made up"})) {
             assert!(wire.try_frame(&frame).is_err(), "{frame}");
+        }
+    }
+    // Nor is one that does not say what channel it is of, whatever it names.
+    for kind in ["Event", "Snapshot"] {
+        let data = json!({"event_type": "added_later", "data": {"n": 1}});
+        for frame in [
+            json!({"type": kind, "data": data}),
+            json!({"type": kind, "channel": null, "data": data}),
+        ] {
+            let read = wire.try_frame(&frame);
+            assert_eq!(read, Err(DecodeError::Malformed("channel")), "{frame}");
         }
     }
     assert!(wire.events().is_empty());

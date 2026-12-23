@@ -1748,7 +1748,8 @@ fn push_fills(fills: Vec<(VenueMeta, fbc_core::FillEvent)>, sink: &mut dyn ExecS
     }
 }
 
-/// Whether a frame names an order, a trade, a position, a request or an error, at any depth.
+/// Whether a frame names an order, a trade, a position, a request or an error, at any depth and in
+/// any case: Monaco writes `order_id` on some channels and `orderId` on others.
 fn names_state(m: &Obj) -> bool {
     fn within(v: &Value) -> bool {
         match v {
@@ -1758,6 +1759,7 @@ fn names_state(m: &Obj) -> bool {
         }
     }
     m.iter().any(|(name, v)| {
+        let name = name.to_ascii_lowercase();
         [
             "order", "trade", "position", "fill", "request", "error", "reject",
         ]
