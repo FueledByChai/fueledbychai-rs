@@ -113,7 +113,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fbc_core::{
-    Bps, Channel, CidMatch, CidMint, ClientOrderId, ConnState, ExchNs, Lots, MarketLease,
+    Bps, Channel, CidMatch, CidMint, ClientOrderId, ConnState, ExchNs, Lots, MarketLease, MonoNs,
     Namespace, NamespaceLease, NonceScope, OpKind, OrderCaps, OrderKindTag, Reject, RejectKind,
     RpcId, Secrets, Side, SignedLots, SpecTable, SubmitOutcome, Ticks, Tif, TifTag, TradingStatus,
     VenueFactory, VenueMode,
@@ -930,6 +930,7 @@ pub async fn run_on(
         fill_checked: false,
         hold,
         sweep: None,
+        resend_at: None,
         not_ours: CancelsNotOurs::new(not_ours),
     };
     // The interrupt sets a flag the driver reads at each wake, and wakes it.
@@ -1102,6 +1103,9 @@ struct Driver {
     /// ([`Driver::absorb`]), and sends the cancel of everything of ours again once a cancel was
     /// refused for its rate and the hold passed (Codex r4306449947 on PR #158).
     sweep: Option<Sweep>,
+    /// When the sweep running sends its cancel of everything again, on the session's shard clock
+    /// ([`SweepState::Waiting`]).
+    resend_at: Option<MonoNs>,
     /// The cancels not ours seen, under the owner's rule (module documentation, FBC-aoh5),
     /// with when each order of ours the loop placed that has not ended was handed over (with
     /// the venue's times, what tells one event from the next, and each side's requote since
@@ -1281,11 +1285,15 @@ impl Driver {
             if interruptible && self.interrupted.get() {
                 return None;
             }
-            // A refusal for its rate's retry time is a wake too: what waits for it (a sweep's or
-            // Stop's cancel sent again) is read then, whether or not anything else comes.
+            // A refusal for its rate's retry time is a wake too, and so is the end of the running
+            // sweep's own wait: what waits for it (a sweep's or Stop's cancel sent again) is read
+            // then, whether or not anything else comes.
             let retry = self
                 .retry_at()
-                .filter(|at| *at > tokio::time::Instant::now() && *at < deadline);
+                .into_iter()
+                .chain(self.resend_at.and_then(|at| self.on_tokio(at)))
+                .filter(|at| *at > tokio::time::Instant::now() && *at < deadline)
+                .min();
             tokio::select! {
                 () = woken => {}
                 // Past the deadline when there is no retry time to wake at: nothing found.
@@ -1812,12 +1820,16 @@ impl Driver {
     }
 
     /// When the latest refusal for its rate stops holding the loop ([`Driver::hold`]), on tokio's
-    /// clock: the hold's end on the session's shard clock, as far past that clock's now as it
-    /// lies past tokio's.
+    /// clock.
     fn retry_at(&self) -> Option<tokio::time::Instant> {
-        let until = self.hold.until()?;
+        self.on_tokio(self.hold.until()?)
+    }
+
+    /// `at`, on the session's shard clock, on tokio's: as far past that clock's now as it lies
+    /// past tokio's.
+    fn on_tokio(&self, at: MonoNs) -> Option<tokio::time::Instant> {
         let (now, _) = self.link.borrow().now()?;
-        let left = Duration::from_nanos(until.0.saturating_sub(now.0));
+        let left = Duration::from_nanos(at.0.saturating_sub(now.0));
         Some(tokio::time::Instant::now() + left)
     }
 
@@ -2750,6 +2762,7 @@ impl Driver {
             Sweep::start(&mut link, &self.orders, ACCT, INST, end)
         };
         self.sweep = Some(sweep);
+        self.resend_at = None;
         round
     }
 
@@ -2807,8 +2820,9 @@ impl Driver {
     /// Polls the sweep running at the session's shard clock's now, under the run's rate hold:
     /// the cancels due on an acknowledgement (an order of ours placed and not yet acknowledged
     /// when a sweep or Stop came) and the cancel of everything sent again once a cancel was
-    /// refused for its rate and its retry time passed (Codex r4306449947 on PR #158), each
-    /// printed, a send that failed a reason to Stop; `Some` once the sweep ended.
+    /// refused for its rate and its retry time passed (Codex r4306449947 on PR #158), or was not
+    /// sent and the sweep's own wait passed (decision 0192), each printed, a send that failed a
+    /// reason to Stop; `Some` once the sweep ended.
     fn poll_sweep(&mut self) -> Option<()> {
         // The link was attached to the session before the driver ran, so it reads the
         // session's shard clock (decision 0155 item 3).
@@ -2830,12 +2844,16 @@ impl Driver {
         if let Some(round) = polled.resent {
             match self.round(round) {
                 Ok((sent, how)) => self.note(format_args!(
-                    "a cancel refused for its rate, sent again after its retry time: {sent} \
+                    "a cancel refused for its rate or not sent, sent again after its wait: {sent} \
                      cancels sent ({how})"
                 )),
                 Err(why) => self.trouble(why),
             }
         }
+        self.resend_at = match &polled.state {
+            SweepState::Waiting { resend_at } => *resend_at,
+            _ => None,
+        };
         match polled.state {
             SweepState::Ended => Some(()),
             SweepState::Waiting { .. } => None,

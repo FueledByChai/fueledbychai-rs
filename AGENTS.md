@@ -1289,7 +1289,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     for its rate, whatever its order's state, a place's or another market's cancel's making nothing
     due, and the consumer's
     `RateHold::new(wait)` (zero refused, no `Default`) no longer holds, the cancel of everything
-    again, at the `now` its caller passes; it keeps no timeout and reads no clock, and its module
+    again, at the `now` its caller passes, as it does for one that came back not sent while an order
+    it was to end is live (FBC-fcf0, 0192): at once for one whose authorization had gone stale, and
+    otherwise the hold's own wait after the first poll that finds it, one not handed over included;
+    an amend in flight keeps no order out of its explicit cancels; it keeps no timeout and reads no clock, and its module
     gives Stop's order, which the consumer runs. Its tests: `tests/link_epoch_end.rs`,
     `tests/coverage.rs` and `tests/shown.rs`,
     moved from the samples' tests, `tests/handler.rs`, `tests/on_demand_resync.rs` (an on-demand
@@ -1351,8 +1354,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     ended while another rests, for a Safety cancel and for a consumer's cancel-all of the market,
     never for a place or a cancel or cancel-all on another market, the cancels due, another
     market's never sent and its cancel unanswered holding no Stop, `Link::is_cancel_on`, the
-    rate hold, and on a lag bound of 250 ms every sweep and Stop explicit, by name, with no
-    cancel-all written, 0165) and
+    rate hold, on a lag bound of 250 ms every sweep and Stop explicit, by name, with no
+    cancel-all written, 0165, and a cancel not sent, a Safety cancel included, sent again as said, on
+    the toy's HTTP form behind a proxy of the test's own that refuses a connection, FBC-fcf0) and
     `tests/not_ours.rs` (the classifier's test moved from `testnet_quote`'s, on `MonoNs`, a
     venue time absent on either side, a requote that never rested, the consumer's span read on
     both of its measures, each bound held where it falls, and a zero span or window refused); in
