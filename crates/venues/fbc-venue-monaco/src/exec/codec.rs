@@ -1749,7 +1749,8 @@ fn push_fills(fills: Vec<(VenueMeta, fbc_core::FillEvent)>, sink: &mut dyn ExecS
 }
 
 /// Whether a frame names an order, a trade, a position, a request or an error, at any depth and in
-/// any case: Monaco writes `order_id` on some channels and `orderId` on others.
+/// any case: Monaco writes its names in snake case on the channels read here, and in camel case on
+/// its `rfq` channel and over REST.
 fn names_state(m: &Obj) -> bool {
     fn within(v: &Value) -> bool {
         match v {
