@@ -620,7 +620,7 @@ mod tests {
             method: HttpMethod::Get,
             headers: vec![fbc_core::Header {
                 name: "x-long",
-                value: "x".repeat(32 << 20).into(),
+                value: "x".repeat(32 << 20),
                 redact: false,
             }],
             body: WireSlice::plain(Vec::new()),
