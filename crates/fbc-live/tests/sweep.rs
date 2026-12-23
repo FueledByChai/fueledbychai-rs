@@ -24,9 +24,17 @@
 //! the account's open orders, so fbc-oms builds its cancel-all; on a lag bound of 250 ms, set
 //! here as `toy_caps_audit.rs` sets one, no resync the session asks views them (decision 0165),
 //! so the start sweep, a reconnect's and Stop's cancel ours by name and no cancel-all is sent.
+//!
+//! A cancel that came back not sent (FBC-fcf0, decision 0192): a cancel-all refused at submit is
+//! built again at once, by name while the account's view is lost and a cancel-all once it is
+//! restored; on the toy's HTTP form, behind a SOCKS5 proxy of the test's own that refuses the
+//! connection a cancel opens, the cancel is sent again after the consumer's wait, before places and
+//! at Stop, never for an order that ended first, whose wait is no later cancel's; so is one the
+//! session did not take; an order with an amend in flight is cancelled like any other; and the
+//! link's Safety cancel so refused is covered by the sweep running, or by the next one started.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,14 +42,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use fbc_conformance::toy::{
-    EXEC_URL_KEY, INST_A, INST_B, OWN_NS, RPC_TIMEOUT, SYMBOL_A, SYMBOL_B, TOY_TOKEN, ToyFactory,
+    EXEC_URL_KEY, INST_A, INST_B, ORDER_PATH, OWN_NS, RPC_TIMEOUT, SYMBOL_A, SYMBOL_B, TOY_TOKEN,
+    ToyExec, ToyFactory, ToySigner, dead_man_caps, http_order_caps,
 };
-use fbc_conformance::{Frame, HttpRouter, Pusher, Responded, Responder, StubServer, WsScript};
+use fbc_conformance::{
+    Frame, HttpReply, HttpRequest, HttpRouter, PathPattern, Pusher, Responded, Responder,
+    StubServer, WsScript,
+};
 use fbc_core::{
-    AccountKey, AccountLease, Channel, CidMatch, CidMint, ClientOrderId, InstrumentId, Lots,
-    MarketLease, MonoNs, NamespaceLease, NewOrder, NonceBlock, NonceSource, NotSentReason,
-    OrderCaps, OrderKind, RejectKind, RpcId, Secrets, Side, SubmitOutcome, Ticks, Tif, VenueConfig,
-    VenueFactory, WallNs, dispatch_market_data, encode_cid,
+    AccountKey, AccountLease, AccountSummary, AssetKey, CancelOnDisconnect, Channel, CidMatch,
+    CidMint, ClientOrderId, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint, FieldSpec,
+    HttpPlan, InstrumentId, InstrumentSpecDraft, Lots, MarketLease, MdCodec, MonoNs,
+    NamespaceLease, NewOrder, NonceBlock, NonceSource, NotSentReason, OrderCaps, OrderKind,
+    RejectKind, RpcId, Secrets, Side, SpecTable, SubmitOutcome, Subscription, SymbolError, Ticks,
+    Tif, VenueCaps, VenueConfig, VenueError, VenueFactory, WallNs, WireUrl, dispatch_market_data,
+    encode_cid,
 };
 use fbc_live::link::{Link, LinkHandler, Note};
 use fbc_live::sweep::{
@@ -51,13 +66,105 @@ use fbc_oms::{
     CancelAllRefusal, CancelChoice, CancelEverything, FillLedger, Intent, LadderConfig, LeaseKeys,
     Leases, LedgerConfig, MarketCapsConfig, OrdState, PermittedCommand, PreTradeCaps, Registry,
 };
+use fbc_runtime::http::Method;
 use fbc_runtime::{
-    Connector, ExecControl, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig, InFlight,
-    IngestClock, ProxyConfig, RateLimiter, ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds,
-    SafetyReserve, WriteStall,
+    Connector, DeadManAuthority, DeadManSettings, ExecControl, ExecHandler, ExecOrders,
+    ExecSession, ExecSessionConfig, InFlight, IngestClock, ProxyConfig, RateLimiter,
+    ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds, SafetyReserve, WriteStall,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 static TOY: ToyFactory = ToyFactory;
+/// The toy's HTTP form behind a dead-man timer, which its places need, and behind its arm.
+static HTTP_DEAD_MAN: HttpToy = HttpToy { dead_man: true };
+static HTTP_ARMED: HttpToy = HttpToy { dead_man: false };
+
+/// The configuration key of the base the HTTP form posts its orders under.
+const HTTP_BASE_KEY: &str = "sweep.http_base";
+
+/// The conformance toy's HTTP form (`ToyExec::orders_over_http`, decision 0181): each cancel is
+/// one request, on a connection of its own.
+struct HttpToy {
+    dead_man: bool,
+}
+
+impl HttpToy {
+    fn order_caps(&self) -> OrderCaps {
+        http_order_caps(if self.dead_man {
+            dead_man_caps().exec.unwrap().order
+        } else {
+            order_caps()
+        })
+    }
+}
+
+impl VenueFactory for HttpToy {
+    fn id(&self) -> &'static str {
+        "TOY-HTTP-SWEEP"
+    }
+
+    fn config_schema(&self) -> &'static [FieldSpec] {
+        &[]
+    }
+
+    fn caps(&self, _: &VenueConfig) -> Result<VenueCaps, ConfigError> {
+        let mut caps = fbc_conformance::toy::caps();
+        caps.exec.as_mut().unwrap().order = self.order_caps();
+        Ok(caps)
+    }
+
+    fn parse_fbc_common_symbol(&self, s: &str) -> Result<AssetKey, SymbolError> {
+        TOY.parse_fbc_common_symbol(s)
+    }
+
+    fn discover(
+        &self,
+        cfg: &VenueConfig,
+    ) -> Result<HttpPlan<Vec<InstrumentSpecDraft>>, VenueError> {
+        TOY.discover(cfg)
+    }
+
+    fn plan_md(
+        &self,
+        cfg: &VenueConfig,
+        specs: &SpecTable,
+        subs: &BTreeSet<Subscription>,
+    ) -> Result<Vec<EndpointPlan>, VenueError> {
+        TOY.plan_md(cfg, specs, subs)
+    }
+
+    fn md_codec(&self, cfg: &VenueConfig, ep: &EndpointPlan) -> Box<dyn MdCodec> {
+        TOY.md_codec(cfg, ep)
+    }
+
+    fn plan_exec(&self, cfg: &VenueConfig) -> Result<Vec<ExecEndpoint>, VenueError> {
+        TOY.plan_exec(cfg)
+    }
+
+    fn exec_codec(
+        &self,
+        cfg: &VenueConfig,
+        _: Secrets,
+    ) -> Option<Result<Box<dyn ExecCodec>, VenueError>> {
+        let signer = Box::new(ToySigner);
+        let toy = if self.dead_man {
+            ToyExec::dead_man(signer)
+        } else {
+            ToyExec::new(signer)
+        };
+        let base = WireUrl::plain(cfg.get(HTTP_BASE_KEY).unwrap().to_owned());
+        Some(Ok(Box::new(toy.orders_over_http(base))))
+    }
+
+    fn test_connection(
+        &self,
+        cfg: &VenueConfig,
+        creds: Secrets,
+    ) -> Option<Result<HttpPlan<AccountSummary>, VenueError>> {
+        TOY.test_connection(cfg, creds)
+    }
+}
 
 /// The account the session trades and the registry authorizes for.
 const ACCT: AccountKey = AccountKey::new(1);
@@ -226,6 +333,11 @@ struct Venue {
     /// The registry trades `INST_B` beside `INST_A`, and the resync shows a flat position on
     /// both.
     two_markets: bool,
+    /// The order events of the requests answered over HTTP, for the test to push on the socket
+    /// ([`Run::push_ends`]).
+    ends: Vec<String>,
+    /// How many connections to the stub's HTTP server the proxy still refuses.
+    refuse_connects: usize,
 }
 
 type Shared = Arc<Mutex<Venue>>;
@@ -321,6 +433,8 @@ fn respond(venue: &Shared, frame: &Frame) -> Responded {
     let mut v = lock(venue);
     v.read.push(kind.to_owned());
     let frames = match kind {
+        // A dead-man refresh, accepted.
+        "deadman" => vec![format!("item|rpc={}|i=0|res=ok", field(head, "rpc"))],
         "auth" => vec![format!("auth|ok=1|token={TOY_TOKEN}")],
         "cod" => vec![format!("item|rpc={}|i=0|res=ok", field(head, "rpc"))],
         "resync" if v.hold_resync => {
@@ -379,6 +493,78 @@ fn respond(venue: &Shared, frame: &Frame) -> Responded {
     Ok(frames.into_iter().map(Frame::Text).collect())
 }
 
+/// The test's venue's answer to a request the HTTP form posted: its items in the body, and the
+/// order events it brings kept for the test to push.
+fn respond_http(venue: &Shared, body: &[u8]) -> HttpReply {
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    let mut items = Vec::new();
+    for frame in respond(venue, &Frame::Text(text)).unwrap() {
+        let Frame::Text(record) = frame else {
+            panic!("the test's venue answers in text");
+        };
+        if record.starts_with("item|") {
+            items.push(record);
+        } else {
+            lock(venue).ends.push(record);
+        }
+    }
+    HttpReply {
+        status: 200,
+        body: items.join("\n").into_bytes(),
+    }
+}
+
+/// A SOCKS5 proxy on a port of its own, which refuses a connection to the port `http` while the
+/// venue says so ([`Venue::refuse_connects`]) and relays every other: a refused one never
+/// opened, so no byte of its request was written.
+async fn proxy(venue: Shared, http: u16) -> ProxyConfig {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(relay(client, Arc::clone(&venue), http));
+        }
+    });
+    ProxyConfig::Socks5 {
+        host: "127.0.0.1".to_owned(),
+        port,
+    }
+}
+
+/// One connection through [`proxy`], to an IPv4 address.
+async fn relay(mut client: TcpStream, venue: Shared, http: u16) {
+    let mut greeting = [0u8; 3];
+    client.read_exact(&mut greeting).await.unwrap();
+    client.write_all(&[5, 0]).await.unwrap();
+    let mut connect = [0u8; 10];
+    client.read_exact(&mut connect).await.unwrap();
+    assert_eq!(connect[..4], [5, 1, 0, 1], "a CONNECT to an IPv4 address");
+    let port = u16::from_be_bytes([connect[8], connect[9]]);
+    let refused = {
+        let mut v = lock(&venue);
+        let refused = port == http && v.refuse_connects > 0;
+        v.refuse_connects -= usize::from(refused);
+        refused
+    };
+    let code = if refused { 5 } else { 0 };
+    let _ = client.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+    if !refused {
+        let mut server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    }
+}
+
+/// Where a session's order entry goes, and how its orders are carried.
+struct Entry<'a> {
+    venue: &'static dyn VenueFactory,
+    /// The base the HTTP form posts under; none for the toy's own frames.
+    base: Option<String>,
+    proxy: ProxyConfig,
+    /// The commands waiting for the session's next turn, Normal and reserve.
+    outbound: (u32, u32),
+    url: &'a str,
+}
+
 /// The toy's order entry for `ACCT` at `url`, stamping on `clock`, handing its events to
 /// `handler`: one connection attempt, and deadlines no test here reaches.
 fn session<H: ExecHandler>(
@@ -386,32 +572,48 @@ fn session<H: ExecHandler>(
     clock: &IngestClock,
     handler: H,
 ) -> (ExecSession<H>, ExecControl) {
-    session_bounded(url, clock, handler, (64, 64))
+    let entry = Entry {
+        venue: &TOY,
+        base: None,
+        proxy: ProxyConfig::Direct,
+        outbound: (64, 64),
+        url,
+    };
+    session_at(entry, clock, handler)
 }
 
-/// [`session`], the commands waiting for its next turn bounded by `outbound`.
-fn session_bounded<H: ExecHandler>(
-    url: &str,
+/// [`session`] on `entry`.
+fn session_at<H: ExecHandler>(
+    entry: Entry<'_>,
     clock: &IngestClock,
     handler: H,
-    outbound: (u32, u32),
 ) -> (ExecSession<H>, ExecControl) {
     let mut cfg = VenueConfig::new();
-    cfg.insert(EXEC_URL_KEY, url);
-    let limits = TOY.caps(&cfg).unwrap().limits;
+    cfg.insert(EXEC_URL_KEY, entry.url);
+    if let Some(base) = &entry.base {
+        cfg.insert(HTTP_BASE_KEY, base);
+    }
+    let caps = entry.venue.caps(&cfg).unwrap();
+    let protection = caps.exec.unwrap().order.cancel_on_disconnect;
+    let dead_man = matches!(protection, CancelOnDisconnect::DeadMan { .. });
+    let limits = caps.limits;
     let ms = Duration::from_millis;
     let config = ExecSessionConfig {
-        venue: &TOY,
+        venue: entry.venue,
         cfg,
         creds: Secrets::new(),
         acct: ACCT,
         account_wide_cod_authority: None,
-        dead_man: None,
-        dead_man_authority: None,
+        dead_man: dead_man.then_some(DeadManSettings {
+            length: Duration::from_secs(60),
+            interval: Duration::from_secs(20),
+            margin: Duration::from_secs(5),
+        }),
+        dead_man_authority: dead_man.then(|| DeadManAuthority::new(ACCT, [INST_A])),
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: fbc_conformance::toy::specs(),
-        connector: Connector::new(ProxyConfig::Direct),
+        connector: Connector::new(entry.proxy),
         pacing: ReconnectPacing::new(ms(10), ms(100), 1, Duration::from_secs(60), ms(5_000))
             .unwrap(),
         clock: clock.clone(),
@@ -424,7 +626,7 @@ fn session_bounded<H: ExecHandler>(
         liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1 << 20,
         http_keep: fbc_runtime::HttpKeep::none(),
-        outbound: ReservedBound::new(outbound.0, outbound.1).unwrap(),
+        outbound: ReservedBound::new(entry.outbound.0, entry.outbound.1).unwrap(),
         in_flight: InFlight::new(ReservedBound::new(64, 64).unwrap()),
     };
     ExecSession::new(config, handler).unwrap()
@@ -627,6 +829,14 @@ impl Run<'_> {
         self.push(frame).await;
     }
 
+    /// The venue sends on the socket the order events of the requests it answered over HTTP.
+    async fn push_ends(&self) {
+        let ends = std::mem::take(&mut lock(&self.venue).ends);
+        for end in ends {
+            self.push(end).await;
+        }
+    }
+
     /// The venue answers the resync it held, showing the orders it holds resting.
     async fn resync(&self) {
         let records = {
@@ -639,10 +849,10 @@ impl Run<'_> {
     }
 
     /// The kinds of the requests the venue read after the opening (authentication, arm and
-    /// resync), in order.
+    /// resync), in order, but the dead-man refreshes.
     fn kinds(&self) -> Vec<String> {
         let read = lock(&self.venue).read.clone();
-        let opening = ["auth", "cod", "resync", "ping"];
+        let opening = ["auth", "cod", "resync", "ping", "deadman"];
         read.into_iter()
             .filter(|k| !opening.contains(&k.as_str()))
             .collect()
@@ -724,6 +934,21 @@ fn new_order_on(inst: InstrumentId, cid: ClientOrderId, side: Side, px: i64) -> 
 /// Runs `scenario` against the toy's order entry and the stub serving `venue`, the link and the
 /// registry under `caps`, on a paused runtime nothing moves but the scenario.
 fn play(caps: OrderCaps, venue: Venue, scenario: impl AsyncFnOnce(&mut Run<'_>)) {
+    play_on(&TOY, caps, venue, scenario);
+}
+
+/// [`play`] on the toy's HTTP form `toy`, whose connections go through [`proxy`].
+fn play_http(toy: &'static HttpToy, venue: Venue, scenario: impl AsyncFnOnce(&mut Run<'_>)) {
+    play_on(toy, toy.order_caps(), venue, scenario);
+}
+
+/// [`play`] against `toy`'s order entry, through [`proxy`].
+fn play_on(
+    toy: &'static dyn VenueFactory,
+    caps: OrderCaps,
+    venue: Venue,
+    scenario: impl AsyncFnOnce(&mut Run<'_>),
+) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -743,14 +968,27 @@ fn play(caps: OrderCaps, venue: Venue, scenario: impl AsyncFnOnce(&mut Run<'_>))
             let venue = Arc::clone(&served);
             Responder::new(move |frame| respond(&venue, frame))
         });
-        let server = StubServer::start(script, HttpRouter::new()).await.unwrap();
+        let posted = Arc::clone(&venue);
+        let answer = move |req: &HttpRequest| respond_http(&posted, &req.body);
+        let router =
+            HttpRouter::new().route_fn(Method::POST, PathPattern::exact(ORDER_PATH), answer);
+        let server = StubServer::start(script, router).await.unwrap();
+        let base = server.http_url("");
+        let port = base.rsplit_once(':').unwrap().1.parse().unwrap();
         let link = Rc::new(RefCell::new(link_over(registry(&caps, two), caps)));
         let handler = LinkHandler {
             link: Rc::clone(&link),
             wake: Box::new(|| {}),
         };
         let url = server.ws_url("/exec");
-        let (mut session, control) = session_bounded(&url, &clock, handler, outbound);
+        let entry = Entry {
+            venue: toy,
+            base: Some(base),
+            proxy: proxy(Arc::clone(&venue), port).await,
+            outbound,
+            url: &url,
+        };
+        let (mut session, control) = session_at(entry, &clock, handler);
         link.borrow_mut().attach(session.orders(), ACCT);
         let lease = NamespaceLease::acquire(&dir.0, ACCT, OWN_NS).unwrap();
         let mut run = Run {
@@ -1439,11 +1677,16 @@ fn a_cancel_fbc_oms_does_not_authorize_for_the_sweeps_account_is_said_never_sent
         assert!(polled.due.is_empty());
         assert_eq!(polled.due_failed.len(), 1);
         assert!(matches!(polled.due_failed[0], SendError::Unauthorized(_)));
-        assert_eq!(
-            polled.state,
-            SweepState::Waiting { resend_at: None },
-            "the bid still rests"
-        );
+        // The bid still rests: tried again after the wait, and not authorized again.
+        for _ in 0..2 {
+            let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+            let polled = run.poll(&mut wrong);
+            assert_eq!(polled.state, SweepState::Waiting { resend_at });
+            assert!(polled.resent.is_none());
+            tokio::time::advance(WAIT).await;
+            let round = run.poll(&mut wrong).resent.expect("tried again");
+            assert!(matches!(round.failed, Some(SendError::Unauthorized(_))));
+        }
         assert!(wrong.sweep.rpcs().is_empty());
         assert_eq!(run.kinds(), ["place"]);
     });
@@ -1489,8 +1732,10 @@ fn a_cancel_the_session_does_not_take_or_does_not_send_is_said_so() {
             stop.sweep.outcome(rpc),
             Some(SubmitOutcome::NotSent(NotSentReason::Disconnected))
         ));
-        // Answered, but the bid still rests: Stop's sweep waits on, for its consumer to bound.
-        assert_eq!(polled.state, SweepState::Waiting { resend_at: None });
+        // Answered, but the bid still rests: Stop's sweep sends its cancel again after the
+        // consumer's wait (FBC-fcf0).
+        let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+        assert_eq!(polled.state, SweepState::Waiting { resend_at });
     });
 }
 
@@ -2378,4 +2623,431 @@ fn the_link_says_on_which_market_each_cancel_it_holds_cancels() {
             }
         }
     });
+}
+
+/// Whether the link noted that request `rpc` of ours came back not sent for `reason`, after its
+/// session reported it sent or in place of that.
+fn came_back(run: &Run<'_>, rpc: RpcId, reason: NotSentReason) -> bool {
+    let link = run.link.borrow();
+    link.notes().iter().any(|n| match n {
+        Note::Submitted { rpc: r, sent } => *r == rpc && *sent == Err(reason),
+        Note::Outcome {
+            rpc: r,
+            outcome: SubmitOutcome::NotSent(why),
+            ours: true,
+            ..
+        } => *r == rpc && *why == reason,
+        _ => false,
+    })
+}
+
+#[test]
+fn a_cancel_all_refused_at_submit_is_built_again_at_once_by_name_until_the_view_is_restored() {
+    // The explicit cancel, then the link's Safety cancel after the reconnect, are refused for
+    // their rate, so the order rests through both.
+    let venue = Venue {
+        cancels: VecDeque::from([Answer::Refuse("1006"), Answer::Refuse("1006")]),
+        ..Venue::default()
+    };
+    play(order_caps(), venue, async |run| {
+        run.started().await;
+        let bid = run.place(Side::Buy, 100).await;
+        run.link.borrow_mut().reg().kill(INST_A);
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        assert_eq!(round.how, How::CancelAll);
+        let stale = round.sent[0].rpc;
+        // An epoch of the account's order entry ends, as another connection's does, between the
+        // cancel-all's submission and the session's next turn (decision 0161).
+        let at = run.now();
+        run.link.borrow_mut().reg().order_entry_epoch_ended(at);
+        run.until("the cancel-all refused at submit", |r| {
+            came_back(r, stale, NotSentReason::StaleAuthorization)
+        })
+        .await;
+
+        // Built again at the next poll, no wait passed: by name, the view being lost.
+        let polled = run.poll(&mut stop);
+        assert_eq!(run.now(), at);
+        let resent = polled.resent.expect("the cancel of everything built again");
+        let not_viewed = How::Explicit(Why::Refused(CancelAllRefusal::NotViewed));
+        assert_eq!(resent.how, not_viewed);
+        assert_eq!(resent.sent[0].names, [bid]);
+        assert_eq!(polled.state, SweepState::Waiting { resend_at: None });
+        let named = resent.sent[0].rpc;
+        run.until("the refusal noted", |r| r.answered(named)).await;
+        assert!(run.poll(&mut stop).resent.is_none());
+
+        // The next epoch's own resync restores the view: a cancel-all again.
+        run.pusher.close(0).await.unwrap();
+        run.until("the connection's end", |r| !r.orders.may_place())
+            .await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        run.until("the Safety cancel refused", |r| {
+            let safety = r.link.borrow().safety_cancel_of(bid);
+            safety.is_some_and(|rpc| r.answered(rpc))
+        })
+        .await;
+        while run.hand_one(&mut stop) {}
+        tokio::time::advance(WAIT).await;
+        let resent = run.poll(&mut stop).resent.expect("sent again");
+        assert_eq!(resent.how, How::CancelAll);
+        let last = resent.sent[0].rpc;
+        run.until("the bid ended", |r| r.live().is_empty() && r.answered(last))
+            .await;
+        assert_eq!(run.poll(&mut stop).state, SweepState::Ended);
+        assert_eq!(run.kinds(), ["place", "cancels", "cancels", "cancelall"]);
+    });
+}
+
+#[test]
+fn a_cancel_whose_connection_failed_while_opening_is_sent_again_after_the_consumers_wait() {
+    for end in [SweepEnd::BeforePlaces, SweepEnd::AtStop] {
+        play_http(&HTTP_DEAD_MAN, Venue::default(), async |run| {
+            run.started().await;
+            run.place(Side::Buy, 100).await;
+            if end == SweepEnd::AtStop {
+                run.link.borrow_mut().reg().kill(INST_A);
+            }
+            // Two connections refused: the sweep's cancel, and that cancel sent again.
+            lock(&run.venue).refuse_connects = 2;
+            let (mut swept, round) = run.start(end);
+            let mut rpc = round.sent[0].rpc;
+            let mut sent = vec![rpc];
+            for _ in 0..2 {
+                run.until("the cancel back, not sent", |r| {
+                    came_back(r, rpc, NotSentReason::Disconnected)
+                })
+                .await;
+                // The stream is live still: only the cancel's connection failed.
+                assert!(run.orders.may_place());
+                let polled = run.poll(&mut swept);
+                let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+                assert_eq!(polled.state, SweepState::Waiting { resend_at });
+                assert!(polled.resent.is_none());
+                // A nanosecond early, still waiting, its end unmoved by the poll.
+                tokio::time::advance(WAIT - Duration::from_nanos(1)).await;
+                let polled = run.poll(&mut swept);
+                assert_eq!(polled.state, SweepState::Waiting { resend_at });
+                assert!(polled.resent.is_none());
+                tokio::time::advance(Duration::from_nanos(1)).await;
+                let resent = run.poll(&mut swept).resent.expect("sent at the wait's end");
+                assert_eq!(resent.how, How::CancelAll);
+                rpc = resent.sent[0].rpc;
+                sent.push(rpc);
+            }
+            run.until("the cancel accepted", |r| r.answered(rpc)).await;
+            assert_eq!(
+                run.poll(&mut swept).state,
+                SweepState::Waiting { resend_at: None }
+            );
+            run.push_ends().await;
+            run.until("the bid ended", |r| r.live().is_empty()).await;
+            assert_eq!(run.poll(&mut swept).state, SweepState::Ended);
+            assert_eq!(swept.sweep.rpcs().to_vec(), sent);
+            assert_eq!(run.kinds(), ["place", "cancelall"]);
+        });
+    }
+}
+
+#[test]
+fn a_cancel_not_sent_is_sent_again_for_the_orders_still_live_alone() {
+    play_http(&HTTP_DEAD_MAN, Venue::default(), async |run| {
+        run.started().await;
+        let bid = run.place(Side::Buy, 100).await;
+        let ask = run.place(Side::Sell, 110).await;
+        // The market disarmed: the sweep cancels each by name, in one batch.
+        run.link.borrow_mut().reg().disarm(INST_A);
+        lock(&run.venue).refuse_connects = 1;
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        assert_eq!(round.sent[0].names, [bid, ask]);
+        let rpc = round.sent[0].rpc;
+        run.until("the cancel back, not sent", |r| {
+            came_back(r, rpc, NotSentReason::Disconnected)
+        })
+        .await;
+        let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+        let state = run.poll(&mut stop).state;
+        assert_eq!(state, SweepState::Waiting { resend_at });
+        // The bid ends meanwhile: only the ask's cancel is sent again.
+        run.end_order(0, "expired").await;
+        run.until("the bid ended", |r| r.live() == [ask]).await;
+        tokio::time::advance(WAIT).await;
+        let resent = run.poll(&mut stop).resent.expect("sent again");
+        assert_eq!(resent.sent[0].names, [ask]);
+        assert_eq!(run.kinds(), ["place", "place"]);
+    });
+}
+
+#[test]
+fn a_cancel_not_sent_makes_nothing_due_once_its_order_ended_while_another_still_rests() {
+    play_http(&HTTP_DEAD_MAN, Venue::default(), async |run| {
+        run.started().await;
+        let bid = run.place(Side::Buy, 100).await;
+        let ask = run.place(Side::Sell, 110).await;
+        run.link.borrow_mut().reg().disarm(INST_A);
+        // The ask's own cancel is accepted, its end not heard yet, so the sweep names the bid.
+        let cancel = run.cancel(ask);
+        run.until("the ask's cancel accepted", |r| r.answered(cancel))
+            .await;
+        lock(&run.venue).refuse_connects = 1;
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        assert_eq!(round.sent[0].names, [bid]);
+        let rpc = round.sent[0].rpc;
+        run.until("the bid's cancel back, not sent", |r| {
+            came_back(r, rpc, NotSentReason::Disconnected)
+        })
+        .await;
+        let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+        let state = run.poll(&mut stop).state;
+        assert_eq!(state, SweepState::Waiting { resend_at });
+        // The bid ends before the wait does: nothing is due, though the ask still rests.
+        run.end_order(0, "expired").await;
+        run.until("the bid ended", |r| r.live() == [ask]).await;
+        tokio::time::advance(WAIT).await;
+        let polled = run.poll(&mut stop);
+        assert!(polled.resent.is_none());
+        assert_eq!(polled.state, SweepState::Waiting { resend_at: None });
+        run.push_ends().await;
+        run.until("the ask ended", |r| r.live().is_empty()).await;
+        assert_eq!(run.poll(&mut stop).state, SweepState::Ended);
+        assert_eq!(run.kinds(), ["place", "place", "cancel"]);
+    });
+}
+
+#[test]
+fn an_amend_not_sent_makes_nothing_due() {
+    let venue = Venue {
+        cancel_alls: VecDeque::from([Answer::Silent]),
+        ..Venue::default()
+    };
+    play(order_caps(), venue, async |run| {
+        run.started().await;
+        let bid = run.place(Side::Buy, 100).await;
+        let amend = run.submit(|reg| {
+            let live = reg.live(bid).unwrap();
+            live.amend(&order_caps(), Ticks(99), Lots::new(1).unwrap(), false)
+                .unwrap()
+        });
+        // The kill switch before the session's next turn: the amend is refused at submit.
+        run.link.borrow_mut().reg().kill(INST_A);
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        assert_eq!(round.how, How::CancelAll);
+        run.until("the amend refused, the cancel-all read", |r| {
+            came_back(r, amend, NotSentReason::StaleAuthorization) && r.kinds().len() == 2
+        })
+        .await;
+        for _ in 0..2 {
+            let polled = run.poll(&mut stop);
+            assert!(polled.resent.is_none());
+            assert_eq!(polled.state, SweepState::Waiting { resend_at: None });
+            tokio::time::advance(WAIT).await;
+        }
+        assert_eq!(run.kinds(), ["place", "cancelall"]);
+    });
+}
+
+#[test]
+fn an_order_with_an_amend_in_flight_is_cancelled_at_the_start_and_on_the_resend() {
+    // The amend is never answered: the order may rest whatever comes of it. With no batch cancel
+    // declared, its cancel names it by client id, its venue id being in doubt.
+    let single = |caps| OrderCaps {
+        batch_cancel: None,
+        ..caps
+    };
+    let caps = single(order_caps());
+    play(caps, Venue::default(), async |run| {
+        run.started().await;
+        let bid = run.place(Side::Buy, 100).await;
+        run.submit(|reg| {
+            let live = reg.live(bid).unwrap();
+            live.amend(&order_caps(), Ticks(99), Lots::new(1).unwrap(), false)
+                .unwrap()
+        });
+        run.until("the amend read", |r| r.kinds().len() == 2).await;
+        // The kill switch's cancel-all refused at submit, the view lost: the next is by name.
+        run.link.borrow_mut().reg().kill(INST_A);
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        let stale = round.sent[0].rpc;
+        let at = run.now();
+        run.link.borrow_mut().reg().order_entry_epoch_ended(at);
+        run.until("the cancel-all refused at submit", |r| {
+            came_back(r, stale, NotSentReason::StaleAuthorization)
+        })
+        .await;
+        let resent = run.poll(&mut stop).resent.expect("sent again");
+        assert_eq!(resent.sent[0].names, [bid]);
+        run.until("the bid ended", |r| r.live().is_empty()).await;
+        assert_eq!(run.kinds(), ["place", "amend", "cancel"]);
+    });
+    // On a lag bound a sweep is by name from the start (decision 0165).
+    let lagging = single(lagging_caps());
+    play(lagging.clone(), Venue::default(), async |run| {
+        run.started().await;
+        let bid = run.place(Side::Buy, 100).await;
+        run.submit(|reg| {
+            let live = reg.live(bid).unwrap();
+            live.amend(&lagging, Ticks(99), Lots::new(1).unwrap(), false)
+                .unwrap()
+        });
+        let (_, round) = run.start(SweepEnd::AtStop);
+        assert_eq!(round.sent[0].names, [bid]);
+    });
+}
+
+#[test]
+fn a_resend_the_session_does_not_take_is_tried_again_after_the_wait() {
+    // The session takes one command between its turns.
+    let venue = Venue {
+        outbound: Some((1, 0)),
+        cancels: VecDeque::from([Answer::Refuse("1006")]),
+        ..Venue::default()
+    };
+    play(order_caps(), venue, async |run| {
+        run.started().await;
+        let bid = run.place(Side::Buy, 100).await;
+        run.link.borrow_mut().reg().disarm(INST_A);
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        let rpc = round.sent[0].rpc;
+        run.until("the refusal noted", |r| r.answered(rpc)).await;
+        while run.hand_one(&mut stop) {}
+        tokio::time::advance(WAIT).await;
+        // A command of the consumer's fills the queue: the resend is not taken.
+        run.cancel(bid);
+        let polled = run.poll(&mut stop);
+        let failed = polled.resent.expect("built").failed;
+        assert!(
+            matches!(failed, Some(SendError::Unsubmitted(_))),
+            "{failed:?}"
+        );
+        let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+        assert_eq!(polled.state, SweepState::Waiting { resend_at });
+    });
+}
+
+#[test]
+fn a_wait_that_ended_with_its_order_is_not_a_later_cancels() {
+    play_http(&HTTP_DEAD_MAN, Venue::default(), async |run| {
+        run.started().await;
+        run.place(Side::Buy, 100).await;
+        let ask = run.place(Side::Sell, 110).await;
+        run.link.borrow_mut().reg().disarm(INST_A);
+        let accepted = run.cancel(ask);
+        run.until("the ask's cancel accepted", |r| r.answered(accepted))
+            .await;
+        lock(&run.venue).refuse_connects = 1;
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        let rpc = round.sent[0].rpc;
+        run.until("the bid's cancel back, not sent", |r| {
+            came_back(r, rpc, NotSentReason::Disconnected)
+        })
+        .await;
+        run.poll(&mut stop);
+        // The bid ends half way through the wait, and the wait with it.
+        tokio::time::advance(WAIT / 2).await;
+        run.end_order(0, "expired").await;
+        run.until("the bid ended", |r| r.live() == [ask]).await;
+        let state = run.poll(&mut stop).state;
+        assert_eq!(state, SweepState::Waiting { resend_at: None });
+        // Another cancel of the ask is not sent after that: a whole wait of its own.
+        tokio::time::advance(WAIT).await;
+        lock(&run.venue).refuse_connects = 1;
+        let again = run.cancel(ask);
+        run.until("the ask's cancel back, not sent", |r| {
+            came_back(r, again, NotSentReason::Disconnected)
+        })
+        .await;
+        let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+        let polled = run.poll(&mut stop);
+        assert!(polled.resent.is_none());
+        assert_eq!(polled.state, SweepState::Waiting { resend_at });
+    });
+}
+
+#[test]
+fn a_cancel_all_not_sent_is_not_sent_again_once_every_order_ended() {
+    play_http(&HTTP_DEAD_MAN, Venue::default(), async |run| {
+        run.started().await;
+        run.place(Side::Buy, 100).await;
+        run.link.borrow_mut().reg().kill(INST_A);
+        lock(&run.venue).refuse_connects = 1;
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        assert_eq!(round.how, How::CancelAll);
+        let rpc = round.sent[0].rpc;
+        run.until("the cancel-all back, not sent", |r| {
+            came_back(r, rpc, NotSentReason::Disconnected)
+        })
+        .await;
+        run.poll(&mut stop);
+        tokio::time::advance(WAIT).await;
+        run.end_order(0, "expired").await;
+        run.until("the bid ended", |r| r.live().is_empty()).await;
+        let polled = run.poll(&mut stop);
+        assert!(polled.resent.is_none());
+        assert_eq!(polled.state, SweepState::Ended);
+        assert_eq!(run.kinds(), ["place"]);
+    });
+}
+
+/// The link's Safety cancel of an order an earlier run left, its connection refused while the
+/// epoch stays live: whichever comes first, a sweep before places ends the order.
+fn a_safety_cancel_not_sent(sweep_first: bool) {
+    let venue = Venue {
+        hold_resync: true,
+        refuse_connects: 1,
+        ..Venue::default()
+    };
+    play_http(&HTTP_ARMED, venue, async |run| {
+        run.until("the resync asked for", |r| {
+            lock(&r.venue).resync_ts.is_some()
+        })
+        .await;
+        let earlier = run.mint.mint().unwrap();
+        let wire = encode_cid(&order_caps().client_id, earlier).unwrap();
+        let line = format!("place|cid={wire}|side=B|px=100|qty=1");
+        lock(&run.venue)
+            .orders
+            .push(Order::placed(&line, "V-1".to_owned(), String::new(), true));
+        run.resync().await;
+        run.until("its Safety cancel submitted", |r| {
+            r.link.borrow().safety_cancel_of(earlier).is_some()
+        })
+        .await;
+        let safety = run.link.borrow().safety_cancel_of(earlier).unwrap();
+        let not_sent = |r: &Run<'_>| came_back(r, safety, NotSentReason::Disconnected);
+        let resent = if sweep_first {
+            // Its cancel in flight, the sweep names nothing; that it was not sent makes the
+            // cancel of everything due again after the wait.
+            let (mut swept, round) = run.start(SweepEnd::BeforePlaces);
+            assert!(round.sent.is_empty() && !not_sent(run));
+            run.until("the Safety cancel back", not_sent).await;
+            let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+            let polled = run.poll(&mut swept);
+            assert_eq!(polled.state, SweepState::Waiting { resend_at });
+            tokio::time::advance(WAIT).await;
+            let resent = run.poll(&mut swept).resent.expect("sent again");
+            (swept, resent)
+        } else {
+            // The link sends no other, and the session holds the market meanwhile; the sweep a
+            // consumer runs before it places names the order at once.
+            run.until("the Safety cancel back", not_sent).await;
+            assert_eq!(run.link.borrow().safety_cancel_of(earlier), Some(safety));
+            run.start(SweepEnd::BeforePlaces)
+        };
+        let (mut swept, round) = resent;
+        assert!(run.orders.may_place() && !run.orders.may_place_on(INST_A));
+        assert_eq!(round.sent[0].names, [earlier]);
+        let rpc = round.sent[0].rpc;
+        run.until("the cancel accepted", |r| r.answered(rpc)).await;
+        run.push_ends().await;
+        run.until("the order ended", |r| r.live().is_empty()).await;
+        assert_eq!(run.poll(&mut swept).state, SweepState::Ended);
+        assert!(run.orders.may_place_on(INST_A));
+        assert_eq!(run.kinds(), ["cancels"]);
+    });
+}
+
+#[test]
+fn a_safety_cancel_not_sent_on_a_live_epoch_is_covered_by_the_sweep_running_or_the_next() {
+    a_safety_cancel_not_sent(true);
+    a_safety_cancel_not_sent(false);
 }
