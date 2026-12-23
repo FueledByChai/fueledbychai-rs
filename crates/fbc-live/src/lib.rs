@@ -59,7 +59,9 @@
 //!   and, once the consumer's [`RateHold`](sweep::RateHold) passes, the cancel of everything
 //!   again after a refusal for its rate of any cancel of ours on the market, as the link says
 //!   which requests are cancels on it ([`Link::is_cancel_on`](link::Link::is_cancel_on)), and
-//!   says when it ended ([`SweepEnd`](sweep::SweepEnd)); it keeps no timeout. Another market's
+//!   after one not sent or refused for another reason while its order still rests (decision 0192);
+//!   no refusal fails it, the latest is [`Sweep::refusal`](sweep::Sweep::refusal), and it says when
+//!   it ended ([`SweepEnd`](sweep::SweepEnd)); it keeps no timeout. Another market's
 //!   orders and cancels make nothing due and keep no sweep from ending, but the consumer's hold,
 //!   which records each refusal for its rate the consumer reads, another market's included, still
 //!   delays the resend.

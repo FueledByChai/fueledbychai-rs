@@ -30,7 +30,8 @@
 //! paces the loop: nothing more is planned until its retry time, or [`RATE_LIMITED_WAIT`] when
 //! the venue states none. A post-only place that would cross leaves its side out of the cycle.
 //! Any other refusal of a place or a cancel of ours is permanent and Stops the run, failing it
-//! (Codex r4277631500, r4289363361 on PR #149): nothing is placed or cancelled again in a loop.
+//! (Codex r4277631500, r4289363361 on PR #149): nothing is placed again. Stop's own sweep still sends
+//! its cancel again after a wait while an order of ours rests (decision 0192).
 //!
 //! **One cycle.** The touch is read over REST (`GET /orderbook`); each side whose book side rests
 //! gets a [`DesiredQuote`] behind it ([`desired`]), and the planner closes the difference
@@ -1767,8 +1768,9 @@ impl Driver {
     /// loop ([`Driver::pace`]); a post-only place that would cross leaves its side out of the
     /// cycle (its order ended); a cancel of an order that already ended, or that the venue does
     /// not know (the registry then holds it Unknown, which Stops the loop), awaits that end; any
-    /// other is permanent, and Stops the loop, failing the run: nothing is sent again in a loop
-    /// (Codex r4277631500, r4289363361 on PR #149).
+    /// other is permanent, and Stops the loop, failing the run: nothing is placed again, and only a
+    /// sweep sends its cancel again, after its wait (decision 0192;
+    /// Codex r4277631500, r4289363361 on PR #149).
     fn refused(&mut self, place: bool, named: &str, reject: &Reject) {
         let what = if place {
             format!("the place {named}")
@@ -1784,7 +1786,7 @@ impl Driver {
             RejectKind::AlreadyTerminal(_) | RejectKind::NotFound if !place => {}
             kind => self.trouble(format!(
                 "{what} was refused permanently ({kind:?}: {}): no retry mends it, so nothing \
-                 more is sent{}",
+                 more is placed{}",
                 described(reject),
                 if kind == RejectKind::MinNotional {
                     "; a sizing error: check --min-notional and --order-usd against GET /markets"
@@ -2824,7 +2826,7 @@ impl Driver {
     /// the cancels due on an acknowledgement (an order of ours placed and not yet acknowledged
     /// when a sweep or Stop came) and the cancel of everything sent again once a cancel was
     /// refused for its rate and its retry time passed (Codex r4306449947 on PR #158), or was not
-    /// sent and the sweep's own wait passed (decision 0192), each printed, a send that failed a
+    /// sent or refused otherwise and the sweep's own wait passed (decision 0192), each printed, a send that failed a
     /// reason to Stop; `Some` once the sweep ended.
     fn poll_sweep(&mut self) -> Option<()> {
         // The link was attached to the session before the driver ran, so it reads the
@@ -2847,7 +2849,7 @@ impl Driver {
         if let Some(round) = polled.resent {
             match self.round(round) {
                 Ok((sent, how)) => self.note(format_args!(
-                    "a cancel refused for its rate or not sent, sent again after its wait: {sent} \
+                    "a cancel refused or not sent, sent again after its wait: {sent} \
                      cancels sent ({how})"
                 )),
                 Err(why) => self.trouble(why),
@@ -2855,21 +2857,11 @@ impl Driver {
         }
         self.resend_at = match &polled.state {
             SweepState::Waiting { resend_at } => *resend_at,
-            _ => None,
+            SweepState::Ended => None,
         };
         match polled.state {
             SweepState::Ended => Some(()),
             SweepState::Waiting { .. } => None,
-            // The notes read before the poll already hold the refusal that failed it, a reason
-            // to Stop ([`Driver::refused`]).
-            SweepState::Failed(reject) => {
-                self.trouble(format!(
-                    "the sweep's cancel was refused ({:?}: {})",
-                    reject.kind,
-                    described(&reject)
-                ));
-                Some(())
-            }
         }
     }
 

@@ -39,25 +39,28 @@
 //!   request and before it forgets notes again. The hold is the consumer's: it records each
 //!   refusal for its rate it reads, a place's too, which holds for the venue's retry time or,
 //!   when the venue states none, for the consumer's wait ([`RateHold::refused`]).
-//! - **Not sent.** A cancel of ours on the market, whoever sent it, that came back
-//!   [`SubmitOutcome::NotSent`] left its order resting, so the cancel of everything is due again
-//!   while an order it was to end is still live (FBC-fcf0, decision 0192). One whose authorization
+//! - **Not sent, or refused for another reason.** A cancel of ours on the market, whoever sent it,
+//!   that came back [`SubmitOutcome::NotSent`], or that the venue refused for any reason but its
+//!   rate, `AlreadyTerminal` or `NotFound`, may have left its order resting, so the cancel of
+//!   everything is due again while an order it was to end is still live (FBC-fcf0, FBC-ky8x,
+//!   decision 0192). One whose authorization
 //!   had gone stale (an instrument cancel-all whose view an epoch's end took away, decision 0161)
 //!   is built again at the next poll the hold allows: from the registry's state then, so by name
 //!   while the view is lost. Any other (an HTTP connection that failed while opening, decision 0181
-//!   item 5, no connection at all, a spent budget), and a cancel fbc-oms did not authorize or the
-//!   session did not take ([`SendError`]), waits first, from the first poll that finds it, for the
-//!   hold's own wait ([`RateHold::wait`]), so a venue that cannot be reached is not asked in a
-//!   tight loop. One due at once waits with any that waits: one cancel of everything covers both.
+//!   item 5, no connection at all, a spent budget, a venue's refusal), and a cancel fbc-oms did not
+//!   authorize or the session did not take ([`SendError`]), waits first, from the first poll that
+//!   finds it, for the hold's own wait ([`RateHold::wait`]), so a venue that cannot be reached, or
+//!   keeps refusing, is not asked in a tight loop. One due at once waits with any that waits: one
+//!   cancel of everything covers both. The latest such refusal is [`Sweep::refusal`].
 //! - **How it ends** ([`SweepEnd`]). At Start and after a reconnect
 //!   ([`SweepEnd::BeforePlaces`]), once every order of ours the link holds live on the market has
 //!   ended and the session takes places there ([`ExecOrders::may_place_on`]). That end says
 //!   nothing of fbc-oms's own refusals: while an order not ours is shown resting on the market,
 //!   fbc-oms may still refuse a place there (decision 0158). A cancel of the
 //!   sweep's refused because its order already ended or is not known (`AlreadyTerminal`,
-//!   `NotFound`) waits for that end; one refused for any other reason but its rate fails the
-//!   sweep ([`SweepState::Failed`]). A refusal of a request not the sweep's fails nothing: the
-//!   consumer judges its own. An order fbc-oms puts on the Unknown ladder, as it does on
+//!   `NotFound`) waits for that end. No refusal fails the sweep (decision 0192 item 4): one the
+//!   venue keeps refusing keeps it waiting, and the consumer, which bounds that wait, reads why
+//!   from [`Sweep::refusal`]. An order fbc-oms puts on the Unknown ladder, as it does on
 //!   any `NotFound`, ends here only once the ladder resolves it: the sweep queries no order, and
 //!   the consumer runs the ladder on its timer ([`Link::ladder`], FBC-2cv0). No resync
 //!   holds it past the session's resync deadline, which ends the epoch (FBC-nwpr). At Stop
@@ -164,9 +167,8 @@ fn nanos(d: Duration) -> u64 {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SweepEnd {
     /// At Start and after a reconnect: once every order of ours on the market ended and the
-    /// session takes places there, a refusal of one of its own cancels other than for its rate,
-    /// `AlreadyTerminal` or `NotFound` failing it. fbc-oms may still refuse a place there while
-    /// an order not ours is shown resting on the market (decision 0158).
+    /// session takes places there, whatever was refused meanwhile. fbc-oms may still refuse a place
+    /// there while an order not ours is shown resting on the market (decision 0158).
     BeforePlaces,
     /// At Stop: once every order of ours on the market ended and every request the sweep sent
     /// is answered, whatever the answers. Its requests are all on its market, so another
@@ -228,11 +230,8 @@ pub enum SweepState {
     /// It ended ([`SweepEnd`]).
     Ended,
     /// It waits; with the cancel of everything due again, until `resend_at`: when the hold ends,
-    /// and the wait of a cancel that was not sent.
+    /// and the wait of a cancel that was not sent or was refused.
     Waiting { resend_at: Option<MonoNs> },
-    /// Before places, a cancel of the sweep's was refused, neither for its rate nor because its
-    /// order already ended or is not known: the first such refusal. Nothing more is sent.
-    Failed(Reject),
 }
 
 /// What one poll sent, and where the sweep stands.
@@ -243,8 +242,8 @@ pub struct Polled {
     pub due: Vec<Sent>,
     /// Those of them not handed over.
     pub due_failed: Vec<SendError>,
-    /// The cancel of everything sent again, once a cancel refused for its rate or not sent made it
-    /// due and its wait passed.
+    /// The cancel of everything sent again, once a cancel refused or not sent made it due and its
+    /// wait passed.
     pub resent: Option<Round>,
     pub state: SweepState,
 }
@@ -279,15 +278,21 @@ impl Answers {
     }
 }
 
-/// What a cancel that came back not sent was to end.
+/// What a cancel that came back not sent, or refused, was to end.
 #[derive(Debug)]
-struct Unsent {
+struct Owed {
     /// The order it names, or `None` for every order on the market (a cancel-all, or a cancel of
     /// the sweep's not handed over).
     order: Option<ClientOrderId>,
-    /// Whether it waits before the cancel of everything is sent again: its authorization was not
-    /// what stopped it.
+    /// Whether it waits before the cancel of everything is sent again: a stale authorization was
+    /// not what stopped it.
     paced: bool,
+}
+
+/// Whether a cancel not sent for `reason` waits before it is sent again: any but one whose
+/// authorization had gone stale, which the next is built without.
+fn waits(reason: NotSentReason) -> bool {
+    reason != NotSentReason::StaleAuthorization
 }
 
 /// One sweep of a market's orders of ours (module documentation).
@@ -301,13 +306,14 @@ pub struct Sweep {
     answers: HashMap<RpcId, Answers>,
     /// A cancel on its market was refused for its rate since the last cancel of everything.
     resend_due: bool,
-    /// What each cancel that came back not sent since then was to end. Each poll drops those whose
-    /// order ended.
-    unsent: Vec<Unsent>,
+    /// What each cancel that came back not sent, or refused for another reason, since then was to
+    /// end. Each poll drops those whose order ended.
+    owed: Vec<Owed>,
     /// When the wait of those that wait ends, from the first poll that found one.
     resend_from: Option<MonoNs>,
-    /// Before places, the first refusal that failed it.
-    failed: Option<Reject>,
+    /// The latest refusal of a cancel on its market, neither for its rate nor `AlreadyTerminal` or
+    /// `NotFound`.
+    refusal: Option<Reject>,
 }
 
 impl Sweep {
@@ -328,9 +334,9 @@ impl Sweep {
             sent: Vec::new(),
             answers: HashMap::new(),
             resend_due: false,
-            unsent: Vec::new(),
+            owed: Vec::new(),
             resend_from: None,
-            failed: None,
+            refusal: None,
         };
         let round = sweep.cancel_everything(link, orders);
         (sweep, round)
@@ -350,16 +356,23 @@ impl Sweep {
         self.answers.get(&rpc)?.outcome()
     }
 
+    /// The latest refusal by the venue of a cancel on the sweep's market, whoever sent it, that was
+    /// not for its rate, `AlreadyTerminal` or `NotFound`: why a sweep still waiting has not ended,
+    /// for the consumer that bounds its wait (decision 0192 item 4). Kept once the cancel is sent
+    /// again, and after the sweep ended.
+    pub fn refusal(&self) -> Option<&Reject> {
+        self.refusal.as_ref()
+    }
+
     /// Takes `note`, read from `link`, into the sweep: an answer to one of its requests, or a
-    /// report that one was not sent, is kept; one of them not sent, or refused for its rate, or any
-    /// request the link says is a cancel on the sweep's market ([`Link::is_cancel_on`]: the
-    /// consumer's, or a Safety cancel the link sent), makes the cancel of everything due again
-    /// (one not sent only while an order it was to end is live),
-    /// and a place's, or a cancel's naming no order on the market, makes nothing due; and before
-    /// places a refusal of one of the sweep's for another reason than that its order already
-    /// ended or is not known fails it. The note's request must not be released yet
-    /// ([`Link::release`]), nor the link's notes forgotten again since the [`Link::forget`] that
-    /// handed the note over: the link then no longer says it is a cancel.
+    /// report that one was not sent, is kept; one of them not sent or refused, or any request the
+    /// link says is a cancel on the sweep's market ([`Link::is_cancel_on`]: the consumer's, or a
+    /// Safety cancel the link sent), makes the cancel of everything due again: refused for its rate
+    /// whatever its order's state, and not sent, or refused for any reason but `AlreadyTerminal`
+    /// and `NotFound`, only while an order it was to end is live. A place's answer, or that of a
+    /// cancel naming no order on the market, makes nothing due. The note's request must not be
+    /// released yet ([`Link::release`]), nor the link's notes forgotten again since the
+    /// [`Link::forget`] that handed the note over: the link then no longer says it is a cancel.
     pub fn observe(&mut self, link: &Link, note: &Note) {
         match note {
             Note::Submitted {
@@ -369,7 +382,7 @@ impl Sweep {
                 if let Some(answers) = self.answers.get_mut(rpc) {
                     answers.whole.get_or_insert(SubmitOutcome::NotSent(*reason));
                 }
-                self.not_sent(link, *rpc, None, *reason);
+                self.owe(link, *rpc, None, waits(*reason));
             }
             Note::Outcome {
                 rpc,
@@ -384,40 +397,41 @@ impl Sweep {
     /// Request `rpc`, submitted through `link`, was answered `outcome` for item `item` (`None`:
     /// the whole request).
     fn answered(&mut self, link: &Link, rpc: RpcId, item: Option<u16>, outcome: &SubmitOutcome) {
-        let own = match self.answers.get_mut(&rpc) {
-            Some(answers) => {
-                match item {
-                    Some(idx) => answers.by_item.entry(idx).or_insert(outcome.clone()),
-                    None => answers.whole.get_or_insert(outcome.clone()),
-                };
-                true
-            }
-            None => false,
-        };
+        if let Some(answers) = self.answers.get_mut(&rpc) {
+            match item {
+                Some(idx) => answers.by_item.entry(idx).or_insert(outcome.clone()),
+                None => answers.whole.get_or_insert(outcome.clone()),
+            };
+        }
         let reject = match outcome {
             SubmitOutcome::Rejected(reject) => reject,
-            SubmitOutcome::NotSent(reason) => return self.not_sent(link, rpc, item, *reason),
+            SubmitOutcome::NotSent(reason) => return self.owe(link, rpc, item, waits(*reason)),
             _ => return,
         };
         match reject.kind {
             RejectKind::RateLimited { .. } => {
-                self.resend_due |= own || link.is_cancel_on(rpc, self.inst);
+                self.resend_due |= self.on_market(link, rpc);
             }
             RejectKind::AlreadyTerminal(_) | RejectKind::NotFound => {}
-            _ if own && self.end == SweepEnd::BeforePlaces => {
-                self.failed.get_or_insert_with(|| reject.clone());
+            _ if self.on_market(link, rpc) => {
+                self.refusal = Some(reject.clone());
+                self.owe(link, rpc, item, true);
             }
             _ => {}
         }
     }
 
-    /// Request `rpc`, or its item `item`, was not sent, for `reason`: what it was to end is due
-    /// again when it is a cancel on the market.
-    fn not_sent(&mut self, link: &Link, rpc: RpcId, item: Option<u16>, reason: NotSentReason) {
-        if !self.answers.contains_key(&rpc) && !link.is_cancel_on(rpc, self.inst) {
+    /// Whether request `rpc` is one of the sweep's, or another cancel on its market.
+    fn on_market(&self, link: &Link, rpc: RpcId) -> bool {
+        self.answers.contains_key(&rpc) || link.is_cancel_on(rpc, self.inst)
+    }
+
+    /// Request `rpc`, or its item `item`, ended nothing: when it is a cancel on the market, what it
+    /// was to end is due again, after the hold's own wait when `paced` holds.
+    fn owe(&mut self, link: &Link, rpc: RpcId, item: Option<u16>, paced: bool) {
+        if !self.on_market(link, rpc) {
             return;
         }
-        let paced = reason != NotSentReason::StaleAuthorization;
         let names = link.cids_of(rpc);
         let orders: Vec<Option<ClientOrderId>> = match item {
             _ if names.is_empty() => vec![None],
@@ -427,14 +441,14 @@ impl Sweep {
                 named.map(|cid| Some(*cid)).into_iter().collect()
             }
         };
-        let unsent = orders.into_iter().map(|order| Unsent { order, paced });
-        self.unsent.extend(unsent);
+        let owed = orders.into_iter().map(|order| Owed { order, paced });
+        self.owed.extend(owed);
     }
 
     /// A cancel of the sweep's was not handed over: the orders on the market are due again, after
     /// the hold's own wait.
     fn not_handed_over(&mut self) {
-        self.unsent.push(Unsent {
+        self.owed.push(Owed {
             order: None,
             paced: true,
         });
@@ -444,24 +458,24 @@ impl Sweep {
     /// wait of what waits starts here, at the first poll that finds it.
     fn due(&mut self, link: &Link, hold: &RateHold, now: MonoNs) -> bool {
         let live = link.live_on(self.inst);
-        self.unsent.retain(|unsent| match &unsent.order {
+        self.owed.retain(|owed| match &owed.order {
             Some(cid) => live.contains(cid),
             None => !live.is_empty(),
         });
-        if self.unsent.iter().any(|unsent| unsent.paced) {
+        if self.owed.iter().any(|owed| owed.paced) {
             let ends = MonoNs(now.0.saturating_add(nanos(hold.wait())));
             self.resend_from.get_or_insert(ends);
         } else {
             self.resend_from = None;
         }
-        self.resend_due || !self.unsent.is_empty()
+        self.resend_due || !self.owed.is_empty()
     }
 
     /// The sweep at `now` on the shard's monotonic clock, under the consumer's `hold`: the
     /// cancels of its market's orders due on an acknowledgement sent, another market's left due
     /// in the registry, the cancel of everything sent again when a cancel on its market refused
-    /// for its rate or not sent made it due, the hold no longer holds and one not sent waited
-    /// (module documentation), and where it stands. A sweep that failed sends nothing more.
+    /// or not sent made it due, the hold no longer holds and its wait passed (module
+    /// documentation), and where it stands.
     pub fn poll(
         &mut self,
         link: &mut Link,
@@ -475,10 +489,6 @@ impl Sweep {
             resent: None,
             state: SweepState::Ended,
         };
-        if let Some(reject) = &self.failed {
-            polled.state = SweepState::Failed(reject.clone());
-            return polled;
-        }
         let caps = link.caps().clone();
         // The sweep's market's alone, by the market the registry records for each order: fbc-oms
         // lists every market's, and reading them clears nothing, so another market's stay due
@@ -515,7 +525,7 @@ impl Sweep {
         let waited = self.resend_from.is_none_or(|at| at <= now);
         if due && waited && !hold.held(now) {
             self.resend_due = false;
-            self.unsent.clear();
+            self.owed.clear();
             self.resend_from = None;
             polled.resent = Some(self.cancel_everything(link, orders));
             // Due again at once when the round stopped short.
