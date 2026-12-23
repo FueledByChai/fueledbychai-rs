@@ -2270,5 +2270,14 @@ mod tests {
         assert_eq!(used(0), 2);
         let (done, _stream) = tokio::join!(start(Some(safety)), answers());
         assert_eq!((status(done), used(0), used(1)), (Ok(200), 3, 4));
+
+        // One charged as it starts and refused leaves the connection it would have taken.
+        let [query, _] = http_of(&ask()).unwrap();
+        rates
+            .charge(Instant::now(), core.current(), &[query, query])
+            .unwrap();
+        assert_eq!(status(start(None).await), Err(HttpFailure::NotSent));
+        assert_eq!((used(0), used(1)), (3, 6));
+        newest(&core);
     }
 }

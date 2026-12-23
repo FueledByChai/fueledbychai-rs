@@ -32,16 +32,17 @@ go out on a new one.
 6. **An idle connection is looked at, not watched.** No task reads it. The session looks when a request
    would take it, and passes over one the server closed or sent something on. The connection is read once
    more in the poll that would write the request, and whatever the server says before the request's first
-   byte, a close or a whole response, ends that connection with nothing written. One past its time is closed when the session next takes
-   or keeps a connection, so it may stay open a little longer, unused.
+   byte, a close or a whole response, ends that connection with nothing written. One past its time is
+   closed when the session next takes or keeps a connection, so it may stay open a little longer, unused.
 7. **Charging.** A request that takes a kept connection is charged for itself alone. One that does not is
    charged for itself and its new connection together, or not at all, as before (0030, 0181 item 3).
-8. **A second connection, never a second request.** When the kept connection has closed or failed, and
-   the stream beneath TLS knows that no byte of the request was written on it and that none can be, the
-   request goes out on one new connection. It keeps its deadline. The new connection is charged then, in
-   the class the request was charged as, and when the buckets refuse it the request is `NotSent`. An order's last check is
-   asked again before its first byte there (0181 items 2 and 6). In every other case the failure stands as
-   0027 has it: `Lost` once a byte may have been written, `TimedOut` at the deadline.
+8. **A second connection, never a second request.** When the kept connection has closed or failed, or its
+   time has run out, and the stream beneath TLS knows that no byte of the request was written on it and
+   that none can be, the request goes out on one new connection. It keeps its deadline. The new connection
+   is charged then, in the class the request was charged as, and when the buckets refuse it the request is
+   `NotSent`. An order's last check is asked again before its first byte there (0181 items 2 and 6). In
+   every other case the failure stands as 0027 has it: `NotSent` when the new connection did not open, and
+   once it had, `TimedOut` at the deadline and `Lost` for anything else.
 
 ## Alternatives
 

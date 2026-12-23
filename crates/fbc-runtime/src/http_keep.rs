@@ -599,4 +599,57 @@ mod tests {
         let (sent, _new) = tokio::join!(rig.send(Some(conn), || Ok(())), rig.answers());
         assert_eq!((sent, rig.admitted.get()), (Ok(200), 1));
     }
+
+    /// One idle for its whole time is dropped as a request looks for one, so that request is charged
+    /// for its new connection with itself.
+    #[tokio::test]
+    async fn a_connection_past_its_time_is_not_taken() {
+        let rig = Rig::new(true).await;
+        let (mut conn, _stream) = rig.taken().await;
+        conn.since = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        rig.keeper.untake(conn);
+        assert!(rig.keeper.take(&rig.request()).is_none());
+    }
+
+    /// A server that answers before it has read the whole request leaves part of it to be written,
+    /// which would be taken for the next one's: that connection is not kept.
+    #[tokio::test]
+    async fn a_connection_with_a_request_still_going_out_is_not_kept() {
+        let rig = Rig::new(true).await;
+        let request = HttpRequest {
+            method: HttpMethod::Get,
+            headers: vec![fbc_core::Header {
+                name: "x-long",
+                value: "x".repeat(32 << 20).into(),
+                redact: false,
+            }],
+            body: WireSlice::plain(Vec::new()),
+            ..rig.request()
+        };
+        let over = Over {
+            kept: None,
+            back: rig.keeper.back(),
+            admit: &|| false,
+        };
+        let ready = http::ready(&request).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let connector = Connector::new(ProxyConfig::Direct);
+        let heard = Cell::new(false);
+        let mut on_status = |_: StatusCode| heard.set(true);
+        let sending = connector.http_by(ready, deadline, 64, &mut on_status, None, over);
+        let server = soon(async {
+            let (mut stream, _) = rig.server.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            // The rest is read only once the answer was.
+            while !heard.get() {
+                tokio::task::yield_now().await;
+            }
+            stream.read_to_end(&mut Vec::new()).await
+        });
+        let (sent, _) = tokio::join!(sending, server);
+        assert_eq!(sent.unwrap().status().as_u16(), 200);
+        assert!(rig.keeper.take(&rig.request()).is_none());
+    }
 }
