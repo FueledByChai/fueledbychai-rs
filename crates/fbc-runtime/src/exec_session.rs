@@ -173,7 +173,7 @@
 //! end stands, a market's first refresh on the epoch ends it (decision 0182 items 4 and 7), and a
 //! later final acceptance changes nothing.
 //!
-//! A request waits for its connection to open, as a frame never does, so an order-affecting
+//! A request may wait for its connection to open, as a frame never does, so an order-affecting
 //! command and a refresh have a last check, asked beneath TLS in the poll that writes the request's
 //! first byte, on the session's clocks read then, and again at each attempt until a byte is
 //! written (decision 0181 item 2). It refuses a command whose authorization fbc-oms's check at
@@ -187,7 +187,8 @@
 //! written, and it is counted ([`ExecCounters::last_check_refusals`]) and handed to `on_http` as
 //! [`HttpFailure::Stale`](fbc_core::HttpFailure::Stale) for its authorization, or
 //! [`HttpFailure::NotSent`](fbc_core::HttpFailure::NotSent) otherwise, as a connection that failed
-//! while opening is; the codec then reports `NotSent` of a command `on_submitted` said was sent
+//! //! while opening is, or whose replacement for a kept one that had closed the buckets refused
+//! (decision 0191); the codec reports `NotSent` of a command `on_submitted` said was sent
 //! ([`HttpFailure::outcome`](fbc_core::HttpFailure::outcome), item 5). A failure after the
 //! connection opened is `Unknown`, since its bytes may have left. The authorization is held for
 //! that check until a byte is written or the request is over, and so are the orders it names. A
@@ -1099,8 +1100,8 @@ pub struct ExecCounters {
     /// Commands reported sent, and dead-man refreshes sent, as an HTTP request that its last
     /// check then kept from being written: its authorization had gone stale or, for a place, a
     /// batch, an amend or a refresh, its epoch had ended or its stream was no longer reported
-    /// authenticated, its deadline had passed or the session held it, as its connection finished
-    /// opening (decision 0181 item 2). Those whose epoch ended first are counted too, though their
+    /// authenticated, its deadline had passed or the session held it, as it was to be
+    /// written (decision 0181 item 2). Those whose epoch ended first are counted too, though their
     /// outcome is `Unknown` (item 5).
     pub last_check_refusals: u64,
 }

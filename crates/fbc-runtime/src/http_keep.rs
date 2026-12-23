@@ -153,6 +153,11 @@ impl Conn {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn idle_since(&self) -> Instant {
+        self.since
+    }
+
     /// Whether another request may go on it, as far as this process knows: it is still open and
     /// done with the last one. It reads what has come, a close above all, whatever is left of the
     /// task's budget, and registers no wake.
@@ -162,7 +167,7 @@ impl Conn {
             Poll::Ready(())
         })));
         let _ = look.poll(&mut Context::from_waker(noop_waker_ref()));
-        self.driver.is_some() && self.sender.is_ready()
+        self.driver.is_some() && self.sender.is_ready() && self.first.flushed()
     }
 }
 
@@ -221,7 +226,8 @@ impl Keeper {
         None
     }
 
-    /// Puts back a connection just taken, on which nothing was sent, idle since it was before.
+    /// Puts back a connection just taken, on which nothing was sent, idle since it was before; of
+    /// several, the one taken last first.
     pub(crate) fn untake(&self, conn: Conn) {
         self.0.borrow_mut().idle.push(conn);
     }
@@ -244,6 +250,11 @@ impl Keeper {
 }
 
 impl Back {
+    /// Whether `conn`, idle until now, may still be used.
+    pub(crate) fn fresh(&self, conn: &Conn) -> bool {
+        self.keeper.0.borrow().fresh(conn, Instant::now())
+    }
+
     /// Keeps `conn`, whose response was read whole, if it can take another request and the pool was
     /// not emptied meanwhile; the one idle longest makes room. Returns it otherwise, to be closed.
     pub(crate) fn put(self, mut conn: Conn) -> Option<Conn> {
@@ -265,9 +276,14 @@ impl Back {
 impl Pool {
     /// Drops each connection idle for its whole time.
     fn expire(&mut self) {
-        let (now, idle) = (Instant::now(), self.keep.idle);
-        self.idle
-            .retain(|conn| now.saturating_duration_since(conn.since) < idle);
+        let now = Instant::now();
+        let mut idle = std::mem::take(&mut self.idle);
+        idle.retain(|conn| self.fresh(conn, now));
+        self.idle = idle;
+    }
+
+    fn fresh(&self, conn: &Conn, now: Instant) -> bool {
+        now.saturating_duration_since(conn.since) < self.keep.idle
     }
 }
 
@@ -387,10 +403,19 @@ mod tests {
         }
     }
 
+    /// Until the runtime has told its sockets of every byte sent over the loopback before this
+    /// call: a datagram sent behind them has come.
+    async fn delivered() {
+        let own = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        own.connect(own.local_addr().unwrap()).await.unwrap();
+        own.send(&[1]).await.unwrap();
+        assert_eq!(own.recv(&mut [0; 1]).await.unwrap(), 1);
+    }
+
     /// Closes the server's end, and waits until the client's could have read that.
     async fn closes(stream: TcpStream, conn: &Conn) {
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        delivered().await;
         assert!(conn.driver.is_some(), "nobody has looked yet");
     }
 
@@ -471,7 +496,7 @@ mod tests {
             } else {
                 stream.shutdown().await.unwrap();
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            delivered().await;
             assert!(rig.keeper.take(&rig.request()).is_none(), "{speaks}");
         }
     }
@@ -487,5 +512,79 @@ mod tests {
         };
         assert!(rig.keeper.take(&elsewhere).is_none());
         assert!(rig.keeper.take(&rig.request()).is_some());
+    }
+
+    /// What comes between the poll that queues the request and the one that could write it.
+    #[derive(Copy, Clone, Debug, PartialEq)]
+    enum Between {
+        Closes,
+        Answers,
+        Stale,
+    }
+
+    /// A task that has spent its budget cannot write the request it queued until its next poll. A
+    /// server that closed meanwhile, or gave an answer to nothing, has the request go to a new
+    /// connection and never sees a byte of it; and the last check is asked at the poll that would
+    /// write it. Swept over what is left of the budget, since how much each step takes is tokio's
+    /// and hyper's.
+    #[tokio::test]
+    async fn a_request_queued_and_not_yet_written_is_never_written_on_what_ended_meanwhile() {
+        const BUDGET: usize = 128;
+        for between in [Between::Closes, Between::Answers, Between::Stale] {
+            let mut held_back = 0;
+            for left in 0..8 {
+                let rig = Rig::new(true).await;
+                let (conn, mut stream) = rig.taken().await;
+                let first = conn.first.clone();
+                let stale = Rc::new(Cell::new(false));
+                let read = Rc::clone(&stale);
+                let check = move || (!read.get()).then_some(()).ok_or(HttpFailure::Stale);
+                let mut sending = std::pin::pin!(rig.send(Some(conn), check));
+                tokio::task::yield_now().await;
+                for _ in left..BUDGET {
+                    tokio::task::consume_budget().await;
+                }
+                let once = std::future::poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx))).await;
+                assert!(once.is_pending());
+                if !first.due() {
+                    // Enough was left to write it at once.
+                    continue;
+                }
+                held_back += 1;
+                match between {
+                    Between::Closes => stream.shutdown().await.unwrap(),
+                    Between::Answers => {
+                        let stray = b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n";
+                        stream.write_all(stray).await.unwrap();
+                    }
+                    Between::Stale => stale.set(true),
+                }
+                delivered().await;
+                let sent = if between == Between::Stale {
+                    sending.await
+                } else {
+                    tokio::join!(sending, rig.answers()).0
+                };
+                let want = match between {
+                    Between::Stale => Err(HttpFailure::Stale),
+                    _ => Ok(200),
+                };
+                assert_eq!(sent, want, "{between:?}, {left} left");
+                let mut seen = Vec::new();
+                let _ = stream.read_to_end(&mut seen).await;
+                assert_eq!(seen, b"", "{between:?}, {left} left");
+            }
+            assert!(held_back > 0, "{between:?}: no budget held a request back");
+        }
+    }
+
+    /// One whose time ran out after it was taken, waiting behind a batch's frames, is not used.
+    #[tokio::test]
+    async fn a_connection_whose_time_ran_out_since_it_was_taken_is_not_used() {
+        let rig = Rig::new(true).await;
+        let (mut conn, _stream) = rig.taken().await;
+        conn.since = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let (sent, _new) = tokio::join!(rig.send(Some(conn), || Ok(())), rig.answers());
+        assert_eq!((sent, rig.admitted.get()), (Ok(200), 1));
     }
 }

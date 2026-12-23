@@ -640,7 +640,7 @@ fn limiter() -> RateLimiter {
     RateLimiter::new(&exec::limits(), reserve).unwrap()
 }
 
-/// What the runtime charges an HTTP request: itself and the connection it opens, together.
+/// What the runtime charges an HTTP request with no kept connection: itself and the connection it opens, together.
 fn with_its_connection(effect: &Effect) -> [Request; 2] {
     let request = Request::of(effect).unwrap();
     assert_eq!(request.via, Via::Http);

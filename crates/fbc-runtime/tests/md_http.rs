@@ -15,10 +15,13 @@ use std::time::Duration;
 use common::posts::{Came, Post, Posts};
 use common::toy::{self, ToyVenue};
 use common::{ScriptedHttp, ScriptedWs, closed_port, hanging, once_then_hanging};
-use fbc_core::{ConnKey, EndpointPlan, Envelope, MdEvent, MdTransport, VenueConfig, WireUrl};
+use fbc_core::{
+    ConnKey, EndpointPlan, Envelope, LimitScope, MdEvent, MdTransport, OpKind, RateLimit, TagSet,
+    VenueConfig, WireUrl,
+};
 use fbc_runtime::{
-    Connector, HttpKeep, IngestClock, Input, Liveness, MdSession, MdSessionConfig, ProxyConfig,
-    ReconnectPacing, WriteStall,
+    BucketKey, Connector, HttpKeep, IngestClock, Input, Liveness, MdSession, MdSessionConfig,
+    ProxyConfig, ReconnectPacing, WriteStall,
 };
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -633,16 +636,25 @@ async fn a_control_dropped_as_the_first_attempt_falls_due_stops_the_session_with
 #[tokio::test]
 async fn requests_one_after_another_go_on_a_kept_connection() {
     let (mut ws, mut posts) = (ScriptedWs::start().await, Posts::start().await);
-    let venue = ToyVenue::leak();
+    let per = Duration::from_secs(3_600);
+    let connects = RateLimit {
+        scope: LimitScope::Ip,
+        ops: TagSet::of(&[OpKind::Connect]),
+        per,
+        units: 3,
+    };
+    let venue = ToyVenue::with_limits(vec![connects]);
     let config = MdSessionConfig {
         http_keep: HttpKeep::new(2, Duration::from_secs(3_600)).unwrap(),
         ..session(venue, socket(ws.url()))
     };
+    let rates = config.limiter.clone();
+    let used = || rates.used(Instant::now(), 0, BucketKey::Shared);
     let (mut session, control) = MdSession::new(config, |_| {}).unwrap();
     let url = format!("http://{}/snap", posts.addr);
     let get = format!("get|tag=1|ms=60000|url={url}");
     let script = async {
-        let mut peer = ws.accept().await;
+        let peer = ws.accept().await;
         let mut open = Vec::new();
         for n in 1..=10 {
             peer.send(&get);
@@ -651,11 +663,14 @@ async fn requests_one_after_another_go_on_a_kept_connection() {
             open.push(post.answer_open(""));
             until(|| venue.http_log().len() == n).await;
         }
+        // The session's own connection and the one all ten went on.
+        assert_eq!(used(), 2);
         peer.send(&get);
         let first = came(&mut posts).await;
         peer.send(&get);
         let second = came(&mut posts).await;
         assert_eq!((first.conn, second.conn), (0, 1));
+        assert_eq!(used(), 3);
         open.push(second.answer_open(""));
         until(|| venue.http_log().len() == 11).await;
         open.push(first.answer_open(""));
@@ -667,14 +682,19 @@ async fn requests_one_after_another_go_on_a_kept_connection() {
         drop(lost);
         until(|| venue.http_log().len() == 13).await;
         peer.send(&get);
-        assert_eq!(came(&mut posts).await.conn, 1);
+        let busy = came(&mut posts).await;
+        assert_eq!(busy.conn, 1);
+        // No room for another connection beside it, and none kept.
+        peer.send(&get);
+        until(|| venue.http_log().len() == 14).await;
+        assert_eq!(used(), 3);
         drop(control);
         open
     };
     let (run, _open) = tokio::join!(session.run(), script);
     run.unwrap();
     let mut log = vec!["0/1:200:-"; 12];
-    log.push("0/1:Lost");
+    log.extend(["0/1:Lost", "0/1:NotSent"]);
     assert_eq!(venue.http_log(), log);
 }
 

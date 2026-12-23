@@ -778,6 +778,7 @@ struct Desk {
     /// The session's current connection, once accepted.
     peer: Option<Peer>,
     posts: Posts,
+    proxy: Socks5Stub,
     /// The CONNECTs of the HTTP requests, each waiting for the test.
     connects: mpsc::UnboundedReceiver<Held>,
     tls: Option<TlsServer>,
@@ -854,6 +855,7 @@ async fn run<T>(setup: Setup, script: impl AsyncFnOnce(&mut Desk) -> T) -> Ran<T
         ws,
         peer: None,
         posts,
+        proxy,
         connects,
         tls,
         control: Some(control),
@@ -1463,18 +1465,18 @@ async fn a_connection_idle_for_its_time_or_of_an_ended_epoch_is_not_used() {
         let idle = desk.places_anew(&mut oms).await;
         open.push(desk.keeps(idle).await);
         desk.epoch_ends().await;
-        open.push(late.answer_open("no codec is handed this"));
         desk.resynced().await;
         let opening = desk.opening().await;
-        for _ in 0..2 {
-            desk.nothing_written("of the epoch before").await;
-        }
+        desk.nothing_written("idle on the epoch before").await;
         let refresh = desk.read(opening).await;
         assert_eq!(refresh.conn, 4);
         let rpc = refreshed(&refresh);
         refresh.answer(&accepted(rpc, 0));
         let orders = desk.orders.clone();
         settle(|| orders.may_place()).await;
+        // In use as the epoch began, and done only now: closed, not kept.
+        open.push(late.answer_open("no codec is handed this"));
+        desk.nothing_written("in use on the epoch before").await;
         let next = desk.places_anew(&mut oms).await;
         assert_eq!(next.1.conn, 5);
     })
@@ -1528,8 +1530,10 @@ async fn a_request_whose_kept_connection_closed_is_received_once() {
             let mut oms = Oms::over_http();
             desk.ready().await;
             let first = desk.places_anew(&mut oms).await;
-            drop(desk.keeps(first).await);
-            churn().await;
+            let open = desk.keeps(first).await;
+            let ends = desk.proxy.ends();
+            drop(open);
+            settle(|| desk.proxy.ends() > ends).await;
             delivered().await;
             let [_, connects] = used(&desk.rates);
             let anew = desk.places_anew(&mut oms).await;
