@@ -2203,6 +2203,7 @@ impl Run<'_> {
             // it (decisions 0148 item 7 and 0160, as the resync deadline).
             liveness: fbc_runtime::Liveness::new(DAY, Duration::from_secs(1)).expect("a day"),
             http_max_body: 1 << 20,
+            http_keep: fbc_runtime::HttpKeep::none(),
             outbound: bound,
             in_flight: InFlight::new(bound),
         };
@@ -4127,6 +4128,7 @@ impl Run<'_> {
             // it (decisions 0148 item 7 and 0160, as the resync deadline).
             liveness: fbc_runtime::Liveness::new(DAY, Duration::from_secs(1)).expect("a day"),
             http_max_body: 1 << 20,
+            http_keep: fbc_runtime::HttpKeep::none(),
             outbound: bound,
             in_flight: InFlight::new(bound),
         }

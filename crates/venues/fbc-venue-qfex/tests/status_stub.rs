@@ -234,6 +234,7 @@ async fn run(
         pacing: ReconnectPacing::new(second, second, 1, hour, Duration::MAX).unwrap(),
         clock: IngestClock::replayed(WallNs(ORIGIN * NS)),
         http_max_body: MAX_BODY,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conns: CONN..CONN + 4,
         limiter: RateLimiter::new(&limits, SafetyReserve::percent(0).unwrap()).unwrap(),
         liveness: Liveness::new(hour, second).unwrap(),

@@ -172,6 +172,7 @@ fn session<H: ExecHandler>(
         resync_deadline: ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
         liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1 << 20,
+        http_keep: fbc_runtime::HttpKeep::none(),
         outbound: ReservedBound::new(64, 64).unwrap(),
         in_flight: InFlight::new(ReservedBound::new(64, 64).unwrap()),
     };

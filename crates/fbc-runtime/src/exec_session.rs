@@ -120,7 +120,8 @@
 //! command may not go as (the next section) or
 //! a request whose deadline is past the end of the clock, are `NotSent(Unencodable)`, and
 //! frames the buckets do not admit together `NotSent(RateBudget)`, each with nothing written.
-//! The frames, or the HTTP request with the connection it opens, are charged together in the
+//! The frames, or the HTTP request with the connection it opens if none is kept for it (decision
+//! 0191), are charged together in the
 //! class of their command (FBC-e8i, decision 0073), so a command whose request the buckets refuse
 //! is `NotSent(RateBudget)` with nothing requested: a normal
 //! place or amend and every control command the consumer submits (an order query, an arm, the
@@ -537,17 +538,18 @@ use crate::exec_gate::{At, DeadManPlan, Hold};
 use crate::exec_orders::{
     EndOnDrop, ExecOrders, OnDemandHold, Queued, RpcIds, Rpcs, Shared, Taken,
 };
+use crate::http_keep::HttpKeep;
 use crate::in_process::{InProcessStream, Link};
 use crate::journal::Journal;
 use crate::last_check::{AskedOn, LastCheck, places};
 use crate::liveness::{Alive, Liveness};
 use crate::pacing::ReconnectPacing;
-use crate::ratelimit::{RateError, RateLimiter, Refused, Request};
+use crate::ratelimit::{RateError, RateLimiter, Refused};
 use crate::resync_deadline::ResyncDeadline;
 use crate::session::SessionError;
 use crate::session_core::{
-    Answered, Control, Core, CoreConfig, EpochInputs, IngestClock, Pending, TickToWire, WsError,
-    asked, close, frame_of, http_of, is_http, next_frame, sleep_or_never, with_response,
+    Answered, Charged, Control, Core, CoreConfig, EpochInputs, IngestClock, Pending, TickToWire,
+    WsError, asked, close, next_frame, sleep_or_never, with_response,
 };
 use crate::session_core::{Dial, Wire};
 use crate::stall::WriteStall;
@@ -787,6 +789,9 @@ pub struct ExecSessionConfig {
     /// The most response-body bytes an HTTP request the codec asks for may read; a longer
     /// body is [`HttpFailure::Lost`](fbc_core::HttpFailure::Lost) (0027).
     pub http_max_body: usize,
+    /// How many idle HTTP connections are kept for the codec's next requests, and for how long:
+    /// each planned connection keeps its own (decision 0191). No default (0009).
+    pub http_keep: HttpKeep,
     /// The bound on the commands waiting for the connection (design §5.4, decision 0105): a
     /// place, an amend or a control command submitted while the Normal bound's worth wait is
     /// refused at once, `SubmitRefusal::Backpressure` (not sent, `NotSent(Backpressure)`), as is
@@ -1811,7 +1816,7 @@ impl<H: ExecHandler> ExecSession<H> {
         let mut open = !self.stopped() && !at_open && {
             let fx = self.open()?;
             let never = ExecSessionError::OpenNeverFits;
-            self.execute_together(&mut ws, key, fx, never).await?
+            self.execute_together(&mut ws, fx, never).await?
         };
         let mut drained = at_open;
         if at_open {
@@ -2133,18 +2138,17 @@ impl<H: ExecHandler> ExecSession<H> {
         Some(stamp)
     }
 
-    /// Executes what `on_open` or the codec's resync asked for on the order connection's epoch
-    /// `key`, its own frames and HTTP requests charged together ([`together`]), then what it
+    /// Executes what `on_open` or the codec's resync asked for on the order connection's current
+    /// epoch, its own frames and HTTP requests charged together ([`together`]), then what it
     /// asked for on another endpoint's stream there ([`Self::route`]). False when the epoch
     /// ended.
     async fn execute_together(
         &mut self,
         ws: &mut Option<Link>,
-        key: ConnKey,
         fx: Effects,
         never: ExecSessionError,
     ) -> Result<bool, ExecSessionError> {
-        let open = together(&mut self.core, &mut feed!(self), ws, key, fx, never).await?;
+        let open = together(&mut self.core, &mut feed!(self), ws, fx, never).await?;
         self.route(ws, open).await
     }
 
@@ -2182,14 +2186,14 @@ impl<H: ExecHandler> ExecSession<H> {
     async fn execute_charged(
         &mut self,
         ws: &mut Option<Link>,
-        fx: Effects,
+        charged: Charged,
         origin: Option<Stamp>,
         reported: bool,
         last: Option<LastCheck>,
     ) -> Result<bool, ExecSessionError> {
         let open = self
             .core
-            .execute_all_charged(ws, &mut feed!(self), fx, origin, reported, last)
+            .execute_all_charged(ws, &mut feed!(self), charged, origin, reported, last)
             .await?;
         self.faulted()?;
         self.route(ws, open).await
@@ -2454,7 +2458,7 @@ impl<H: ExecHandler> ExecSession<H> {
                 // request is over (decisions 0181 item 2, 0157 item 3d); otherwise it is dropped
                 // as this returns.
                 let (last, _sent) = match item {
-                    Taken::Handed(auth) if fx.as_slice().iter().any(is_http) => {
+                    Taken::Handed(auth) if fx.has_http() => {
                         let on = self.asked_on(key.epoch);
                         (Some(LastCheck::order(auth, on)), None)
                     }
@@ -2524,7 +2528,7 @@ impl<H: ExecHandler> ExecSession<H> {
         rpc: RpcId,
         key: ConnKey,
         bounds: Bounds,
-    ) -> Result<Result<(EncodeReceipt, Effects), Unsent>, ExecSessionError> {
+    ) -> Result<Result<(EncodeReceipt, Charged), Unsent>, ExecSessionError> {
         // Its context is journaled under the command's own class, so a cancel's and a reducing
         // order's is Safety; its nonces under Safety (decision 0078).
         let journaled = cmd.traffic_class();
@@ -2555,16 +2559,6 @@ impl<H: ExecHandler> ExecSession<H> {
             Ok(_) => return Ok(Err(Unsent::Codec(NotSentReason::Unencodable))),
             Err(reason) => return Ok(Err(Unsent::Codec(reason))),
         };
-        // Its frames, or its HTTP request with the connection it opens, go together or not at
-        // all, so the codec's request is either sent whole or reported not sent, charged as
-        // `class` (decision 0081).
-        let own = |e: &Effect| {
-            let requests = frame_of(e, self.stream, true)
-                .map(|f| vec![f])
-                .or_else(|| http_of(e).map(Vec::from));
-            requests.map(|rs| rs.into_iter().map(|r| Request { class, ..r }))
-        };
-        let charged: Vec<_> = fx.as_slice().iter().filter_map(own).flatten().collect();
         // The nonce source and the codec, which may take their time, have returned: nothing is
         // charged, reported sent or written of a command held now (Codex P1 on PR #368).
         if self.dead_man.is_some()
@@ -2572,10 +2566,11 @@ impl<H: ExecHandler> ExecSession<H> {
         {
             return Ok(Err(Unsent::Held(self.count_held(hold))));
         }
-        if let Err(refused) = self.core.rates.charge(Instant::now(), key, &charged) {
-            return Ok(Err(Unsent::Budget(refused)));
-        }
-        Ok(Ok((receipt, fx)))
+        // Its frames, or its HTTP request with the connection it opens, go together or not at
+        // all, so the codec's request is either sent whole or reported not sent, charged as
+        // `class` (decision 0081).
+        let charged = self.core.charge_all(fx.take(), Some(class));
+        Ok(charged.map(|c| (receipt, c)).map_err(Unsent::Budget))
     }
 
     /// Arms the venue's cancel-on-disconnect on just authenticated epoch `key`, then asks the
@@ -2768,7 +2763,7 @@ impl<H: ExecHandler> ExecSession<H> {
         self.codec.resync(&ctx, &mut fx);
         self.orders.gate.borrow_mut().resync_asked(key.epoch);
         let never = ExecSessionError::ResyncNeverFits;
-        self.execute_together(ws, key, fx, never).await
+        self.execute_together(ws, fx, never).await
     }
 
     /// When epoch `key`'s resync deadline falls due, while its resync is pending: asked for, its
@@ -2829,13 +2824,8 @@ impl<H: ExecHandler> ExecSession<H> {
         let mut effects = fx.take();
         // Charged as a control command is, whatever their label, which the journal keeps
         // (decision 0171 item 3, 0073 item 1).
-        let all: Vec<Request> = together_requests(self.stream, &mut effects)
-            .into_iter()
-            .map(|r| Request {
-                class: TrafficClass::Normal,
-                ..r
-            })
-            .collect();
+        cut_at_reconnect(self.stream, &mut effects);
+        let normal = Some(TrafficClass::Normal);
         // Nothing but the nonce source and the codec ran since the turn read the drain. A drain
         // another thread brought meanwhile was not read before the resync was asked, so the ask
         // goes on as at any turn: admitted, its reads go out whole, as a command reported sent
@@ -2844,21 +2834,23 @@ impl<H: ExecHandler> ExecSession<H> {
         // another thread brings from here on leaves the core executing nothing more of it, and
         // the handler is told nothing more of the ask, though one refused is still counted
         // unwritten (items 3 and 7).
-        if let Err(Refused { ready_at }) = self.core.rates.charge(Instant::now(), key, &all) {
-            let hold = ready_at.map_or(OnDemandHold::Never, OnDemandHold::Until);
-            self.orders.hold_on_demand(hold);
-            self.orders.gate.borrow_mut().on_demand_unwritten(epoch);
-            self.on_demand.unwritten += 1;
-            if !self.stopped() {
-                self.handler.on_resync(OnDemandResync::Unwritten);
+        let charged = match self.core.charge_all(effects, normal) {
+            Ok(charged) => charged,
+            Err(Refused { ready_at }) => {
+                let hold = ready_at.map_or(OnDemandHold::Never, OnDemandHold::Until);
+                self.orders.hold_on_demand(hold);
+                self.orders.gate.borrow_mut().on_demand_unwritten(epoch);
+                self.on_demand.unwritten += 1;
+                if !self.stopped() {
+                    self.handler.on_resync(OnDemandResync::Unwritten);
+                }
+                return Ok(true);
             }
-            return Ok(true);
-        }
+        };
         // Its deadline runs from the time its context holds, which the journal keeps.
         let started = self.clock.instant(ctx.mono);
         let due = started.and_then(|at| at.checked_add(self.resync_deadline));
         self.resync_by = due.map(|at| (epoch, at));
-        effects.into_iter().for_each(|e| fx.push(e));
         // The handler is told `Asked` as its first read is journaled, before that read is
         // written or started (`Feed::journaled_read`). Set for these effects alone and cleared
         // before any other endpoint's work is routed, so no other read tells it (decision 0171
@@ -2866,7 +2858,7 @@ impl<H: ExecHandler> ExecSession<H> {
         self.asking = Some((ctx.mono, ctx.wall));
         let run = self
             .core
-            .execute_all_charged(ws, &mut feed!(self), fx, None, true, None)
+            .execute_all_charged(ws, &mut feed!(self), charged, None, true, None)
             .await;
         let unread = self.asking.take().is_some();
         let open = run?;
@@ -3212,6 +3204,7 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
             conn: conn.ok_or(SessionError::NoConnectionLeft)?,
             stop: stop.clone(),
             http_max_body: config.http_max_body,
+            http_keep: config.http_keep,
             rates: config.limiter.clone(),
         });
         // What an order-entry stream brings carries acks and fills (decision 0078).
@@ -3309,8 +3302,8 @@ pub(crate) fn gate_flags(order: &OrderCaps) -> Result<(bool, bool, bool), Cancel
     Ok((rearm, covers_open, one_id))
 }
 
-/// Executes what `on_open` or the codec's resync asked for on epoch `key` of the connection
-/// `core` drives, on `ws`. Its frames on that connection and its HTTP requests, each request
+/// Executes what `on_open` or the codec's resync asked for on the current epoch of the
+/// connection `core` drives, on `ws`. Its frames on that connection and its HTTP requests, each request
 /// with the connection it opens, are charged together first, so all of them go or none does
 /// (Codex r4188802873; PR #90 Reviewer B B7): buckets that refuse them for now end the epoch as
 /// a drop, which reconnects through the pacing, no sooner than the buckets would admit them,
@@ -3324,12 +3317,11 @@ async fn together(
     core: &mut Core,
     feed: &mut Feed<'_>,
     ws: &mut Option<Link>,
-    key: ConnKey,
     mut fx: Effects,
     never: ExecSessionError,
 ) -> Result<bool, ExecSessionError> {
     let mut effects = fx.take();
-    let all = together_requests(core.own, &mut effects);
+    cut_at_reconnect(core.own, &mut effects);
     // A stop that came while `on_open` ran charges nothing (Codex r4189174483); nor does a
     // drain asked meanwhile, which executes none of it and keeps the epoch open for the session
     // to end, the reconnects among it noted (decision 0169 item 2).
@@ -3337,44 +3329,33 @@ async fn together(
         core.not_executed(&effects);
         return Ok(true);
     }
-    let now = Instant::now();
-    let stopped = core.stop.has_changed().is_err();
-    let charged = (!stopped).then(|| core.rates.charge(now, key, &all));
-    match charged {
-        Some(Ok(_)) => {}
-        None => return Ok(false),
+    if core.stop.has_changed().is_err() {
+        return Ok(false);
+    }
+    let charged = match core.charge_all(effects, None) {
+        Ok(charged) => charged,
         // The next attempt waits for the buckets as well as the pacing, so a refused open does
         // not reconnect at every floor, sending nothing, until they have room (Reviewer B, B1).
-        Some(Err(Refused { ready_at: Some(at) })) => {
+        Err(Refused { ready_at: Some(at) }) => {
             core.pacer.hold_until(at);
             core.note_end(EndCause::RateBudget);
             return Ok(false);
         }
-        Some(Err(Refused { ready_at: None })) => return Err(never),
-    }
-    effects.into_iter().for_each(|e| fx.push(e));
+        Err(Refused { ready_at: None }) => return Err(never),
+    };
     let open = core
-        .execute_all_charged(ws, feed, fx, None, false, None)
+        .execute_all_charged(ws, feed, charged, None, false, None)
         .await?;
     feed.fault.take().map_or(Ok(open), Err)
 }
 
-/// What `effects`, which `on_open` or the codec's resync asked for on the connection of
-/// `stream`, charge together: its frames on that stream and its HTTP requests, each request with
-/// the connection it opens. Nothing behind a reconnect of that stream is ever reached, so
-/// `effects` is cut after it and nothing behind it is charged (Codex r4188995331).
-fn together_requests(stream: StreamId, effects: &mut Vec<Effect>) -> Vec<Request> {
+/// Cuts `effects` behind the first reconnect of `stream` in it: nothing there is ever reached, so
+/// it is not charged either (Codex r4188995331).
+fn cut_at_reconnect(stream: StreamId, effects: &mut Vec<Effect>) {
     let ends = |e: &Effect| matches!(e, Effect::Reconnect { stream: s, .. } if *s == stream);
     if let Some(at) = effects.iter().position(ends) {
         effects.truncate(at + 1);
     }
-    let own = |e: &Effect| frame_of(e, stream, true);
-    let requests = |e: &Effect| {
-        own(e)
-            .map(|f| vec![f])
-            .or_else(|| http_of(e).map(Vec::from))
-    };
-    effects.iter().filter_map(requests).flatten().collect()
 }
 
 /// Tells `handler` connection epoch `key` ended, and why right before it (FBC-dmlw): the one

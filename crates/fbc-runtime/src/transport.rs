@@ -21,16 +21,6 @@ pub enum Transport<S = Tcp> {
     Tls(Box<TlsStream<S>>),
 }
 
-impl<S> Transport<S> {
-    /// The TCP stream beneath any TLS.
-    pub(crate) fn tcp_mut(&mut self) -> &mut S {
-        match self {
-            Transport::Plain(s) => s,
-            Transport::Tls(s) => s.get_mut().0,
-        }
-    }
-}
-
 impl Transport {
     /// The kernel receive time of the last packet read beneath any TLS ([`Tcp::kernel_rx`]):
     /// `None` off Linux.

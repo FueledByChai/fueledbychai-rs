@@ -569,7 +569,7 @@ impl Gate {
     }
 
     /// Whether `rpc` is a dead-man refresh in flight on the latest authenticated epoch.
-    pub(crate) fn refreshing(&self, rpc: RpcId) -> bool {
+    fn refreshing(&self, rpc: RpcId) -> bool {
         self.dead_man.as_ref().is_some_and(|d| {
             d.timers
                 .iter()

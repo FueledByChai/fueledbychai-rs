@@ -46,6 +46,15 @@
 //! 10. a replay of such a session's journal gives the same events and the same requests, the last
 //!     check's refusals included (item 9).
 //!
+//! FBC-yfc7's done line (decision 0191), on the same session keeping its connections:
+//! 11. ten requests one after another go on one connection, charged once, plain and over TLS, a
+//!     refresh among them; two at once go on two;
+//! 12. a connection idle for its whole time, beyond how many are kept, or of an epoch that ended is
+//!     not used, and one kept is used while the buckets admit no new one;
+//! 13. a kept connection the server closed leaves the next request to a new one, which receives it
+//!     once; one closed after it read a request received it once, and it is `Unknown`; and an
+//!     answer over the body limit closes its connection.
+//!
 //! What the check does at each attempt to write, once it refused, and once a byte was written, is
 //! `src/last_check.rs`'s unit tests.
 
@@ -73,7 +82,7 @@ use armed_oms::{
     watermark,
 };
 use common::causes::HeardLog;
-use common::posts::{Came, Post, Posts};
+use common::posts::{Came, Open, Post, Posts};
 use common::tls::{TestCa, TlsServer};
 use common::{Answer, Held, Peer, ScriptedWs, Socks5Stub};
 use exec_toy::{EXEC_STREAM, INST_A, ORDER_PATH, ORDER_TAGS, OWN_NS, ToyExec, ToySigner};
@@ -95,8 +104,8 @@ use fbc_oms::{Authorization, CancelChoice, OrdState, OrderKey, OrderOp, Terminal
 use fbc_runtime::{
     AccountWideCodAuthority, BucketKey, Connector, DeadManAuthority, DeadManSettings, DrainBound,
     EndCause, ExactReport, ExecControl, ExecCounters, ExecHandler, ExecOrders, ExecReplay,
-    ExecReplayConfig, ExecSession, ExecSessionConfig, InFlight, IngestClock, Input, Journal,
-    ProxyConfig, RateLimiter, ReservedBound, SafetyReserve, WallClock,
+    ExecReplayConfig, ExecSession, ExecSessionConfig, HttpKeep, InFlight, IngestClock, Input,
+    Journal, ProxyConfig, RateLimiter, ReservedBound, SafetyReserve, WallClock,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -108,6 +117,8 @@ const BASE: &str = "http_orders.base";
 const SHARD: u16 = 4;
 /// The connection number `session_config` stamps.
 const CONN: u16 = 6;
+/// The longest body `session_config` takes.
+const MAX_BODY: usize = 4096;
 /// The name the test's certificates are for.
 const HOST: &str = "localhost";
 
@@ -733,6 +744,8 @@ struct Setup {
     journal: Option<PathBuf>,
     /// How many requests may be in flight, and how many more only cancels and reducing orders.
     in_flight: ReservedBound,
+    /// What the session keeps of its HTTP connections.
+    keep: HttpKeep,
 }
 
 impl Setup {
@@ -743,6 +756,7 @@ impl Setup {
             tls: false,
             journal: None,
             in_flight: ReservedBound::new(64, 64).unwrap(),
+            keep: HttpKeep::none(),
         }
     }
 }
@@ -790,6 +804,7 @@ async fn run<T>(setup: Setup, script: impl AsyncFnOnce(&mut Desk) -> T) -> Ran<T
         tls,
         journal,
         in_flight,
+        keep: http_keep,
     } = setup;
     let ca = tls.then(TestCa::new);
     let tls = ca.as_ref().map(|ca| ca.server(&[HOST]));
@@ -826,6 +841,7 @@ async fn run<T>(setup: Setup, script: impl AsyncFnOnce(&mut Desk) -> T) -> Ran<T
         account_wide_cod_authority: account_wide.then(|| AccountWideCodAuthority::new(ACCT)),
         clock: IngestClock::with_wall(wall.clone()),
         in_flight: InFlight::new(in_flight),
+        http_keep,
         ..session_config(&ws.url(), &Reserved::default())
     };
     let in_flight = config.in_flight.clone();
@@ -1305,6 +1321,250 @@ async fn each_kind_is_one_request_whose_answer_ends_it() {
             assert_eq!(ran.gave, named, "{kind:?}");
         }
     }
+}
+
+/// A session behind `toy`'s timer that keeps two connections, each idle for less than 4 s.
+fn keeping(toy: &'static HttpToy) -> Setup {
+    Setup {
+        keep: HttpKeep::new(2, secs(4)).unwrap(),
+        ..Setup::of(toy)
+    }
+}
+
+impl Desk {
+    /// Submits a place, and reads its request on whatever kept connection it takes.
+    async fn places_kept(&mut self, oms: &mut Oms) -> (RpcId, Post) {
+        let rpc = self.submit(oms.place());
+        assert_eq!(self.receipt(rpc).await, Ok(()));
+        let post = match self.came().await {
+            Came::Post(post) => post,
+            Came::Closed(bytes) => panic!("closed after {bytes} bytes"),
+        };
+        assert!(Kind::Place.is(&post.body, rpc), "{}", post.body);
+        assert!(self.connects.try_recv().is_err(), "a connection opened");
+        (rpc, post)
+    }
+
+    /// Submits a place, and reads its request on the new connection it opens.
+    async fn places_anew(&mut self, oms: &mut Oms) -> (RpcId, Post) {
+        let rpc = self.submit(oms.place());
+        assert_eq!(self.receipt(rpc).await, Ok(()));
+        let post = self.post().await;
+        assert!(Kind::Place.is(&post.body, rpc), "{}", post.body);
+        (rpc, post)
+    }
+
+    /// Accepts the place `rpc` brought by `post`, the server keeping the connection.
+    async fn keeps(&mut self, (rpc, post): (RpcId, Post)) -> Open {
+        let open = post.answer_open(&accepted(rpc, 0));
+        let accepted = SubmitOutcome::Accepted {
+            ack: AckLevel::Final,
+        };
+        assert_eq!(self.outcome(rpc).await, [(Some(0), accepted)]);
+        open
+    }
+}
+
+/// Clause 11: each of ten requests, one after another, goes on the connection the first opened,
+/// which alone is charged; so does the market's next refresh. Plain and over TLS.
+#[tokio::test(start_paused = true)]
+async fn ten_requests_one_after_another_go_on_one_connection_charged_once() {
+    for tls in [false, true] {
+        let toy = HttpToy::with(Protection::DeadMan, None, Some(limits(100, 3)));
+        let setup = Setup {
+            tls,
+            ..keeping(toy)
+        };
+        let ran = run(setup, async |desk: &mut Desk| {
+            let mut oms = Oms::over_http();
+            let start = desk.ready().await;
+            assert_eq!(used(&desk.rates), [2, 2]);
+            let first = desk.places_anew(&mut oms).await;
+            let conn = first.1.conn;
+            let mut open = desk.keeps(first).await;
+            for n in 1..10 {
+                // Idle a while between two, never for the whole time.
+                desk.to(start + secs(n)).await;
+                let next = desk.places_kept(&mut oms).await;
+                assert_eq!(next.1.conn, conn, "{n}");
+                open = desk.keeps(next).await;
+            }
+            assert_eq!(used(&desk.rates)[1], 3);
+            desk.to(start + secs(10)).await;
+            let Came::Post(refresh) = desk.came().await else {
+                panic!("closed")
+            };
+            assert_eq!(refresh.conn, conn);
+            refreshed(&refresh);
+            assert_eq!(used(&desk.rates)[1], 3);
+            assert!(desk.nothing_requested().await);
+            drop(open);
+            desk.tls.as_ref().map(TlsServer::server_names)
+        })
+        .await;
+        // One handshake for the first refresh, one for all the rest.
+        assert_eq!(ran.gave, tls.then(|| vec![Some(HOST.to_owned()); 2]));
+        assert_eq!(toy.timeouts(), []);
+    }
+}
+
+/// Clauses 11 and 12: a request never waits for a busy connection, it opens another; the one done
+/// last is used first; and of three done, the two kept are those done last, the third closed.
+#[tokio::test(start_paused = true)]
+async fn requests_at_once_go_on_connections_of_their_own_and_no_more_are_kept_than_asked() {
+    run(keeping(HttpToy::leak()), async |desk: &mut Desk| {
+        let mut oms = Oms::over_http();
+        desk.ready().await;
+        let mut at_once = Vec::new();
+        for _ in 0..3 {
+            at_once.push(desk.places_anew(&mut oms).await);
+        }
+        let conns: Vec<_> = at_once.iter().map(|(_, post)| post.conn).collect();
+        assert_eq!(conns, [1, 2, 3]);
+        let mut open = Vec::new();
+        for one in at_once {
+            open.push(desk.keeps(one).await);
+            desk.passes(ms(1), By::Both).await;
+        }
+        // The first done made room for the third.
+        desk.nothing_written("closed idle").await;
+        let newest = desk.places_kept(&mut oms).await;
+        let other = desk.places_kept(&mut oms).await;
+        assert_eq!((newest.1.conn, other.1.conn), (3, 2));
+        assert_eq!(desk.places_anew(&mut oms).await.1.conn, 4);
+    })
+    .await;
+}
+
+/// Clause 12: a connection is used until it has been idle for its whole time, and not from then
+/// on, the next request opening another; nor is one on the epoch after the one that kept it, whose
+/// first refresh opens its own; nor one answered only once its epoch had ended.
+#[tokio::test(start_paused = true)]
+async fn a_connection_idle_for_its_time_or_of_an_ended_epoch_is_not_used() {
+    run(keeping(HttpToy::leak()), async |desk: &mut Desk| {
+        let mut oms = Oms::over_http();
+        desk.ready().await;
+        let first = desk.places_anew(&mut oms).await;
+        let mut open = vec![desk.keeps(first).await];
+        desk.passes(secs(4) - ms(1), By::Both).await;
+        let kept = desk.places_kept(&mut oms).await;
+        assert_eq!(kept.1.conn, 1);
+        open.push(desk.keeps(kept).await);
+        desk.passes(secs(4), By::Both).await;
+        let rpc = desk.submit(oms.place());
+        let opening = desk.opening().await;
+        desk.nothing_written("idle too long").await;
+        let anew = desk.read(opening).await;
+        assert_eq!(anew.conn, 2);
+        open.push(desk.keeps((rpc, anew)).await);
+
+        let (_, late) = desk.places_kept(&mut oms).await;
+        assert_eq!(late.conn, 2);
+        let idle = desk.places_anew(&mut oms).await;
+        open.push(desk.keeps(idle).await);
+        desk.epoch_ends().await;
+        open.push(late.answer_open("no codec is handed this"));
+        desk.resynced().await;
+        let opening = desk.opening().await;
+        for _ in 0..2 {
+            desk.nothing_written("of the epoch before").await;
+        }
+        let refresh = desk.read(opening).await;
+        assert_eq!(refresh.conn, 4);
+        let rpc = refreshed(&refresh);
+        refresh.answer(&accepted(rpc, 0));
+        let orders = desk.orders.clone();
+        settle(|| orders.may_place()).await;
+        let next = desk.places_anew(&mut oms).await;
+        assert_eq!(next.1.conn, 5);
+    })
+    .await;
+}
+
+/// Clause 12: with no room for another connection, a place goes on the kept one, charged for
+/// itself alone, and one that would open another is `NotSent(RateBudget)`; one refused for its own
+/// charge leaves the kept connection for the next.
+#[tokio::test(start_paused = true)]
+async fn a_kept_connection_is_used_while_the_buckets_admit_no_new_one() {
+    let toy = HttpToy::with(Protection::DeadMan, None, Some(limits(5, 3)));
+    run(keeping(toy), async |desk: &mut Desk| {
+        let mut oms = Oms::over_http();
+        desk.ready().await;
+        let first = desk.places_anew(&mut oms).await;
+        assert_eq!(used(&desk.rates), [3, 3]);
+        let _open = desk.keeps(first).await;
+        let busy = desk.places_kept(&mut oms).await;
+        assert_eq!(used(&desk.rates), [4, 3]);
+        let refused = desk.submit(oms.place());
+        assert_eq!(desk.receipt(refused).await, Err(NotSentReason::RateBudget));
+        assert_eq!(used(&desk.rates), [4, 3]);
+        let _open = desk.keeps(busy).await;
+        let last = desk.places_kept(&mut oms).await;
+        assert_eq!(used(&desk.rates), [5, 3]);
+        let _open = desk.keeps(last).await;
+        // No room for the place itself: the connection stays kept.
+        let refused = desk.submit(oms.place());
+        assert_eq!(desk.receipt(refused).await, Err(NotSentReason::RateBudget));
+        assert!(desk.nothing_requested().await);
+        desk.passes(secs(1), By::Both).await;
+        assert_eq!(desk.places_kept(&mut oms).await.1.conn, 1);
+        assert_eq!(used(&desk.rates), [1, 3]);
+    })
+    .await;
+}
+
+/// Clause 13: the server closes an idle connection, and the next request goes out on a new one,
+/// charged for it, and is received once. It closes one after reading a request, and that request
+/// is `Unknown`, received once, never made again. Plain and over TLS.
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_kept_connection_closed_is_received_once() {
+    for tls in [false, true] {
+        let toy = HttpToy::with(Protection::DeadMan, None, Some(limits(100, 100)));
+        let setup = Setup {
+            tls,
+            ..keeping(toy)
+        };
+        run(setup, async |desk: &mut Desk| {
+            let mut oms = Oms::over_http();
+            desk.ready().await;
+            let first = desk.places_anew(&mut oms).await;
+            drop(desk.keeps(first).await);
+            churn().await;
+            delivered().await;
+            let [_, connects] = used(&desk.rates);
+            let anew = desk.places_anew(&mut oms).await;
+            assert_eq!(anew.1.conn, 2);
+            assert_eq!(used(&desk.rates)[1], connects + 1);
+            let _open = desk.keeps(anew).await;
+
+            let (lost, post) = desk.places_kept(&mut oms).await;
+            assert_eq!(post.conn, 2);
+            drop(post);
+            assert_eq!(desk.outcome(lost).await, [(None, SubmitOutcome::Unknown)]);
+            assert!(desk.nothing_requested().await);
+            assert_eq!(desk.places_anew(&mut oms).await.1.conn, 3);
+        })
+        .await;
+    }
+}
+
+/// Clause 13: an answer over the body limit is lost, its connection closed, and the next request
+/// opens another; so does the one after an answer that says it closes.
+#[tokio::test(start_paused = true)]
+async fn an_answer_over_the_body_limit_or_that_closes_leaves_no_connection_kept() {
+    run(keeping(HttpToy::leak()), async |desk: &mut Desk| {
+        let mut oms = Oms::over_http();
+        desk.ready().await;
+        let (over, post) = desk.places_anew(&mut oms).await;
+        let _open = post.answer_open(&"x".repeat(MAX_BODY + 1));
+        assert_eq!(desk.outcome(over).await, [(None, SubmitOutcome::Unknown)]);
+        desk.nothing_written("over the limit").await;
+        let (closing, post) = desk.places_anew(&mut oms).await;
+        assert_eq!(post.conn, 2);
+        within("the close", post.answer_taken(&accepted(closing, 0))).await;
+        assert_eq!(desk.places_anew(&mut oms).await.1.conn, 3);
+    })
+    .await;
 }
 
 /// Clause 2: a place takes a unit of the account's bucket for its request and one of the connect

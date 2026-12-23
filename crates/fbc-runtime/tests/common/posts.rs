@@ -1,7 +1,8 @@
 //! The venue's HTTP end for order-entry requests (FBC-4nfb, decision 0181): an HTTP/1.1 server,
 //! plain or behind TLS, that tells the test what became of each connection it accepted, the whole
-//! request one brought or that one closed and how many bytes of a request had come by then, and
-//! answers only what the test answers.
+//! requests one brought or that one closed and how many bytes of another had come by then, and
+//! answers only what the test answers, keeping the connection open after an answer when the test
+//! says (FBC-yfc7).
 
 use std::net::SocketAddr;
 
@@ -23,11 +24,24 @@ pub enum Came {
 /// One request the server read: answer it, hold it unanswered, or drop it, which closes the
 /// connection without an answer.
 pub struct Post {
+    /// The connection it came on, counted from 0 in the order they were accepted.
+    pub conn: usize,
     /// The request line's method and target.
     pub line: String,
     pub body: String,
-    reply: oneshot::Sender<(String, oneshot::Sender<()>)>,
+    reply: oneshot::Sender<(String, Then)>,
 }
+
+/// What the server does with a connection once it has answered.
+enum Then {
+    /// Closes it, saying once the client has closed it too.
+    Close(oneshot::Sender<()>),
+    /// Keeps it for another request, until this is dropped.
+    Keep(oneshot::Receiver<()>),
+}
+
+/// A connection the server keeps open: dropped, the server closes it once no request is on it.
+pub struct Open(#[allow(dead_code)] oneshot::Sender<()>);
 
 impl Post {
     /// Answers 200 with `body`.
@@ -46,6 +60,17 @@ impl Post {
         drop(self.replies(status, headers, body));
     }
 
+    /// Answers 200 with `body`, and keeps the connection open for another request.
+    pub fn answer_open(self, body: &str) -> Open {
+        let (open, kept) = oneshot::channel();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = self.reply.send((reply, Then::Keep(kept)));
+        Open(open)
+    }
+
     /// [`Post::answer_as`], and what comes once the client has closed the connection after it.
     fn replies(self, status: &str, headers: &str, body: &str) -> oneshot::Receiver<()> {
         let length = body.len();
@@ -54,7 +79,7 @@ impl Post {
             "HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n\
              {body}"
         );
-        let _ = self.reply.send((reply, done));
+        let _ = self.reply.send((reply, Then::Close(done)));
         closed
     }
 }
@@ -79,16 +104,16 @@ impl Posts {
         let (listener, addr) = listen().await;
         let (tx, came) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            loop {
+            for conn in 0.. {
                 let (stream, _) = listener.accept().await.unwrap();
                 stream.set_nodelay(true).unwrap();
                 let (tx, tls) = (tx.clone(), tls.clone());
                 tokio::spawn(async move {
                     match tls {
-                        None => serve(stream, tx).await,
+                        None => serve(conn, stream, tx).await,
                         Some(tls) => {
                             if let Some(stream) = tls.accept(stream).await {
-                                serve(stream, tx).await;
+                                serve(conn, stream, tx).await;
                             }
                         }
                     }
@@ -118,30 +143,56 @@ impl Posts {
 }
 
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: usize,
     mut stream: S,
     came: mpsc::UnboundedSender<Came>,
 ) {
-    let mut seen = Vec::new();
-    let (line, body) = loop {
-        if let Some(request) = whole(&seen) {
-            break request;
-        }
-        let mut chunk = [0u8; 4096];
-        match stream.read(&mut chunk).await {
-            Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
-            _ => {
-                let _ = came.send(Came::Closed(seen.len()));
+    // Held while no request is on the connection: gone, the server closes it.
+    let mut kept: Option<oneshot::Receiver<()>> = None;
+    loop {
+        let mut seen = Vec::new();
+        let (line, body) = loop {
+            if let Some(request) = whole(&seen) {
+                break request;
+            }
+            let mut chunk = [0u8; 4096];
+            let read = tokio::select! {
+                biased;
+                read = stream.read(&mut chunk) => read,
+                _ = async { kept.as_mut().unwrap().await }, if kept.is_some() && seen.is_empty() => {
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            };
+            match read {
+                Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                _ => {
+                    let _ = came.send(Came::Closed(seen.len()));
+                    return;
+                }
+            }
+        };
+        let (reply, answer) = oneshot::channel();
+        let post = Post {
+            conn,
+            line,
+            body,
+            reply,
+        };
+        let _ = came.send(Came::Post(post));
+        let Ok((response, then)) = answer.await else {
+            return;
+        };
+        let _ = stream.write_all(response.as_bytes()).await;
+        match then {
+            Then::Close(done) => {
+                let _ = stream.shutdown().await;
+                while stream.read(&mut [0u8; 64]).await.is_ok_and(|n| n > 0) {}
+                let _ = done.send(());
                 return;
             }
+            Then::Keep(open) => kept = Some(open),
         }
-    };
-    let (reply, answer) = oneshot::channel();
-    let _ = came.send(Came::Post(Post { line, body, reply }));
-    if let Ok((response, done)) = answer.await {
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.shutdown().await;
-        while stream.read(&mut [0u8; 64]).await.is_ok_and(|n| n > 0) {}
-        let _ = done.send(());
     }
 }
 

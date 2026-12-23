@@ -23,7 +23,7 @@
 //! [`RateLimiter`] first (decision 0030). A connection attempt the buckets refuse waits for
 //! them; a subscribe call's frames they refuse wait, together and with the call outstanding in
 //! the reconciler, until they have room for all of them (one by one only when they never can);
-//! an HTTP request they refuse (it and the connection it opens) comes back to `on_http` as
+//! an HTTP request they refuse (it and the connection it opens, if none is kept for it; decision 0191) comes back to `on_http` as
 //! [`HttpFailure::NotSent`]; any other frame they refuse is not written. The pong the
 //! WebSocket layer sends for each ping is charged too, and a venue's HTTP 429 or 418 is counted
 //! under the scopes its request, not its connection, was charged to.
@@ -121,6 +121,7 @@ use tokio::time::Instant;
 use crate::connector::Connector;
 use crate::epoch::{Admit, EpochError, Epochs, Input};
 use crate::error::NetError;
+use crate::http_keep::HttpKeep;
 use crate::journal::Journal;
 use crate::liveness::{Alive, Liveness, LivenessError};
 use crate::pacing::ReconnectPacing;
@@ -225,6 +226,9 @@ pub struct MdSessionConfig {
     /// The most response-body bytes an HTTP request the codec asks for may read; a longer
     /// body is [`HttpFailure::Lost`].
     pub http_max_body: usize,
+    /// How many idle HTTP connections are kept for the codec's next requests, and for how long:
+    /// this session keeps its own (decision 0191). No default (0009).
+    pub http_keep: HttpKeep,
     /// The connection number stamped on this session's inputs, unique on its shard.
     pub conn: u16,
     /// The buckets of the venue's declared limits, shared with every session that counts
@@ -446,6 +450,7 @@ impl<H: MdHandler> MdSession<H> {
             conn: config.conn,
             stop,
             http_max_body: config.http_max_body,
+            http_keep: config.http_keep,
             rates: config.limiter,
         });
         let mut rec = Reconciler::new(core.current());

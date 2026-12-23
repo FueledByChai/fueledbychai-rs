@@ -368,6 +368,7 @@ fn session_config(cfg: &VenueConfig, plan: EndpointPlan, clock: IngestClock) -> 
         .unwrap(),
         clock,
         http_max_body: 1 << 16,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: CONN,
         limiter: RateLimiter::new(&caps.limits, SafetyReserve::percent(0).unwrap()).unwrap(),
         liveness: Liveness::new(Duration::from_secs(3_600), Duration::from_millis(1)).unwrap(),
@@ -562,6 +563,7 @@ where
         pacing: session.pacing,
         clock: session.clock,
         http_max_body: session.http_max_body,
+        http_keep: fbc_runtime::HttpKeep::none(),
         // Room for the endpoint to be opened a second time.
         conns: CONN..CONN + 2,
         limiter: session.limiter,

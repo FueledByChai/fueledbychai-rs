@@ -96,6 +96,7 @@ async fn run(tls: bool) -> (Seen, WallNs) {
         .unwrap(),
         clock: IngestClock::new(),
         http_max_body: 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: 3,
         limiter: venue.limiter(0),
         liveness: Liveness::new(Duration::from_secs(3_600), Duration::from_millis(1)).unwrap(),

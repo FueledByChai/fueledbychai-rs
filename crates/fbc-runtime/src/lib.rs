@@ -80,6 +80,11 @@
 //! [`WriteStall`] window, then ends the epoch as a drop and reconnects through the pacing; the
 //! session's timers fire meanwhile (FBC-ha3, decision 0036).
 //!
+//! A session keeps the connections of its HTTP requests for the next ones, as many and as long as
+//! the consumer's [`HttpKeep`] says (FBC-yfc7, decision 0191): a request takes an idle one, charged
+//! for no new connection, or opens another, and goes to a second connection only when the kept one
+//! had closed with no byte of it written.
+//!
 //! [`ExecSession`] drives one account's order-entry connection as
 //! [`VenueFactory::plan_exec`](fbc_core::VenueFactory::plan_exec) plans it (FBC-oaz, decision
 //! 0053): one [`ExecCodec`](fbc_core::ExecCodec) for the session's life, its `on_open` called on
@@ -149,6 +154,7 @@ mod exec_orders;
 mod exec_replay;
 mod exec_session;
 pub mod http;
+mod http_keep;
 mod in_process;
 mod inputs;
 mod journal;
@@ -207,6 +213,7 @@ pub use exec_session::{
     AccountWideCodAuthority, ExecControl, ExecCounters, ExecHandler, ExecSession,
     ExecSessionConfig, ExecSessionError, OnDemandResync,
 };
+pub use http_keep::{HttpKeep, HttpKeepError};
 pub use in_process::{InProcessStream, OrderEntryPeer, PeerFeed};
 pub use inputs::{
     ArmRefusal, ConsumerInput, ConsumerInputs, ConsumerInputsConfig, ConsumerTimers, InputCounters,

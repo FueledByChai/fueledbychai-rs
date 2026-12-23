@@ -271,6 +271,7 @@ impl<'s> Live<'s> {
                 liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1))
                     .expect("a window"),
                 http_max_body: 1 << 20,
+                http_keep: fbc_runtime::HttpKeep::none(),
                 outbound: ReservedBound::new(64, 64).unwrap(),
                 in_flight,
             };

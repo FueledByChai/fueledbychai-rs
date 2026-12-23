@@ -30,6 +30,7 @@ use tokio::sync::watch;
 
 use crate::connector::Connector;
 use crate::error::NetError;
+use crate::http_keep::HttpKeep;
 use crate::journal::Journal;
 use crate::liveness::Liveness;
 use crate::pacing::ReconnectPacing;
@@ -50,6 +51,9 @@ pub struct MdVenueConfig {
     pub clock: IngestClock,
     /// Each endpoint's limit on an HTTP response body.
     pub http_max_body: usize,
+    /// How many idle HTTP connections are kept for the codec's next requests, and for how long:
+    /// each endpoint keeps its own (decision 0191). No default (0009).
+    pub http_keep: HttpKeep,
     /// The connection numbers this venue's endpoints take, in order, one per endpoint opened;
     /// disjoint from every other connection's on the shard.
     pub conns: Range<u16>,
@@ -266,6 +270,7 @@ impl<H: MdHandler + 'static> MdVenue<H> {
             pacing: c.pacing,
             clock: c.clock.clone(),
             http_max_body: c.http_max_body,
+            http_keep: c.http_keep,
             conn,
             limiter: c.limiter.clone(),
             liveness: c.liveness,
