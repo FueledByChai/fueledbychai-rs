@@ -313,6 +313,8 @@ pub struct SeenRequest {
     pub line: String,
     /// The Host header.
     pub host: String,
+    /// Each header that frames a body (`content-length`, `transfer-encoding`), as sent, in order.
+    pub framing: Vec<String>,
     pub body: Vec<u8>,
 }
 
@@ -405,6 +407,11 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
             })
             .map(|(_, v)| v.trim().to_owned())
     };
+    let framing = head
+        .split("\r\n")
+        .map(str::to_ascii_lowercase)
+        .filter(|l| l.starts_with("content-length:") || l.starts_with("transfer-encoding:"))
+        .collect();
     let length: usize = header("content-length").map_or(0, |v| v.parse().unwrap());
     let mut body = seen[head_end..].to_vec();
     while body.len() < length {
@@ -415,6 +422,7 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
     log.lock().unwrap().push(SeenRequest {
         line: line.clone(),
         host: header("host").unwrap_or_default(),
+        framing,
         body,
     });
     let response = format!(

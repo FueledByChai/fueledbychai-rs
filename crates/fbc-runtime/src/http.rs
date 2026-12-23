@@ -12,7 +12,7 @@ use fbc_core::{HttpFailure, HttpMethod, HttpRequest};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
-use hyper::header::{HOST, HeaderName, HeaderValue};
+use hyper::header::{CONTENT_LENGTH, HOST, HeaderName, HeaderValue};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::error::Elapsed;
@@ -33,7 +33,8 @@ impl Connector {
     /// connection through this connector, and reads the whole response, failing once its body passes `max_body`
     /// bytes (the caller's limit, so a large or unending body cannot exhaust memory). The
     /// request goes in origin form (path and query) with a Host header from the URL unless the
-    /// caller set one; user information in the URL is never sent.
+    /// caller set one; user information in the URL is never sent. An empty POST or PUT is sent
+    /// with `Content-Length: 0`.
     pub async fn http(
         &self,
         request: Request<Bytes>,
@@ -188,12 +189,19 @@ fn to_hyper(req: &HttpRequest) -> Option<Request<Bytes>> {
     builder.body(Bytes::copy_from_slice(req.body.bytes())).ok()
 }
 
-/// Where `request` goes, and the request in origin form with its Host header.
+/// Where `request` goes, and the request in origin form with its Host header. A POST or PUT with no
+/// body says so with `Content-Length: 0`, unless the caller set a length: hyper sends none, and some
+/// servers refuse such a request without one (RFC 9110 section 8.6).
 fn prepare(request: Request<Bytes>) -> Result<(target::Target, Request<Full<Bytes>>), NetError> {
     let (mut parts, body) = request.into_parts();
     let to = target::target(&parts.uri, "http", "https")?;
     if !parts.headers.contains_key(HOST) {
         parts.headers.insert(HOST, host_header(&parts.uri)?);
+    }
+    let sends_content = parts.method == Method::POST || parts.method == Method::PUT;
+    if sends_content && body.is_empty() && !parts.headers.contains_key(CONTENT_LENGTH) {
+        let none = HeaderValue::from_static("0");
+        parts.headers.insert(CONTENT_LENGTH, none);
     }
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     parts.uri = target::parse(path)?;
