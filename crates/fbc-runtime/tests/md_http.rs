@@ -698,6 +698,45 @@ async fn requests_one_after_another_go_on_a_kept_connection() {
     assert_eq!(venue.http_log(), log);
 }
 
+#[tokio::test]
+async fn a_codecs_empty_post_says_its_length_is_zero_on_a_new_connection_and_a_kept_one() {
+    // FBC-s4qo: a codec's own request, as Monaco's session refresh is one, and not the connector's.
+    let (mut ws, mut posts) = (ScriptedWs::start().await, Posts::start().await);
+    let venue = ToyVenue::leak();
+    let config = MdSessionConfig {
+        http_keep: HttpKeep::new(1, Duration::from_secs(3_600)).unwrap(),
+        ..session(venue, socket(ws.url()))
+    };
+    let (mut session, control) = MdSession::new(config, |_| {}).unwrap();
+    let url = format!("http://{}/refresh", posts.addr);
+    let script = async {
+        let peer = ws.accept().await;
+        let mut open = Vec::new();
+        for (n, (verb, line, lengths)) in [
+            ("post=1|", "POST /refresh", vec!["content-length: 0"]),
+            ("post=1|", "POST /refresh", vec!["content-length: 0"]),
+            ("", "GET /refresh", vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            peer.send(&format!("get|tag=1|ms=60000|{verb}url={url}"));
+            let post = came(&mut posts).await;
+            // All on the first one's connection, kept.
+            assert_eq!((post.conn, post.line.as_str()), (0, line));
+            let headers = post.headers.to_ascii_lowercase();
+            let framing = |h: &&str| h.starts_with("content-length") || h.starts_with("transfer-");
+            assert_eq!(headers.lines().filter(framing).collect::<Vec<_>>(), lengths);
+            open.push(post.answer_open(""));
+            until(|| venue.http_log().len() == n + 1).await;
+        }
+        drop(control);
+        open
+    };
+    let (run, _open) = tokio::join!(session.run(), script);
+    run.unwrap();
+}
+
 /// The next request the server read.
 async fn came(posts: &mut Posts) -> Post {
     let next = tokio::time::timeout(Duration::from_secs(10), posts.next());

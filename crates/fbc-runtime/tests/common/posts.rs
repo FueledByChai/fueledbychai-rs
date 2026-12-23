@@ -28,6 +28,9 @@ pub struct Post {
     pub conn: usize,
     /// The request line's method and target.
     pub line: String,
+    /// The header lines as sent.
+    #[allow(dead_code)]
+    pub headers: String,
     pub body: String,
     reply: oneshot::Sender<(String, Then)>,
 }
@@ -151,7 +154,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut kept: Option<oneshot::Receiver<()>> = None;
     loop {
         let mut seen = Vec::new();
-        let (line, body) = loop {
+        let (line, headers, body) = loop {
             if let Some(request) = whole(&seen) {
                 break request;
             }
@@ -176,6 +179,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let post = Post {
             conn,
             line,
+            headers,
             body,
             reply,
         };
@@ -196,8 +200,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// The request line's method and target and the body of the request `seen` holds, once whole.
-fn whole(seen: &[u8]) -> Option<(String, String)> {
+/// The request line's method and target, the header lines and the body of the request `seen` holds, once whole.
+fn whole(seen: &[u8]) -> Option<(String, String, String)> {
     let text = std::str::from_utf8(seen).unwrap();
     let (head, body) = text.split_once("\r\n\r\n")?;
     let length = head.lines().find_map(|line| {
@@ -205,6 +209,8 @@ fn whole(seen: &[u8]) -> Option<(String, String)> {
         let named = name.eq_ignore_ascii_case("content-length");
         named.then(|| value.trim().parse::<usize>().unwrap())
     });
-    let line = head.lines().next()?.rsplit_once(' ')?.0;
-    (body.len() == length.unwrap_or(0)).then(|| (line.to_owned(), body.to_owned()))
+    let (first, headers) = head.split_once("\r\n")?;
+    let line = first.rsplit_once(' ')?.0;
+    let whole = body.len() == length.unwrap_or(0);
+    whole.then(|| (line.to_owned(), headers.to_owned(), body.to_owned()))
 }

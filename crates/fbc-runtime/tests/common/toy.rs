@@ -819,6 +819,10 @@ impl ToyMd {
                 let url = field(&fields, "url")?.to_owned();
                 let charge = charge_of(&fields, specs)?;
                 let mut get = get_charged(tag as u64, url, timeout, charge);
+                // An empty POST in place of the GET.
+                if let (Ok(_), Effect::Http { req, .. }) = (field(&fields, "post"), &mut get) {
+                    req.method = HttpMethod::Post;
+                }
                 if let (Ok(_), Effect::Http { req, .. }) = (field(&fields, "auth"), &mut get) {
                     req.headers.push(Header {
                         name: "Authorization",
