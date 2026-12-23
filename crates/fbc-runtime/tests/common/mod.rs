@@ -83,6 +83,7 @@ pub struct Socks5Stub {
     pub addr: SocketAddr,
     connections: Arc<AtomicUsize>,
     targets: Arc<Mutex<Vec<ConnectTarget>>>,
+    ends: Arc<AtomicUsize>,
 }
 
 /// A CONNECT the stub has not answered: the client waits for its connection to open until the test
@@ -126,25 +127,33 @@ impl Socks5Stub {
             Arc::new(names.iter().map(|(n, ip)| (n.to_string(), *ip)).collect());
         let connections = Arc::new(AtomicUsize::new(0));
         let targets = Arc::new(Mutex::new(Vec::new()));
-        let (count, log) = (connections.clone(), targets.clone());
+        let ends = Arc::new(AtomicUsize::new(0));
+        let (count, log, ended) = (connections.clone(), targets.clone(), ends.clone());
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
                 let (names, log) = (names.clone(), log.clone());
-                tokio::spawn(serve_socks(stream, names, answer, log, holding.clone()));
+                let (holding, ended) = (holding.clone(), ended.clone());
+                tokio::spawn(serve_socks(stream, names, answer, log, holding, ended));
             }
         });
         Socks5Stub {
             addr,
             connections,
             targets,
+            ends,
         }
     }
 
     /// The TCP connections the stub accepted.
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
+    }
+
+    /// How many times the end of what a server sends was passed on to the client.
+    pub fn ends(&self) -> usize {
+        self.ends.load(Ordering::SeqCst)
     }
 
     /// Every CONNECT target, in the order the requests arrived.
@@ -159,6 +168,7 @@ async fn serve_socks(
     answer: Answer,
     log: Arc<Mutex<Vec<ConnectTarget>>>,
     holding: Holding,
+    ends: Arc<AtomicUsize>,
 ) {
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await.unwrap();
@@ -227,7 +237,19 @@ async fn serve_socks(
         .await
         .unwrap();
     let _ = wrote.map(|wrote| wrote.send(()));
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_server, mut to_server) = upstream.split();
+    let up = async {
+        tokio::io::copy(&mut from_client, &mut to_server).await?;
+        to_server.shutdown().await
+    };
+    let down = async {
+        tokio::io::copy(&mut from_server, &mut to_client).await?;
+        let ended = to_client.shutdown().await;
+        ends.fetch_add(1, Ordering::SeqCst);
+        ended
+    };
+    let _ = tokio::try_join!(up, down);
 }
 
 /// A WebSocket server that echoes every text and binary message.

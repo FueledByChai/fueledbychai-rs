@@ -940,12 +940,11 @@ impl Core {
         let effects = fx.take().into_iter();
         let effects = effects
             .map(|effect| Due {
-                charged: charged && !is_http(&effect),
+                paid: (charged && !is_http(&effect)).then(Paid::default),
                 effect,
                 origin,
                 reported: false,
                 last: None,
-                kept: None,
             })
             .collect();
         self.run_effects(ws, inputs, effects).await
@@ -961,27 +960,28 @@ impl Core {
         class: Option<TrafficClass>,
     ) -> Result<Charged, Refused> {
         let mut requests = Vec::with_capacity(effects.len());
-        let mut kept = VecDeque::new();
+        let mut paid = Vec::with_capacity(effects.len());
         for effect in &effects {
+            let mut kept = None;
             if let Effect::Http { req, .. } = effect {
-                let conn = self.kept.take(req);
+                kept = self.kept.take(req);
                 let charge = http_of(effect).into_iter().flatten();
-                requests.extend(charge.take(if conn.is_some() { 1 } else { 2 }));
-                kept.push_back(conn);
+                requests.extend(charge.take(if kept.is_some() { 1 } else { 2 }));
             } else {
                 requests.extend(frame_of(effect, self.own, true));
             }
+            paid.push(Paid { kept, class });
         }
         if let Some(class) = class {
             requests.iter_mut().for_each(|r| r.class = class);
         }
         let charged = self.rates.charge(Instant::now(), self.current(), &requests);
         if let Err(refused) = charged {
-            let back = kept.into_iter().flatten();
+            let back = paid.into_iter().rev().filter_map(|paid| paid.kept);
             back.for_each(|conn| self.kept.untake(conn));
             return Err(refused);
         }
-        Ok(Charged { effects, kept })
+        Ok(Charged(effects.into_iter().zip(paid).collect()))
     }
 
     /// Executes `charged` as [`Self::execute`] does its effects, attributed to the input stamped
@@ -1000,17 +1000,13 @@ impl Core {
         reported: bool,
         mut last: Option<LastCheck>,
     ) -> Result<bool, SessionError> {
-        let Charged { effects, mut kept } = charged;
-        let effects = effects
+        let effects = charged
+            .0
             .into_iter()
-            .map(|effect| Due {
+            .map(|(effect, paid)| Due {
                 last: last.take_if(|_| is_http(&effect)),
-                kept: is_http(&effect)
-                    .then(|| kept.pop_front())
-                    .flatten()
-                    .flatten(),
                 effect,
-                charged: true,
+                paid: Some(paid),
                 origin,
                 reported,
             })
@@ -1042,10 +1038,9 @@ impl Core {
         while open
             && let Some(Due {
                 effect,
-                charged,
+                paid,
                 origin,
                 last,
-                kept,
                 ..
             }) = next_admitted(&mut effects, self, key, ws.is_some())
         {
@@ -1123,7 +1118,6 @@ impl Core {
                         .provider_rejected(Instant::now(), key, charge, retry_after);
                 }
                 (ask @ Effect::Http { .. }, _) => {
-                    let paid = charged.then_some(kept);
                     self.ask(inputs, epoch, ask, paid, last);
                 }
                 // Another connection's, which the session executes there (FBC-tnsf).
@@ -1236,11 +1230,10 @@ impl Core {
                         }
                         effect => effects.push_back(Due {
                             effect,
-                            charged: false,
+                            paid: None,
                             origin: Some(stamp),
                             reported: false,
                             last: None,
-                            kept: None,
                         }),
                     }
                 }
@@ -1260,7 +1253,7 @@ impl Core {
         inputs: &mut dyn EpochInputs,
         epoch: u32,
         ask: Effect,
-        paid: Option<Option<Conn>>,
+        paid: Option<Paid>,
         last: Option<LastCheck>,
     ) {
         // The timeout runs from the ask, so journaling the request counts against it (Codex
@@ -1320,7 +1313,8 @@ impl Core {
     /// one the buckets refuse (decision 0030): each comes back as [`HttpFailure::NotSent`]; one
     /// `paid` already is not charged again. One that is not takes a kept connection as it is
     /// charged, if there is one, and is charged for the connection it opens otherwise; one whose
-    /// kept connection turns out closed is charged for its new one as it opens it, in its own class,
+    /// kept connection turns out closed is charged for its new one as it opens it, in the class it was
+    /// charged as,
     /// and is not sent when the buckets refuse that (decision 0191). A 429
     /// or 418 to it is counted under the scopes it was charged to. `last`, its last check and the
     /// instant it was asked on both of the session's clocks, is asked right before its first
@@ -1331,7 +1325,7 @@ impl Core {
         ask: Effect,
         key: ConnKey,
         now: Instant,
-        paid: Option<Option<Conn>>,
+        paid: Option<Paid>,
         last: Option<(LastCheck, At)>,
     ) -> Option<Pending> {
         let charges = http_of(&ask);
@@ -1354,8 +1348,14 @@ impl Core {
         let ready = deadline.zip(http::ready(&req));
         let (rates, connector) = (self.rates.clone(), self.connector.clone());
         let go = ready.zip(charges).and_then(|(ready, [r, c])| {
+            // A connection opened in place of the kept one is charged as the request was.
+            let class = paid.as_ref().and_then(|paid| paid.class);
+            let connect = Request {
+                class: class.unwrap_or(c.class),
+                ..c
+            };
             let kept = match paid {
-                Some(kept) => kept,
+                Some(paid) => paid.kept,
                 None => {
                     let kept = self.kept.take(&req);
                     let charge: &[Request] = if kept.is_some() { &[r] } else { &[r, c] };
@@ -1366,7 +1366,7 @@ impl Core {
                     kept
                 }
             };
-            Some((ready, kept, c, rates.scopes(key, &r)))
+            Some((ready, kept, connect, rates.scopes(key, &r)))
         });
         let back = self.kept.back();
         let max_body = self.http_max_body;
@@ -1596,8 +1596,8 @@ fn http_of(effect: &Effect) -> Option<[Request; 2]> {
 /// An effect of a batch waiting its turn ([`Core::run_effects`]).
 pub(crate) struct Due {
     effect: Effect,
-    /// Whether it was charged already.
-    charged: bool,
+    /// What was charged for it already, if it was.
+    paid: Option<Paid>,
     /// The input it is attributed to.
     origin: Option<Stamp>,
     /// Whether it is of a command the handler was told was sent, or of an on-demand resync
@@ -1606,21 +1606,25 @@ pub(crate) struct Due {
     reported: bool,
     /// The last check of an order-entry session's HTTP request (decision 0181 item 2).
     last: Option<LastCheck>,
-    /// The kept connection of an HTTP request charged already, if it has one (decision 0191).
-    kept: Option<Conn>,
 }
 
-/// Effects charged together ([`Core::charge_all`]), with what each HTTP request among them goes
-/// over, in order: the kept connection it was given, or `None` for the new one it was charged for.
-pub(crate) struct Charged {
-    effects: Vec<Effect>,
-    kept: VecDeque<Option<Conn>>,
+/// What an effect charged already was charged as.
+#[derive(Default)]
+struct Paid {
+    /// The kept connection an HTTP request goes over, or `None` for the new one it was charged for
+    /// (decision 0191).
+    kept: Option<Conn>,
+    /// The class it was charged as, where that is not its own.
+    class: Option<TrafficClass>,
 }
+
+/// Effects charged together, each with what was charged for it ([`Core::charge_all`]).
+pub(crate) struct Charged(Vec<(Effect, Paid)>);
 
 impl Charged {
     /// Whether an HTTP request is among them.
     pub(crate) fn has_http(&self) -> bool {
-        self.effects.iter().any(is_http)
+        self.0.iter().any(|(effect, _)| is_http(effect))
     }
 }
 
@@ -1644,7 +1648,7 @@ fn next_admitted(
             core.not_executed(dropped.map(|due| &due.effect));
             return None;
         }
-        let request = frame_of(&due.effect, core.own, socket).filter(|_| !due.charged);
+        let request = frame_of(&due.effect, core.own, socket).filter(|_| due.paid.is_none());
         if request.is_none_or(|r| core.rates.charge(Instant::now(), key, &[r]).is_ok()) {
             return Some(due);
         }
@@ -2165,5 +2169,105 @@ mod tests {
             .execute(&mut None::<WebSocket>, &mut Nothing(false), fx, false, None)
             .await;
         assert_eq!((open, core.next_deadline()), (Ok(false), None));
+    }
+
+    /// FBC-yfc7, decision 0191 items 3, 7 and 8: a connection opened in place of a kept one that
+    /// had closed is charged as the request was, not as its codec labelled it, so one charged as
+    /// Normal stops at the reserve; and a batch the buckets refuse leaves its kept connections as
+    /// they were.
+    #[tokio::test]
+    async fn a_replacement_connection_is_charged_as_its_request_was() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let ms = Duration::from_millis;
+        let limit = |op, units| fbc_core::RateLimit {
+            scope: fbc_core::LimitScope::Ip,
+            ops: fbc_core::TagSet::of(&[op]),
+            per: Duration::from_secs(3_600),
+            units,
+        };
+        // Four connections, two of them for safety traffic; six queries, three of them.
+        let limits = [limit(OpKind::Connect, 4), limit(OpKind::Query, 6)];
+        let reserve = crate::ratelimit::SafetyReserve::percent(50).unwrap();
+        let rates = RateLimiter::new(&limits, reserve).unwrap();
+        let (_control, stop) = watch::channel(());
+        let core = Core::new(CoreConfig {
+            own: StreamId(1),
+            connector: Connector::new(crate::ProxyConfig::Direct),
+            clock: IngestClock::new(),
+            pacing: ReconnectPacing::new(ms(10), ms(100), 10, ms(1_000), ms(1_000)).unwrap(),
+            write_stall: ms(1_000),
+            conn: 1,
+            stop,
+            http_max_body: 64,
+            http_keep: HttpKeep::new(2, Duration::from_secs(3_600)).unwrap(),
+            rates: rates.clone(),
+        });
+        let ask = || Effect::Http {
+            tag: fbc_core::HttpTag(1),
+            req: fbc_core::HttpRequest {
+                method: fbc_core::HttpMethod::Get,
+                url: fbc_core::WireUrl::plain(url.clone()),
+                headers: Vec::new(),
+                body: fbc_core::WireSlice::plain(Vec::new()),
+            },
+            rpc: None,
+            timeout: Duration::from_secs(30),
+            class: TrafficClass::Safety,
+            charge: RateCharge::one(OpKind::Query, None),
+        };
+        let start = |paid| {
+            let started = core.start_http(ask(), core.current(), Instant::now(), paid, None);
+            started.expect("an HTTP effect")
+        };
+        let answers = async || {
+            let (mut stream, _) = server.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            stream
+        };
+        let used = |limit| rates.used(Instant::now(), limit, crate::BucketKey::Shared);
+        let status = |done: Answered| done.result.map(|r| r.status().as_u16());
+
+        // Two at once open two connections.
+        let two = async { tokio::join!(start(None), start(None)) };
+        let (_, (first, second)) = tokio::join!(two, async { (answers().await, answers().await) });
+        assert_eq!((used(0), used(1)), (2, 2));
+
+        // No room for two more as Normal: both stay kept, in the order they were.
+        let newest = |core: &Core| {
+            let conn = core.kept.take(match &ask() {
+                Effect::Http { req, .. } => req,
+                _ => unreachable!(),
+            });
+            let conn = conn.expect("kept");
+            let since = conn.idle_since();
+            core.kept.untake(conn);
+            since
+        };
+        let before = newest(&core);
+        let normal = Some(TrafficClass::Normal);
+        assert!(core.charge_all(vec![ask(), ask()], normal).is_err());
+        assert_eq!((used(0), used(1), newest(&core)), (2, 2, before));
+
+        // Charged as Normal, its kept connection closed: another would draw on the reserve.
+        let taken = core.charge_all(vec![ask()], normal).ok().unwrap();
+        let (_, paid) = taken.0.into_iter().next().unwrap();
+        // Charged as labelled, Safety: another may.
+        let taken = core.charge_all(vec![ask()], None).ok().unwrap();
+        let (_, safety) = taken.0.into_iter().next().unwrap();
+        drop((first, second));
+        // Until the runtime could read both closes: a datagram sent behind them has come.
+        let own = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        own.connect(own.local_addr().unwrap()).await.unwrap();
+        own.send(&[1]).await.unwrap();
+        own.recv(&mut [0; 1]).await.unwrap();
+        assert_eq!((used(0), used(1)), (2, 4));
+        assert_eq!(status(start(Some(paid)).await), Err(HttpFailure::NotSent));
+        assert_eq!(used(0), 2);
+        let (done, _stream) = tokio::join!(start(Some(safety)), answers());
+        assert_eq!((status(done), used(0), used(1)), (Ok(200), 3, 4));
     }
 }

@@ -58,8 +58,8 @@ impl Connector {
     /// written, and its failure is the result whatever the connection or the deadline says after it
     /// (decision 0181 items 2 and 5).
     ///
-    /// On `over`'s kept connection, if it has one, no handshake is made. One that closed before a
-    /// byte of the request was written is left for a new connection, by the same deadline and
+    /// On `over`'s kept connection, if it has one, no handshake is made. One that closed, or whose
+    /// idle time ran out, before a byte of the request was written is left for a new connection, by the same deadline and
     /// asking `last` again there, once `over` admits the connection it opens; refused, the request
     /// is [`HttpFailure::NotSent`] (decision 0191). A connection whose response was read whole goes
     /// back to `over`; every other is closed.
@@ -81,9 +81,12 @@ impl Connector {
             (first.fate(), done)
         };
         if let Some(conn) = kept {
-            match exchange(conn, last, request.clone(), back.clone()).await {
-                (Fate::Unwritten(ask), Ok(Err(_))) => last = ask,
-                (fate, done) => return result(fate, done),
+            // It may have waited behind a batch's frames until its time was over.
+            if back.as_ref().is_some_and(|back| back.fresh(&conn)) {
+                match exchange(conn, last, request.clone(), back.clone()).await {
+                    (Fate::Unwritten(ask), Ok(_)) => last = ask,
+                    (fate, done) => return result(fate, done),
+                }
             }
             if !admit() {
                 return Err(HttpFailure::NotSent);
@@ -115,15 +118,16 @@ pub(crate) struct Over<'a> {
 }
 
 /// A codec's request's result: its last check's refusal over anything its connection said, and a
-/// failure once its connection was open never as not sent (decision 0027).
+/// failure once its connection was open never as not sent (decision 0027). Nothing answers a request
+/// that was not written.
 fn result(
     fate: Fate,
     done: Result<Result<Response<Bytes>, NetError>, Elapsed>,
 ) -> Result<Response<Bytes>, HttpFailure> {
     match (fate, done) {
         (Fate::Refused(failure), _) => Err(failure),
-        (_, Ok(Ok(response))) => Ok(response),
-        (_, Ok(Err(_))) => Err(HttpFailure::Lost),
+        (Fate::Written, Ok(Ok(response))) => Ok(response),
+        (_, Ok(_)) => Err(HttpFailure::Lost),
         (_, Err(_)) => Err(HttpFailure::TimedOut),
     }
 }

@@ -152,8 +152,8 @@ pub fn caps() -> ExecCaps {
 ///
 /// Each number is "a default that can change per environment" (Monaco's rate-limits page).
 ///
-/// **No limit on new connections is declared.** The runtime charges every HTTP request one
-/// [`OpKind::Connect`] for the connection it opens (decision 0018). Monaco's 6 a minute counts
+/// **No limit on new connections is declared.** The runtime charges every HTTP request that
+/// finds no kept connection one [`OpKind::Connect`] for the one it opens (0018, 0191). Monaco's 6 a minute counts
 /// WebSocket handshakes alone (its WebSocket API page), so declared here it would stop orders after
 /// six a minute. The consumer's reconnect pacing bounds the handshakes instead, until FBC-rnol lets
 /// a limit say which connections it counts.

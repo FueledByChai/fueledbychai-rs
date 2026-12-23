@@ -422,7 +422,8 @@ pub enum HttpFailure {
     /// because its epoch had ended or its stream was no longer reported authenticated, its
     /// deadline had passed, its market was held before its dead-man protection's end, its
     /// connection's rotation had fallen due, or the session was stopping or draining (decision
-    /// 0181 item 2).
+    /// 0181 item 2); or the connection kept for it had closed and the buckets refused another
+    /// (decision 0191).
     NotSent,
     /// Its connection opened and its timeout passed with no response: it was written, or may
     /// have been.
@@ -1133,7 +1134,7 @@ pub trait ExecCodec: Send {
     /// item 4). `Err` means nothing was pushed ([`ExecSink`]), and is only for a response to a
     /// request without an `rpc`.
     ///
-    /// A request's answer comes on a connection of its own, so nothing orders it with the
+    /// A request's answer does not come on the codec's streams, so nothing orders it with the
     /// frames on the codec's streams: a codec that carries orders over HTTP takes an order's
     /// event before the answer to its place, and that answer after the order has ended
     /// (decision 0181).

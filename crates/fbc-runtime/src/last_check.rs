@@ -1,7 +1,7 @@
 //! The last check of an order-entry request carried over HTTP, just before its first byte
 //! (FBC-4nfb, decision 0181 item 2).
 //!
-//! A request waits for its connection to open, as a frame never does, so what the session checked
+//! A request may wait for its connection to open, as a frame never does, so what the session checked
 //! before it started may no longer hold by the time it is written: a thread that stalled, or a
 //! host that slept, can resume there late. [`LastCheck`] is what the session asks again then: an
 //! order-affecting command's authorization, and for a place, a batch, an amend or the session's
@@ -23,14 +23,14 @@
 //! The same stream says whether a byte of the request was written ([`FirstByte`]), with a check or
 //! without one, which is what lets a request whose kept connection had closed go out on a new one
 //! (decision 0181 item 6). It says none was only where none can follow either: a connection that
-//! closes, or whose first write fails, writes nothing more.
+//! closes, or whose first write fails, or on which the server closes or speaks first, writes nothing more.
 //!
 //! The check asks what the session asks of a command at its turn, with one exception: the silence
 //! window (decision 0160). A place written in the very turn that finds the window run out, on a
 //! connection that opened then or was kept, goes: 0181 item 2 does not list silence, and an input
 //! heard at that instant would have kept the epoch open.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -166,7 +166,13 @@ pub(crate) struct Ask {
 /// was written, and the last check asked before it. Shared by the connection's stream, beneath any
 /// TLS ([`Checked`]) and above it ([`Guarded`]), and whoever sends the request.
 #[derive(Clone)]
-pub(crate) struct FirstByte(Rc<RefCell<State>>);
+pub(crate) struct FirstByte(Rc<First>);
+
+struct First {
+    state: RefCell<State>,
+    /// Whether something was written on the connection, above any TLS, since it last flushed.
+    unflushed: Cell<bool>,
+}
 
 /// Where a connection's request stands.
 enum State {
@@ -196,18 +202,21 @@ pub(crate) enum Fate {
 impl FirstByte {
     /// Of a connection with no request on it yet.
     pub(crate) fn new() -> FirstByte {
-        FirstByte(Rc::new(RefCell::new(State::Open)))
+        FirstByte(Rc::new(First {
+            state: RefCell::new(State::Open),
+            unflushed: Cell::new(false),
+        }))
     }
 
     /// Asks `ask` before the next byte written: everything from here on is its request's.
     pub(crate) fn arm(&self, ask: Option<Ask>) {
-        *self.0.borrow_mut() = State::Due(ask);
+        *self.0.state.borrow_mut() = State::Due(ask);
     }
 
     /// What became of the request, once its connection has ended or is dropped with it, or its
     /// response has come.
     pub(crate) fn fate(&self) -> Fate {
-        match self.0.replace(State::Open) {
+        match self.0.state.replace(State::Open) {
             State::Open => Fate::Written,
             State::Due(ask) | State::Unwritten(ask) => Fate::Unwritten(ask),
             State::Refused(failure) => Fate::Refused(failure),
@@ -217,10 +226,21 @@ impl FirstByte {
     /// The connection is closing: a request not written by now is not, nor are the closing bytes of
     /// TLS, which could not be told from it.
     fn closing(&self) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.0.state.borrow_mut();
         if let State::Due(ask) = &mut *state {
             *state = State::Unwritten(ask.take());
         }
+    }
+
+    /// Whether a request is still to have its first byte written.
+    pub(crate) fn due(&self) -> bool {
+        matches!(*self.0.state.borrow(), State::Due(_))
+    }
+
+    /// Whether all that was written on the connection has gone to the socket, so none of it can be
+    /// taken for the next request's.
+    pub(crate) fn flushed(&self) -> bool {
+        !self.0.unflushed.get()
     }
 }
 
@@ -241,7 +261,7 @@ impl<S> Checked<S> {
         &mut self,
         write: impl FnOnce(&mut S) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
-        let mut state = self.first.0.borrow_mut();
+        let mut state = self.first.0.state.borrow_mut();
         if let State::Due(Some(ask)) = &*state
             && let Err(failure) = (ask.last.0)(ask.due)
         {
@@ -310,9 +330,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Checked<S> {
     }
 }
 
-/// A connection's stream above any TLS, as hyper writes it: closing it settles a request not yet
+/// A connection's stream above any TLS, as hyper drives it. Closing it settles a request not yet
 /// written ([`FirstByte::closing`]) before TLS would write its closing bytes, or a request it still
-/// holds.
+/// holds. So does whatever is read before the request's first byte, the server's close above all:
+/// nothing the server says then can answer it, and hyper, which reads before it writes, would
+/// otherwise still write a request it had queued, or take what it read for the answer.
 pub(crate) struct Guarded<S> {
     stream: S,
     first: FirstByte,
@@ -330,7 +352,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for Guarded<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        let this = self.get_mut();
+        let read = Pin::new(&mut this.stream).poll_read(cx, buf);
+        if read.is_ready() && this.first.due() {
+            this.first.closing();
+            return Poll::Ready(Err(io::Error::other(SPOKE_FIRST)));
+        }
+        read
     }
 }
 
@@ -340,7 +368,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Guarded<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        this.first.0.unflushed.set(true);
+        Pin::new(&mut this.stream).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -348,7 +378,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Guarded<S> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        this.first.0.unflushed.set(true);
+        Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -356,7 +388,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Guarded<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+        let this = self.get_mut();
+        let flushed = Pin::new(&mut this.stream).poll_flush(cx);
+        if let Poll::Ready(Ok(())) = flushed {
+            this.first.0.unflushed.set(false);
+        }
+        flushed
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -366,10 +403,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Guarded<S> {
     }
 }
 
+const SPOKE_FIRST: &str = "the server closed or spoke before the request was written";
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
     use std::collections::VecDeque;
 
     /// What a [`Fake`]'s next write does: takes nothing yet, takes so many bytes, or fails.
@@ -461,7 +499,7 @@ mod tests {
 
     /// What the last check refused with, if it has.
     fn refusal(first: &FirstByte) -> Option<HttpFailure> {
-        match &*first.0.borrow() {
+        match &*first.0.state.borrow() {
             State::Refused(failure) => Some(*failure),
             _ => None,
         }
@@ -615,6 +653,48 @@ mod tests {
         assert_eq!(write(&mut stream.stream, b"POST"), Poll::Ready(Ok(4)));
         assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_ready());
         assert_eq!(write(&mut stream.stream, b"close"), Poll::Ready(Ok(5)));
+        assert!(matches!(first.fate(), Fate::Written));
+    }
+
+    /// What the server says before a request's first byte, a close included, ends the connection
+    /// with none of the request written then or after; what it says once one was written is read.
+    #[test]
+    fn a_server_that_speaks_first_leaves_the_request_unwritten() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let read = |stream: &mut Guarded<Checked<Fake>>, cx: &mut Context<'_>| {
+            let mut into = [0; 8];
+            let read = Pin::new(stream).poll_read(cx, &mut ReadBuf::new(&mut into));
+            read.map_err(|e| e.to_string())
+        };
+        let guarded = |takes: &[Takes]| {
+            let (check, asked) = scripted(&[Ok(()), Ok(())]);
+            let (checked, first) = armed(Fake::taking(takes), check);
+            (Guarded::new(checked, first.clone()), first, asked)
+        };
+        let (mut stream, first, asked) = guarded(&[Takes::Nothing]);
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut cx, b"order")
+                .is_pending()
+        );
+        assert!(!first.flushed());
+        let spoke = Poll::Ready(Err(SPOKE_FIRST.to_owned()));
+        assert_eq!(read(&mut stream, &mut cx), spoke);
+        let wrote = Pin::new(&mut stream).poll_write(&mut cx, b"order");
+        assert!(matches!(wrote, Poll::Ready(Err(_))));
+        assert_eq!((stream.stream.stream.took.len(), asked.get()), (0, 1));
+        assert!(matches!(first.fate(), Fate::Unwritten(Some(_))));
+
+        let (mut stream, first, _) = guarded(&[Takes::Bytes(5)]);
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut cx, b"order")
+                .is_ready()
+        );
+        assert!(!first.flushed());
+        assert!(Pin::new(&mut stream).poll_flush(&mut cx).is_ready());
+        assert!(first.flushed());
+        assert_eq!(read(&mut stream, &mut cx), Poll::Ready(Ok(())));
         assert!(matches!(first.fate(), Fate::Written));
     }
 }
