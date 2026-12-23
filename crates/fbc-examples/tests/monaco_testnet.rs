@@ -30,7 +30,7 @@ mod watch {
     pub use crate::testnet::wall_now as now;
 }
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use args::{Options, Parsed};
 use auth_monaco::{CLIENT_VAR, ChallengeText, KeyIn, OWNER_VAR, SEED_VAR, WALLET_VAR};
+use fbc_core::{MarketLease, VenueFactory, VenueSymbol, dispatch_market_data};
 use rust_decimal::Decimal;
 use tokio::sync::Notify;
 use venue::{Knobs, Venue};
@@ -118,11 +119,25 @@ fn options(line: Vec<String>) -> Options {
     }
 }
 
+/// The run's market, as Monaco spells it.
+fn symbol() -> VenueSymbol {
+    let dir = Dir::new();
+    let opts = options(line(&dir, "http://127.0.0.1:1", "ws://127.0.0.1:1", &[]));
+    let caps = fbc_venue_monaco::Monaco.caps(&monaco::config(&opts.pair()));
+    let caps = caps.expect("market data's caps");
+    dispatch_market_data(&caps, |scope| scope.venue_symbol("BTC/USDC")).expect("a symbol")
+}
+
 /// The terminal: what was written, and an interrupt once `at` was.
 struct Terminal {
     text: Rc<RefCell<String>>,
     at: Option<&'static str>,
     pressed: Rc<Notify>,
+    /// Where the run's leases are, and whether its market's was held as the last read was told.
+    leases: PathBuf,
+    held: Rc<Cell<Option<bool>>>,
+    /// How many orders of the run rest.
+    resting: Box<dyn Fn() -> usize>,
 }
 
 impl Write for Terminal {
@@ -132,6 +147,14 @@ impl Write for Terminal {
         if self.at.is_some_and(|at| text.contains(at)) {
             self.at = None;
             self.pressed.notify_one();
+        }
+        if text.ends_with("each one read by its id has ended\n") {
+            assert_eq!((self.resting)(), 0, "said too soon:\n{text}");
+        }
+        let last = text.contains("FACT the last read shows no position,");
+        if last && self.held.get().is_none() {
+            let lease = MarketLease::acquire(&self.leases, "MONACO", "testnet", &symbol());
+            self.held.set(Some(lease.is_err()));
         }
         Ok(bytes.len())
     }
@@ -174,10 +197,14 @@ async fn go(venue: &Venue, press: Option<&'static str>, more: &[&str]) -> Ran {
         more,
     ));
     let (text, pressed) = (Rc::new(RefCell::new(String::new())), Rc::new(Notify::new()));
+    let held = Rc::new(Cell::new(None));
     let out = Rc::new(RefCell::new(Terminal {
         text: Rc::clone(&text),
         at: press,
         pressed: Rc::clone(&pressed),
+        leases: dir.0.join("leases"),
+        held: Rc::clone(&held),
+        resting: Box::new(venue.ours_resting()),
     }));
     let interrupt = async move { pressed.notified().await };
     let ran = run::run(&opts, &environment, out, interrupt);
@@ -189,6 +216,12 @@ async fn go(venue: &Venue, press: Option<&'static str>, more: &[&str]) -> Ran {
     let report = std::fs::read_to_string(&outcome.report).expect("the report");
     clean(&report);
     clean(&printed);
+    // The market is Started, and its lease taken, before the first order.
+    let placed = printed.contains("RESTING");
+    assert!(
+        !placed || held.get() != Some(false),
+        "the lease went before the last read:\n{printed}"
+    );
     Ran {
         ok: outcome.ok,
         report,
@@ -239,8 +272,11 @@ async fn every_step_runs_and_the_report_says_what_was_seen() {
         ("cross", "PostOnlyWouldCross"),
         ("fill", "an IOC, answered in"),
         ("fill", "the trade list shows it as 3 trades"),
+        ("fill", "told it as: OrderPlaced, OrderFilled (trades: 3)"),
+        ("fill", "told it as: OrderPlaced, OrderFilled (trades: 1)"),
         ("fill", "flat again"),
-        ("reconnect", "the new connection replayed"),
+        ("reconnect", "the new session came to 0 fills"),
+        ("reconnect", "was sent 0 order events from before it"),
         ("timer-1", "its reason CANCEL_ALL_AFTER"),
         ("timer-2", "its reason CANCEL_ALL_AFTER"),
         ("restart", "after the restart the order was found"),
@@ -320,6 +356,8 @@ fn a_stop_with_an_order_resting_cancels_it() {
         "RESTING",
         "the socket was dropped with the order resting",
         "WAITING for the timer",
+        // A position is held: it is flattened first.
+        "FACT an IOC, answered in",
         "BEGIN restart\nFACT a session opened",
     ]);
 }
@@ -447,6 +485,164 @@ async fn an_order_still_resting_at_the_end_is_a_failure_whatever_the_stream_said
     assert!(ran.report.contains("by hand in Monaco's app"));
 }
 
+/// Stopped with the order forgotten and no session open: it is found, and cancelled, not left for
+/// the timer.
+#[tokio::test]
+async fn a_stop_with_the_order_forgotten_finds_it() {
+    let venue = Venue::start(Knobs::default()).await;
+    let press = "everything known of the order resting was forgotten";
+    let ran = go(&venue, Some(press), &[]).await;
+    left_clean(&venue, &ran);
+    let state = venue.state();
+    let last = state.orders.last().expect("an order");
+    assert_eq!(last.reason, Some("USER_REQUESTED"), "{}", ran.printed);
+}
+
+/// A place unanswered whose order nothing shows: a list without it is believed only once the timer
+/// would have ended it.
+#[tokio::test]
+async fn an_order_nothing_shows_is_waited_out() {
+    let knobs = Knobs {
+        silent_place: Some(1),
+        unheard_place: true,
+        hidden_place: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &[]).await;
+    assert!(!ran.ok);
+    left_clean(&venue, &ran);
+    let state = venue.state();
+    assert_eq!(state.places, 1);
+    assert_eq!(state.orders[0].reason, Some("CANCEL_ALL_AFTER"));
+}
+
+/// An order traded that should not have, the position list behind: the owner is told.
+#[tokio::test]
+async fn a_position_left_is_told_whatever_a_lagging_list_shows() {
+    let knobs = Knobs {
+        cross_trades: true,
+        lists_lag: Duration::from_secs(9),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN fill"), &[]).await;
+    assert!(!ran.ok);
+    assert!(
+        ran.step("stop").contains("a position is left"),
+        "{}",
+        ran.report
+    );
+    let owner = ran.report.split("## Left for the owner").nth(1);
+    let owner = owner.expect("the owner's part");
+    assert!(owner.contains("close it by hand"), "{owner}");
+    assert_ne!(venue.state().position(), Decimal::ZERO);
+}
+
+/// A frame that could not be read is a failure of the run, though a restart forgot the session
+/// that heard it.
+#[tokio::test]
+async fn an_event_not_read_fails_the_run_across_the_restart() {
+    let knobs = Knobs {
+        garbled: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &[]).await;
+    assert!(ran.printed.contains("BEGIN restart"), "{}", ran.printed);
+    assert!(!ran.ok, "{}", ran.printed);
+    assert!(ran.printed.contains("NOTE "), "{}", ran.printed);
+    assert!(
+        ran.step("stop").contains("could not read"),
+        "{}",
+        ran.report
+    );
+}
+
+/// The watching socket's own end is not told as something Monaco did.
+#[tokio::test]
+async fn a_watching_socket_cut_off_is_said() {
+    let knobs = Knobs {
+        watch_closes: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN timer-2"), &[]).await;
+    let step = ran.step("timer-1");
+    assert!(
+        step.contains("was not watched to the order's end"),
+        "{step}"
+    );
+    assert!(!step.contains("did not reach the stream"), "{step}");
+}
+
+#[tokio::test]
+async fn a_timer_that_fires_early_is_a_failure() {
+    let knobs = Knobs {
+        early_timer: Duration::from_secs(2),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN timer-2"), &[]).await;
+    let step = ran.step("timer-1");
+    assert!(step.contains("before the timer's time"), "{step}");
+}
+
+#[tokio::test]
+async fn an_order_ended_by_something_else_is_not_the_timers() {
+    let knobs = Knobs {
+        timer_reason: Some("SELF_TRADE_PREVENTION"),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN timer-2"), &[]).await;
+    let step = ran.step("timer-1");
+    assert!(step.contains("something other than the timer"), "{step}");
+}
+
+#[tokio::test]
+async fn a_position_list_behind_for_longer_than_the_wait_is_a_failure() {
+    let knobs = Knobs {
+        positions_lag: Duration::from_secs(9),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN reconnect"), &["--allow-fill", "10"]).await;
+    let step = ran.step("fill");
+    assert!(step.contains("the position read did not agree"), "{step}");
+    assert_eq!(venue.state().position(), Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn what_a_new_socket_replays_is_counted() {
+    let knobs = Knobs {
+        replays: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN timer-1"), &[]).await;
+    // The first step's order and the reconnect's own.
+    let step = ran.step("reconnect");
+    assert!(
+        step.contains("was sent 2 order events from before it"),
+        "{step}"
+    );
+}
+
+#[tokio::test]
+async fn an_order_by_hand_the_timer_left_is_told() {
+    let knobs = Knobs {
+        hand_after: Some(4),
+        hand_survives: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--by-hand", "20"]).await;
+    let step = ran.step("timer-1");
+    assert!(step.contains("by hand is not shown ended"), "{step}");
+    assert!(ran.report.contains("- cancel the order you placed by hand"));
+}
+
 #[tokio::test]
 async fn an_order_placed_by_hand_is_watched_and_the_run_goes_on() {
     let knobs = Knobs {
@@ -512,6 +708,59 @@ async fn a_session_key_refused_the_second_time_is_a_finding() {
     assert!(step.contains("409"), "{step}");
 }
 
+/// The keys registered again are those of the sign-in that passed, not of one that failed first.
+#[tokio::test]
+async fn the_keys_registered_again_are_those_the_session_had() {
+    let knobs = Knobs {
+        first_challenge_fails: true,
+        same_keys_refused: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN arm"), &[]).await;
+    let step = ran.step("key-again");
+    assert!(step.contains("were not registered again"), "{step}");
+    assert!(venue.state().keys.values().any(|times| *times == 2));
+}
+
+/// A list that does not hold the whole account is no reading of it: nothing is set or placed.
+#[tokio::test]
+async fn a_list_that_is_not_whole_is_not_taken_for_an_empty_market() {
+    let short = Knobs {
+        short_orders: true,
+        ..Knobs::default()
+    };
+    let second = Knobs {
+        second_positions: true,
+        ..Knobs::default()
+    };
+    for (knobs, why) in [
+        (short, "it does not list them all"),
+        (second, "a second list beside them"),
+    ] {
+        let venue = Venue::start(knobs).await;
+        let ran = go(&venue, None, &[]).await;
+        assert!(ran.step("sign-in").contains(why), "{}", ran.report);
+        let state = venue.state();
+        assert_eq!((state.places, state.set), (0, 0));
+    }
+}
+
+/// The caps are the owner's in USD: a price that rose since they were read in lots is judged too.
+#[tokio::test]
+async fn an_order_beyond_a_cap_at_the_price_now_is_not_sent() {
+    let knobs = Knobs {
+        ask_after: Some((1, "150000.00")),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &[]).await;
+    let step = ran.step("cross");
+    assert!(step.contains("beyond a cap"), "{step}");
+    left_clean(&venue, &ran);
+    assert_eq!(venue.state().places, 1);
+}
+
 /// Every refusal here comes before a directory, a line or a connection.
 #[tokio::test]
 async fn an_origin_that_is_not_the_testnets_is_refused_before_anything_connects() {
@@ -529,6 +778,9 @@ async fn an_origin_that_is_not_the_testnets_is_refused_before_anything_connects(
             text: Rc::clone(&text),
             at: None,
             pressed: Rc::default(),
+            leases: PathBuf::new(),
+            held: Rc::default(),
+            resting: Box::new(|| 0),
         }));
         let refused = run::run(&opts, &environment, out, std::future::pending()).await;
         let refused = refused.expect_err("an origin of mainnet's");

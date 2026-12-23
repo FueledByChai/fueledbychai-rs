@@ -29,6 +29,8 @@ pub struct Knobs {
     /// How long the order, position and trade lists lag.
     pub orders_lag: Duration,
     pub lists_lag: Duration,
+    /// The same of the position list alone, when longer.
+    pub positions_lag: Duration,
     /// The place, counted from 1, whose order rests and whose answer never comes.
     pub silent_place: Option<usize>,
     /// The timer is accepted and cancels nothing.
@@ -37,6 +39,30 @@ pub struct Knobs {
     pub quiet_timer: bool,
     /// The socket shows nothing of that order either: only the lists do.
     pub unheard_place: bool,
+    /// That order is in no list either: only the timer ends it.
+    pub hidden_place: bool,
+    /// A post-only order that would cross is taken, and trades.
+    pub cross_trades: bool,
+    /// The socket sends an order event that cannot be read as the first order rests.
+    pub garbled: bool,
+    /// A socket of the orders channel alone closes a moment after it opened.
+    pub watch_closes: bool,
+    /// How much sooner than it should the timer fires.
+    pub early_timer: Duration,
+    /// The timer leaves an order placed by hand.
+    pub hand_survives: bool,
+    /// The reason given for the timer's cancels, when not Monaco's.
+    pub timer_reason: Option<&'static str>,
+    /// Each new socket is sent the ends of the orders before it.
+    pub replays: bool,
+    /// The first challenge is answered 500.
+    pub first_challenge_fails: bool,
+    /// The order list says that there is one more order than it lists.
+    pub short_orders: bool,
+    /// The position list has a second list beside it with something in it.
+    pub second_positions: bool,
+    /// The best ask once the run has placed this many.
+    pub ask_after: Option<(usize, &'static str)>,
     /// Every cancel is accepted and shown on the socket, and the order rests on.
     pub false_ends: bool,
     /// A session key asked for a second time is refused.
@@ -90,7 +116,8 @@ pub struct State {
     pub fired: usize,
     pub refreshes: usize,
     /// Every session key a challenge was asked with, and how often.
-    keys: BTreeMap<String, usize>,
+    pub keys: BTreeMap<String, usize>,
+    challenges: usize,
     /// The channels each connection subscribed.
     channels: BTreeMap<usize, BTreeSet<String>>,
     version: u64,
@@ -112,6 +139,11 @@ impl State {
             .rev()
             .filter(|(since, _)| *since <= at);
         then.next().map_or(Decimal::ZERO, |(_, p)| *p)
+    }
+
+    fn ask(&self) -> &'static str {
+        let moved = self.knobs.ask_after.filter(|(n, _)| self.places >= *n);
+        moved.map_or(ASK, |(_, ask)| ask)
     }
 
     fn version(&mut self) -> u64 {
@@ -164,20 +196,24 @@ impl Venue {
             state.lock().unwrap().orders.push(by_hand(1));
         }
         state.lock().unwrap().knobs = knobs;
+        let (push, mut pushes) = mpsc::unbounded_channel::<(&'static str, Value)>();
         let (script, pusher) = {
-            let state = Arc::clone(&state);
+            let (state, push) = (Arc::clone(&state), push.clone());
             WsScript::serving(move |conn| {
-                let state = Arc::clone(&state);
-                Responder::new(move |frame| greet(&mut state.lock().unwrap(), conn, frame))
+                let (state, push) = (Arc::clone(&state), push.clone());
+                Responder::new(move |frame| greet(&mut state.lock().unwrap(), conn, frame, &push))
             })
         };
-        let (push, mut pushes) = mpsc::unbounded_channel::<(&'static str, Value)>();
         let router = router(&state, &push);
         let stub = StubServer::start(script, router).await.expect("the stub");
         let pushing = tokio::spawn({
             let state = Arc::clone(&state);
             async move {
                 while let Some((channel, frame)) = pushes.recv().await {
+                    if let Some(conn) = frame["close"].as_u64() {
+                        let _ = pusher.close(conn as usize).await;
+                        continue;
+                    }
                     let to: Vec<usize> = {
                         let state = state.lock().unwrap();
                         let subscribed = state.channels.iter();
@@ -207,6 +243,16 @@ impl Venue {
         }
     }
 
+    /// How many orders of the run's own rest, whenever it is asked.
+    pub fn ours_resting(&self) -> impl Fn() -> usize + 'static {
+        let state = Arc::clone(&self.state);
+        move || {
+            let state = state.lock().unwrap();
+            let ours = state.orders.iter().filter(|o| o.cid.is_some());
+            ours.filter(|o| o.ended.is_none()).count()
+        }
+    }
+
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
@@ -214,15 +260,18 @@ impl Venue {
 
 /// The timer, when its time has come: every order on the market ends, whoever placed it.
 fn fire(state: &mut State, push: &Pushes) {
-    if state.deadline.is_none_or(|at| Instant::now() < at) || state.knobs.no_timer {
+    let early = state.knobs.early_timer;
+    if state.deadline.is_none_or(|at| Instant::now() + early < at) || state.knobs.no_timer {
         return;
     }
     state.deadline = None;
+    let left = |o: &&Order| o.cid.is_none() && state.knobs.hand_survives;
     let resting = state.orders.iter().filter(|o| o.ended.is_none());
+    let resting = resting.filter(|o| !left(o));
     let ids: Vec<String> = resting.map(|o| o.id.clone()).collect();
     state.fired += usize::from(!ids.is_empty());
     for id in ids {
-        let event = state.end(&id, "CANCEL_ALL_AFTER");
+        let event = state.end(&id, state.knobs.timer_reason.unwrap_or("CANCEL_ALL_AFTER"));
         if let (Some(event), false) = (event, state.knobs.quiet_timer) {
             let _ = push.send(("orders", event));
         }
@@ -230,7 +279,12 @@ fn fire(state: &mut State, push: &Pushes) {
 }
 
 /// The private socket's answers to what it is sent.
-fn greet(state: &mut State, conn: usize, frame: &Frame) -> Result<Vec<Frame>, String> {
+fn greet(
+    state: &mut State,
+    conn: usize,
+    frame: &Frame,
+    push: &Pushes,
+) -> Result<Vec<Frame>, String> {
     let Frame::Text(text) = frame else {
         return Err("a binary frame".to_owned());
     };
@@ -247,7 +301,30 @@ fn greet(state: &mut State, conn: usize, frame: &Frame) -> Result<Vec<Frame>, St
             let of = state.channels.entry(conn).or_default();
             of.extend(names.iter().cloned());
             let snapshot = |name: &String| text(private(&format!("{name}_snapshot")));
-            names.iter().map(snapshot).collect()
+            let mut frames: Vec<Frame> = names.iter().map(snapshot).collect();
+            if names == ["orders"] && state.knobs.watch_closes {
+                let _ = push.send(("", json!({"close": conn})));
+            }
+            if state.knobs.replays {
+                let over: Vec<Order> = state
+                    .orders
+                    .iter()
+                    .filter(|o| o.ended.is_some())
+                    .cloned()
+                    .collect();
+                for order in over {
+                    let version = state.version();
+                    frames.push(text(event(
+                        "order_cancelled",
+                        &order,
+                        version,
+                        json!({
+                        "filled_quantity": order.filled.to_string(),
+                        "remaining_quantity": (order.qty - order.filled).to_string()}),
+                    )));
+                }
+            }
+            frames
         }
         Some("Ping") => vec![text(json!({"type": "Pong"}))],
         _ => return Err("not a frame Monaco takes".to_owned()),
@@ -292,11 +369,12 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
         };
         ok(fixture("rest", page))
     });
-    route(Method::GET, "/api/v1/orderbook/{id}", |_, _, _| {
+    route(Method::GET, "/api/v1/orderbook/{id}", |state, _, _| {
+        let ask = state.ask();
         let level = |price: &str| json!([{"price": price, "quantity": "1"}]);
         ok(
-            json!({"data": {"bids": level(BID), "asks": level(ASK), "bestBid": BID,
-            "bestAsk": ASK}, "bookSeq": 1}),
+            json!({"data": {"bids": level(BID), "asks": level(ask), "bestBid": BID,
+            "bestAsk": ask}, "bookSeq": 1}),
         )
     });
     route(Method::POST, "/api/v1/orders", place);
@@ -311,13 +389,24 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
     });
     route(Method::GET, "/api/v1/orders", |state, _, _| {
         let then = before(state.knobs.orders_lag);
-        let shown = |o: &&Order| o.placed <= then && o.ended.is_none_or(|at| at > then);
+        let hidden = state
+            .knobs
+            .silent_place
+            .filter(|_| state.knobs.hidden_place);
+        let hidden = hidden.map(order_id);
+        let shown = |o: &&Order| {
+            o.placed <= then && o.ended.is_none_or(|at| at > then) && Some(&o.id) != hidden.as_ref()
+        };
         let rows = state.orders.iter().filter(shown);
         let rows: Vec<Value> = rows.map(|o| row(o, "SUBMITTED", None)).collect();
-        ok(json!({"total": rows.len(), "orders": rows, "nextPageToken": "made-up/1=="}))
+        let total = rows.len() + usize::from(state.knobs.short_orders);
+        ok(json!({"total": total, "orders": rows, "nextPageToken": "made-up/1=="}))
     });
     route(Method::GET, "/api/v1/positions", |state, _, _| {
-        let held = state.position_at(before(state.knobs.lists_lag));
+        let held = state.position_at(before(state.knobs.lists_lag.max(state.knobs.positions_lag)));
+        if state.knobs.second_positions {
+            return ok(json!({"positions": [], "more": [{}]}));
+        }
         if held.is_zero() {
             return ok(json!({"positions": []}));
         }
@@ -375,6 +464,10 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
 type Reply = fn(&mut State, &HttpRequest, &Pushes) -> Option<HttpReply>;
 
 fn challenge(state: &mut State, request: &HttpRequest, _: &Pushes) -> Option<HttpReply> {
+    state.challenges += 1;
+    if state.challenges == 1 && state.knobs.first_challenge_fails {
+        return refused(500, "INTERNAL_ERROR", None);
+    }
     let key = body(request)["sessionPublicKey"].clone();
     let key = key.as_str().unwrap_or_default().to_owned();
     let times = state.keys.entry(key.clone()).or_default();
@@ -412,14 +505,15 @@ fn place(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Http
         placed: Instant::now(),
         ended: None,
     };
-    let (bid, ask): (Decimal, Decimal) = (BID.parse().unwrap(), ASK.parse().unwrap());
+    let (bid, ask): (Decimal, Decimal) = (BID.parse().unwrap(), state.ask().parse().unwrap());
     let buys = order.side == "BUY";
     let crosses = if buys {
         order.price >= ask
     } else {
         order.price <= bid
     };
-    if order.post_only && crosses {
+    let takes = order.tif == "IOC" || (order.post_only && crosses && state.knobs.cross_trades);
+    if order.post_only && crosses && !takes {
         return refused(400, "BAD_REQUEST", Some("POST_ONLY_WOULD_CROSS"));
     }
     let version = state.version();
@@ -430,7 +524,12 @@ fn place(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Http
     }
     let mut result = json!({"tradesCount": 0, "totalFilled": "0",
         "remainingQuantity": order.qty.to_string(), "status": "SUBMITTED"});
-    if order.tif == "IOC" {
+    if state.knobs.garbled && state.places == 1 {
+        let mut frame = event("order_placed", &order, version, json!({}));
+        frame["data"]["data"]["quantity"] = "none".into();
+        let _ = push.send(("orders", frame));
+    }
+    if takes {
         assert!(crosses, "the sample's IOCs cross");
         // The size taken over three trades, each of its own; a reduce-only one over one.
         let parts = if order.reduce_only { 1 } else { 3 };

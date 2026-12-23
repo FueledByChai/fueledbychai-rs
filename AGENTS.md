@@ -2237,13 +2237,18 @@ holds two of them for one pull request. The rules after the three roles bind all
     its client id. After each it compares the open orders, position and trades with the stream
     (`Market`), a list's lag timed from the answer that changed it to the first reading that agreed
     and counted only when a reading was behind. An absence from a list ends no order: Stop, which
-    follows whatever came before it, kills the market, sweeps, and reads each order by its id, and
-    one whose id was never learnt is waited out until the timer's time before a list is believed. A
+    follows whatever came before it, kills the market, sweeps, and reads each order by its id, its
+    filled size making the run's position whatever a list shows, and one whose id was never learnt is
+    waited out until the timer's time before a list is believed; the market's lease is held until
+    then. Every order is judged against both USD caps at the touch just read, beside fbc-oms's lots.
+    What the stream alone sent of an IOC, and what a new socket replays, are the `Watch`'s, which says
+    when it was cut off. A
     place never answered is not sent again (0005). Whether a session key can be registered twice is
     asked last. `tests/monaco_testnet.rs` runs it whole against a model of Monaco on the stub
     (`tests/monaco_testnet/venue.rs`: the sign-in, the timer on the real clock, lists that lag, a
-    place unanswered, a timer that does not fire or whose cancels the stream does not show, cancels
-    that end nothing), with a Stop from each step and with an order resting, and no credential,
+    place unanswered or shown nowhere, a post-only that trades, a timer that does not fire, fires
+    early or whose cancels the stream does not show, cancels that end nothing, a frame that cannot be
+    read, a list that is not whole), with a Stop from each step and with an order resting, and no credential,
     address or id in the report or on the terminal. Its credentials come from the environment through
     `src/auth_monaco.rs`, a review path, which also signs its reads.
     They share `src/testnet.rs` (guard and wiring), `testnet_trade`, `testnet_quote` and

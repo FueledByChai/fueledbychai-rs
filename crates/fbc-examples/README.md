@@ -1069,12 +1069,18 @@ What the report (`report.md`) says, and what it rests on:
   An order is over when its own event, or its row read by its id, says so. At the end each order of
   the run is read by its id. When the run may have placed an order whose id it never learnt, it waits
   until the timer would have ended that order before it believes a list.
+- **A position left is told whatever a list shows.** The run begins flat, so what its orders filled,
+  each read by its id, is its position; a flat list is not taken over that.
+- **Your caps are in USD at the price now**: an order beyond one at the touch just read is not sent.
 - **A place that is never answered is not sent again** (decision 0005): the step fails and the run
   Stops, cancelling the order once the account shows it.
 - After each step the open orders, the position and the trades are read until they agree with the
   stream. The table gives the longest each was seen behind.
 - The timer steps drop the socket, so nothing sets the timer again, and watch the order from a
-  second connection: when it ended, for what reason, and whether the stream showed it.
+  second connection: when it ended, for what reason, and whether the stream showed it. If that
+  connection itself closed, the report says that it does not know.
+- The same kind of connection tells what the stream alone sent of an order that takes, beside what
+  the trade list shows, and what a socket just opened is sent from before it.
 - It says whether the text the agent's wallet signs is as the adapter requires, by how our key stands
   in it, its length and the names of its lines; never its text.
 - No key, address, account or order id is in it or on the terminal. The journal beside it holds

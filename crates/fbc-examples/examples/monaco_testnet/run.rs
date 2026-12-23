@@ -16,7 +16,7 @@
 //! that does not show it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -72,6 +72,10 @@ const POLL: Duration = Duration::from_millis(250);
 const RESYNC_AGAIN: Duration = Duration::from_secs(2);
 /// How long Monaco's order snapshot may lag, as the adapter's caps declare it.
 const SNAPSHOT_LAG: Duration = Duration::from_secs(10);
+/// How long a socket just opened is listened to for what Monaco replays.
+const REPLAY: Duration = Duration::from_secs(2);
+/// The reason Monaco gives for an order its timer cancelled.
+const BY_TIMER: &str = "CANCEL_ALL_AFTER";
 /// The wait between two sign-ins, and before a refresh is tried again.
 const SIGN_IN_AGAIN: Duration = Duration::from_secs(2);
 /// How far through the far touch the post-only that would cross is priced: far enough that a
@@ -266,6 +270,8 @@ struct Run<'a> {
     /// Whether the waits go on when asked to Stop: at Stop, and while a position is held.
     steady: bool,
     link: Rc<RefCell<Link>>,
+    /// The far touch last read, which the caps are judged at.
+    mark: Ticks,
     live: Option<Live>,
     /// How many sessions were opened.
     opened: u16,
@@ -274,8 +280,11 @@ struct Run<'a> {
     /// Our orders' client ids and ids, as Monaco writes them, for the reads to tell ours.
     cids: BTreeSet<String>,
     vids: BTreeSet<String>,
-    /// Those of `vids` read ended by their id.
-    over: BTreeSet<String>,
+    /// Those of `vids` read ended by their id, and what each filled, in lots: more than zero
+    /// bought.
+    over: BTreeMap<String, i64>,
+    /// How many things the links already forgotten could not read or place.
+    noted: usize,
     /// What the orders of links already forgotten filled.
     filled_before: Lots,
     /// The orders sent whose end or id is not known: their absence from a list says nothing.
@@ -437,12 +446,14 @@ impl<'a> Run<'a> {
             asked: Rc::default(),
             steady: false,
             link,
+            mark: Ticks(0),
             live: None,
             opened: 0,
             placed: Vec::new(),
             cids: BTreeSet::new(),
             vids: BTreeSet::new(),
-            over: BTreeSet::new(),
+            over: BTreeMap::new(),
+            noted: 0,
             filled_before: Lots::ZERO,
             doubt: false,
             sought: None,
@@ -684,6 +695,7 @@ impl<'a> Run<'a> {
     /// link, with the caps as they are.
     fn forget(&mut self) -> Did {
         self.filled_before = self.filled();
+        self.noted += self.problems();
         self.placed.clear();
         self.link.borrow_mut().reg().disarm(INST);
         self.link = link(self.caps, &self.keys, &self.order_caps, self.opts)?;
@@ -728,6 +740,7 @@ impl<'a> Run<'a> {
     /// ends the steps: it may rest, and is not sent again.
     async fn place(&mut self, side: Side, px: Ticks, how: How, qty: Lots) -> Did<Placed> {
         self.halted()?;
+        self.admitted(side, px, qty)?;
         let cid = self.mint().await?;
         let taking = how != How::PostOnly;
         let order = NewOrder {
@@ -851,7 +864,34 @@ impl<'a> Run<'a> {
 
     async fn touch(&mut self) -> Did<Touch> {
         self.reader.renew(RENEW).await?;
-        Ok(self.market().touch().await?)
+        let touch = self.market().touch().await?;
+        self.mark = touch.ask;
+        Ok(touch)
+    }
+
+    /// Whether both USD caps admit an order of `qty` on `side` at `px` now. The registry holds
+    /// them in lots, converted once at the first touch, so a price that rose since is judged here
+    /// before every order: one beyond a cap is not sent, and never made smaller.
+    fn admitted(&self, side: Side, px: Ticks, qty: Lots) -> Did {
+        let price = self.spec.price_grid.px_of(px.max(self.mark));
+        let price = price.and_then(|px| px.to_decimal());
+        let price = price.ok_or("the price is off the grid")?;
+        let step = self.spec.size_step.get() * self.spec.multiplier;
+        let held = self.link.borrow().registry().inventory(INST).0;
+        let by = if side == Side::Buy {
+            qty.get()
+        } else {
+            -qty.get()
+        };
+        let after = SignedLots(held.saturating_add(by)).abs_lots();
+        let within =
+            |usd, lots: Option<Lots>| lots.is_some_and(|lots| lots <= cap_lots(usd, price, step));
+        if within(self.opts.resting_cap_usd, Some(qty))
+            && within(self.opts.inventory_cap_usd, after)
+        {
+            return Ok(());
+        }
+        Err("an order was not sent: at the price now it is beyond a cap".into())
     }
 
     /// `px` on the pair's grid, `up` or down.
@@ -1184,7 +1224,9 @@ impl<'a> Run<'a> {
     /// An IOC that takes, then reduce-only IOCs until the position is flat.
     async fn fill(&mut self, bps: u32) -> Did {
         let side = self.opts.side;
-        let taken = self.take(side, bps, How::Take, self.qty).await?;
+        // It tells what the stream alone says of an order that takes.
+        let watch = self.watch().await?;
+        let taken = self.take(&watch, side, bps, How::Take, self.qty).await?;
         if taken == Lots::ZERO {
             self.report
                 .fail("the order that takes filled nothing".to_owned());
@@ -1198,7 +1240,7 @@ impl<'a> Run<'a> {
                 return Ok(());
             };
             let out = if held.0 > 0 { Side::Sell } else { Side::Buy };
-            self.take(out, bps, How::Reduce, size).await?;
+            self.take(&watch, out, bps, How::Reduce, size).await?;
         }
         match self.link.borrow().registry().inventory(INST) {
             SignedLots(0) => Ok(()),
@@ -1207,7 +1249,14 @@ impl<'a> Run<'a> {
     }
 
     /// One IOC `bps` through the touch: how much it filled.
-    async fn take(&mut self, side: Side, bps: u32, how: How, qty: Lots) -> Did<Lots> {
+    async fn take(
+        &mut self,
+        watch: &Watch,
+        side: Side,
+        bps: u32,
+        how: How,
+        qty: Lots,
+    ) -> Did<Lots> {
         let touch = self.touch().await?;
         let px = self.through(touch, side, bps)?;
         let from = self.link.borrow().notes().len();
@@ -1236,12 +1285,27 @@ impl<'a> Run<'a> {
             "not filled whole"
         };
         self.report.fact(format_args!(
-            "{what}, answered in {} ms, ended {}, {whole}, its trades heard as {fills} fills",
+            "{what}, answered in {} ms, ended {}, {whole}, its trades known as {fills} fills, from \
+             the stream and the trade list together",
             placed.took.as_millis(),
             ending(end)
         ));
         self.report
             .fact(format_args!("the trade list shows it as {listed} trades"));
+        let vid = placed.vid.as_deref().unwrap_or_default();
+        let until = Instant::now() + self.opts.wait;
+        while watch.end_of(vid).is_none() && !watch.cut() && Instant::now() < until {
+            self.pause(POLL).await?;
+        }
+        self.report.fact(format_args!(
+            "live, the stream alone told it as: {}{}",
+            watch.told(vid),
+            if watch.cut() {
+                " (the watching socket then closed)"
+            } else {
+                ""
+            }
+        ));
         Ok(filled.unwrap_or(Lots::ZERO))
     }
 
@@ -1318,12 +1382,32 @@ impl<'a> Run<'a> {
             )
         };
         self.report.fact(format_args!(
-            "the new connection replayed {fills} fills ({unexplained} unexplained) and {orders} \
-             order events"
+            "the new session came to {fills} fills ({unexplained} unexplained) and {orders} order \
+             events, from the stream and its REST readings together"
         ));
         self.compare().await?;
         self.sweep().await?;
-        self.compare().await
+        self.compare().await?;
+        // Orders were placed and ended just before this socket opens, and nothing happens while it
+        // is listened to, so each event it hears is one replayed.
+        let watch = self.watch().await?;
+        self.pause(REPLAY).await?;
+        self.report.fact(format_args!(
+            "a socket opened after {} orders of this run was sent {} order events from before it, in \
+             {} ms{}",
+            self.vids.len(),
+            watch.heard(),
+            REPLAY.as_millis(),
+            if watch.cut() { ", and closed" } else { "" }
+        ));
+        Ok(())
+    }
+
+    /// A socket of the sample's own on the orders channel.
+    async fn watch(&mut self) -> Did<Watch> {
+        self.reader.renew(RENEW).await?;
+        let (ws, wait) = (&self.opts.ws_url, self.opts.wait);
+        Ok(Watch::open(&self.connector, ws, &self.reader, wait).await?)
     }
 
     /// An order resting, the session dropped so that nothing sets the timer again, and the time
@@ -1334,13 +1418,7 @@ impl<'a> Run<'a> {
         if let Some(within) = by_hand {
             self.hand_order(within).await?;
         }
-        let watch = Watch::open(
-            &self.connector,
-            &self.opts.ws_url,
-            &self.reader,
-            self.opts.wait,
-        );
-        let watch = watch.await?;
+        let watch = self.watch().await?;
         let set = self.drop_session().await?;
         self.report.line(format_args!("WAITING for the timer"));
         let length = self.opts.timer;
@@ -1364,6 +1442,9 @@ impl<'a> Run<'a> {
                  {length_ms} ms), its reason {}",
                 after(end.at),
                 code(end.reason.as_deref())
+            )),
+            None if watch.cut() => self.report.fact(format_args!(
+                "the watching socket closed: the stream was not watched to the order's end"
             )),
             None => self.report.fact(format_args!(
                 "the stream did not show the order's end by {} s after the timer's time",
@@ -1389,7 +1470,15 @@ impl<'a> Run<'a> {
             self.report.fail(why);
         }
         if heard.is_none() {
-            let why = "the timer's cancel did not reach the stream".to_owned();
+            let why = if watch.cut() {
+                "whether the timer's cancel reaches the stream is not known"
+            } else {
+                "the timer's cancel did not reach the stream"
+            };
+            self.report.fail(why.to_owned());
+        }
+        if stands.reason.as_deref() != Some(BY_TIMER) {
+            let why = "something other than the timer ended the order".to_owned();
             self.report.fail(why);
         }
         if let Some(hand) = self.by_hand.take() {
@@ -1448,6 +1537,9 @@ impl<'a> Run<'a> {
         // Nothing here knows of the order now but the account itself.
         self.doubt = true;
         self.sought = Some(placed.cid);
+        self.report.fact(format_args!(
+            "everything known of the order resting was forgotten"
+        ));
         let began = Instant::now();
         self.open().await?;
         let readings = self.find(placed.cid).await?;
@@ -1495,12 +1587,15 @@ impl<'a> Run<'a> {
             }
             self.close().await;
             self.last_look().await;
+            // Only now does the market's lease go: until the last read, and while the timer may
+            // still end an order in doubt, no other program of ours may quote here.
+            self.link.borrow_mut().reg().disarm(INST);
         } else {
             self.report.fact(format_args!(
                 "no order-entry session was opened: nothing was placed"
             ));
         }
-        let problems = self.problems();
+        let problems = self.noted + self.problems();
         if problems > 0 {
             self.report.fail(format!(
                 "{problems} things the session could not read or place (the NOTE lines on the \
@@ -1525,7 +1620,9 @@ impl<'a> Run<'a> {
             .live
             .as_ref()
             .is_some_and(|l| l.ended.borrow().is_some());
-        if ended {
+        // One the run was stopped in the middle of opening holds no lease: it is opened again.
+        let known = self.link.borrow().registry().position_known(INST);
+        if ended || !known {
             self.end_session().await;
         }
         let resting = self.doubt || !self.link.borrow().live_on(INST).is_empty();
@@ -1538,6 +1635,8 @@ impl<'a> Run<'a> {
         self.link.borrow_mut().reg().kill(INST);
         if let Some(cid) = self.sought {
             self.find(cid).await?;
+            // What was in doubt is found: the sweep sees it end.
+            self.doubt = false;
         }
         let within = self.opts.wait + SNAPSHOT_LAG;
         let ended = self.swept(SweepEnd::AtStop, within).await?;
@@ -1551,7 +1650,6 @@ impl<'a> Run<'a> {
 
     /// Closes the session once what it was sent has been read.
     async fn close(&mut self) {
-        self.link.borrow_mut().reg().disarm(INST);
         let Some(live) = self.live.take() else { return };
         let bound = DrainBound::new(Duration::from_secs(3)).expect("a bound");
         live.control.drain_then_stop(bound);
@@ -1576,15 +1674,13 @@ impl<'a> Run<'a> {
             self.vids.extend(vids);
         }
         let mut left = 0;
-        for vid in self
-            .vids
-            .difference(&self.over)
-            .cloned()
-            .collect::<Vec<_>>()
-        {
+        for vid in self.vids.clone() {
+            if self.over.contains_key(&vid) {
+                continue;
+            }
             match self.market().order(&vid).await {
                 Ok(Some(stands)) if stands.ended() => {
-                    self.over.insert(vid);
+                    self.over.insert(vid, stands.filled);
                 }
                 _ => left += 1,
             }
@@ -1606,10 +1702,12 @@ impl<'a> Run<'a> {
                 at.saturating_duration_since(now).as_secs() + 1
             ));
         }
-        let mut seen = None;
+        let mut seen;
         loop {
             let _ = self.reader.renew(RENEW).await;
             let resting = self.not_ended().await;
+            // Only the last reading counts: an earlier one says nothing of now.
+            seen = None;
             if let Ok(open) = self.market().open_orders().await {
                 let ours = |o: &crate::reads::OpenOrder| {
                     self.vids.contains(&o.vid)
@@ -1658,11 +1756,25 @@ impl<'a> Run<'a> {
                 self.opts.symbol
             ));
         }
-        let flat = self.flat(until).await;
+        // The run began flat, so what its orders filled is its position, whatever a list that may
+        // lag shows. An order whose id is not known may have filled too: a flat list is then
+        // believed only once Monaco's longest lag has passed.
+        let filled: i64 = self.over.values().sum();
+        let held = self.link.borrow().registry().inventory(INST);
+        let lag = if self.doubt {
+            SNAPSHOT_LAG
+        } else {
+            Duration::ZERO
+        };
+        let flat = if filled != 0 || held != SignedLots(0) {
+            Some(false)
+        } else {
+            self.flat(Instant::now() + lag).await
+        };
         match flat {
-            Some(true) => self
-                .report
-                .fact(format_args!("the last read shows no position")),
+            Some(true) => self.report.fact(format_args!(
+                "the last read shows no position, and what this run's orders filled comes to none"
+            )),
             _ => {
                 self.report.fail(match flat {
                     Some(_) => "a position is left".to_owned(),
@@ -1676,12 +1788,15 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Whether the position reads flat by `until`: `None` when it could not be read.
-    async fn flat(&self, until: Instant) -> Option<bool> {
+    /// Whether the position reads flat, at `believed` or up to `--wait-s` after it: `None` when it
+    /// could not be read.
+    async fn flat(&self, believed: Instant) -> Option<bool> {
+        let until = believed + self.opts.wait;
         loop {
+            let now = Instant::now();
             let read = self.market().position().await.ok();
             let flat = read.map(|position| position == SignedLots(0));
-            if flat == Some(true) || Instant::now() >= until {
+            if (flat == Some(true) && now >= believed) || now >= until {
                 return flat;
             }
             tokio::time::sleep(POLL).await;
