@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use common::tls::TestCa;
 use common::{Answer, ConnectTarget, HttpServer, Socks5Stub, WsServer, scripted};
-use fbc_runtime::http::{Bytes, Request};
+use fbc_runtime::http::{Bytes, Method, Request};
 use fbc_runtime::ws::Message;
 use fbc_runtime::{Cause, Connector, NetError, ProxyConfig, Step};
 use futures_util::{SinkExt, StreamExt};
@@ -204,4 +204,43 @@ async fn a_server_that_does_not_speak_tls_fails_at_the_tls_step() {
     assert!(matches!(garbled.cause(), Cause::Detail(_)), "{garbled:?}");
     assert_eq!(hung_up.step(), Step::TlsHandshake);
     assert!(matches!(hung_up.cause(), Cause::Io(_)), "{hung_up:?}");
+}
+
+#[tokio::test]
+async fn an_empty_post_or_put_says_its_length_is_zero_and_no_other_request_changes() {
+    let ca = TestCa::new();
+    let plain = HttpServer::start().await;
+    let tls = HttpServer::start_tls(ca.server(NAMES)).await;
+    let connector = trusting(ProxyConfig::Direct, &ca);
+    let origins = [
+        (&plain, format!("http://{}", plain.addr)),
+        (&tls, format!("https://localhost:{}", tls.addr.port())),
+    ];
+    // The method, the length its caller set, its body, and the framing headers the server reads.
+    let cases: &[(Method, Option<&str>, &str, &[&str])] = &[
+        (Method::POST, None, "", &["content-length: 0"]),
+        (Method::PUT, None, "", &["content-length: 0"]),
+        (Method::POST, Some("0"), "", &["content-length: 0"]),
+        (Method::GET, None, "", &[]),
+        (Method::DELETE, None, "", &[]),
+        (Method::POST, None, "{}", &["content-length: 2"]),
+        (Method::PUT, None, "{}", &["content-length: 2"]),
+        (Method::DELETE, None, "{}", &["content-length: 2"]),
+    ];
+    for (server, origin) in origins {
+        for (method, length, body, _) in cases {
+            let mut request = Request::builder().method(method).uri(format!("{origin}/x"));
+            if let Some(length) = length {
+                request = request.header("Content-Length", *length);
+            }
+            let request = request.body(Bytes::from_static(body.as_bytes())).unwrap();
+            assert_eq!(connector.http(request, LIMIT).await.unwrap().status(), 200);
+        }
+        let seen = server.requests();
+        assert_eq!(seen.len(), cases.len());
+        for (seen, (method, _, body, framing)) in seen.iter().zip(cases) {
+            assert_eq!(seen.framing, *framing, "{origin} {method} {body:?}");
+            assert_eq!(seen.body, body.as_bytes());
+        }
+    }
 }
