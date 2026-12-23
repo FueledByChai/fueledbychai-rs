@@ -2925,6 +2925,76 @@ fn a_resend_the_session_does_not_take_is_tried_again_after_the_wait() {
 }
 
 #[test]
+fn a_cancel_due_on_an_acknowledgement_the_session_does_not_take_is_tried_again_after_the_wait() {
+    // The session takes one command between its turns; no cancel goes before its order's
+    // acknowledgement.
+    let venue = Venue {
+        hold_acks: true,
+        outbound: Some((1, 0)),
+        cancel_alls: VecDeque::from([Answer::Silent]),
+        ..Venue::default()
+    };
+    play(awaiting_caps(), venue, async |run| {
+        run.started().await;
+        let ask = run.place(Side::Sell, 110).await;
+        run.ack(0).await;
+        run.until("the ask acknowledged", |r| r.state(ask) == OrdState::Open)
+            .await;
+        let bid = run.place(Side::Buy, 100).await;
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        assert_eq!(round.how, How::CancelAll);
+        run.until("the cancel-all read", |r| r.kinds().len() == 3)
+            .await;
+        run.ack(1).await;
+        run.until("the bid's cancel due", |r| {
+            let link = r.link.borrow();
+            link.registry().cancels_due(&awaiting_caps()) == [bid]
+        })
+        .await;
+        // A command of the consumer's fills the queue.
+        run.cancel(ask);
+        let polled = run.poll(&mut stop);
+        assert!(polled.due.is_empty());
+        assert!(matches!(polled.due_failed[..], [SendError::Unsubmitted(_)]));
+        let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+        assert_eq!(polled.state, SweepState::Waiting { resend_at });
+    });
+}
+
+#[test]
+fn a_stale_cancel_goes_at_once_when_what_it_waited_with_ended() {
+    play_http(&HTTP_DEAD_MAN, Venue::default(), async |run| {
+        run.started().await;
+        let bid = run.place(Side::Buy, 100).await;
+        let ask = run.place(Side::Sell, 110).await;
+        run.link.borrow_mut().reg().kill(INST_A);
+        let (mut stop, round) = run.start(SweepEnd::AtStop);
+        let stale = round.sent[0].rpc;
+        let at = run.now();
+        run.link.borrow_mut().reg().order_entry_epoch_ended(at);
+        // The consumer's own cancel of the bid, its connection refused.
+        lock(&run.venue).refuse_connects = 1;
+        let own = run.cancel(bid);
+        run.until("both back, not sent", |r| {
+            came_back(r, stale, NotSentReason::StaleAuthorization)
+                && came_back(r, own, NotSentReason::Disconnected)
+        })
+        .await;
+        // One cancel of everything for both, after the wait.
+        let polled = run.poll(&mut stop);
+        let resend_at = Some(MonoNs(at.0 + ns(WAIT)));
+        assert!(polled.resent.is_none());
+        assert_eq!(polled.state, SweepState::Waiting { resend_at });
+        // The bid ends, and the wait with it: the ask's cancel goes at the next poll.
+        run.end_order(0, "expired").await;
+        run.until("the bid ended", |r| r.live() == [ask]).await;
+        let resent = run.poll(&mut stop).resent.expect("sent at once");
+        assert_eq!(run.now(), at);
+        assert_eq!(resent.sent[0].names, [ask]);
+    });
+}
+
+#[test]
 fn a_wait_that_ended_with_its_order_is_not_a_later_cancels() {
     play_http(&HTTP_DEAD_MAN, Venue::default(), async |run| {
         run.started().await;

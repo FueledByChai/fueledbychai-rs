@@ -26,24 +26,24 @@ The order's own state says whether it ended, whatever the refusal says.
    sweep's market that came back `NotSent`, or that the venue refused for any reason but `AlreadyTerminal`
    and `NotFound`, whoever sent it: the sweep, the consumer, or the link's Safety cancel (0080). So does a
    cancel of the sweep's that was not handed over, because fbc-oms did not authorize it or the session did
-   not take it. It is due only while an order that cancel was to end is still live. An order that ended
-   needs no other cancel, and `AlreadyTerminal` and `NotFound` wait for the order's end or the Unknown
-   ladder as before.
+   not take it. It is due only while an order that cancel was to end is still live, or, for one not handed
+   over, while any order of ours on the market is. An order that ended needs no other cancel, and
+   `AlreadyTerminal` and `NotFound` wait for the order's end or the Unknown ladder as before.
 2. **When it is sent.** Never while the consumer's `RateHold` holds. After a stale authorization, at the
    next poll: the next command is built from the registry's state then, by name while the view is lost, so
-   it is not refused for the same thing. After any other, once the hold's own wait (`RateHold::wait`) has
-   passed since the first poll that found it. That wait is the consumer's, with no default and never zero
-   (0155 item 8), so while a venue cannot be reached, or keeps refusing, the cancel of everything is
-   sent at most once in each. When both kinds are due, one cancel of everything covers both, after the
-   wait.
+   it is not refused for the same thing. After any other answer item 1 adds, once the hold's own wait
+   (`RateHold::wait`) has passed since the first poll that found it. That wait is the consumer's, with no
+   default and never zero (0155 item 8), so while a venue cannot be reached, or keeps refusing, the cancel
+   of everything is sent at most once in each. When both kinds are due, one cancel of everything covers
+   both, after the wait; once nothing that waits is due any more, the other kind goes at the next poll.
 3. **What is sent** is the cancel of everything built afresh: a cancel-all or cancels by name, as at the
    start. By name, it names each order of ours on the market with no cancel in flight or awaiting its
-   acknowledgement; an amend in flight keeps no order out, since the order may rest whatever comes of the
-   amend. It is a new cancel of an order that still rests, never a request made twice (0181 item 6), and
-   no order is placed again (0005).
+   acknowledgement, and each gone Unknown; an amend in flight keeps no order out, since the order may rest
+   whatever comes of the amend. It is a new cancel of an order that still rests, never a request made
+   twice (0181 item 6), and no order is placed again (0005).
 4. **No refusal fails a sweep.** `SweepState::Failed` is gone. A sweep before places ends only once every
-   order of ours on the market ended and the session takes places there, and nothing is placed until
-   then. The sweep keeps the latest refusal that was not for its rate, `AlreadyTerminal` or `NotFound`
+   order of ours on the market ended and the session takes places there, and nothing is placed until then.
+   The sweep keeps the latest refusal that was not for its rate, `AlreadyTerminal` or `NotFound`
    (`Sweep::refusal`), so a consumer reads why it has not ended. How long to wait, and whether to stop at
    the first refusal, are the consumer's, as the bound on its wait already was.
 

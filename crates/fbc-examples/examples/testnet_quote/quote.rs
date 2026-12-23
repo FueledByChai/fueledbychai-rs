@@ -1287,12 +1287,15 @@ impl Driver {
             }
             // A refusal for its rate's retry time is a wake too, and so is the end of the running
             // sweep's own wait: what waits for it (a sweep's or Stop's cancel sent again) is read
-            // then, whether or not anything else comes.
+            // then, whether or not anything else comes. A sweep's wait that ended since its last poll
+            // wakes at once: that poll sends, so it never spins.
+            let resend = self.sweep.as_ref().and(self.resend_at);
             let retry = self
                 .retry_at()
+                .filter(|at| *at > tokio::time::Instant::now())
                 .into_iter()
-                .chain(self.resend_at.and_then(|at| self.on_tokio(at)))
-                .filter(|at| *at > tokio::time::Instant::now() && *at < deadline)
+                .chain(resend.and_then(|at| self.on_tokio(at)))
+                .filter(|at| *at < deadline)
                 .min();
             tokio::select! {
                 () = woken => {}
