@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use fbc_core::{
     Effect, Effects, EncodeCtx, HttpFailure, HttpMethod, HttpRequest, HttpResponse, HttpTag,
-    MonoNs, NonceBlock, OpKind, RateCharge, Secret, Secrets, TimerTag, TrafficClass, VenueConfig,
-    WallNs, WireSlice,
+    MonoNs, NonceBlock, OpKind, RateCharge, Secret, Secrets, TrafficClass, VenueConfig, WallNs,
+    WireSlice,
 };
 use fbc_runtime::http::{Bytes, Method, Request};
 use fbc_runtime::{Connector, RateLimiter};
@@ -164,7 +164,7 @@ pub struct Reader {
     timeout: Duration,
     /// What the cycle asked for and has not had.
     asked: Option<Effect>,
-    /// The instant its session keys are derived from.
+    /// The instant the keys of its latest sign-in are derived from.
     started: WallNs,
     /// The key its last challenge was asked with, public.
     key: Option<String>,
@@ -315,7 +315,18 @@ impl Reader {
     async fn next(&mut self) -> Result<Step, String> {
         let mut fx = Effects::new();
         let step = match self.asked.take().ok_or("the sign-in asks for nothing")? {
-            Effect::Timer { tag, after } => self.fire(tag, after, &mut fx).await,
+            Effect::Timer { tag, after } => {
+                tokio::time::sleep(after).await;
+                let at = ctx();
+                let step = self.cycle.on_timer(tag, &at, &mut fx);
+                let effects = fx.take();
+                // A sign-in started again has keys of its own, from this instant.
+                if effects.iter().any(|effect| self.challenges(effect)) {
+                    self.started = at.wall;
+                }
+                self.asked = effects.into_iter().next();
+                step
+            }
             Effect::Http {
                 tag, req, timeout, ..
             } => {
@@ -344,9 +355,10 @@ impl Reader {
         Ok(step)
     }
 
-    async fn fire(&mut self, tag: TimerTag, after: Duration, fx: &mut Effects) -> Step {
-        tokio::time::sleep(after).await;
-        self.cycle.on_timer(tag, &ctx(), fx)
+    /// Whether `effect` is a sign-in's first round.
+    fn challenges(&self, effect: &Effect) -> bool {
+        let first = format!("{}{CHALLENGE}", self.rest);
+        matches!(effect, Effect::Http { req, .. } if req.url.as_str() == first)
     }
 
     /// Makes `req` once. A failure says nothing of what it was.

@@ -38,6 +38,8 @@ pub struct Touch {
 /// How an order stands, read by its id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stands {
+    /// What it filled, in lots: more than zero bought.
+    pub filled: i64,
     pub status: String,
     pub reason: Option<String>,
 }
@@ -78,6 +80,9 @@ impl Market<'_> {
     /// The rows of the list `name` in `path`'s answer that are on this market.
     async fn rows(&self, name: &str, path: &str) -> Result<Vec<Value>, String> {
         let mut answer = self.json(name, path).await?;
+        if name != "trades" {
+            whole(name, &answer)?;
+        }
         let Some(Value::Array(rows)) = answer.get_mut(name).map(Value::take) else {
             return Err(format!("the read of {name}: no list of them"));
         };
@@ -154,7 +159,14 @@ impl Market<'_> {
         let row: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
         let status = row["status"].as_str().filter(|_| answer.status == 200);
         let status = status.ok_or_else(|| format!("the read of an order: {}", answer.status))?;
+        let filled = self.lots(&row, "filledQuantity")?;
+        let filled = match row["side"].as_str() {
+            Some("BUY") => filled,
+            Some("SELL") => -filled,
+            _ => return Err("an order's row has no side it documents".to_owned()),
+        };
         Ok(Some(Stands {
+            filled,
             status: status.to_owned(),
             reason: row["terminalReason"].as_str().map(str::to_owned),
         }))
@@ -181,6 +193,27 @@ impl Market<'_> {
     }
 }
 
+/// Refuses `answer` as the account's whole list `name` when it says that it holds less than there
+/// is, or holds another list with something in it (decision 0186). The adapter's own readings of
+/// the same lists name any other member it does not know.
+fn whole(name: &str, answer: &Value) -> Result<(), String> {
+    let listed = answer[name].as_array().map_or(0, Vec::len) as u64;
+    let more = match &answer["total"] {
+        Value::Null => false,
+        total => total.as_u64().is_none_or(|total| total > listed),
+    };
+    if more || !matches!(answer["totalCapped"], Value::Null | Value::Bool(false)) {
+        return Err(format!("the read of {name}: it does not list them all"));
+    }
+    let other = |(key, value): (&String, &Value)| {
+        key != name && value.as_array().is_some_and(|items| !items.is_empty())
+    };
+    if answer.as_object().is_some_and(|all| all.iter().any(other)) {
+        return Err(format!("the read of {name}: a second list beside them"));
+    }
+    Ok(())
+}
+
 /// An order seen to end on the stream: when, its id and the reason Monaco gives.
 #[derive(Clone, Debug)]
 pub struct Ended {
@@ -189,10 +222,66 @@ pub struct Ended {
     pub reason: Option<String>,
 }
 
-/// The `orders` channel on a socket of the sample's own, which places nothing and sets no timer.
-/// It reads until it is dropped.
+/// An order event the watching socket heard.
+#[derive(Clone, Debug)]
+struct Heard {
+    vid: String,
+    /// Its kind, one of those Monaco documents; `None` for another.
+    kind: Option<&'static str>,
+    /// How many trades it covers, where it says.
+    trades: Option<u64>,
+}
+
+/// What a watching socket heard.
+#[derive(Default)]
+struct Log {
+    events: Vec<Heard>,
+    ended: Vec<Ended>,
+    /// The socket closed or failed: nothing after is known.
+    cut: bool,
+}
+
+/// The kinds of order event Monaco documents, and whether each ends its order.
+const KINDS: [(&str, bool); 8] = [
+    ("OrderPlaced", false),
+    ("OrderMatched", false),
+    ("OrderPartiallyFilled", false),
+    ("OrderPartiallyCancelled", false),
+    ("OrderFilled", true),
+    ("OrderCancelled", true),
+    ("OrderExpired", true),
+    ("OrderRejected", true),
+];
+
+impl Log {
+    fn take(&mut self, frame: &Value) {
+        let event = &frame["data"];
+        let Some(vid) = event["order_id"].as_str() else {
+            return;
+        };
+        let said = event["event_type"].as_str();
+        let kind = KINDS.iter().find(|(kind, _)| Some(*kind) == said);
+        self.events.push(Heard {
+            vid: vid.to_owned(),
+            kind: kind.map(|(kind, _)| *kind),
+            trades: event["data"]["trades_count"].as_u64(),
+        });
+        if kind.is_some_and(|(_, ends)| *ends) {
+            let reason = event["data"]["terminal_reason"].as_str();
+            self.ended.push(Ended {
+                at: Instant::now(),
+                vid: vid.to_owned(),
+                reason: reason.map(str::to_owned),
+            });
+        }
+    }
+}
+
+/// The `orders` channel on a socket of the sample's own, which places nothing and sets no timer:
+/// what Monaco sent live, which the order-entry session's events, made of the stream and of its
+/// REST readings together, do not tell. It reads until it is dropped.
 pub struct Watch {
-    ended: Rc<RefCell<Vec<Ended>>>,
+    log: Rc<RefCell<Log>>,
     reading: tokio::task::JoinHandle<()>,
 }
 
@@ -204,6 +293,7 @@ impl Watch {
         reader: &Reader,
         within: Duration,
     ) -> Result<Watch, String> {
+        let log = Rc::new(RefCell::new(Log::default()));
         let opening = async {
             let socket = connector.websocket(&format!("{ws}/ws")).await;
             let mut socket = socket.map_err(|e| e.to_string())?;
@@ -214,7 +304,7 @@ impl Watch {
             ] {
                 let sent = socket.send(Message::text(frame)).await;
                 sent.map_err(|e| format!("{e}"))?;
-                until(&mut socket, answer).await?;
+                until(&mut socket, answer, &log).await?;
             }
             Ok(socket)
         };
@@ -222,15 +312,43 @@ impl Watch {
         let socket = opened
             .unwrap_or_else(|_| Err(format!("not open within {} s", within.as_secs())))
             .map_err(|e: String| format!("the watching socket: {e}"))?;
-        let ended = Rc::new(RefCell::new(Vec::new()));
-        let reading = tokio::task::spawn_local(read(socket, Rc::clone(&ended)));
-        Ok(Watch { ended, reading })
+        let reading = tokio::task::spawn_local(read(socket, Rc::clone(&log)));
+        Ok(Watch { log, reading })
     }
 
     /// The end of the order `vid`, once seen.
     pub fn end_of(&self, vid: &str) -> Option<Ended> {
-        let ended = self.ended.borrow();
-        ended.iter().find(|e| e.vid == vid).cloned()
+        let log = self.log.borrow();
+        log.ended.iter().find(|e| e.vid == vid).cloned()
+    }
+
+    /// Whether the socket closed or failed: what it did not show is then not known.
+    pub fn cut(&self) -> bool {
+        self.log.borrow().cut
+    }
+
+    /// The events heard of the order `vid`, in order, by kind and the trades each covers.
+    pub fn told(&self, vid: &str) -> String {
+        let log = self.log.borrow();
+        let ours = log.events.iter().filter(|e| e.vid == vid);
+        let each = ours.map(|e| {
+            let kind = e.kind.unwrap_or("a kind not documented");
+            match e.trades {
+                Some(trades) => format!("{kind} (trades: {trades})"),
+                None => kind.to_owned(),
+            }
+        });
+        let each: Vec<String> = each.collect();
+        if each.is_empty() {
+            "nothing".to_owned()
+        } else {
+            each.join(", ")
+        }
+    }
+
+    /// How many order events were heard.
+    pub fn heard(&self) -> usize {
+        self.log.borrow().events.len()
     }
 }
 
@@ -240,8 +358,8 @@ impl Drop for Watch {
     }
 }
 
-/// Reads frames until one of type `wanted`.
-async fn until(socket: &mut WebSocket, wanted: &str) -> Result<(), String> {
+/// Reads frames until one of type `wanted`, keeping each event that came before it.
+async fn until(socket: &mut WebSocket, wanted: &str, log: &Rc<RefCell<Log>>) -> Result<(), String> {
     loop {
         let frame = socket.next().await.ok_or("closed as it opened")?;
         let frame = frame.map_err(|e| format!("{e}"))?;
@@ -250,13 +368,13 @@ async fn until(socket: &mut WebSocket, wanted: &str) -> Result<(), String> {
         match frame["type"].as_str() {
             Some(kind) if kind == wanted => return Ok(()),
             Some("Error") => return Err(format!("refused before its {wanted}")),
-            _ => {}
+            _ => log.borrow_mut().take(&frame),
         }
     }
 }
 
-/// Keeps each order the socket shows ended, and the socket alive.
-async fn read(mut socket: WebSocket, ended: Rc<RefCell<Vec<Ended>>>) {
+/// Keeps what the socket shows, and the socket alive, until it ends.
+async fn read(mut socket: WebSocket, log: Rc<RefCell<Log>>) {
     let mut ping = tokio::time::interval(Duration::from_secs(10));
     loop {
         let frame = tokio::select! {
@@ -266,24 +384,16 @@ async fn read(mut socket: WebSocket, ended: Rc<RefCell<Vec<Ended>>>) {
                 continue;
             }
         };
-        let text = match frame {
-            Some(Ok(Message::Text(text))) => text,
-            Some(Ok(_)) => continue,
-            _ => return,
-        };
-        let frame: Value = serde_json::from_str(&text).unwrap_or_default();
-        let event = &frame["data"];
-        let over = matches!(
-            event["event_type"].as_str(),
-            Some("OrderCancelled" | "OrderFilled" | "OrderExpired" | "OrderRejected")
-        );
-        if let (true, Some(vid)) = (over, event["order_id"].as_str()) {
-            let reason = event["data"]["terminal_reason"].as_str();
-            ended.borrow_mut().push(Ended {
-                at: Instant::now(),
-                vid: vid.to_owned(),
-                reason: reason.map(str::to_owned),
-            });
+        match frame {
+            Some(Ok(Message::Text(text))) => {
+                let frame: Value = serde_json::from_str(&text).unwrap_or_default();
+                log.borrow_mut().take(&frame);
+            }
+            Some(Ok(_)) => {}
+            _ => {
+                log.borrow_mut().cut = true;
+                return;
+            }
         }
     }
 }
