@@ -187,7 +187,7 @@
 //! written, and it is counted ([`ExecCounters::last_check_refusals`]) and handed to `on_http` as
 //! [`HttpFailure::Stale`](fbc_core::HttpFailure::Stale) for its authorization, or
 //! [`HttpFailure::NotSent`](fbc_core::HttpFailure::NotSent) otherwise, as a connection that failed
-//! //! while opening is, or whose replacement for a kept one that had closed the buckets refused
+//! while opening is, or whose replacement for a kept one that had closed the buckets refused
 //! (decision 0191); the codec reports `NotSent` of a command `on_submitted` said was sent
 //! ([`HttpFailure::outcome`](fbc_core::HttpFailure::outcome), item 5). A failure after the
 //! connection opened is `Unknown`, since its bytes may have left. The authorization is held for
