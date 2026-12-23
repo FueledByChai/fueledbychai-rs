@@ -159,8 +159,13 @@ impl Ran {
     }
 }
 
+/// How many runs go on at once: their timers are real, so a machine too busy to answer them in time
+/// would show as a venue that does not.
+static RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
 /// Runs the program against `venue`, pressing Ctrl-C once `press` was printed.
 async fn go(venue: &Venue, press: Option<&'static str>, more: &[&str]) -> Ran {
+    let _turn = RUNS.acquire().await.expect("never closed");
     let dir = Dir::new();
     let opts = options(line(
         &dir,
@@ -267,51 +272,56 @@ async fn every_step_runs_and_the_report_says_what_was_seen() {
 }
 
 /// Stops each run as `press` is printed: nothing rests after it.
-async fn stops(presses: &[&'static str]) {
-    let runs = presses.iter().map(|press| async move {
+fn stops(presses: &[&'static str]) {
+    // Each on a thread of its own, as the program runs: one's work never holds up another's timer.
+    let one = |press: &'static str| async move {
         let venue = Venue::start(Knobs::default()).await;
-        let ran = go(&venue, Some(*press), &["--allow-fill", "10"]).await;
+        let ran = go(&venue, Some(press), &["--allow-fill", "10"]).await;
         assert!(!ran.ok, "{press}: {}", ran.printed);
         assert!(ran.report.contains("ended early: Ctrl-C"), "{}", ran.report);
         left_clean(&venue, &ran);
-        ran
+    };
+    std::thread::scope(|threads| {
+        for press in presses {
+            threads.spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread();
+                let runtime = { runtime }.enable_all().build().expect("a runtime");
+                runtime.block_on(one(press));
+            });
+        }
     });
-    futures_util::future::join_all(runs).await;
 }
 
-#[tokio::test]
-async fn a_stop_as_each_early_step_begins_leaves_nothing_resting() {
+#[test]
+fn a_stop_as_each_early_step_begins_leaves_nothing_resting() {
     stops(&[
         "BEGIN sign-in",
         "BEGIN arm",
         "BEGIN rest",
         "BEGIN cross",
         "BEGIN fill",
-    ])
-    .await;
+    ]);
 }
 
-#[tokio::test]
-async fn a_stop_as_each_late_step_begins_leaves_nothing_resting() {
+#[test]
+fn a_stop_as_each_late_step_begins_leaves_nothing_resting() {
     stops(&[
         "BEGIN reconnect",
         "BEGIN timer-1",
         "BEGIN timer-2",
         "BEGIN restart",
-    ])
-    .await;
+    ]);
 }
 
 /// The same with an order resting: the text pressed at is that of the step's own order.
-#[tokio::test]
-async fn a_stop_with_an_order_resting_cancels_it() {
+#[test]
+fn a_stop_with_an_order_resting_cancels_it() {
     stops(&[
         "RESTING",
         "the socket was dropped with the order resting",
         "WAITING for the timer",
         "BEGIN restart\nFACT a session opened",
-    ])
-    .await;
+    ]);
 }
 
 #[tokio::test]

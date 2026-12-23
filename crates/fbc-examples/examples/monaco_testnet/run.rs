@@ -357,7 +357,11 @@ impl<'a> Run<'a> {
         let limits = caps.exec_limits.as_deref().unwrap_or(&caps.limits);
         let reserve = SafetyReserve::percent(10).expect("a valid reserve");
         let limiter = RateLimiter::new(limits, reserve).map_err(|e| format!("{e:?}"))?;
-        let factory = (&Monaco as &dyn VenueFactory, &cfg, &caps);
+        // The timer's length bounds an order's request, not this list's.
+        let mut listing = cfg.clone();
+        let within = opts.rest_timeout().max(Duration::from_secs(5));
+        listing.insert(fbc_venue_monaco::KEY_REST_TIMEOUT, &ms(within));
+        let factory = (&Monaco as &dyn VenueFactory, &listing, &caps);
         let spec = monaco::read_pair(factory, &opts.pair(), INST, &connector, &limiter).await?;
 
         let size = opts.size.checked_div(spec.size_step.get());
