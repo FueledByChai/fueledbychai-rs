@@ -2223,6 +2223,29 @@ holds two of them for one pull request. The rules after the three roles bind all
     conversion to lots and the lease directory) by path. Every sample that trades, the probe
     included, routes its sessions through `fbc_live::link` and its `LinkHandler`, whose wake is a
     boxed closure; the re-export shim the probe included by path is gone (FBC-bddu, 0155 item 9).
+    And `examples/monaco_testnet/` (FBC-hwz4): Monaco's TESTNET only, a declared testnet run
+    (0067), one perpetual, a fixed list of steps and a report. It refuses before anything connects
+    any origin the adapter's order entry refuses (0190), a missing variable by its name and an
+    evidence directory that exists; its size, distance, caps, timer and duration are required flags;
+    it says first and at its end that the timer cancels every order the account has on the market.
+    `run.rs` runs, on one `Link` and `ExecSession`s behind a dead-man authority for its market: the
+    sign-in of its own `Reader` (what the text the wallet signs is like, never its text, and one
+    refresh); the timer set; a post-only that rests and its cancel; one that would cross; behind
+    `--allow-fill` an IOC and its reduce-only flatten; the socket dropped with an order resting; the
+    timer left to fire, twice, watched from a second socket (`reads.rs`, `Watch`), `--by-hand`
+    waiting for an order of the owner's; and a restart, a fresh registry finding the resting order by
+    its client id. After each it compares the open orders, position and trades with the stream
+    (`Market`), a list's lag timed from the answer that changed it to the first reading that agreed
+    and counted only when a reading was behind. An absence from a list ends no order: Stop, which
+    follows whatever came before it, kills the market, sweeps, and reads each order by its id, and
+    one whose id was never learnt is waited out until the timer's time before a list is believed. A
+    place never answered is not sent again (0005). Whether a session key can be registered twice is
+    asked last. `tests/monaco_testnet.rs` runs it whole against a model of Monaco on the stub
+    (`tests/monaco_testnet/venue.rs`: the sign-in, the timer on the real clock, lists that lag, a
+    place unanswered, a timer that does not fire or whose cancels the stream does not show, cancels
+    that end nothing), with a Stop from each step and with an order resting, and no credential,
+    address or id in the report or on the terminal. Its credentials come from the environment through
+    `src/auth_monaco.rs`, a review path, which also signs its reads.
     They share `src/testnet.rs` (guard and wiring), `testnet_trade`, `testnet_quote` and
     `mainnet_smoke` `src/positions.rs` (`PositionCheck`, their own `GET /positions` read over
     `src/auth_rest.rs` after the first fill and at Stop, judged by fbc-live's `PositionWatch`, and

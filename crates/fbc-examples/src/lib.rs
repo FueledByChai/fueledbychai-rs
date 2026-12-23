@@ -63,6 +63,13 @@
 //!   evidence, its journal and a scrubbed fixture slice of what answered the arm. Its credentials
 //!   come from the environment through `src/auth_qfex.rs` (a review path), which also hands each
 //!   signed read to the connector.
+//! - `monaco_testnet` (`examples/monaco_testnet/`, FBC-hwz4): Monaco's TESTNET only, a declared
+//!   owner-assisted testnet run (decision 0067). A fixed list of steps on one perpetual (sign in,
+//!   the dead-man timer, an order that rests and its cancel, a post-only that would cross, behind
+//!   `--allow-fill` an IOC and its flatten, a dropped socket, the timer left to fire twice, a
+//!   restart with an order resting), each order through an fbc-oms authorization; after each step
+//!   the account's lists compared with the stream; Stop whatever came before it; then a report.
+//!   Its credentials and its own signed reads are `src/auth_monaco.rs`'s (a review path).
 //!
 //! The samples that trade, `qfex_preprod_probe` included, route their sessions into fbc-oms
 //! through `fbc_live::link`, the ExecHandler-to-Registry glue in fbc-live (decision 0155), each

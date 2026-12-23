@@ -13,6 +13,7 @@ program's flags.
 | `paradex_testnet_acceptance` | Paradex TESTNET only: FBC-8xr's acceptance run. It writes the evidence report that the snapshot-trust decision (FBC-2f7w) cites (FBC-xji8). |
 | `mainnet_smoke` | Paradex MAINNET, real money: testnet_trade's round trip (one post-only order of `--order-usd`, the operator's own size, well away from the touch, its cancel, Stop, the session's drain and the audit after it) on a separate small account, behind `--mainnet` and `--sole-trader` (FBC-p0aa). It Starts only after a trustworthy resync seeded the market (Paradex's snapshot source is trustworthy, decision 0094) and the account is flat. See below. |
 | `qfex_preprod_probe` | QFEX PRE-PRODUCTION, or with `--production` QFEX PRODUCTION (decision 0143): stage one of decision 0132 item 7's probe (FBC-l931). It arms cancel-on-disconnect once per account and records what answers the arm, placing nothing; with `--hold-secs` it first holds one trade connection that never arms and records each server ping and close (decision 0146); with `--production --trades-by-order` it makes the read-only capture of decision 0164 item 5's per-order `get_user_trades` read that decision 0164 item 11 asks for (FBC-cz6w). See below. With `--production --place-stages`, the place stages (FBC-9sk2, decision 0148): each named account's drop test, then on each in turn a crossing post-only, a taker IOC whose fill is flattened, and stage three's pages at a page size of 1, its report answering decision 0132's list for each named account. |
+| `monaco_testnet` | Monaco's TESTNET only: a fixed list of order-entry steps on one perpetual through fbc-oms, the account's lists compared with the stream after each, then Stop and a report of what Monaco did (FBC-hwz4). The dead-man timer it sets cancels EVERY order the account has on the market, one placed by hand included. See below. |
 
 ## md_watch
 
@@ -1033,6 +1034,58 @@ which waits for the owner's review.
 The exit status is 0 only when every place stage ran with no stop and every file and record of the
 run is whole. Agents never run this program against QFEX; its test (`tests/qfex_preprod_probe.rs`)
 runs every stage against a QFEX-shaped conformance stub on loopback origins.
+
+## monaco_testnet
+
+Monaco's TESTNET only (FBC-hwz4): any origin but Monaco's testnet or a loopback stub is refused
+before anything connects. It is a declared owner-assisted testnet run (decision 0067): the market is
+seeded by hand, flat, after the account was read flat with no open order on it. A market that is not
+empty is left alone.
+
+**The timer cancels everything on the market.** Monaco's dead-man timer, which protects the orders
+the program places, cancels every order the account has on that market when it fires, one you placed
+by hand included. The program says so first and again at its end. Wait `--timer-s` after it ends
+before you place an order by hand there.
+
+```bash
+export MONACO_AGENT_WALLET_KEY=...   # the delegated agent wallet's private key
+export MONACO_SESSION_SEED=...       # 64 hex digits, a secret of its own: openssl rand -hex 32
+export MONACO_OWNER_ID=...           # the user id of the account that delegated to the agent
+export MONACO_CLIENT_ID=...          # the client id Monaco issued you
+cargo run -p fbc-examples --example monaco_testnet -- --sole-trader --namespace <N> \
+  --symbol BTC/USDC --side buy --size <DEC> --away-bps <BPS> --resting-cap-usd <USD> \
+  --inventory-cap-usd <USD> --leverage <DEC> --margin-mode isolated --timer-s 30 \
+  --duration-s 1800 --allow-fill <BPS> --by-hand 120 --evidence-dir <an absolute path, not there yet>
+```
+
+`--help` lists every flag and step. The order's size, its distance, both caps, the timer and the
+longest the steps may take have no default. Without `--allow-fill` nothing takes. With `--by-hand`
+the first timer step waits for you to place one order by hand, far from the touch, to see whether the
+timer cancels it too.
+
+What the report (`report.md`) says, and what it rests on:
+
+- **An order missing from a list is never taken for a cancelled one**, since Monaco's lists may lag.
+  An order is over when its own event, or its row read by its id, says so. At the end each order of
+  the run is read by its id. When the run may have placed an order whose id it never learnt, it waits
+  until the timer would have ended that order before it believes a list.
+- **A place that is never answered is not sent again** (decision 0005): the step fails and the run
+  Stops, cancelling the order once the account shows it.
+- After each step the open orders, the position and the trades are read until they agree with the
+  stream. The table gives the longest each was seen behind.
+- The timer steps drop the socket, so nothing sets the timer again, and watch the order from a
+  second connection: when it ended, for what reason, and whether the stream showed it.
+- It says whether the text the agent's wallet signs is as the adapter requires, by how our key stands
+  in it, its length and the names of its lines; never its text.
+- No key, address, account or order id is in it or on the terminal. The journal beside it holds
+  account data: keep that to yourself.
+
+Ctrl-C, `--duration-s` or a failed step goes to Stop: the kill switch, a cancel of every order of
+ours, a last look at the account. A position it could not flatten, or an order it could not show
+ended, is an `OWNER` line. While it holds a position it does not Stop until the flatten has ended.
+
+`tests/monaco_testnet.rs` runs every step, and a Stop from each, against a Monaco-shaped model on the
+conformance stub, on 127.0.0.1.
 
 ## paradex_testnet_acceptance
 
