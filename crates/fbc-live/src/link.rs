@@ -2917,6 +2917,7 @@ mod tests {
             resync_deadline: ResyncDeadline::new(long).unwrap(),
             liveness: fbc_runtime::Liveness::new(Duration::MAX, ms(1)).unwrap(),
             http_max_body: 4096,
+            http_keep: fbc_runtime::HttpKeep::none(),
             outbound: ReservedBound::new(64, 64).unwrap(),
             in_flight: InFlight::new(ReservedBound::new(64, 64).unwrap()),
         };

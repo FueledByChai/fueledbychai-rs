@@ -320,6 +320,7 @@ fn wire(stub: &Stub, reg: Registry) -> Wired {
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
         liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1 << 20,
+        http_keep: fbc_runtime::HttpKeep::none(),
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),
     };

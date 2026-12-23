@@ -1307,6 +1307,7 @@ impl Run {
             liveness: fbc_runtime::Liveness::new(Duration::from_secs(90), Duration::from_secs(1))
                 .expect("a window and a margin"),
             http_max_body: 1 << 20,
+            http_keep: fbc_runtime::HttpKeep::none(),
             outbound: fbc_runtime::ReservedBound::new(16, 16).expect("a valid bound"),
             in_flight: fbc_runtime::InFlight::new(
                 fbc_runtime::ReservedBound::new(16, 16).expect("a valid bound"),

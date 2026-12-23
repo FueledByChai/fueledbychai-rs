@@ -55,6 +55,7 @@ fn public_mds_session_starts_without_a_provider_user_key() {
         .unwrap(),
         clock: IngestClock::new(),
         http_max_body: 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: 1,
         limiter,
         liveness: Liveness::new(

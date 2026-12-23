@@ -286,6 +286,7 @@ fn exec_config(cfg: &VenueConfig, clock: &IngestClock) -> ExecSessionConfig {
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
         liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1 << 20,
+        http_keep: fbc_runtime::HttpKeep::none(),
         outbound: bound,
         in_flight: InFlight::new(bound),
     }
@@ -309,6 +310,7 @@ fn md_config(cfg: &VenueConfig, clock: &IngestClock) -> MdSessionConfig {
         pacing: once(),
         clock: clock.clone(),
         http_max_body: 64 * 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: MD_CONN,
         limiter: RateLimiter::new(&caps.limits, SafetyReserve::percent(0).unwrap()).unwrap(),
         liveness: Liveness::new(Duration::from_secs(3_600), Duration::from_millis(1)).unwrap(),

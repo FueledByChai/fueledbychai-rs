@@ -3,7 +3,8 @@
 //! that arrives after its stream reconnected reaches no codec and is counted, while the new
 //! epoch's own request reaches its codec with its events stamped under that epoch (FBC-moe's
 //! done line too); and a poll endpoint opens no socket, delivers what it polls and refuses a
-//! frame or a reconnect.
+//! frame or a reconnect. And FBC-yfc7's (decision 0191): a session that keeps a connection makes
+//! its requests on it, straight to the server, and opens another only for one made meanwhile.
 
 mod common;
 
@@ -11,11 +12,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use common::posts::{Came, Post, Posts};
 use common::toy::{self, ToyVenue};
 use common::{ScriptedHttp, ScriptedWs, closed_port, hanging, once_then_hanging};
 use fbc_core::{ConnKey, EndpointPlan, Envelope, MdEvent, MdTransport, VenueConfig, WireUrl};
 use fbc_runtime::{
-    Connector, IngestClock, Input, Liveness, MdSession, MdSessionConfig, ProxyConfig,
+    Connector, HttpKeep, IngestClock, Input, Liveness, MdSession, MdSessionConfig, ProxyConfig,
     ReconnectPacing, WriteStall,
 };
 use tokio::sync::oneshot;
@@ -49,6 +51,7 @@ fn session(venue: &'static ToyVenue, transport: MdTransport) -> MdSessionConfig 
         pacing: ReconnectPacing::new(ms(10), ms(100), 100, ms(60_000), ms(5_000)).unwrap(),
         clock: IngestClock::new(),
         http_max_body: 64 * 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: CONN,
         limiter: venue.limiter(0),
         liveness: Liveness::new(Duration::from_secs(3_600), Duration::from_millis(1)).unwrap(),
@@ -623,4 +626,62 @@ async fn a_control_dropped_as_the_first_attempt_falls_due_stops_the_session_with
     }
     tokio::time::sleep(ms(50)).await;
     assert!(accepts.try_recv().is_err());
+}
+
+/// Ten requests one after another go on one connection, and one asked for while another waits for
+/// its answer opens its own, kept beside it. Straight to the server, with no proxy between.
+#[tokio::test]
+async fn requests_one_after_another_go_on_a_kept_connection() {
+    let (mut ws, mut posts) = (ScriptedWs::start().await, Posts::start().await);
+    let venue = ToyVenue::leak();
+    let config = MdSessionConfig {
+        http_keep: HttpKeep::new(2, Duration::from_secs(3_600)).unwrap(),
+        ..session(venue, socket(ws.url()))
+    };
+    let (mut session, control) = MdSession::new(config, |_| {}).unwrap();
+    let url = format!("http://{}/snap", posts.addr);
+    let get = format!("get|tag=1|ms=60000|url={url}");
+    let script = async {
+        let mut peer = ws.accept().await;
+        let mut open = Vec::new();
+        for n in 1..=10 {
+            peer.send(&get);
+            let post = came(&mut posts).await;
+            assert_eq!((post.conn, post.line.as_str()), (0, "GET /snap"));
+            open.push(post.answer_open(""));
+            until(|| venue.http_log().len() == n).await;
+        }
+        peer.send(&get);
+        let first = came(&mut posts).await;
+        peer.send(&get);
+        let second = came(&mut posts).await;
+        assert_eq!((first.conn, second.conn), (0, 1));
+        open.push(second.answer_open(""));
+        until(|| venue.http_log().len() == 11).await;
+        open.push(first.answer_open(""));
+        until(|| venue.http_log().len() == 12).await;
+        // The one done last is used first; dropped by the server, it is gone, the other still kept.
+        peer.send(&get);
+        let lost = came(&mut posts).await;
+        assert_eq!(lost.conn, 0);
+        drop(lost);
+        until(|| venue.http_log().len() == 13).await;
+        peer.send(&get);
+        assert_eq!(came(&mut posts).await.conn, 1);
+        drop(control);
+        open
+    };
+    let (run, _open) = tokio::join!(session.run(), script);
+    run.unwrap();
+    let mut log = vec!["0/1:200:-"; 12];
+    log.push("0/1:Lost");
+    assert_eq!(venue.http_log(), log);
+}
+
+/// The next request the server read.
+async fn came(posts: &mut Posts) -> Post {
+    match posts.next().await {
+        Came::Post(post) => post,
+        Came::Closed(bytes) => panic!("closed after {bytes} bytes"),
+    }
 }

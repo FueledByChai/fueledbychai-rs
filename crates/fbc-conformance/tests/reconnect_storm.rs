@@ -66,6 +66,7 @@ async fn a_session_rides_out_the_340_reconnect_storm_subscribed_once_per_epoch_a
         clock: IngestClock::new(),
         // The toy asks for no HTTP here; any bound would do.
         http_max_body: 64 * 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: CONN,
         limiter: venue.limiter(0),
         // No silence window, for the same reason as no attempt deadline.

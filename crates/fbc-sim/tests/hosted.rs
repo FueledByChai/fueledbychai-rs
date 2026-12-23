@@ -348,6 +348,7 @@ fn exec_config(i: usize, url: &str, clock: &IngestClock, conn: u16) -> ExecSessi
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
         liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),
     }
@@ -650,6 +651,7 @@ async fn three_brackets_on_one_shard_fill_optimistic_then_middle_then_pessimisti
             .unwrap(),
         clock: clock.clone(),
         http_max_body: 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: 1,
         limiter: venue.limiter(0),
         liveness: Liveness::new(Duration::from_secs(3_600), ms(1)).unwrap(),

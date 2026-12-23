@@ -39,6 +39,7 @@ fn config(urls: &[String], conns: Range<u16>) -> MdVenueConfig {
         pacing: ReconnectPacing::new(ms(10), ms(100), 100, ms(60_000), ms(5_000)).unwrap(),
         clock: IngestClock::new(),
         http_max_body: 64 * 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conns,
         limiter: venue.limiter(0),
         liveness: Liveness::new(Duration::from_secs(3_600), Duration::from_millis(1)).unwrap(),

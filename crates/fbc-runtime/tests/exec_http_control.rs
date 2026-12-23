@@ -433,6 +433,7 @@ fn config(
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
         liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 4096,
+        http_keep: fbc_runtime::HttpKeep::none(),
         outbound: fbc_runtime::ReservedBound::new(64, 64).unwrap(),
         in_flight: fbc_runtime::InFlight::new(fbc_runtime::ReservedBound::new(64, 64).unwrap()),
     }
@@ -947,6 +948,9 @@ async fn a_place_and_a_consumers_arm_over_http_are_not_sent_unencodable_and_a_ca
             .submit_control(ControlCommand::ArmCancelOnDisconnect)
             .unwrap();
         settle(|| handles(&watch).len() == 3).await;
+        // Bounded by turns of the runtime, since a paused clock ends no wait on a cancel that went
+        // elsewhere.
+        settle(|| http.connections() == 1).await;
         let exchange = http.request().await;
         assert_eq!(exchange.line, "POST /orders");
         let accepted = format!("item|rpc={}|i=0|res=ok", cancelled.0);

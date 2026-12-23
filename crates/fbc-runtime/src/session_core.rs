@@ -43,12 +43,13 @@ use crate::end_cause::{EndCause, VenueClose, ws_cause};
 use crate::epoch::{Admit, Epochs, Input};
 use crate::error::Cause;
 use crate::exec_gate::{At, after};
-use crate::http::{self, Bytes, Response, StatusCode};
+use crate::http::{self, Bytes, Over, Response, StatusCode};
+use crate::http_keep::{Conn, HttpKeep, Keeper};
 use crate::journal::Journal;
 use crate::last_check::LastCheck;
 use crate::nonce::WallClock;
 use crate::pacing::{Pacer, ReconnectPacing};
-use crate::ratelimit::{RateLimiter, Request};
+use crate::ratelimit::{RateLimiter, Refused, Request};
 use crate::session::SessionError;
 use crate::ws::{Message, WebSocket};
 
@@ -483,6 +484,8 @@ pub(crate) struct Core {
     /// HTTP requests in flight, each with the epoch that asked.
     pub(crate) http: FuturesUnordered<Pending>,
     http_max_body: usize,
+    /// The idle HTTP connections kept for the next request (decision 0191).
+    kept: Keeper,
     pub(crate) counters: Counters,
     /// Inputs whose codec's spans did not fit them.
     refused_redactions: Cell<u64>,
@@ -544,6 +547,7 @@ pub(crate) struct CoreConfig {
     pub(crate) conn: u16,
     pub(crate) stop: watch::Receiver<()>,
     pub(crate) http_max_body: usize,
+    pub(crate) http_keep: HttpKeep,
     pub(crate) rates: RateLimiter,
 }
 
@@ -563,6 +567,7 @@ impl Core {
             timer_seq: 0,
             http: FuturesUnordered::new(),
             http_max_body: config.http_max_body,
+            kept: Keeper::new(config.http_keep),
             counters: Counters::default(),
             refused_redactions: Cell::new(0),
             rates: config.rates,
@@ -580,9 +585,11 @@ impl Core {
         self.epochs.current()
     }
 
-    /// Begins epoch `key`, connected, with nothing yet that ends it, and records it opened.
+    /// Begins epoch `key`, connected, with nothing yet that ends it, and records it opened. No HTTP
+    /// connection of an earlier epoch is used on it (decision 0191).
     pub(crate) fn opened(&mut self, key: ConnKey) {
         self.cause = None;
+        self.kept.empty();
         self.control(|| ControlEvent::Opened(key));
     }
 
@@ -938,14 +945,47 @@ impl Core {
                 origin,
                 reported: false,
                 last: None,
+                kept: None,
             })
             .collect();
         self.run_effects(ws, inputs, effects).await
     }
 
-    /// Executes `fx` as [`Self::execute`] does, attributed to the input stamped `origin`, every
-    /// frame and HTTP request in it already charged with the connection each request opens
-    /// ([`http_of`]), so none is charged again (PR #90 Reviewer B B7). `reported` when they are
+    /// Charges `effects`, which the current epoch's codec asked for, together, or none of them:
+    /// each frame on the core's own stream and each HTTP request, the request with the connection
+    /// it opens unless one is kept for it (decisions 0181 item 3 and 0191), which it then holds.
+    /// `class`, if given, is charged in place of their own.
+    pub(crate) fn charge_all(
+        &self,
+        effects: Vec<Effect>,
+        class: Option<TrafficClass>,
+    ) -> Result<Charged, Refused> {
+        let mut requests = Vec::with_capacity(effects.len());
+        let mut kept = VecDeque::new();
+        for effect in &effects {
+            if let Effect::Http { req, .. } = effect {
+                let conn = self.kept.take(req);
+                let charge = http_of(effect).into_iter().flatten();
+                requests.extend(charge.take(if conn.is_some() { 1 } else { 2 }));
+                kept.push_back(conn);
+            } else {
+                requests.extend(frame_of(effect, self.own, true));
+            }
+        }
+        if let Some(class) = class {
+            requests.iter_mut().for_each(|r| r.class = class);
+        }
+        let charged = self.rates.charge(Instant::now(), self.current(), &requests);
+        if let Err(refused) = charged {
+            let back = kept.into_iter().flatten();
+            back.for_each(|conn| self.kept.untake(conn));
+            return Err(refused);
+        }
+        Ok(Charged { effects, kept })
+    }
+
+    /// Executes `charged` as [`Self::execute`] does its effects, attributed to the input stamped
+    /// `origin`, none charged again (PR #90 Reviewer B B7). `reported` when they are
     /// a command's the handler was told was sent, or an on-demand resync's reads asked before
     /// the session read a drain (decision 0171 item 7), which a drain asked since still executes
     /// (decision 0169 item 2). `last` is the last check of the one HTTP request among them, asked
@@ -955,15 +995,20 @@ impl Core {
         &mut self,
         ws: &mut Option<impl Wire>,
         inputs: &mut dyn EpochInputs,
-        mut fx: Effects,
+        charged: Charged,
         origin: Option<Stamp>,
         reported: bool,
         mut last: Option<LastCheck>,
     ) -> Result<bool, SessionError> {
-        let effects = fx.take().into_iter();
+        let Charged { effects, mut kept } = charged;
         let effects = effects
+            .into_iter()
             .map(|effect| Due {
                 last: last.take_if(|_| is_http(&effect)),
+                kept: is_http(&effect)
+                    .then(|| kept.pop_front())
+                    .flatten()
+                    .flatten(),
                 effect,
                 charged: true,
                 origin,
@@ -1000,6 +1045,7 @@ impl Core {
                 charged,
                 origin,
                 last,
+                kept,
                 ..
             }) = next_admitted(&mut effects, self, key, ws.is_some())
         {
@@ -1076,7 +1122,10 @@ impl Core {
                     self.rates
                         .provider_rejected(Instant::now(), key, charge, retry_after);
                 }
-                (ask @ Effect::Http { .. }, _) => self.ask(inputs, epoch, ask, charged, last),
+                (ask @ Effect::Http { .. }, _) => {
+                    let paid = charged.then_some(kept);
+                    self.ask(inputs, epoch, ask, paid, last);
+                }
                 // Another connection's, which the session executes there (FBC-tnsf).
                 (
                     other @ (Effect::Send { .. }
@@ -1183,7 +1232,7 @@ impl Core {
                     ends |= ends_epoch(&effect, own);
                     match effect {
                         ask @ Effect::Http { .. } if !ends => {
-                            self.ask(inputs, epoch, ask, false, None);
+                            self.ask(inputs, epoch, ask, None, None);
                         }
                         effect => effects.push_back(Due {
                             effect,
@@ -1191,6 +1240,7 @@ impl Core {
                             origin: Some(stamp),
                             reported: false,
                             last: None,
+                            kept: None,
                         }),
                     }
                 }
@@ -1199,8 +1249,8 @@ impl Core {
     }
 
     /// Starts the HTTP request `ask` for the codec of `epoch` ([`Core::start_http`]), journaled as
-    /// it starts, under its class and the epoch that asked; `charged` when it and the connection
-    /// it opens were charged already. One that carries an order-entry request tells `inputs`, so
+    /// it starts, under its class and the epoch that asked; `paid` when it was charged already, with
+    /// the connection it opens, or holding the kept one it takes ([`Self::charge_all`]). One that carries an order-entry request tells `inputs`, so
     /// the request's deadline runs from now ([`EpochInputs::asked_rpc`]); one that carries none
     /// tells `inputs` it was journaled ([`EpochInputs::journaled_read`]). `last`, its last check,
     /// is asked right before its first byte, with its deadline on both clocks counted from now
@@ -1210,7 +1260,7 @@ impl Core {
         inputs: &mut dyn EpochInputs,
         epoch: u32,
         ask: Effect,
-        charged: bool,
+        paid: Option<Option<Conn>>,
         last: Option<LastCheck>,
     ) {
         // The timeout runs from the ask, so journaling the request counts against it (Codex
@@ -1260,8 +1310,7 @@ impl Core {
             }
         }
         let last = last.map(|last| (last, (at, wall)));
-        self.http
-            .extend(self.start_http(ask, key, now, charged, last));
+        self.http.extend(self.start_http(ask, key, now, paid, last));
     }
 
     /// The request of the HTTP effect `ask`, for the codec of epoch `key`, as it runs beside the
@@ -1269,7 +1318,10 @@ impl Core {
     /// codec asked; one past the end of the clock bounds nothing, so the request is not sent, nor
     /// is one the runtime cannot make, both before anything is charged (Codex r4179682244), nor
     /// one the buckets refuse (decision 0030): each comes back as [`HttpFailure::NotSent`]; one
-    /// `charged` already, with the connection it opens ([`http_of`]), is not charged again. A 429
+    /// `paid` already is not charged again. One that is not takes a kept connection as it is
+    /// charged, if there is one, and is charged for the connection it opens otherwise; one whose
+    /// kept connection turns out closed is charged for its new one as it opens it, in its own class,
+    /// and is not sent when the buckets refuse that (decision 0191). A 429
     /// or 418 to it is counted under the scopes it was charged to. `last`, its last check and the
     /// instant it was asked on both of the session's clocks, is asked right before its first
     /// byte, and dropped with a request that does not get that far (decision 0181 item 2). `None`
@@ -1279,7 +1331,7 @@ impl Core {
         ask: Effect,
         key: ConnKey,
         now: Instant,
-        charged: bool,
+        paid: Option<Option<Conn>>,
         last: Option<(LastCheck, At)>,
     ) -> Option<Pending> {
         let charges = http_of(&ask);
@@ -1297,27 +1349,44 @@ impl Core {
         let epoch = key.epoch;
         let deadline = now.checked_add(timeout);
         let last = last.map(|(last, asked)| last.by(after(asked, timeout)));
-        // The request and the connection it opens are charged together ([`http_of`]). A 429 or
-        // 418 answers the request, so it is counted under the request's scopes alone (Codex
-        // r4179558360).
+        // A 429 or 418 answers the request, so it is counted under the request's scopes alone, not
+        // its connection's (Codex r4179558360).
         let ready = deadline.zip(http::ready(&req));
         let (rates, connector) = (self.rates.clone(), self.connector.clone());
         let go = ready.zip(charges).and_then(|(ready, [r, c])| {
-            let admitted = charged || rates.charge(now, key, &[r, c]).is_ok();
-            admitted.then(|| (ready, rates.scopes(key, &r)))
+            let kept = match paid {
+                Some(kept) => kept,
+                None => {
+                    let kept = self.kept.take(&req);
+                    let charge: &[Request] = if kept.is_some() { &[r] } else { &[r, c] };
+                    if rates.charge(now, key, charge).is_err() {
+                        kept.into_iter().for_each(|conn| self.kept.untake(conn));
+                        return None;
+                    }
+                    kept
+                }
+            };
+            Some((ready, kept, c, rates.scopes(key, &r)))
         });
+        let back = self.kept.back();
         let max_body = self.http_max_body;
         Some(Box::pin(async move {
             let result = match go {
-                Some(((deadline, ready), charged)) => {
+                Some(((deadline, ready), kept, connect, charged)) => {
                     // Counted as the status arrives, before a body that may fail is read.
                     let mut on_status = |status: StatusCode| {
                         if let 429 | 418 = status.as_u16() {
                             rates.rejected(charged);
                         }
                     };
+                    let admit = || rates.charge(Instant::now(), key, &[connect]).is_ok();
+                    let over = Over {
+                        kept,
+                        back,
+                        admit: &admit,
+                    };
                     connector
-                        .http_by(ready, deadline, max_body, &mut on_status, last)
+                        .http_by(ready, deadline, max_body, &mut on_status, last, over)
                         .await
                 }
                 None => Err(HttpFailure::NotSent),
@@ -1512,10 +1581,10 @@ pub(crate) fn is_http(effect: &Effect) -> bool {
     matches!(effect, Effect::Http { .. })
 }
 
-/// What the HTTP effect `effect` is charged: the request and the connection it opens, which a
-/// limit on new connections counts too (Codex r4179474175), both or neither. `None` for any
-/// other effect.
-pub(crate) fn http_of(effect: &Effect) -> Option<[Request; 2]> {
+/// What the HTTP effect `effect` is charged: the request and, unless it goes over a kept one, the
+/// connection it opens, which a limit on new connections counts too (Codex r4179474175), both or
+/// neither. `None` for any other effect.
+fn http_of(effect: &Effect) -> Option<[Request; 2]> {
     let request = Request::of(effect).filter(|_| is_http(effect))?;
     let connect = Request {
         charge: RateCharge::one(OpKind::Connect, None),
@@ -1537,6 +1606,22 @@ pub(crate) struct Due {
     reported: bool,
     /// The last check of an order-entry session's HTTP request (decision 0181 item 2).
     last: Option<LastCheck>,
+    /// The kept connection of an HTTP request charged already, if it has one (decision 0191).
+    kept: Option<Conn>,
+}
+
+/// Effects charged together ([`Core::charge_all`]), with what each HTTP request among them goes
+/// over, in order: the kept connection it was given, or `None` for the new one it was charged for.
+pub(crate) struct Charged {
+    effects: Vec<Effect>,
+    kept: VecDeque<Option<Conn>>,
+}
+
+impl Charged {
+    /// Whether an HTTP request is among them.
+    pub(crate) fn has_http(&self) -> bool {
+        self.effects.iter().any(is_http)
+    }
 }
 
 /// The next of `effects` for `core` to execute: a frame on `core`'s own stream of a socket
@@ -1888,6 +1973,7 @@ mod tests {
             conn: 1,
             stop,
             http_max_body: 0,
+            http_keep: HttpKeep::none(),
             rates: rates.clone(),
         });
         let mut fx = Effects::new();
@@ -2001,6 +2087,7 @@ mod tests {
             conn: 1,
             stop,
             http_max_body: 0,
+            http_keep: HttpKeep::none(),
             rates: RateLimiter::new(&[], reserve).unwrap(),
         });
         core.opened(core.current());
@@ -2042,6 +2129,7 @@ mod tests {
             conn: 1,
             stop,
             http_max_body: 0,
+            http_keep: HttpKeep::none(),
             rates: RateLimiter::new(&[], reserve).unwrap(),
         });
         let timer = || Effect::Timer {

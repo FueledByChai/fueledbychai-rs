@@ -1,0 +1,491 @@
+//! The HTTP connections a session keeps for the next request (FBC-yfc7, decision 0191).
+//!
+//! A request opens a connection, TLS and any proxy handshake included, unless the session kept
+//! one to the same place that is idle. How many it keeps, and for how long, is the consumer's
+//! [`HttpKeep`], with no default (0009). Each connection a session drives has a pool of its own,
+//! emptied as each of its epochs opens: what was opened before a drop may have died with it, and a
+//! request written on it would only time out.
+//!
+//! No task drives an idle connection. It is looked at when a request would take it, which finds one
+//! the server closed meanwhile, and again as the request is written; one past its time is closed the
+//! next time the session takes or keeps a connection.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use fbc_core::HttpRequest;
+use futures_util::task::noop_waker_ref;
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::client::conn::http1::{self, SendRequest};
+use hyper_util::rt::TokioIo;
+use tokio::time::Instant;
+
+use crate::http;
+use crate::last_check::{Checked, FirstByte, Guarded};
+use crate::target::Target;
+use crate::tcp::Tcp;
+use crate::transport::Transport;
+
+/// How many idle HTTP connections a session keeps for later requests, and for how long, from the
+/// consumer's configuration (decision 0191). Each connection the session drives keeps its own.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct HttpKeep {
+    count: u32,
+    idle: Duration,
+}
+
+/// Why an [`HttpKeep`] was refused.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum HttpKeepError {
+    /// No connection kept; [`HttpKeep::none`] says that.
+    NoConnections,
+    /// A connection kept for no time could never be used again.
+    NoIdleTime,
+}
+
+impl fmt::Display for HttpKeepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            HttpKeepError::NoConnections => "the number of HTTP connections to keep is zero",
+            HttpKeepError::NoIdleTime => "the time to keep an idle HTTP connection is zero",
+        })
+    }
+}
+
+impl std::error::Error for HttpKeepError {}
+
+impl HttpKeep {
+    /// At most `count` idle connections, whatever they are to, none used once it has been idle for
+    /// `idle`. That should be shorter than the venue, or anything between, keeps an idle connection
+    /// open: a request written on one just closed there is
+    /// [`HttpFailure::Lost`](fbc_core::HttpFailure::Lost).
+    pub fn new(count: u32, idle: Duration) -> Result<HttpKeep, HttpKeepError> {
+        if count == 0 {
+            return Err(HttpKeepError::NoConnections);
+        }
+        if idle.is_zero() {
+            return Err(HttpKeepError::NoIdleTime);
+        }
+        Ok(HttpKeep { count, idle })
+    }
+
+    /// No connection is kept: each request opens its own and closes it.
+    pub const fn none() -> HttpKeep {
+        HttpKeep {
+            count: 0,
+            idle: Duration::ZERO,
+        }
+    }
+
+    /// The most idle connections kept.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// How long an idle connection may still be used.
+    pub fn idle(&self) -> Duration {
+        self.idle
+    }
+}
+
+/// The stream of a codec's HTTP request, as hyper drives it.
+type Io = TokioIo<Guarded<Transport<Checked<Tcp>>>>;
+
+/// One open HTTP connection of a session, with a request on it or idle.
+pub(crate) struct Conn {
+    to: Target,
+    /// Since when it is idle, once it is.
+    since: Instant,
+    sender: SendRequest<Full<Bytes>>,
+    /// What reads and writes it: dropped once it has completed, the connection over, so a request
+    /// it never took is told so.
+    driver: Option<http1::Connection<Io, Full<Bytes>>>,
+    /// The last check and the first byte of the request on it.
+    pub(crate) first: FirstByte,
+}
+
+impl Conn {
+    /// The HTTP connection to `to` over the open `stream`, whose writes `first` watches.
+    pub(crate) async fn open(
+        to: Target,
+        stream: Transport<Checked<Tcp>>,
+        first: FirstByte,
+    ) -> hyper::Result<Conn> {
+        let io = TokioIo::new(Guarded::new(stream, first.clone()));
+        let (sender, driver) = http1::handshake(io).await?;
+        Ok(Conn {
+            to,
+            since: Instant::now(),
+            sender,
+            driver: Some(driver),
+            first,
+        })
+    }
+
+    /// Runs what `call` makes of the sender, driving the connection beside it.
+    pub(crate) async fn drive<F: Future>(
+        &mut self,
+        call: impl FnOnce(&mut SendRequest<Full<Bytes>>) -> F,
+    ) -> F::Output {
+        let mut call = std::pin::pin!(call(&mut self.sender));
+        let driver = &mut self.driver;
+        std::future::poll_fn(move |cx| {
+            let polled = call.as_mut().poll(cx);
+            if polled.is_pending() {
+                run(driver, cx);
+            }
+            polled
+        })
+        .await
+    }
+
+    /// Closes the connection as HTTP does, returning once it is over.
+    pub(crate) async fn close(self) {
+        drop(self.sender);
+        if let Some(driver) = self.driver {
+            let _ = driver.await;
+        }
+    }
+
+    /// Whether another request may go on it, as far as this process knows: it is still open and
+    /// done with the last one. It reads what has come, a close above all, whatever is left of the
+    /// task's budget, and registers no wake.
+    pub(crate) fn idle(&mut self) -> bool {
+        let look = std::pin::pin!(tokio::task::unconstrained(std::future::poll_fn(|cx| {
+            run(&mut self.driver, cx);
+            Poll::Ready(())
+        })));
+        let _ = look.poll(&mut Context::from_waker(noop_waker_ref()));
+        self.driver.is_some() && self.sender.is_ready()
+    }
+}
+
+/// Reads and writes what `driver`'s connection can, dropping it once the connection is over.
+fn run(driver: &mut Option<http1::Connection<Io, Full<Bytes>>>, cx: &mut Context<'_>) {
+    if let Some(open) = driver
+        && Pin::new(open).poll(cx).is_ready()
+    {
+        *driver = None;
+    }
+}
+
+/// The idle connections of one of a session's connections, the one kept last at the end.
+pub(crate) struct Pool {
+    keep: HttpKeep,
+    /// How often it was emptied: a connection taken before the last time is not kept.
+    age: u64,
+    idle: Vec<Conn>,
+}
+
+/// A [`Pool`] as the session and its requests in flight share it, on one thread.
+#[derive(Clone)]
+pub(crate) struct Keeper(Rc<RefCell<Pool>>);
+
+/// Where a request's connection goes back to once it is done.
+#[derive(Clone)]
+pub(crate) struct Back {
+    keeper: Keeper,
+    age: u64,
+}
+
+impl Keeper {
+    pub(crate) fn new(keep: HttpKeep) -> Keeper {
+        Keeper(Rc::new(RefCell::new(Pool {
+            keep,
+            age: 0,
+            idle: Vec::new(),
+        })))
+    }
+
+    /// The connection idle for the shortest time, still open, to where `req` goes, if one is kept.
+    /// Those past their time, and those found closed on the way, are dropped.
+    pub(crate) fn take(&self, req: &HttpRequest) -> Option<Conn> {
+        let mut pool = self.0.borrow_mut();
+        pool.expire();
+        if pool.idle.is_empty() {
+            return None;
+        }
+        let to = http::target_of(req)?;
+        while let Some(at) = pool.idle.iter().rposition(|conn| conn.to == to) {
+            let mut conn = pool.idle.remove(at);
+            if conn.idle() {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    /// Puts back a connection just taken, on which nothing was sent, idle since it was before.
+    pub(crate) fn untake(&self, conn: Conn) {
+        self.0.borrow_mut().idle.push(conn);
+    }
+
+    /// Where a request's connection goes once it is done, or `None` where none is kept.
+    pub(crate) fn back(&self) -> Option<Back> {
+        let pool = self.0.borrow();
+        (pool.keep.count > 0).then(|| Back {
+            keeper: self.clone(),
+            age: pool.age,
+        })
+    }
+
+    /// Closes every idle connection, and keeps none now in use.
+    pub(crate) fn empty(&self) {
+        let mut pool = self.0.borrow_mut();
+        pool.age += 1;
+        pool.idle.clear();
+    }
+}
+
+impl Back {
+    /// Keeps `conn`, whose response was read whole, if it can take another request and the pool was
+    /// not emptied meanwhile; the one idle longest makes room. Returns it otherwise, to be closed.
+    pub(crate) fn put(self, mut conn: Conn) -> Option<Conn> {
+        let mut pool = self.keeper.0.borrow_mut();
+        if pool.age != self.age || !conn.idle() {
+            return Some(conn);
+        }
+        pool.expire();
+        if pool.idle.len() >= pool.keep.count as usize {
+            let oldest = (0..pool.idle.len()).min_by_key(|&at| pool.idle[at].since);
+            oldest.map(|at| pool.idle.remove(at));
+        }
+        conn.since = Instant::now();
+        pool.idle.push(conn);
+        None
+    }
+}
+
+impl Pool {
+    /// Drops each connection idle for its whole time.
+    fn expire(&mut self) {
+        let (now, idle) = (Instant::now(), self.keep.idle);
+        self.idle
+            .retain(|conn| now.saturating_duration_since(conn.since) < idle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use fbc_core::{HttpFailure, HttpMethod, WireSlice, WireUrl};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::connector::{Connector, ProxyConfig};
+    use crate::http::{Over, StatusCode};
+    use crate::last_check::LastCheck;
+    use crate::session_core::IngestClock;
+
+    #[test]
+    fn zero_of_either_is_refused_and_none_keeps_nothing() {
+        let second = Duration::from_secs(1);
+        let (count, idle) = (HttpKeepError::NoConnections, HttpKeepError::NoIdleTime);
+        assert_eq!(HttpKeep::new(0, second), Err(count));
+        assert_eq!(HttpKeep::new(1, Duration::ZERO), Err(idle));
+        assert!(count.to_string().contains("number of HTTP connections"));
+        assert!(idle.to_string().contains("time to keep"));
+        let keep = HttpKeep::new(3, second).unwrap();
+        assert_eq!((keep.count(), keep.idle()), (3, second));
+        assert_eq!(HttpKeep::none().count(), 0);
+        assert!(Keeper::new(HttpKeep::none()).back().is_none());
+    }
+
+    /// A server and a pool of a session that talks to it.
+    struct Rig {
+        server: TcpListener,
+        keeper: Keeper,
+        /// The connections opened to replace a kept one, and whether one may be.
+        admitted: Cell<u32>,
+        admits: bool,
+    }
+
+    impl Rig {
+        async fn new(admits: bool) -> Rig {
+            Rig {
+                server: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                keeper: Keeper::new(HttpKeep::new(1, Duration::from_secs(60)).unwrap()),
+                admitted: Cell::new(0),
+                admits,
+            }
+        }
+
+        fn request(&self) -> HttpRequest {
+            let url = format!("http://{}/orders", self.server.local_addr().unwrap());
+            HttpRequest {
+                method: HttpMethod::Post,
+                url: WireUrl::plain(url),
+                headers: Vec::new(),
+                body: WireSlice::plain(b"an order".to_vec()),
+            }
+        }
+
+        /// Makes the request on `kept`, asking `check` before its first byte.
+        async fn send(
+            &self,
+            kept: Option<Conn>,
+            check: impl Fn() -> Result<(), HttpFailure> + 'static,
+        ) -> Result<u16, HttpFailure> {
+            let admit = || {
+                self.admitted.set(self.admitted.get() + 1);
+                self.admits
+            };
+            let over = Over {
+                kept,
+                back: self.keeper.back(),
+                admit: &admit,
+            };
+            let ready = http::ready(&self.request()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let ask = LastCheck::asking(check).by(IngestClock::new().now());
+            let heard = &mut |_: StatusCode| {};
+            Connector::new(ProxyConfig::Direct)
+                .http_by(ready, deadline, 64, heard, Some(ask), over)
+                .await
+                .map(|response| response.status().as_u16())
+        }
+
+        /// Accepts a connection and answers the request on it, which is given back open.
+        async fn answers(&self) -> TcpStream {
+            let (mut stream, _) = self.server.accept().await.unwrap();
+            read_request(&mut stream).await;
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            stream
+        }
+
+        /// A connection taken from the pool, one request having been made on it, and the server's
+        /// end of it.
+        async fn taken(&self) -> (Conn, TcpStream) {
+            let (sent, stream) = tokio::join!(self.send(None, || Ok(())), self.answers());
+            assert_eq!(sent, Ok(200));
+            let conn = self.keeper.take(&self.request()).expect("kept");
+            (conn, stream)
+        }
+
+        /// Whether nobody waits to be accepted.
+        async fn nobody_else(&self) -> bool {
+            let wait = Duration::from_millis(50);
+            tokio::time::timeout(wait, self.server.accept())
+                .await
+                .is_err()
+        }
+    }
+
+    async fn read_request(stream: &mut TcpStream) {
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"an order") {
+            assert_ne!(stream.read_buf(&mut seen).await.unwrap(), 0);
+        }
+    }
+
+    /// Closes the server's end, and waits until the client's could have read that.
+    async fn closes(stream: TcpStream, conn: &Conn) {
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(conn.driver.is_some(), "nobody has looked yet");
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_after_it_was_taken_leaves_the_request_to_a_new_one_once() {
+        let rig = Rig::new(true).await;
+        let (conn, stream) = rig.taken().await;
+        closes(stream, &conn).await;
+        let (sent, _stream) = tokio::join!(rig.send(Some(conn), || Ok(())), rig.answers());
+        assert_eq!((sent, rig.admitted.get()), (Ok(200), 1));
+        assert!(rig.nobody_else().await);
+        assert!(
+            rig.keeper.take(&rig.request()).is_some(),
+            "the new one is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_the_buckets_refuse_leaves_the_request_not_sent() {
+        let rig = Rig::new(false).await;
+        let (conn, stream) = rig.taken().await;
+        closes(stream, &conn).await;
+        let sent = rig.send(Some(conn), || Ok(())).await;
+        assert_eq!((sent, rig.admitted.get()), (Err(HttpFailure::NotSent), 1));
+        assert!(rig.nobody_else().await);
+    }
+
+    #[tokio::test]
+    async fn the_last_check_is_asked_as_a_kept_connection_is_written_not_as_it_was_taken() {
+        let rig = Rig::new(true).await;
+        let (conn, mut stream) = rig.taken().await;
+        let stale = Rc::new(Cell::new(false));
+        let check = {
+            let stale = Rc::clone(&stale);
+            move || match stale.get() {
+                false => Ok(()),
+                true => Err(HttpFailure::Stale),
+            }
+        };
+        assert_eq!(check(), Ok(()));
+        let sending = rig.send(Some(conn), check);
+        stale.set(true);
+        assert_eq!(sending.await, Err(HttpFailure::Stale));
+        // Not a byte, then the close; and no second connection.
+        assert_eq!(stream.read(&mut [0; 8]).await.unwrap(), 0);
+        assert_eq!(rig.admitted.get(), 0);
+        assert!(rig.nobody_else().await);
+    }
+
+    #[tokio::test]
+    async fn the_last_check_is_asked_again_on_the_connection_that_replaces_a_closed_one() {
+        let rig = Rig::new(true).await;
+        let (conn, stream) = rig.taken().await;
+        closes(stream, &conn).await;
+        let asked = Rc::new(Cell::new(0));
+        let check = {
+            let asked = Rc::clone(&asked);
+            move || {
+                asked.set(asked.get() + 1);
+                Err(HttpFailure::Stale)
+            }
+        };
+        let accepted = async { rig.server.accept().await.unwrap().0 };
+        let (sent, mut stream) = tokio::join!(rig.send(Some(conn), check), accepted);
+        assert_eq!((sent, asked.get()), (Err(HttpFailure::Stale), 1));
+        assert_eq!(rig.admitted.get(), 1);
+        assert_eq!(stream.read(&mut [0; 8]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_server_closed_or_spoke_on_unasked_is_not_taken() {
+        for speaks in [false, true] {
+            let rig = Rig::new(true).await;
+            let (conn, mut stream) = rig.taken().await;
+            rig.keeper.untake(conn);
+            if speaks {
+                stream.write_all(b"stray").await.unwrap();
+            } else {
+                stream.shutdown().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(rig.keeper.take(&rig.request()).is_none(), "{speaks}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_taken_only_for_where_it_goes() {
+        let rig = Rig::new(true).await;
+        let (conn, _stream) = rig.taken().await;
+        rig.keeper.untake(conn);
+        let elsewhere = HttpRequest {
+            url: WireUrl::plain("http://localhost:9/orders".to_owned()),
+            ..rig.request()
+        };
+        assert!(rig.keeper.take(&elsewhere).is_none());
+        assert!(rig.keeper.take(&rig.request()).is_some());
+    }
+}

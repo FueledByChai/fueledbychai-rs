@@ -2,15 +2,20 @@
 //! [`Effect::Http`](fbc_core::Effect::Http) made with it under its deadline (decision 0027),
 //! behind an order-entry request's last check before its first byte (decision 0181 item 2).
 //!
-//! Each call opens a connection of its own, makes one request on it and closes it: nothing is
-//! retried and no redirect is followed, so a request is made once at most (decision 0181 item 6).
+//! [`Connector::http`] opens a connection of its own, makes one request on it and closes it. A
+//! codec's request takes one its session kept, if one is idle, and leaves it kept for the next
+//! ([`Keeper`], decision 0191). No redirect is followed and nothing is made twice: a request goes to
+//! a second connection only when the kept one it was given closed before a byte of it was written
+//! (decision 0181 item 6).
 
 use fbc_core::{HttpFailure, HttpMethod, HttpRequest};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout_at};
 
 pub use hyper::body::Bytes;
@@ -18,7 +23,8 @@ pub use hyper::{Method, Request, Response, StatusCode, Uri, header};
 
 use crate::connector::Connector;
 use crate::error::{Cause, NetError, Step};
-use crate::last_check::{Ask, Checked};
+use crate::http_keep::{Back, Conn};
+use crate::last_check::{Ask, Checked, Fate, FirstByte};
 use crate::target;
 use crate::transport::Transport;
 
@@ -47,35 +53,102 @@ impl Connector {
     /// before its body is read, so a body that fails does not hide it.
     ///
     /// `last`, an order-entry request's last check, is asked by the stream beneath any TLS right
-    /// before the request's first byte, in the poll that writes it ([`Checked`]): refused, no
-    /// byte of the request was or will be written, and its failure is the result whatever the
-    /// connection or the deadline says after it (decision 0181 items 2 and 5).
+    /// before the request's first byte, in the poll that writes it
+    /// ([`Checked`](crate::last_check::Checked)): refused, no byte of the request was or will be
+    /// written, and its failure is the result whatever the connection or the deadline says after it
+    /// (decision 0181 items 2 and 5).
+    ///
+    /// On `over`'s kept connection, if it has one, no handshake is made. One that closed before a
+    /// byte of the request was written is left for a new connection, by the same deadline and
+    /// asking `last` again there, once `over` admits the connection it opens; refused, the request
+    /// is [`HttpFailure::NotSent`] (decision 0191). A connection whose response was read whole goes
+    /// back to `over`; every other is closed.
     pub(crate) async fn http_by(
         &self,
         Ready(to, request): Ready,
         deadline: Instant,
         max_body: usize,
         on_status: &mut dyn FnMut(StatusCode),
-        last: Option<Ask>,
+        mut last: Option<Ask>,
+        over: Over<'_>,
     ) -> Result<Response<Bytes>, HttpFailure> {
-        let mut stream = match timeout_at(deadline, self.open_over(&to, Checked::new)).await {
+        let Over { kept, back, admit } = over;
+        let mut exchange = async |conn: Conn, ask, request, back| {
+            let first = conn.first.clone();
+            first.arm(ask);
+            let done = respond(conn, request, max_body, &mut *on_status, back);
+            let done = timeout_at(deadline, done).await;
+            (first.fate(), done)
+        };
+        if let Some(conn) = kept {
+            match exchange(conn, last, request.clone(), back.clone()).await {
+                (Fate::Unwritten(ask), Ok(Err(_))) => last = ask,
+                (fate, done) => return result(fate, done),
+            }
+            if !admit() {
+                return Err(HttpFailure::NotSent);
+            }
+        }
+        let first = FirstByte::new();
+        let checked = |stream| Checked::new(stream, first.clone());
+        let stream = match timeout_at(deadline, self.open_over(&to, checked)).await {
             Ok(Ok(stream)) => stream,
             _ => return Err(HttpFailure::NotSent),
         };
-        let refusal = last.as_ref().map(Ask::refusal);
-        if let Some(ask) = last {
-            stream.tcp_mut().arm(ask);
-        }
-        let done = timeout_at(deadline, exchange(stream, request, max_body, on_status)).await;
-        if let Some(refused) = refusal.and_then(|refusal| refusal.get()) {
-            return Err(refused);
-        }
-        match done {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(_)) => Err(HttpFailure::Lost),
-            Err(_) => Err(HttpFailure::TimedOut),
-        }
+        // hyper's own handshake writes nothing.
+        let Ok(conn) = Conn::open(to, stream, first).await else {
+            return Err(HttpFailure::NotSent);
+        };
+        let (fate, done) = exchange(conn, last, request, back).await;
+        result(fate, done)
     }
+}
+
+/// What a codec's request goes over ([`Connector::http_by`]).
+pub(crate) struct Over<'a> {
+    /// The idle connection it was given, if one was kept.
+    pub(crate) kept: Option<Conn>,
+    /// Where its connection goes back to, if any is kept.
+    pub(crate) back: Option<Back>,
+    /// Whether a connection to replace `kept` may be opened: charged as it is asked.
+    pub(crate) admit: &'a dyn Fn() -> bool,
+}
+
+/// A codec's request's result: its last check's refusal over anything its connection said, and a
+/// failure once its connection was open never as not sent (decision 0027).
+fn result(
+    fate: Fate,
+    done: Result<Result<Response<Bytes>, NetError>, Elapsed>,
+) -> Result<Response<Bytes>, HttpFailure> {
+    match (fate, done) {
+        (Fate::Refused(failure), _) => Err(failure),
+        (_, Ok(Ok(response))) => Ok(response),
+        (_, Ok(Err(_))) => Err(HttpFailure::Lost),
+        (_, Err(_)) => Err(HttpFailure::TimedOut),
+    }
+}
+
+/// Sends `request` on `conn` and reads its response ([`read`]). The connection goes to `back` once
+/// the response was read whole, and is closed otherwise, before this returns.
+async fn respond(
+    mut conn: Conn,
+    request: Request<Full<Bytes>>,
+    max_body: usize,
+    on_status: &mut dyn FnMut(StatusCode),
+    back: Option<Back>,
+) -> Result<Response<Bytes>, NetError> {
+    let done = conn
+        .drive(|sender| read(sender.send_request(request), max_body, on_status))
+        .await;
+    let back = back.filter(|_| done.is_ok());
+    let over = match back {
+        Some(back) => back.put(conn),
+        None => Some(conn),
+    };
+    if let Some(conn) = over {
+        conn.close().await;
+    }
+    done
 }
 
 /// A codec's request the runtime can make: where it goes, and the request in origin form.
@@ -86,6 +159,12 @@ pub(crate) struct Ready(target::Target, Request<Full<Bytes>>);
 pub(crate) fn ready(req: &HttpRequest) -> Option<Ready> {
     let (to, request) = prepare(to_hyper(req)?).ok()?;
     Some(Ready(to, request))
+}
+
+/// Where a codec's request goes, or `None` for a URL the runtime refuses.
+pub(crate) fn target_of(req: &HttpRequest) -> Option<target::Target> {
+    let uri = target::parse(req.url.as_str()).ok()?;
+    target::target(&uri, "http", "https").ok()
 }
 
 /// A codec's request as hyper's, or `None` for a URL, header name or value hyper refuses.
@@ -128,17 +207,24 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(http_error)?;
-    let exchange = async move {
-        let response = sender.send_request(request).await.map_err(http_error)?;
-        let (parts, body) = response.into_parts();
-        on_status(parts.status);
-        let body = Limited::new(body, max_body);
-        let body = body.collect().await.map_err(body_error)?.to_bytes();
-        Ok(Response::from_parts(parts, body))
-    };
+    let exchange = async move { read(sender.send_request(request), max_body, on_status).await };
     // The connection runs beside the exchange and ends once the exchange drops its sender.
     let (result, _) = tokio::join!(exchange, connection);
     result
+}
+
+/// Reads the whole of `response`, at most `max_body` bytes of body, telling `on_status` the status
+/// before the body is read.
+async fn read(
+    response: impl Future<Output = hyper::Result<Response<Incoming>>>,
+    max_body: usize,
+    on_status: &mut dyn FnMut(StatusCode),
+) -> Result<Response<Bytes>, NetError> {
+    let (parts, body) = response.await.map_err(http_error)?.into_parts();
+    on_status(parts.status);
+    let body = Limited::new(body, max_body);
+    let body = body.collect().await.map_err(body_error)?.to_bytes();
+    Ok(Response::from_parts(parts, body))
 }
 
 /// A caller that does not need the status before the body.

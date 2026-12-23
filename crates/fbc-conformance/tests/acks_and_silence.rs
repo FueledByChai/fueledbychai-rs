@@ -90,6 +90,7 @@ fn session(venue: &'static ToyVenue, server: &StubServer, liveness: Liveness) ->
         pacing: ReconnectPacing::new(ms(1_000), ms(8_000), 100, ms(60_000), Duration::MAX).unwrap(),
         clock: IngestClock::new(),
         http_max_body: 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: CONN,
         limiter: venue.limiter(0),
         liveness,

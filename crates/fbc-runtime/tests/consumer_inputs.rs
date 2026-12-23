@@ -76,6 +76,7 @@ fn session(venue: &'static ToyVenue, url: &str, clock: &IngestClock) -> MdSessio
         pacing: ReconnectPacing::new(ms(10), ms(100), 100, ms(60_000), ms(5_000)).unwrap(),
         clock: clock.clone(),
         http_max_body: 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: CONN,
         limiter: venue.limiter(0),
         liveness: Liveness::new(Duration::from_secs(3_600), ms(1)).unwrap(),

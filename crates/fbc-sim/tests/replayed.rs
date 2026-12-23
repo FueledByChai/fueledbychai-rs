@@ -388,6 +388,7 @@ async fn record(root: &Path) -> Live {
             .unwrap(),
         clock: IngestClock::new(),
         http_max_body: 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: CONN,
         limiter: venue.limiter(0),
         liveness: Liveness::new(Duration::from_secs(3_600), ms(1)).unwrap(),

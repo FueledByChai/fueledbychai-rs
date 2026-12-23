@@ -127,6 +127,7 @@ async fn the_toys_stats_are_polled_under_its_own_timer_until_the_last_subscripti
         pacing: ReconnectPacing::new(ms(1_000), ms(8_000), 100, ms(60_000), Duration::MAX).unwrap(),
         clock: IngestClock::new(),
         http_max_body: 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: 3,
         limiter: RateLimiter::new(&caps.limits, reserve).unwrap(),
         liveness: Liveness::new(Duration::from_secs(3_600), ms(1)).unwrap(),

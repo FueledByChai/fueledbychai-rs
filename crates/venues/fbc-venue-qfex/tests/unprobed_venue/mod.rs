@@ -188,6 +188,7 @@ pub fn session_config(venue: &'static dyn VenueFactory, cfg: &VenueConfig) -> Ex
         resync_deadline: fbc_runtime::ResyncDeadline::new(Duration::from_secs(3_600)).unwrap(),
         liveness: fbc_runtime::Liveness::new(Duration::MAX, Duration::from_millis(1)).unwrap(),
         http_max_body: 1 << 20,
+        http_keep: fbc_runtime::HttpKeep::none(),
         outbound: bound,
         in_flight: InFlight::new(bound),
     }

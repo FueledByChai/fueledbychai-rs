@@ -581,7 +581,7 @@ pub(super) async fn take(
                 let mut fx = Effects::new();
                 feed.codec.on_open(leg.stream, &ctx, &mut fx);
                 let never = ExecSessionError::OpenNeverFits;
-                together(&mut leg.core, feed, &mut leg.ws, key, fx, never).await?
+                together(&mut leg.core, feed, &mut leg.ws, fx, never).await?
             }
         }
         LegWake::Frame(Some(Ok(message)), key, rx) => {

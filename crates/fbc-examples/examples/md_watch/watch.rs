@@ -614,6 +614,7 @@ impl Shard<'_> {
             pacing: pacing(),
             clock: self.clock.clone(),
             http_max_body: HTTP_MAX_BODY,
+            http_keep: fbc_runtime::HttpKeep::none(),
             conns: plan.conns,
             limiter,
             liveness: liveness(plan.silence),

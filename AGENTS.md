@@ -227,7 +227,7 @@ holds two of them for one pull request. The rules after the three roles bind all
   format, day-grouped segment writer rolled hourly with zstd-compressed closed segments, in-order reader and never-blocking sink, `crates/fbc-runtime` with its first
   slices (the connector, SOCKS5 CONNECT, WebSocket and HTTP/1.1, plain or TLS, 0019 and 0020, the WebSocket handshake its own, 0029;
   connection epochs and the subscription reconciler; the market-data session, 0023; HTTP
-  effects, poll endpoints and plans, 0027; journaling and decoder replay, 0006; rate-limit buckets with a safety reserve, 0030), `crates/fbc-conformance` with its stub venue server (0025),
+  effects, poll endpoints and plans, 0027, on connections kept for the next request, 0191; journaling and decoder replay, 0006; rate-limit buckets with a safety reserve, 0030), `crates/fbc-conformance` with its stub venue server (0025),
   `crates/fbc-oms` with its first slices (the order lattice, item outcomes and the registry by
   client id; the fill ledger, the two fill counters and the inventory; 0005, property-tested
   with proptest, 0037; the gateway traits and the authorization order entry needs, 0045;
@@ -492,6 +492,15 @@ holds two of them for one pull request. The rules after the three roles bind all
     alarm, from the consumer's `Liveness` (0033);
     a write a peer stopped reading bounded by the consumer's `WriteStall` window, ending the
     epoch as a drop, with timers firing meanwhile (0036);
+    each connection a session drives keeps the idle connections of its HTTP requests for the next
+    ones (`src/http_keep.rs`, 0191), as many and for as long idle as the consumer's `HttpKeep` says
+    (no default, zeros refused, `HttpKeep::none()` keeping none), emptied as each epoch opens: a
+    request takes the one to its origin idle for the shortest time, charged for itself alone, never
+    waits for a busy one but opens another, and leaves a kept one that closed for one new
+    connection, charged then, its deadline kept and its last check asked again, only when no byte of
+    it was written, which the stream beneath TLS says (`src/last_check.rs`); one whose bytes may have
+    been written is `Lost` and never made again (`tests/exec_http_orders.rs`, `tests/md_http.rs`,
+    unit tests in `src/http_keep.rs`);
     a codec's HTTP requests run with their timeouts and answer only the epoch that asked, and a
     poll endpoint opens no connection (0027); `MdVenue` applies `plan_md`'s endpoints by stream;
     `MdBooks` (fed by the `BookKeeper` handler) keeps one `fbc-book` book per (instrument,
@@ -725,7 +734,7 @@ holds two of them for one pull request. The rules after the three roles bind all
     the codec is given `HttpFailure::Stale` or `NotSent`, as one whose connection failed while
     opening is given `NotSent`, so a command reported sent may still come back `NotSent`,
     counted (`ExecCounters::last_check_refusals`), or, its epoch ended first, be `Unknown` at
-    its deadline; a request is made once, neither retried nor redirected, and a `TickToWire` is
+    its deadline; a request is made once, neither retried nor redirected (0191), and a `TickToWire` is
     reported for frames alone (`tests/exec_http_orders.rs`, on the conformance toy's HTTP form
     behind a dead-man timer, its replay and exact replay included, a changed body a
     difference, each connection still opening until the test lets it open, each request's place

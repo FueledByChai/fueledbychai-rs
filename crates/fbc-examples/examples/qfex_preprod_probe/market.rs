@@ -454,6 +454,7 @@ impl Touch {
             pacing: pacing.expect("one attempt a day, within --connect-wait-ms"),
             clock: clock.clone(),
             http_max_body: MAX_BODY,
+            http_keep: fbc_runtime::HttpKeep::none(),
             conns: MDS_CONN..MDS_CONN + 1,
             limiter,
             liveness: liveness.expect("a silence window and a rotation margin"),

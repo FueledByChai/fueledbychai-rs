@@ -224,6 +224,7 @@ async fn decoder_replay_of_the_journal_rebuilds_the_paradex_books_byte_identical
         pacing,
         clock: IngestClock::new(),
         http_max_body: 64 * 1024,
+        http_keep: fbc_runtime::HttpKeep::none(),
         conn: CONN,
         limiter: RateLimiter::new(&caps.limits, SafetyReserve::percent(0).unwrap()).unwrap(),
         liveness: Liveness::new(Duration::from_secs(3_600), ms(1)).unwrap(),
