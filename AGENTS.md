@@ -1275,9 +1275,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     consumer's. And `src/sweep.rs` (FBC-132g, 0155 items 2, 5 and 8), `testnet_quote`'s sweep and
     its rate-limited resend (PR #158) moved with their behaviour: `Sweep::start` for one market and
     account, ending as `SweepEnd::BeforePlaces` (every order of ours `live_on` the market ended and
-    `ExecOrders::may_place_on` holds; a refusal of one of its own cancels other than for its
-    rate, `AlreadyTerminal` or `NotFound` failing it) or `SweepEnd::AtStop` (every such order
-    ended and every request it sent answered, no refusal ending it), sends fbc-oms's
+    `ExecOrders::may_place_on` holds) or `SweepEnd::AtStop` (every such order ended and every
+    request it sent answered), no refusal failing either (FBC-ky8x, 0192), sends fbc-oms's
     `cancel_everything`, or explicit cancels of
     the orders of ours `live_on` the market with none in flight or gone Unknown when fbc-oms builds
     no cancel-all or `cancels_not_ours_seen` holds, never an account cancel-all (0012, 0045), a
@@ -1289,10 +1288,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     for its rate, whatever its order's state, a place's or another market's cancel's making nothing
     due, and the consumer's
     `RateHold::new(wait)` (zero refused, no `Default`) no longer holds, the cancel of everything
-    again, at the `now` its caller passes, as it does for one that came back not sent while an order
-    it was to end is live (FBC-fcf0, 0192): at once for one whose authorization had gone stale, and
-    otherwise the hold's own wait after the first poll that finds it, one not handed over included;
-    an amend in flight keeps no order out of its explicit cancels; it keeps no timeout and reads no clock, and its module
+    again, at the `now` its caller passes, as it does for one that came back not sent, or
+    refused for any reason but `AlreadyTerminal` and `NotFound`, while an order it was to end is live
+    (FBC-fcf0, FBC-ky8x, 0192): at once for one whose authorization had gone stale, and otherwise the
+    hold's own wait after the first poll that finds it, one not handed over included,
+    `Sweep::refusal` the latest such refusal for the consumer that bounds its wait; an amend in
+    flight keeps no order out of its explicit cancels; it keeps no timeout and reads no clock, and its module
     gives Stop's order, which the consumer runs. Its tests: `tests/link_epoch_end.rs`,
     `tests/coverage.rs` and `tests/shown.rs`,
     moved from the samples' tests, `tests/handler.rs`, `tests/on_demand_resync.rs` (an on-demand
@@ -1344,7 +1345,7 @@ holds two of them for one pull request. The rules after the three roles bind all
     its acknowledged query kept while fbc-oms awaits it and released by an answer showing it
     ended (0187); and no text in its source naming FBC-m8vm; FBC-2cv0),
     `tests/sweep.rs` (the sweep and `live_on` on a paused runtime against the conformance stub's
-    serving script: each end, each refusal, one of a cancel not the sweep's failing nothing, a
+    serving script: each end, each refusal, sent again while its order rests and never once it ended, a
     batch's and a whole request's answer, the cancel-all or explicit cancels in the order the link
     learnt the orders, which a later resync showing them in another order leaves, an order whose
     cancel came back Unknown cancelled again and one whose cancel awaits its acknowledgement left

@@ -4524,6 +4524,36 @@ async fn a_stop_cancel_refused_for_its_rate_is_sent_again_after_its_retry_time()
 }
 
 #[tokio::test]
+async fn a_stop_cancel_refused_for_another_reason_is_sent_again_after_the_sweeps_wait() {
+    // Stop's batch cancel is refused, not for its rate, while both quotes rest: the sweep sends it
+    // again after its own wait (decision 0192), which nothing else wakes the loop for, and both
+    // quotes end long before Stop's timeout. The run still fails, naming the refusal.
+    let venue = venue(vec![b0()]);
+    lock(&venue).reject_cancel_batch = Some((1, 100));
+    let stub = StubServer::start(
+        one_connection(&venue, 6 + 2 + 1 + 1),
+        routes(&venue, login_ok()),
+    )
+    .await
+    .unwrap();
+    let opts = options(&stub, 1);
+    let (report, printed) = run_against(&opts).await;
+    stub.finished().await.unwrap();
+    assert!(!report.ok, "{printed}");
+    assert_eq!(report.cancelled, 2, "{printed}");
+    let times = lock(&venue).cancel_batch_times.clone();
+    assert_eq!(times.len(), 2, "{printed}");
+    let waited = times[1].duration_since(times[0]);
+    assert!(waited >= quote::RATE_LIMITED_WAIT, "{waited:?}\n{printed}");
+    assert!(!printed.contains("TIMEOUT"), "{printed}");
+    assert!(printed.contains("was refused permanently"), "{printed}");
+    assert!(
+        printed.contains("a cancel refused or not sent"),
+        "{printed}"
+    );
+}
+
+#[tokio::test]
 async fn a_sweep_cancel_refused_for_its_rate_is_sent_again_after_its_retry_time() {
     // Codex r4306449947 on PR #158: after a reconnect the sweep's cancel of the ask (which the
     // lagging resync did not show) is refused RateLimited while the ask still rests. The sweep

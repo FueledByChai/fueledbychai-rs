@@ -5,9 +5,11 @@
 //! session's `ExecOrders`. It shows fbc-oms's instrument cancel-all, or explicit cancels once a
 //! cancel not ours was noted or when fbc-oms builds no cancel-all, and never an account
 //! cancel-all; the cancel of everything sent again after a refusal for its rate, at the consumer's
-//! wait or at the venue's retry time and not before; before places, `AlreadyTerminal` waiting for
-//! its order's end, a refusal for its rate waiting for the resend, any other refusal failing the
-//! sweep, and no end before the market takes places; an order a `NotFound` puts on fbc-oms's
+//! wait or at the venue's retry time and not before; `AlreadyTerminal` waiting for its order's end;
+//! any other refusal sent again after the consumer's wait, no sooner, while its order rests and
+//! never once it ended, whichever came first, before places and at Stop, the sweep keeping the
+//! latest for the consumer and failing on none (FBC-ky8x, decision 0192); before places, no end
+//! before the market takes places; an order a `NotFound` puts on fbc-oms's
 //! Unknown ladder keeping it waiting; at Stop, an end while the market takes no place, once every
 //! request is answered, whatever the answers; the cancels due on an acknowledgement; a cancel not
 //! authorized, not submitted or not sent; and the consumer's rate hold. Nothing but the notes,
@@ -16,8 +18,7 @@
 //! the link's Safety cancel so refused and a consumer's instrument cancel-all of the market so
 //! refused make the cancel of everything due again, and a place so refused does not, nor does a
 //! cancel or a cancel-all on another market. A sweep sends only its own market's cancels due on an
-//! acknowledgement, and at Stop another market's cancel left unanswered does not hold it. Before
-//! places, a refusal of a cancel not the sweep's fails nothing. The explicit cancels keep the
+//! acknowledgement, and at Stop another market's cancel left unanswered does not hold it. The explicit cancels keep the
 //! order the link first learnt our orders in through a later resync showing them in another, name
 //! again an order whose cancel came back Unknown, and leave one whose cancel awaits its
 //! acknowledgement to the cancels due. On the toy's zero lag bound the epoch's own resync views
@@ -1353,43 +1354,139 @@ fn before_places_a_cancel_of_an_order_already_ended_waits_for_that_end() {
     });
 }
 
+/// What the sweep keeps as its latest refusal: its kind.
+fn refusal(swept: &Swept) -> Option<RejectKind> {
+    swept.sweep.refusal().map(|r| r.kind)
+}
+
 #[test]
-fn before_places_any_other_refusal_fails_the_sweep_and_at_stop_none_ends_it_early() {
+fn a_cancel_refused_while_its_order_rests_is_sent_again_after_the_wait_before_places_and_at_stop() {
+    // Three refusals, an unmapped code and a halted market's among them, then accepted.
+    let codes = ["9999", "3001", "9999"];
+    for end in [SweepEnd::BeforePlaces, SweepEnd::AtStop] {
+        let mut answers: VecDeque<Answer> = codes.map(Answer::Refuse).into();
+        answers.push_back(Answer::Cancel);
+        let venue = Venue {
+            cancel_alls: answers,
+            ..Venue::default()
+        };
+        play(order_caps(), venue, async |run| {
+            run.started().await;
+            run.place(Side::Buy, 100).await;
+            if end == SweepEnd::AtStop {
+                run.link.borrow_mut().reg().kill(INST_A);
+            }
+            let (mut swept, round) = run.start(end);
+            assert_eq!(refusal(&swept), None);
+            let mut rpc = round.sent[0].rpc;
+            let mut sent = vec![rpc];
+            for code in codes {
+                run.until("the refusal noted", |r| r.answered(rpc)).await;
+                let polled = run.poll(&mut swept);
+                let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+                assert_eq!(polled.state, SweepState::Waiting { resend_at });
+                assert!(polled.resent.is_none());
+                // The consumer reads why.
+                let kind = fbc_conformance::toy::reject_kind(code);
+                assert_eq!(refusal(&swept), Some(kind));
+                // A nanosecond early, still waiting: sent no more often than the wait allows.
+                tokio::time::advance(WAIT - Duration::from_nanos(1)).await;
+                let polled = run.poll(&mut swept);
+                assert_eq!(polled.state, SweepState::Waiting { resend_at });
+                assert!(polled.resent.is_none());
+                tokio::time::advance(Duration::from_nanos(1)).await;
+                let resent = run.poll(&mut swept).resent.expect("sent at the wait's end");
+                rpc = resent.sent[0].rpc;
+                sent.push(rpc);
+            }
+            run.until("the bid ended", |r| r.live().is_empty() && r.answered(rpc))
+                .await;
+            assert_eq!(run.poll(&mut swept).state, SweepState::Ended);
+            assert_eq!(swept.sweep.rpcs().to_vec(), sent);
+            assert_eq!(run.kinds()[1..], ["cancelall"; 4]);
+        });
+    }
+}
+
+#[test]
+fn no_cancel_is_sent_again_for_an_order_whose_end_came_before_or_after_its_refusal() {
+    for end_first in [true, false] {
+        // The ask's cancel is unanswered, so the ask rests throughout; the bid's is refused.
+        let venue = Venue {
+            cancels: VecDeque::from([Answer::Silent, Answer::Silent]),
+            ..Venue::default()
+        };
+        play(order_caps(), venue, async |run| {
+            run.started().await;
+            let bid = run.place(Side::Buy, 100).await;
+            let ask = run.place(Side::Sell, 110).await;
+            run.link.borrow_mut().reg().disarm(INST_A);
+            run.cancel(ask);
+            run.until("the ask's cancel read", |r| r.kinds().len() == 3)
+                .await;
+            let (mut stop, round) = run.start(SweepEnd::AtStop);
+            assert_eq!(round.sent[0].names, [bid]);
+            let rpc = round.sent[0].rpc;
+            run.until("the bid's cancel read", |r| r.kinds().len() == 4)
+                .await;
+            let refuse = format!("item|rpc={}|i=0|res=rej|code=9999", rpc.0);
+            if end_first {
+                run.end_order(0, "expired").await;
+                run.push(refuse).await;
+                run.until("the refusal noted", |r| r.answered(rpc)).await;
+            } else {
+                run.push(refuse).await;
+                run.until("the refusal noted", |r| r.answered(rpc)).await;
+                let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+                let state = run.poll(&mut stop).state;
+                assert_eq!(state, SweepState::Waiting { resend_at });
+                run.end_order(0, "expired").await;
+            }
+            run.until("the bid ended", |r| r.live() == [ask]).await;
+            for _ in 0..2 {
+                let polled = run.poll(&mut stop);
+                assert!(polled.resent.is_none());
+                assert_eq!(polled.state, SweepState::Waiting { resend_at: None });
+                tokio::time::advance(WAIT).await;
+            }
+            assert_eq!(run.kinds().len(), 4);
+        });
+    }
+}
+
+#[test]
+fn a_refused_item_of_a_batch_makes_the_resend_due_for_its_own_order_alone() {
     let venue = Venue {
-        cancel_alls: VecDeque::from([Answer::Refuse("9999"), Answer::Refuse("9999")]),
+        cancels: VecDeque::from([Answer::Silent, Answer::Silent]),
         ..Venue::default()
     };
     play(order_caps(), venue, async |run| {
         run.started().await;
-        run.place(Side::Buy, 100).await;
-        let (mut swept, round) = run.start(SweepEnd::BeforePlaces);
-        let rpc = round.sent[0].rpc;
-        run.until("the refusal noted", |r| r.answered(rpc)).await;
-        for _ in 0..2 {
-            let polled = run.poll(&mut swept);
-            let SweepState::Failed(reject) = &polled.state else {
-                panic!("not failed: {:?}", polled.state);
-            };
-            assert_eq!(reject.kind, RejectKind::Other);
-            assert!(polled.due.is_empty() && polled.resent.is_none());
-        }
-
-        // At Stop the same refusal ends nothing: the sweep waits for the order's end.
-        run.link.borrow_mut().reg().kill(INST_A);
+        let bid = run.place(Side::Buy, 100).await;
+        let ask = run.place(Side::Sell, 110).await;
+        run.link.borrow_mut().reg().disarm(INST_A);
         let (mut stop, round) = run.start(SweepEnd::AtStop);
-        assert_eq!(round.how, How::CancelAll);
+        assert_eq!(round.sent[0].names, [bid, ask]);
         let rpc = round.sent[0].rpc;
-        run.until("the refusal noted", |r| r.answered(rpc)).await;
-        let polled = run.poll(&mut stop);
-        assert_eq!(polled.state, SweepState::Waiting { resend_at: None });
-        run.end_order(0, "expired").await;
-        run.until("the order ended", |r| r.live().is_empty()).await;
-        assert_eq!(run.poll(&mut stop).state, SweepState::Ended);
-        let outcome = stop.sweep.outcome(rpc);
-        assert!(
-            matches!(&outcome, Some(SubmitOutcome::Rejected(r)) if r.kind == RejectKind::Other),
-            "{outcome:?}"
-        );
+        run.until("the batch read", |r| r.kinds().len() == 3).await;
+        // The ask's item refused, the bid's accepted, neither order ended yet.
+        run.push(format!("item|rpc={}|i=1|res=rej|code=9999", rpc.0))
+            .await;
+        run.push(format!("item|rpc={}|i=0|res=ok", rpc.0)).await;
+        run.until("both items noted", |r| {
+            let link = r.link.borrow();
+            let of = |n: &&Note| matches!(n, Note::Outcome { rpc: r, .. } if *r == rpc);
+            link.notes().iter().filter(of).count() == 2
+        })
+        .await;
+        let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+        let state = run.poll(&mut stop).state;
+        assert_eq!(state, SweepState::Waiting { resend_at });
+        // The ask ends: nothing is due, though the bid still rests.
+        run.end_order(1, "expired").await;
+        run.until("the ask ended", |r| r.live() == [bid]).await;
+        let state = run.poll(&mut stop).state;
+        assert_eq!(state, SweepState::Waiting { resend_at: None });
     });
 }
 
@@ -2316,7 +2413,7 @@ fn an_order_whose_cancel_came_back_unknown_is_cancelled_again_by_name() {
 }
 
 #[test]
-fn before_places_a_refusal_of_a_cancel_not_the_sweeps_fails_nothing() {
+fn before_places_a_refusal_of_a_cancel_not_the_sweeps_makes_the_resend_due_until_the_end() {
     // The bid's own cancel, the consumer's, and the sweep's cancel-all are held.
     let venue = Venue {
         cancels: VecDeque::from([Answer::Silent]),
@@ -2334,15 +2431,17 @@ fn before_places_a_refusal_of_a_cancel_not_the_sweeps_fails_nothing() {
         let all = round.sent[0].rpc;
         run.until("the cancel-all read", |r| r.kinds().len() == 3)
             .await;
-        // The consumer's cancel refused for a reason neither its rate nor its order's end: the
-        // consumer judges it, and the sweep waits on.
+        // The consumer's cancel refused for a reason neither its rate nor its order's end, the
+        // order resting: the cancel of everything is due again after the wait, whoever sent it.
         run.push(format!("item|rpc={}|i=0|res=rej|code=9999", cancel.0))
             .await;
         run.until("the refusal noted", |r| r.answered(cancel)).await;
         let polled = run.poll(&mut swept);
-        assert_eq!(polled.state, SweepState::Waiting { resend_at: None });
+        let resend_at = Some(MonoNs(run.now().0 + ns(WAIT)));
+        assert_eq!(polled.state, SweepState::Waiting { resend_at });
         assert!(polled.resent.is_none());
         assert_eq!(swept.sweep.outcome(cancel), None);
+        assert_eq!(refusal(&swept), Some(RejectKind::Other));
 
         // The cancel-all answered and the bid ended: the sweep ends, the market taking places.
         run.push(format!("item|rpc={}|i=0|res=ok", all.0)).await;
