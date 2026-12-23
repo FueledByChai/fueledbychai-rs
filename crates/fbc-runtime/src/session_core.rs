@@ -2222,7 +2222,8 @@ mod tests {
             started.expect("an HTTP effect")
         };
         let answers = async || {
-            let (mut stream, _) = server.accept().await.unwrap();
+            let accept = tokio::time::timeout(Duration::from_secs(10), server.accept());
+            let (mut stream, _) = accept.await.expect("a connection").unwrap();
             assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
             let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
             stream.write_all(answer).await.unwrap();

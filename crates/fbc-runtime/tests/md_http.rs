@@ -700,7 +700,8 @@ async fn requests_one_after_another_go_on_a_kept_connection() {
 
 /// The next request the server read.
 async fn came(posts: &mut Posts) -> Post {
-    match posts.next().await {
+    let next = tokio::time::timeout(Duration::from_secs(10), posts.next());
+    match next.await.expect("a request") {
         Came::Post(post) => post,
         Came::Closed(bytes) => panic!("closed after {bytes} bytes"),
     }
