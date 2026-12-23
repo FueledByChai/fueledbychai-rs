@@ -357,9 +357,10 @@ impl Sweep {
     }
 
     /// The latest refusal by the venue of a cancel on the sweep's market, whoever sent it, that was
-    /// not for its rate, `AlreadyTerminal` or `NotFound`: why a sweep still waiting has not ended,
-    /// for the consumer that bounds its wait (decision 0192 item 4). Kept once the cancel is sent
-    /// again, and after the sweep ended.
+    /// not for its rate, `AlreadyTerminal` or `NotFound`: what the consumer that bounds its wait
+    /// reads of why the sweep has not ended (decision 0192 item 4). Kept once the cancel is sent
+    /// again, once its order ended, and after the sweep ended, so it may not be what a sweep still
+    /// waiting waits for: a cancel not answered yet, say.
     pub fn refusal(&self) -> Option<&Reject> {
         self.refusal.as_ref()
     }

@@ -1455,6 +1455,45 @@ fn no_cancel_is_sent_again_for_an_order_whose_end_came_before_or_after_its_refus
 }
 
 #[test]
+fn a_place_or_another_markets_cancel_refused_is_not_the_sweeps_refusal() {
+    // The sweep's cancel-all and the consumer's cancel on INST_B are held.
+    let venue = Venue {
+        cancels: VecDeque::from([Answer::Silent]),
+        cancel_alls: VecDeque::from([Answer::Silent]),
+        two_markets: true,
+        ..Venue::default()
+    };
+    play(order_caps(), venue, async |run| {
+        run.started().await;
+        run.started_b();
+        run.place(Side::Buy, 100).await;
+        let other = run.place_on(INST_B, Side::Buy, 100).await;
+        let (mut swept, round) = run.start(SweepEnd::BeforePlaces);
+        let all = round.sent[0].rpc;
+        lock(&run.venue).hold_acks = true;
+        let ask = run.mint.mint().unwrap();
+        let place = run.place_as(ask, Side::Sell, 110).await;
+        let cancel_b = run.cancel(other);
+        run.until("all read", |r| r.kinds().len() == 5).await;
+        for rpc in [place, cancel_b] {
+            run.push(format!("item|rpc={}|i=0|res=rej|code=9999", rpc.0))
+                .await;
+            run.until("the refusal noted", |r| r.answered(rpc)).await;
+            let state = run.poll(&mut swept).state;
+            assert_eq!(state, SweepState::Waiting { resend_at: None });
+            assert_eq!(refusal(&swept), None);
+        }
+        // Its own cancel-all refused the same way is.
+        run.push(format!("item|rpc={}|i=0|res=rej|code=9999", all.0))
+            .await;
+        run.until("the refusal noted", |r| r.answered(all)).await;
+        run.poll(&mut swept);
+        let kind = fbc_conformance::toy::reject_kind("9999");
+        assert_eq!(refusal(&swept), Some(kind));
+    });
+}
+
+#[test]
 fn a_refused_item_of_a_batch_makes_the_resend_due_for_its_own_order_alone() {
     let venue = Venue {
         cancels: VecDeque::from([Answer::Silent, Answer::Silent]),
