@@ -279,6 +279,17 @@ impl Answers {
     }
 }
 
+/// What a cancel that came back not sent was to end.
+#[derive(Debug)]
+struct Unsent {
+    /// The order it names, or `None` for every order on the market (a cancel-all, or a cancel of
+    /// the sweep's not handed over).
+    order: Option<ClientOrderId>,
+    /// Whether it waits before the cancel of everything is sent again: its authorization was not
+    /// what stopped it.
+    paced: bool,
+}
+
 /// One sweep of a market's orders of ours (module documentation).
 #[derive(Debug)]
 pub struct Sweep {
@@ -290,14 +301,10 @@ pub struct Sweep {
     answers: HashMap<RpcId, Answers>,
     /// A cancel on its market was refused for its rate since the last cancel of everything.
     resend_due: bool,
-    /// What each cancel that came back not sent since then was to end: the order it names, or
-    /// `None` for every order on the market (a cancel-all, or one not handed over). Each poll drops
-    /// those whose order ended.
-    unsent: Vec<Option<ClientOrderId>>,
-    /// One of them waits before the cancel of everything is sent again: its authorization was not
-    /// what stopped it.
-    paced: bool,
-    /// When that wait ends, from the first poll that found it.
+    /// What each cancel that came back not sent since then was to end. Each poll drops those whose
+    /// order ended.
+    unsent: Vec<Unsent>,
+    /// When the wait of those that wait ends, from the first poll that found one.
     resend_from: Option<MonoNs>,
     /// Before places, the first refusal that failed it.
     failed: Option<Reject>,
@@ -322,7 +329,6 @@ impl Sweep {
             answers: HashMap::new(),
             resend_due: false,
             unsent: Vec::new(),
-            paced: false,
             resend_from: None,
             failed: None,
         };
@@ -411,39 +417,42 @@ impl Sweep {
         if !self.answers.contains_key(&rpc) && !link.is_cancel_on(rpc, self.inst) {
             return;
         }
+        let paced = reason != NotSentReason::StaleAuthorization;
         let names = link.cids_of(rpc);
-        match item {
-            _ if names.is_empty() => self.unsent.push(None),
-            None => self.unsent.extend(names.into_iter().map(Some)),
-            Some(idx) => self
-                .unsent
-                .extend(names.get(usize::from(idx)).map(|cid| Some(*cid))),
-        }
-        self.paced |= reason != NotSentReason::StaleAuthorization;
+        let orders: Vec<Option<ClientOrderId>> = match item {
+            _ if names.is_empty() => vec![None],
+            None => names.into_iter().map(Some).collect(),
+            Some(idx) => {
+                let named = names.get(usize::from(idx));
+                named.map(|cid| Some(*cid)).into_iter().collect()
+            }
+        };
+        let unsent = orders.into_iter().map(|order| Unsent { order, paced });
+        self.unsent.extend(unsent);
     }
 
     /// A cancel of the sweep's was not handed over: the orders on the market are due again, after
     /// the hold's own wait.
     fn not_handed_over(&mut self) {
-        self.unsent.push(None);
-        self.paced = true;
+        self.unsent.push(Unsent {
+            order: None,
+            paced: true,
+        });
     }
 
     /// Whether the cancel of everything is due again at `now`: an order that ended needs none. The
     /// wait of what waits starts here, at the first poll that finds it.
     fn due(&mut self, link: &Link, hold: &RateHold, now: MonoNs) -> bool {
         let live = link.live_on(self.inst);
-        self.unsent.retain(|cid| match cid {
+        self.unsent.retain(|unsent| match &unsent.order {
             Some(cid) => live.contains(cid),
             None => !live.is_empty(),
         });
-        if self.unsent.is_empty() {
-            self.paced = false;
+        if self.unsent.iter().any(|unsent| unsent.paced) {
+            let ends = MonoNs(now.0.saturating_add(nanos(hold.wait())));
+            self.resend_from.get_or_insert(ends);
+        } else {
             self.resend_from = None;
-        }
-        if self.paced && self.resend_from.is_none() {
-            let ends = now.0.saturating_add(nanos(hold.wait()));
-            self.resend_from = Some(MonoNs(ends));
         }
         self.resend_due || !self.unsent.is_empty()
     }
@@ -507,7 +516,6 @@ impl Sweep {
         if due && waited && !hold.held(now) {
             self.resend_due = false;
             self.unsent.clear();
-            self.paced = false;
             self.resend_from = None;
             polled.resent = Some(self.cancel_everything(link, orders));
             // Due again at once when the round stopped short.
