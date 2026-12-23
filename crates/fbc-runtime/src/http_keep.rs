@@ -371,8 +371,12 @@ mod tests {
 
         /// Accepts a connection and answers the request on it, which is given back open.
         async fn answers(&self) -> TcpStream {
-            let (mut stream, _) = self.server.accept().await.unwrap();
-            read_request(&mut stream).await;
+            let mut stream = soon(async {
+                let (mut stream, _) = self.server.accept().await.unwrap();
+                read_request(&mut stream).await;
+                stream
+            })
+            .await;
             let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
             stream.write_all(answer).await.unwrap();
             stream
@@ -394,6 +398,14 @@ mod tests {
                 .await
                 .is_err()
         }
+    }
+
+    /// What `wait` gives, failing rather than hanging when it does not come.
+    async fn soon<T>(wait: impl Future<Output = T>) -> T {
+        let patience = Duration::from_secs(10);
+        tokio::time::timeout(patience, wait)
+            .await
+            .expect("it never came")
     }
 
     async fn read_request(stream: &mut TcpStream) {
@@ -571,7 +583,7 @@ mod tests {
                 };
                 assert_eq!(sent, want, "{between:?}, {left} left");
                 let mut seen = Vec::new();
-                let _ = stream.read_to_end(&mut seen).await;
+                let _ = soon(stream.read_to_end(&mut seen)).await;
                 assert_eq!(seen, b"", "{between:?}, {left} left");
             }
             assert!(held_back > 0, "{between:?}: no budget held a request back");

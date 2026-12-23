@@ -496,8 +496,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     ones (`src/http_keep.rs`, 0191), as many and for as long idle as the consumer's `HttpKeep` says
     (no default, zeros refused, `HttpKeep::none()` keeping none), emptied as each epoch opens: a
     request takes the one to its origin idle for the shortest time, charged for itself alone, never
-    waits for a busy one but opens another, and leaves a kept one that closed for one new
-    connection, charged then, its deadline kept and its last check asked again, only when no byte of
+    waits for a busy one but opens another, and leaves a kept one on which the server closed or
+    spoke first for one new connection, charged then in the class the request was charged as, its deadline kept and its last check asked again, only when no byte of
     it was written, which the stream beneath TLS says (`src/last_check.rs`); one whose bytes may have
     been written is `Lost` and never made again (`tests/exec_http_orders.rs`, `tests/md_http.rs`,
     unit tests in `src/http_keep.rs`);
@@ -2509,7 +2509,7 @@ holds two of them for one pull request. The rules after the three roles bind all
     limit orders, GTC or IOC, post-only and reduce-only, no amend, batch or cancel-all, cancels and
     queries by venue id alone and never before the acknowledgement, a `DeadMan` timer of 5 s to
     900 s; `exec::limits`: the account's place, risk-reduction and read budgets and the client's
-    frames, and no limit on new connections, since the runtime charges each HTTP request one and
+    frames, and no limit on new connections, since the runtime charges each HTTP request that finds no kept connection one and
     Monaco counts handshakes alone), its two required settings (`exec::FIELDS`: `monaco.leverage`, 1
     to 100, and `monaco.margin_mode`, `isolated` or `cross`), and `MonacoOrders`, which turns a
     place, a cancel, a dead-man refresh or an order query into one HTTP request signed by the
