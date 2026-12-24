@@ -39,7 +39,8 @@ use std::time::Duration;
 
 use args::{Options, Parsed};
 use auth_monaco::{CLIENT_VAR, ChallengeText, KeyIn, OWNER_VAR, SEED_VAR, WALLET_VAR};
-use fbc_core::{MarketLease, VenueFactory, VenueSymbol, dispatch_market_data};
+use fbc_core::{MarketLease, SignedLots, VenueFactory, VenueSymbol, dispatch_market_data};
+use fbc_oms::{ArmRefusal, Leases, PreTradeCaps, Registry};
 use rust_decimal::Decimal;
 use tokio::sync::Notify;
 use venue::{Knobs, Venue};
@@ -1507,6 +1508,99 @@ async fn a_position_found_before_a_seed_stops_the_run() {
         assert!(said.contains("shows a position"), "{said}\n{}", ran.printed);
         assert_eq!(venue.state().places, places, "{}", ran.printed);
         assert_eq!(venue.state().resting(), 0, "{}", ran.printed);
+    }
+}
+
+/// After a restart that failed with its order resting, Stop cancels that order itself, soon, and
+/// waits for nothing it does not need: not a reading of the position, a refresh of the sample's own
+/// session or a seed. The timer, which the run is there to measure, is not what ends it.
+async fn stop_cancels_at_once(knobs: Knobs) {
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--production", "--timer-s", "12"]).await;
+    assert!(!ran.ok, "{}", ran.printed);
+    assert!(ran.printed.contains("FAILED restart"), "{}", ran.printed);
+    let state = venue.state();
+    assert_eq!(state.places, 6, "{}", ran.printed);
+    let last = state.orders.last().expect("the restart's order");
+    assert_eq!(last.reason, Some("USER_REQUESTED"), "{}", ran.printed);
+    // One reading of the position may wait `--wait-s` before Stop, and none after it began.
+    let rested = last.ended.expect("its end") - last.placed;
+    assert!(rested < Duration::from_secs(8), "{rested:?}");
+}
+
+#[tokio::test]
+async fn stop_cancels_where_a_position_is_shown() {
+    let shown = Knobs {
+        position_once: Some(|state| state.places >= 6),
+        ..Knobs::default()
+    };
+    stop_cancels_at_once(shown).await;
+}
+
+#[tokio::test]
+async fn stop_cancels_where_the_samples_session_is_not_refreshed() {
+    let refused = Knobs {
+        refreshes_fail: Some((6, 9)),
+        ..Knobs::default()
+    };
+    stop_cancels_at_once(refused).await;
+}
+
+/// The restart's session never came up, so Stop opens another, which cancels before all else.
+#[tokio::test]
+async fn stop_cancels_on_a_session_it_had_to_open() {
+    let late = Knobs {
+        timer_fails: Some((6, Duration::from_millis(4_500))),
+        position_once: Some(|state| state.places >= 6),
+        ..Knobs::default()
+    };
+    stop_cancels_at_once(late).await;
+}
+
+/// The order's fill is heard while the position list is still behind: the flat seed is refused.
+#[tokio::test]
+async fn stop_cancels_where_a_fill_moved_the_market_before_its_seed() {
+    let moved = Knobs {
+        fills_resting: Some(6),
+        positions_lag: Duration::from_secs(3),
+        ..Knobs::default()
+    };
+    stop_cancels_at_once(moved).await;
+}
+
+/// On production the registry arms no seed but a flat one, which a testnet run's would.
+#[test]
+fn a_production_registry_is_a_probes_and_never_a_testnet_runs() {
+    let start = |production, held| {
+        let reg = Registry::with_caps(PreTradeCaps::new());
+        let mut reg = run::declared(reg, production);
+        reg.seed_position(testnet::INST, SignedLots(held)).unwrap();
+        reg.start(testnet::INST, Leases::default()).unwrap_err()
+    };
+    assert!(matches!(start(true, 5), ArmRefusal::SeededByHand { .. }));
+    // Refused only for the leases this test does not give.
+    for reached in [start(true, 0), start(false, 5)] {
+        assert!(
+            !matches!(reached, ArmRefusal::SeededByHand { .. }),
+            "{reached:?}"
+        );
+    }
+}
+
+/// However an origin is spelled, the first line names whose it is.
+#[test]
+fn an_origin_spelled_otherwise_is_still_named_for_what_it_is() {
+    let dir = Dir::new();
+    let named = |rest: &str, more: &[&str]| {
+        run::whose(&options(line(&dir, rest, "wss://ws.apimonaco.xyz", more)))
+    };
+    for rest in ["https://apimonaco.xyz/", "https://APIMONACO.xyz:443"] {
+        assert_eq!(named(rest, &["--production"]), "Monaco's production");
+    }
+    let test = "https://staging.apimonaco.xyz:443/";
+    assert_eq!(named(test, &[]), "Monaco's testnet");
+    for rest in ["http://127.0.0.1:1", "http://[::1]:1", "https://localhost"] {
+        assert!(named(rest, &["--production"]).contains("stub"), "{rest}");
     }
 }
 

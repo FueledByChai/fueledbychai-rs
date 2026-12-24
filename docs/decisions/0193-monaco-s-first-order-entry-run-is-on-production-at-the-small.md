@@ -39,11 +39,13 @@ seeded by hand arms only in a declared testnet run (0067) or, seeded flat, in a 
 4. **The seed.** The sample builds each production registry with
    `CodProbeRun::owner_supervised_places(market)`, never with `TestnetRun`, and seeds it flat. Before each
    seed it reads the position. If that does not read flat, nothing is seeded, armed or placed, and Stop only
-   cancels. The declaration's own words ask that the account show no open order. Here, on both counts, the
-   market is what is read, since Monaco's timer and the run's lease are for one market: it is read empty
-   before the run's first order, and the registry a restart builds afresh is seeded while the run's own
-   order may rest, which is what that step tests.
-5. **The sample's `--production` flag.** Without it nothing changes. With it the program sets item 2's mode,
+   cancels, waiting for no reading first. This departs from the words of 0140 item 6 and 0148 item 3 in two
+   ways, since Monaco's timer and the run's lease are for one market. They ask that no other process trade
+   the account: the owner confirms it of the market alone (`--sole-trader`). They ask that no order be open
+   on the account: the market alone is read, empty before the run's first order. The registry a restart
+   builds afresh is seeded while the run's own order may rest, which is what that step tests.
+5. **The sample's `--production` flag.** Without it the program runs on testnet as before, but that item 4's
+   reading before each seed and item 6 hold there too. With it the program sets item 2's mode,
    defaults to the production origins, and keeps its leases and its client-id mark apart from the testnet
    runs'. It prints first, on the terminal alone, that the money is real and what both caps are (0113), and
    refuses a `--size` that is not the pair's smallest. A size, a cap and a distance stay required flags.
