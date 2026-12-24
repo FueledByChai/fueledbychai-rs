@@ -180,6 +180,16 @@ impl Ran {
         let rest = &self.report[at + from.len()..];
         rest.split("\n#").next().expect("a part")
     }
+
+    /// The table's row of `list`: the comparisons it missed, and the longest it was behind, in ms.
+    fn lag(&self, list: &str) -> (u64, u64) {
+        let mut rows = self.report.lines();
+        let row = rows.find(|l| l.starts_with(&format!("| {list} |")));
+        let row = row.unwrap_or_else(|| panic!("no row {list}:\n{}", self.report));
+        let cell = |n: usize| row.split('|').nth(n).expect("a cell").trim();
+        let number = |n: usize| cell(n).trim_end_matches(" ms").parse().expect("a number");
+        (number(3), number(4))
+    }
 }
 
 /// How many runs go on at once: their timers are real, so a machine too busy to answer them in time
@@ -433,6 +443,15 @@ async fn a_list_behind_for_longer_than_the_wait_is_a_failure_and_not_a_cancel() 
     let rest = ran.step("rest");
     assert!(rest.contains("did not agree with the stream"), "{rest}");
     assert!(rest.contains("a cancel was answered"), "{rest}");
+    let row = ran.report.lines().find(|l| l.starts_with("| open orders"));
+    let took = row
+        .expect("a row")
+        .split('|')
+        .nth(4)
+        .expect("a cell")
+        .trim();
+    let took: u64 = took.trim_end_matches(" ms").parse().expect("a time");
+    assert!((3_000..5_000).contains(&took), "{took}");
     assert_eq!(venue.state().resting(), 0, "{}", ran.printed);
 }
 
@@ -740,6 +759,10 @@ async fn an_order_by_hand_the_timer_left_is_told() {
     assert!(step.contains("by hand is not shown ended"), "{step}");
     assert!(step.contains("FAILED: the timer is not shown"), "{step}");
     assert!(ran.report.contains("- cancel the order you placed by hand"));
+    assert!(
+        step.contains("filled is not known: nothing more is placed"),
+        "{step}"
+    );
     assert_eq!(venue.state().places, 4, "{}", ran.printed);
 }
 
@@ -801,12 +824,79 @@ async fn a_position_list_behind_for_a_little_longer_than_the_wait_is_a_failure()
     assert_eq!(venue.state().position(), Decimal::ZERO);
 }
 
+/// An order that was to rest filled in part, heard by the session or read after the timer: the run
+/// goes on to no other order, and the position is told.
+#[tokio::test]
+async fn an_order_to_rest_that_filled_ends_the_steps() {
+    let heard = Knobs {
+        fills_resting: Some(3),
+        ..Knobs::default()
+    };
+    let unheard = Knobs {
+        fills_unheard: true,
+        ..Knobs::default()
+    };
+    for (knobs, places) in [(heard, 3), (unheard, 4)] {
+        let venue = Venue::start(knobs).await;
+        let ran = go(&venue, None, &[]).await;
+        assert!(!ran.ok);
+        let step = ran.step("timer-1");
+        assert!(step.contains("filled: nothing more is placed"), "{step}");
+        assert_eq!(venue.state().places, places, "{}", ran.printed);
+        assert!(ran.step("stop").contains("a position is left"));
+        assert_eq!(venue.state().resting(), 0, "{}", ran.printed);
+    }
+}
+
+/// A member Monaco adds is passed over, and named once at WARN, never one that could be an id.
+#[tokio::test]
+async fn a_member_added_is_named_once_and_passed_over() {
+    static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            let line = format!("{} {}", record.level(), record.args());
+            LINES.lock().unwrap().push(line);
+        }
+        fn flush(&self) {}
+    }
+    log::set_logger(&Capture).expect("no other logger in this test binary");
+    log::set_max_level(log::LevelFilter::Warn);
+    let knobs = Knobs {
+        added_members: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &[]).await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    let lines = LINES.lock().unwrap();
+    for (name, place) in [
+        ("addedLater", "the order book"),
+        ("addedLater", "an order read by its id"),
+        ("<a name not shown>", "an order read by its id"),
+    ] {
+        let said =
+            format!("WARN Monaco sent a member the sample does not read, `{name}` in {place};");
+        let times = lines.iter().filter(|l| l.starts_with(&said)).count();
+        assert_eq!(times, 1, "{said}\n{lines:#?}");
+    }
+    assert!(!lines.iter().any(|l| l.contains("5a5a5a5a")), "{lines:#?}");
+}
+
 /// The trade list says what the order that takes filled, so while it is behind the stream does not:
 /// both lists are timed from the answer all the same.
 #[tokio::test]
 async fn both_lists_behind_for_longer_than_the_wait_are_failures() {
+    // Past one wait of 4 s, and past two.
+    tokio::join!(both_behind(6), both_behind(10));
+}
+
+async fn both_behind(lag_s: u64) {
     let knobs = Knobs {
-        lists_lag: Duration::from_secs(6),
+        lists_lag: Duration::from_secs(lag_s),
         flatten_of_three: true,
         ..Knobs::default()
     };
@@ -814,15 +904,93 @@ async fn both_lists_behind_for_longer_than_the_wait_are_failures() {
     let ran = go(&venue, Some("BEGIN reconnect"), &["--allow-fill", "10"]).await;
     assert!(ran.step("fill").contains("FAILED: "), "{}", ran.report);
     assert!(ran.step("fill").contains("flat again"), "{}", ran.report);
-    for list in ["| position", "| trades"] {
-        let row = ran.report.lines().find(|l| l.starts_with(list));
-        let cells: Vec<&str> = row.expect("a row").split('|').map(str::trim).collect();
+    for list in ["position", "trades"] {
+        let (missed, longest) = ran.lag(list);
         // The order that takes and the flatten.
-        assert_eq!(cells[3], "2", "{cells:?}\n{}", ran.printed);
-        let took: u64 = cells[4].trim_end_matches(" ms").parse().expect("a time");
-        assert!((5_500..8_000).contains(&took), "{cells:?}");
+        assert_eq!(missed, 2, "{list}\n{}", ran.printed);
+        let least = lag_s * 1_000 - 500;
+        assert!(
+            (least..least + 3_000).contains(&longest),
+            "{list} {longest}"
+        );
     }
     left_clean(&venue, &ran);
+}
+
+/// A fill never told in three waits: the step fails, and the position is the owner's to close.
+#[tokio::test]
+async fn fills_never_told_fail_the_step() {
+    let knobs = Knobs {
+        lists_lag: Duration::from_secs(60),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--allow-fill", "10", "--wait-s", "2"]).await;
+    assert!(
+        ran.step("fill").contains("its fills were not heard"),
+        "{}",
+        ran.report
+    );
+    assert!(
+        ran.step("stop").contains("a position is left"),
+        "{}",
+        ran.report
+    );
+}
+
+/// How long the order list goes on showing the owner's order after its end: within the wait, past
+/// it, and past the longest Monaco's lists are known to lag.
+#[tokio::test]
+async fn the_wait_for_the_order_by_hand_to_leave_the_list_is_its_lag() {
+    tokio::join!(
+        hand_listed(2, 0, 6),
+        hand_listed(6, 1, 6),
+        hand_listed(17, 1, 4)
+    );
+}
+
+async fn hand_listed(listed_s: u64, misses: u64, places: usize) {
+    let knobs = Knobs {
+        hand_after: Some(4),
+        hand_listed: Duration::from_secs(listed_s),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--by-hand", "20"]).await;
+    assert_eq!(ran.ok, misses == 0, "{}\n{}", ran.printed, ran.report);
+    let (missed, longest) = ran.lag("open orders");
+    assert_eq!(missed, misses, "{}", ran.report);
+    let least = listed_s.min(14) * 1_000 - 1_000;
+    assert!(
+        (least..least + 3_000).contains(&longest),
+        "{listed_s} {longest}"
+    );
+    let step = ran.step("timer-1");
+    assert_eq!(
+        step.contains("still shows the order placed by hand"),
+        listed_s > 14,
+        "{step}"
+    );
+    assert_eq!(venue.state().places, places, "{}", ran.printed);
+}
+
+/// The owner's order filled before any list showed it: the position says so.
+#[tokio::test]
+async fn a_position_from_an_order_never_listed_ends_the_steps() {
+    let knobs = Knobs {
+        hand_after: Some(4),
+        hand_fills: true,
+        hand_never_listed: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--by-hand", "10"]).await;
+    let step = ran.step("timer-2");
+    assert!(
+        step.contains("a position is held: nothing more is placed"),
+        "{step}"
+    );
+    assert_eq!(venue.state().places, 4, "{}", ran.printed);
 }
 
 /// Only a cancel for the timer's reason is the timer's, and only a status Monaco documents an end.
@@ -848,20 +1016,6 @@ fn how_an_order_ended_is_read_from_what_monaco_documents() {
             "{stands:?}"
         );
     }
-}
-
-/// The order list still shows the owner's order after its end: the next session waits for it.
-#[tokio::test]
-async fn an_order_by_hand_still_listed_holds_back_the_next_session() {
-    let knobs = Knobs {
-        hand_after: Some(4),
-        orders_lag: Duration::from_secs(2),
-        ..Knobs::default()
-    };
-    let venue = Venue::start(knobs).await;
-    let ran = go(&venue, None, &["--by-hand", "20"]).await;
-    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
-    left_clean(&venue, &ran);
 }
 
 #[tokio::test]
