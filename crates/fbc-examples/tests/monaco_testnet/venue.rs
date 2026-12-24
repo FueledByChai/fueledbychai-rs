@@ -55,6 +55,16 @@ pub struct Knobs {
     pub timer_reason: Option<&'static str>,
     /// Each new socket is sent the ends of the orders before it.
     pub replays: bool,
+    /// The position and trade lists show nothing until this long after the timer's time came.
+    pub lists_wait_the_timer: Option<Duration>,
+    /// No order is in the list, ever.
+    pub hidden_orders: bool,
+    /// The list is refused once the timer has ended an order.
+    pub orders_fail: bool,
+    /// The order list says that its count is capped.
+    pub capped_orders: bool,
+    /// Once the run has placed the first, this many reads of the order book are refused.
+    pub books_fail: Option<(usize, usize)>,
     /// The first challenge is answered 500.
     pub first_challenge_fails: bool,
     /// The order list says that there is one more order than it lists.
@@ -109,6 +119,8 @@ pub struct State {
     /// Each position the account had, and since when.
     positions: Vec<(Instant, Decimal)>,
     deadline: Option<Instant>,
+    /// When the timer's time last came.
+    due: Option<Instant>,
     /// How many places arrived.
     pub places: usize,
     /// How often the timer was set, and how often it fired with an order to cancel.
@@ -139,6 +151,12 @@ impl State {
             .rev()
             .filter(|(since, _)| *since <= at);
         then.next().map_or(Decimal::ZERO, |(_, p)| *p)
+    }
+
+    /// Whether the position and trade lists are kept back now.
+    fn kept_back(&self) -> bool {
+        let after = self.knobs.lists_wait_the_timer;
+        after.is_some_and(|after| self.due.is_none_or(|due| due.elapsed() < after))
     }
 
     fn ask(&self) -> &'static str {
@@ -265,6 +283,7 @@ fn fire(state: &mut State, push: &Pushes) {
         return;
     }
     state.deadline = None;
+    state.due = Some(Instant::now());
     let left = |o: &&Order| o.cid.is_none() && state.knobs.hand_survives;
     let resting = state.orders.iter().filter(|o| o.ended.is_none());
     let resting = resting.filter(|o| !left(o));
@@ -370,6 +389,14 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
         ok(fixture("rest", page))
     });
     route(Method::GET, "/api/v1/orderbook/{id}", |state, _, _| {
+        let places = state.places;
+        if let Some((from, left)) = &mut state.knobs.books_fail
+            && places >= *from
+            && *left > 0
+        {
+            *left -= 1;
+            return refused(500, "INTERNAL_ERROR", None);
+        }
         let ask = state.ask();
         let level = |price: &str| json!([{"price": price, "quantity": "1"}]);
         ok(
@@ -394,20 +421,30 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
             .silent_place
             .filter(|_| state.knobs.hidden_place);
         let hidden = hidden.map(order_id);
+        if state.knobs.orders_fail && state.fired > 0 {
+            return refused(500, "INTERNAL_ERROR", None);
+        }
+        let none = state.knobs.hidden_orders;
         let shown = |o: &&Order| {
-            o.placed <= then && o.ended.is_none_or(|at| at > then) && Some(&o.id) != hidden.as_ref()
+            !none
+                && o.placed <= then
+                && o.ended.is_none_or(|at| at > then)
+                && Some(&o.id) != hidden.as_ref()
         };
         let rows = state.orders.iter().filter(shown);
         let rows: Vec<Value> = rows.map(|o| row(o, "SUBMITTED", None)).collect();
         let total = rows.len() + usize::from(state.knobs.short_orders);
-        ok(json!({"total": total, "orders": rows, "nextPageToken": "made-up/1=="}))
+        let capped = state.knobs.capped_orders;
+        ok(
+            json!({"total": total, "totalCapped": capped, "orders": rows, "nextPageToken": "made-up/1=="}),
+        )
     });
     route(Method::GET, "/api/v1/positions", |state, _, _| {
         let held = state.position_at(before(state.knobs.lists_lag.max(state.knobs.positions_lag)));
         if state.knobs.second_positions {
             return ok(json!({"positions": [], "more": [{}]}));
         }
-        if held.is_zero() {
+        if held.is_zero() || state.kept_back() {
             return ok(json!({"positions": []}));
         }
         let mut list = private("positions_list");
@@ -433,7 +470,7 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
                 found.filter(|v| !v.is_empty())
             };
             // One page holds every trade; the next proves it by holding none.
-            if value("pageToken=").is_some() {
+            if value("pageToken=").is_some() || state.kept_back() {
                 return ok(json!({"trades": []}));
             }
             let (then, order) = (before(state.knobs.lists_lag), value("orderId="));
@@ -563,7 +600,10 @@ fn place(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Http
                 "remaining_quantity": "0", "trades_count": parts,
                 "average_fill_price": price.to_string()}),
         );
-        let _ = push.send(("orders", filled));
+        let heard = !(silent && state.knobs.unheard_place);
+        if heard {
+            let _ = push.send(("orders", filled));
+        }
         let by = if buys { order.qty } else { -order.qty };
         let was = state.position();
         let held = was + by;
@@ -581,7 +621,9 @@ fn place(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Http
             json!({"side": if shown > Decimal::ZERO { "LONG" } else { "SHORT" },
                 "size": shown.abs().to_string(), "version": version}),
         );
-        let _ = push.send(("positions", position));
+        if heard {
+            let _ = push.send(("positions", position));
+        }
         result = json!({"tradesCount": parts, "totalFilled": whole, "remainingQuantity": "0",
             "averageFillPrice": price.to_string(), "status": "FILLED"});
     }

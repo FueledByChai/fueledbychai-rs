@@ -72,6 +72,8 @@ const POLL: Duration = Duration::from_millis(250);
 const RESYNC_AGAIN: Duration = Duration::from_secs(2);
 /// How long Monaco's order snapshot may lag, as the adapter's caps declare it.
 const SNAPSHOT_LAG: Duration = Duration::from_secs(10);
+/// The wait before a failed read of the order book is made again.
+const READ_AGAIN: Duration = Duration::from_millis(500);
 /// How long a socket just opened is listened to for what Monaco replays.
 const REPLAY: Duration = Duration::from_secs(2);
 /// The reason Monaco gives for an order its timer cancelled.
@@ -739,9 +741,14 @@ impl<'a> Run<'a> {
     /// Places one order of the run's size at `px` and waits for its answer. One never answered
     /// ends the steps: it may rest, and is not sent again.
     async fn place(&mut self, side: Side, px: Ticks, how: How, qty: Lots) -> Did<Placed> {
-        self.halted()?;
         self.admitted(side, px, qty)?;
         let cid = self.mint().await?;
+        // Nothing waits from here to the send. A position is not left half way because the owner
+        // pressed Ctrl-C, but none is opened after they did.
+        self.halted()?;
+        if how == How::Take {
+            self.steady = true;
+        }
         let taking = how != How::PostOnly;
         let order = NewOrder {
             cid,
@@ -862,11 +869,28 @@ impl<'a> Run<'a> {
         .await
     }
 
+    /// The touch read now. A read that fails, for want of room in the run's own rate limits say,
+    /// is made again for `--wait-s`: a position may be waiting on it to be closed.
     async fn touch(&mut self) -> Did<Touch> {
+        let until = Instant::now() + self.opts.wait;
+        loop {
+            let why = match self.touch_now().await {
+                Ok(touch) => {
+                    self.mark = touch.ask;
+                    return Ok(touch);
+                }
+                Err(why) => why,
+            };
+            if Instant::now() >= until {
+                return Err(why.into());
+            }
+            self.pause(READ_AGAIN).await?;
+        }
+    }
+
+    async fn touch_now(&mut self) -> Result<Touch, String> {
         self.reader.renew(RENEW).await?;
-        let touch = self.market().touch().await?;
-        self.mark = touch.ask;
-        Ok(touch)
+        self.market().touch().await
     }
 
     /// Whether both USD caps admit an order of `qty` on `side` at `px` now. The registry holds
@@ -991,11 +1015,13 @@ impl<'a> Run<'a> {
     /// A list counts as behind only when a reading showed it so: one not made, for want of room in
     /// the run's own rate limits say, tells nothing of Monaco's lists.
     async fn compare(&mut self) -> Did {
-        self.reader.renew(RENEW).await?;
+        // A renewal that fails ends nothing here, where a position may be held: the reads say.
+        let renewed = self.reader.renew(RENEW).await;
         let began = self.since.take().unwrap_or_else(Instant::now);
         let until = Instant::now() + self.opts.wait;
         let mut left = vec!["open orders", "position", "trades"];
-        let (mut why, mut behind) = (String::new(), BTreeSet::new());
+        let why = renewed.err().map(|e| format!(" ({e})"));
+        let (mut why, mut behind) = (why.unwrap_or_default(), BTreeSet::new());
         while !left.is_empty() && Instant::now() < until {
             let mut still = Vec::new();
             for list in left {
@@ -1099,8 +1125,6 @@ impl<'a> Run<'a> {
             self.report.begin("fill");
             match self.opts.allow_fill {
                 Some(bps) => {
-                    // A position is not left half way because the owner pressed Ctrl-C.
-                    self.steady = true;
                     let filled = self.fill(bps).await;
                     self.steady = false;
                     filled?;
@@ -1215,10 +1239,15 @@ impl<'a> Run<'a> {
         if self.state(placed.cid).is_some_and(|s| !s.is_terminal()) {
             self.cancel(placed.cid).await?;
         }
-        match self.link.borrow().registry().inventory(INST) {
-            SignedLots(0) => Ok(()),
-            _ => Err("a post-only order traded as it crossed".into()),
+        // Nothing more is placed until every fill Monaco's count states is known.
+        let what = "the end and the fills of the order that crossed were not heard";
+        self.ended(placed.cid, what).await?;
+        let link = self.link.borrow();
+        let filled = link.registry().get(placed.cid).map(|r| r.cum_fills());
+        if filled != Some(Lots::ZERO) {
+            return Err("a post-only order traded as it crossed".into());
         }
+        Ok(())
     }
 
     /// An IOC that takes, then reduce-only IOCs until the position is flat.
@@ -1773,7 +1802,12 @@ impl<'a> Run<'a> {
         };
         match flat {
             Some(true) => self.report.fact(format_args!(
-                "the last read shows no position, and what this run's orders filled comes to none"
+                "the last read shows no position, {}",
+                if self.doubt || self.over.len() < self.vids.len() {
+                    "though not every order of ours could be read by its id"
+                } else {
+                    "and what this run's orders filled comes to none"
+                }
             )),
             _ => {
                 self.report.fail(match flat {
