@@ -78,6 +78,16 @@ pub struct Knobs {
     pub flatten_of_three: bool,
     /// How long the end of an order placed by hand is behind when read by its id.
     pub hand_end_lag: Duration,
+    /// The order of this place fills in part a moment after it came to rest.
+    pub fills_resting: Option<usize>,
+    /// The orders the timer cancels had filled in part, which no socket said.
+    pub fills_unheard: bool,
+    /// An order read by its id and the order book have members added.
+    pub added_members: bool,
+    /// How long the order list shows an order placed by hand after its end.
+    pub hand_listed: Duration,
+    /// The order placed by hand fills in part before it is listed at all.
+    pub hand_never_listed: bool,
     /// The first challenge is answered 500.
     pub first_challenge_fails: bool,
     /// The order list says that there is one more order than it lists.
@@ -263,7 +273,9 @@ impl Venue {
             async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    fire(&mut state.lock().unwrap(), &push);
+                    let mut state = state.lock().unwrap();
+                    trade(&mut state, &push);
+                    fire(&mut state, &push);
                 }
             }
         });
@@ -289,6 +301,45 @@ impl Venue {
     }
 }
 
+/// The part of a resting order that trades, a moment after it came to rest.
+fn trade(state: &mut State, push: &Pushes) {
+    let id = state.knobs.fills_resting.map(order_id);
+    let due = |o: &&mut Order| {
+        Some(&o.id) == id.as_ref()
+            && o.filled.is_zero()
+            && o.placed.elapsed() > Duration::from_millis(200)
+    };
+    let Some(order) = state.orders.iter_mut().find(due) else {
+        return;
+    };
+    let part: Decimal = "0.0004".parse().unwrap();
+    order.filled = part;
+    order.status = "PARTIALLY_FILLED";
+    let order = order.clone();
+    let price = order.price.to_string();
+    state.trades.push(Trade {
+        order: order.id.clone(),
+        side: order.side.clone(),
+        price: order.price,
+        qty: part,
+        at: Instant::now(),
+        wall: now(),
+    });
+    let version = state.version();
+    let filled = event(
+        "order_maker_fill",
+        &order,
+        version,
+        json!({"trade_id": trade_id(state.trades.len() - 1), "execution_price": price,
+            "executed_at": now(), "filled_quantity": part.to_string(),
+            "last_fill_quantity": part.to_string(),
+            "remaining_quantity": (order.qty - part).to_string(), "average_fill_price": price}),
+    );
+    let _ = push.send(("orders", filled));
+    let held = state.position() + part;
+    state.positions.push((Instant::now(), held));
+}
+
 /// The timer, when its time has come: every order on the market ends, whoever placed it.
 fn fire(state: &mut State, push: &Pushes) {
     let early = state.knobs.early_timer;
@@ -305,6 +356,13 @@ fn fire(state: &mut State, push: &Pushes) {
     let ids: Vec<(String, Option<&'static str>)> = ids.collect();
     state.fired += usize::from(!ids.is_empty());
     for (id, reason) in ids {
+        if state.knobs.fills_unheard {
+            let part: Decimal = "0.0004".parse().unwrap();
+            let order = state.orders.iter_mut().find(|o| o.id == id);
+            order.expect("listed above").filled = part;
+            let held = state.position() + part;
+            state.positions.push((Instant::now(), held));
+        }
         let event = state.end(&id, reason.unwrap_or("CANCEL_ALL_AFTER"));
         if let (Some(event), false) = (event, state.knobs.quiet_timer) {
             let _ = push.send(("orders", event));
@@ -422,10 +480,12 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
         }
         let ask = state.ask();
         let level = |price: &str| json!([{"price": price, "quantity": "1"}]);
-        ok(
-            json!({"data": {"bids": level(BID), "asks": level(ask), "bestBid": BID,
-            "bestAsk": ask}, "bookSeq": 1}),
-        )
+        let mut book = json!({"data": {"bids": level(BID), "asks": level(ask), "bestBid": BID,
+            "bestAsk": ask}, "bookSeq": 1});
+        if state.knobs.added_members {
+            change(&mut book, json!({"addedLater": 1}));
+        }
+        ok(book)
     });
     route(Method::POST, "/api/v1/orders", place);
     route(Method::POST, "/api/v1/orders/cancel", cancel);
@@ -441,7 +501,13 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
             {
                 ok(row(order, "SUBMITTED", None))
             }
-            Some(order) => ok(row(order, order.status, order.reason)),
+            Some(order) => {
+                let mut row = row(order, order.status, order.reason);
+                if state.knobs.added_members {
+                    change(&mut row, json!({"addedLater": 1, "5a5a5a5a5a5a": 2}));
+                }
+                ok(row)
+            }
             None => refused(404, "NOT_FOUND", Some("ORDER_NOT_FOUND")),
         }
     });
@@ -457,6 +523,13 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
         }
         let none = state.knobs.hidden_orders;
         let shown = |o: &&Order| {
+            let listed = state.knobs.hand_listed;
+            if o.cid.is_none() && state.knobs.hand_never_listed {
+                return false;
+            }
+            if o.cid.is_none() && o.ended.is_some_and(|at| at.elapsed() < listed) {
+                return true;
+            }
             !none
                 && o.placed <= then
                 && o.ended.is_none_or(|at| at > then)

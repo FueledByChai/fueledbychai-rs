@@ -74,13 +74,19 @@ impl Report {
         }
     }
 
-    /// The current step's outcome. The first failure stands.
+    /// The current step's outcome. The first failure stands, and what ended the step after it is
+    /// told beside it.
     pub fn end(&mut self, came: Came) {
         let Some(step) = self.steps.last_mut() else {
             return;
         };
-        if !matches!(step.came, Some(Came::Failed(_))) {
-            step.came = Some(came);
+        match (&step.came, came) {
+            (Some(Came::Failed(_)), Came::Failed(why)) => {
+                self.lines.line(format_args!("PROBLEM {why}"));
+                step.facts.push(format!("then the steps ended: {why}"));
+            }
+            (Some(Came::Failed(_)), _) => {}
+            (_, came) => step.came = Some(came),
         }
         let ms = self.lines.t0.elapsed().as_millis();
         let name = step.name;

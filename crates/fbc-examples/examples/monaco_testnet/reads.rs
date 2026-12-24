@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use fbc_core::{InstrumentSpec, Lots, PxExact, SignedLots, Ticks, VenueNativeId};
@@ -169,6 +170,9 @@ impl Market<'_> {
             return Ok(None);
         }
         let row: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+        if answer.status == 200 {
+            name_others("an order read by its id", &row, &ORDER);
+        }
         let status = row["status"].as_str().filter(|_| answer.status == 200);
         let status = status.ok_or_else(|| format!("the read of an order: {}", answer.status))?;
         let filled = self.lots(&row, "filledQuantity")?;
@@ -190,6 +194,7 @@ impl Market<'_> {
             self.pair()
         );
         let book = self.json("the order book", &path).await?;
+        name_others("the order book", &book, &BOOK);
         let best = |side: &str| -> Result<Ticks, String> {
             let price = book["data"][side][0]["price"].as_str();
             let price = price.ok_or_else(|| format!("the order book has no {side}"))?;
@@ -202,6 +207,98 @@ impl Market<'_> {
             return Err("the order book is crossed".to_owned());
         }
         Ok(Touch { bid, ask })
+    }
+}
+
+/// The members Monaco documents of an order read by its id.
+const ORDER: [&str; 50] = [
+    "id",
+    "tradingPairId",
+    "orderType",
+    "side",
+    "price",
+    "quantity",
+    "filledQuantity",
+    "averageFillPrice",
+    "status",
+    "tradingMode",
+    "timeInForce",
+    "createdAt",
+    "updatedAt",
+    "expirationDate",
+    "applicationTakerFee",
+    "monacoTakerFee",
+    "monacoMakerRebate",
+    "totalTakerFees",
+    "takerTotalPayment",
+    "makerTotalReceipt",
+    "marginAccountId",
+    "positionSide",
+    "leverage",
+    "reduceOnly",
+    "positionId",
+    "quantityRaw",
+    "filledQuantityRaw",
+    "remainingQuantity",
+    "remainingQuantityRaw",
+    "clientOrderId",
+    "cancelledAt",
+    "filledAt",
+    "expiredAt",
+    "submittedAt",
+    "acknowledgedAt",
+    "triggerPrice",
+    "quoteVolume",
+    "applicationId",
+    "parentOrderId",
+    "batchId",
+    "terminalReason",
+    "postOnly",
+    "version",
+    "selfTradePreventionMode",
+    "conditionalOrderId",
+    "origin",
+    "placementTakerFeeBps",
+    "placementMakerFeeBps",
+    "rfqId",
+    "rfqQuoteId",
+];
+
+/// The members Monaco documents of an order book's answer.
+const BOOK: [&str; 12] = [
+    "baseDecimals",
+    "baseToken",
+    "data",
+    "eventType",
+    "symbol",
+    "tradingPairId",
+    "quoteDecimals",
+    "quoteToken",
+    "sequenceNumber",
+    "timestamp",
+    "tradingMode",
+    "bookSeq",
+];
+
+/// Names once at WARN each member of `answer`, what `place` says, that is not in `known`: it is
+/// passed over (decision 0186). The adapter names those of the lists, which it reads too. A name
+/// is written only when it is letters and underscores, since any other could be an id.
+fn name_others(place: &'static str, answer: &Value, known: &[&str]) {
+    static SEEN: Mutex<BTreeSet<(&'static str, String)>> = Mutex::new(BTreeSet::new());
+    let members = answer.as_object().into_iter().flat_map(|all| all.keys());
+    for name in members.filter(|name| !known.contains(&name.as_str())) {
+        let plain = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+        let shown = match name.len() {
+            1..=40 if name.bytes().all(plain) => name,
+            _ => "<a name not shown>",
+        };
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() < 256 && seen.insert((place, shown.to_owned())) {
+            log::warn!(
+                "Monaco sent a member the sample does not read, `{shown}` in {place}; it is passed \
+                 over (decision 0186)"
+            );
+        }
     }
 }
 

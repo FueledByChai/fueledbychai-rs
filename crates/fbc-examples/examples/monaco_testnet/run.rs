@@ -701,6 +701,7 @@ impl<'a> Run<'a> {
     /// Forgets everything known of the orders, as a restart does: a fresh registry, ledger and
     /// link, with the caps as they are.
     fn forget(&mut self) -> Did {
+        self.is_flat()?;
         self.filled_before = self.filled();
         self.noted += self.problems();
         self.placed.clear();
@@ -708,6 +709,32 @@ impl<'a> Run<'a> {
         let old = std::mem::replace(&mut self.link, fresh);
         self.former.get_or_insert(old);
         Ok(())
+    }
+
+    /// Whether the run holds nothing, as it does whenever it rests an order or begins a registry,
+    /// which starts at zero: a fill of an order that was to rest ends the steps.
+    fn is_flat(&self) -> Did {
+        match self.link.borrow().registry().inventory(INST) {
+            SignedLots(0) => Ok(()),
+            _ => Err("an order that was to rest filled: nothing more is placed".into()),
+        }
+    }
+
+    /// Whether the position list shows nothing held, by an order of the owner's say, which no
+    /// registry here holds: it may be behind, so it has `--wait-s` to come round.
+    async fn reads_flat(&self) -> Did {
+        let until = Instant::now() + self.opts.wait;
+        loop {
+            let why = match self.market().position().await {
+                Ok(SignedLots(0)) => return Ok(()),
+                Ok(_) => "a position is held: nothing more is placed".to_owned(),
+                Err(why) => why,
+            };
+            if Instant::now() >= until {
+                return Err(why.into());
+            }
+            self.pause(POLL).await?;
+        }
     }
 
     /// What the orders of this run have filled, as the stream said.
@@ -808,6 +835,8 @@ impl<'a> Run<'a> {
 
     /// Places a post-only order `--away-bps` behind a touch read now, which must rest: its id.
     async fn rest_one(&mut self) -> Did<(Placed, String)> {
+        self.is_flat()?;
+        self.reads_flat().await?;
         let touch = self.touch().await?;
         let side = self.opts.side;
         let px = match side {
@@ -1024,7 +1053,7 @@ impl<'a> Run<'a> {
         // A renewal that fails ends nothing here, where a position may be held: the reads say.
         let renewed = self.reader.renew(RENEW).await;
         let began = self.since.take().unwrap_or_else(Instant::now);
-        let mut behind = BTreeSet::new();
+        let mut behind = BTreeMap::new();
         let until = Instant::now() + self.opts.wait;
         let mut left = vec!["open orders", "position", "trades"];
         let why = renewed.err().map(|e| format!(" ({e})"));
@@ -1035,7 +1064,7 @@ impl<'a> Run<'a> {
                 let agrees = match self.agrees(list).await {
                     Ok(agrees) => {
                         if !agrees {
-                            behind.insert(list);
+                            behind.insert(list, began.elapsed());
                         }
                         agrees
                     }
@@ -1046,7 +1075,7 @@ impl<'a> Run<'a> {
                 };
                 if agrees {
                     let took = began.elapsed();
-                    let first = !behind.contains(list);
+                    let first = !behind.contains_key(list);
                     let lag = if first { Duration::ZERO } else { took };
                     self.report.lag(list, Some(lag));
                     self.report.fact(format_args!(
@@ -1068,7 +1097,11 @@ impl<'a> Run<'a> {
             }
         }
         for list in left {
-            self.report.lag(list, None);
+            match behind.get(list) {
+                Some(took) => self.report.missed(list, *took),
+                // No reading was made: nothing is known of how far behind it is.
+                None => self.report.lag(list, None),
+            }
             self.report.fail(format!(
                 "the {list} read did not agree with the stream within {} s{why}",
                 self.opts.wait.as_secs()
@@ -1378,12 +1411,15 @@ impl<'a> Run<'a> {
             // The stream may come to say what the order filled only after the wait: the lists are
             // judged once it has, on every reading made from the answer on.
             let now = Instant::now();
-            if shown || (whole && now >= until) || now >= until + self.opts.wait {
+            if !whole && now >= until + self.opts.wait * 2 {
+                return Err("the IOC's end and its fills were not heard".into());
+            }
+            if shown || (whole && now >= until) {
                 let lists = [
                     ("position", position, positions.last().map(|(at, _)| *at)),
                     ("trades", trades, sums.last().map(|(at, _)| *at)),
                 ];
-                for (list, took, last) in lists.into_iter().filter(|_| whole) {
+                for (list, took, last) in lists {
                     match took {
                         Some(took) if took <= self.opts.wait => {
                             self.report.lag(list, Some(took));
@@ -1533,6 +1569,10 @@ impl<'a> Run<'a> {
             let why = "something other than the timer ended the order".to_owned();
             self.report.fail(why);
         }
+        if stands.filled != 0 {
+            // No session heard it: the registry does not hold it.
+            return Err("the order that was to rest filled: nothing more is placed".into());
+        }
         if let Some(hand) = self.by_hand.take() {
             let until = Instant::now() + self.opts.wait;
             let ended = loop {
@@ -1587,15 +1627,14 @@ impl<'a> Run<'a> {
     /// session's first reading shows it, nothing can be placed.
     async fn dropped(&mut self, hand: &str) -> Did {
         let began = Instant::now();
-        let mut behind = false;
+        // When a reading last showed it.
+        let mut behind = None;
         while began.elapsed() < self.opts.wait + SNAPSHOT_LAG {
             if let Ok(open) = self.market().open_orders().await {
-                if !open.iter().any(|o| o.vid == hand) {
-                    let took = if behind {
-                        began.elapsed()
-                    } else {
-                        Duration::ZERO
-                    };
+                if open.iter().any(|o| o.vid == hand) {
+                    behind = Some(began.elapsed());
+                } else {
+                    let took = behind.map_or(Duration::ZERO, |_| began.elapsed());
                     if took <= self.opts.wait {
                         self.report.lag("open orders", Some(took));
                     } else {
@@ -1608,11 +1647,14 @@ impl<'a> Run<'a> {
                     }
                     return Ok(());
                 }
-                behind = true;
             }
             self.pause(POLL).await?;
         }
-        self.report.missed("open orders", began.elapsed());
+        let Some(took) = behind else {
+            self.report.lag("open orders", None);
+            return Err("the open orders could not be read after the order by hand ended".into());
+        };
+        self.report.missed("open orders", took);
         Err("the open orders read still shows the order placed by hand, which has ended".into())
     }
 
