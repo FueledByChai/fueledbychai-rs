@@ -262,6 +262,35 @@ fn a_form_the_capabilities_do_not_declare_is_refused_unsent() {
     refused(&mut desk, &crossing, NotSentReason::FlagConflict);
 }
 
+/// On production no place above the pair's smallest order leaves, whatever its form, and the rest go
+/// out as ever (decision 0193).
+#[test]
+fn production_probe_refuses_a_place_above_the_smallest() {
+    let mut cfg = config();
+    cfg.insert(exec::KEY_EXEC_MODE, exec::MODE_PRODUCTION_PROBE);
+    let mut desk = Desk::of(&cfg);
+    let least = desk.specs.get(BTC).unwrap().min_size;
+    let above = Lots::new(least.get() + 1).unwrap();
+    let forms = |qty| {
+        let reduce = NewOrder {
+            reduce_only: true,
+            reducing: true,
+            ..ioc()
+        };
+        [order(), ioc(), reduce].map(|form| place(NewOrder { qty, ..form }))
+    };
+    for cmd in &forms(above) {
+        refused(&mut desk, cmd, NotSentReason::Unsupported);
+        // `orders` sends it.
+        assert!(Desk::new().try_send(5, cmd).is_ok(), "{cmd:?}");
+    }
+    for cmd in &forms(least) {
+        assert!(desk.try_send(6, cmd).is_ok(), "{cmd:?}");
+    }
+    let cancel = VenueCommand::Cancel(cancel(both()));
+    assert!(desk.try_send(7, &cancel).is_ok());
+}
+
 /// What the capabilities declare of a place is what is sent, for every shape a place can have.
 #[test]
 fn a_place_goes_out_exactly_when_the_capabilities_declare_its_shape() {

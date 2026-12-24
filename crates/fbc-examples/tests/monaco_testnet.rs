@@ -109,6 +109,12 @@ fn line(dir: &Dir, rest: &str, ws: &str, more: &[&str]) -> Vec<String> {
     } else {
         fixed.to_owned()
     };
+    // On production only the pair's smallest order is taken.
+    let fixed = if more.contains(&"--production") {
+        fixed.replace("0.0015", "0.0001")
+    } else {
+        fixed
+    };
     let mut line: Vec<String> = fixed.split_whitespace().map(str::to_owned).collect();
     line.extend(["--evidence-dir".to_owned(), at("evidence")]);
     line.extend(["--lease-dir".to_owned(), at("leases")]);
@@ -141,6 +147,8 @@ struct Terminal {
     pressed: Rc<Notify>,
     /// Where the run's leases are, and whether its market's was held as the last read was told.
     leases: PathBuf,
+    /// Its account's label there.
+    label: &'static str,
     held: Rc<Cell<Option<bool>>>,
     /// How many orders of the run rest.
     resting: Box<dyn Fn() -> usize>,
@@ -159,7 +167,7 @@ impl Write for Terminal {
         }
         let last = text.contains("FACT the last read shows no position,");
         if last && self.held.get().is_none() {
-            let lease = MarketLease::acquire(&self.leases, "MONACO", "testnet", &symbol());
+            let lease = MarketLease::acquire(&self.leases, "MONACO", self.label, &symbol());
             self.held.set(Some(lease.is_err()));
         }
         Ok(bytes.len())
@@ -219,6 +227,11 @@ async fn go(venue: &Venue, press: Option<&'static str>, more: &[&str]) -> Ran {
         at: press,
         pressed: Rc::clone(&pressed),
         leases: dir.0.join("leases"),
+        label: if opts.production {
+            "production"
+        } else {
+            "testnet"
+        },
         held: Rc::clone(&held),
         resting: Box::new(venue.ours_resting()),
     }));
@@ -260,7 +273,7 @@ fn clean(text: &str) {
             word.contains('/') || word.starts_with("fbc-") || hex < 20,
             "{word}:\n{text}"
         );
-        for shown in ["62000", "60760", "0.0015", "00000000000"] {
+        for shown in ["62000", "60760", "0.0015", "0.0001", "00000000000"] {
             assert!(!word.contains(shown), "{word}:\n{text}");
         }
     }
@@ -926,7 +939,8 @@ async fn an_order_to_rest_that_filled_ends_the_steps() {
         let step = ran.step("timer-1");
         assert!(step.contains("filled: nothing more is placed"), "{step}");
         assert_eq!(venue.state().places, places, "{}", ran.printed);
-        assert!(ran.step("stop").contains("a position is left"));
+        let stop = ran.step("stop");
+        assert!(stop.contains("a position is left"), "{}", ran.printed);
         assert_eq!(venue.state().resting(), 0, "{}", ran.printed);
     }
 }
@@ -1354,6 +1368,7 @@ async fn an_origin_that_is_not_the_testnets_is_refused_before_anything_connects(
             at: None,
             pressed: Rc::default(),
             leases: PathBuf::new(),
+            label: "",
             held: Rc::default(),
             resting: Box::new(|| 0),
         }));
@@ -1365,6 +1380,161 @@ async fn an_origin_that_is_not_the_testnets_is_refused_before_anything_connects(
     }
     assert!(venue.stub.http_requests().is_empty());
     assert!(venue.stub.connections().is_empty());
+}
+
+/// The whole run as the owner makes it on production: under the adapter's `production_probe`, each
+/// order of the pair's smallest size, its leases and its words its own.
+#[tokio::test]
+async fn a_production_run_is_whole_and_says_the_money_is_real() {
+    let venue = Venue::start(Knobs::default()).await;
+    let ran = go(&venue, None, &["--production", "--allow-fill", "10"]).await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    left_clean(&venue, &ran);
+    {
+        let state = venue.state();
+        let smallest: Decimal = "0.0001".parse().unwrap();
+        assert!(state.places > 6 && state.orders.iter().all(|o| o.qty == smallest));
+    }
+    // Before anything else is said, and the caps on the terminal alone.
+    let mut said = ran.printed.lines();
+    let first = said.next().expect("a line");
+    assert!(first.starts_with("PRODUCTION"), "{first}");
+    let caps = said.next().expect("a line");
+    assert!(caps.contains("REAL MONEY") && caps.contains("200 USD"));
+    assert!(!ran.report.contains("USD "), "{}", ran.report);
+    let head = "Monaco's PRODUCTION, real money";
+    assert!(ran.report.contains(head), "{}", ran.report);
+    assert!(!ran.report.contains("testnet;"));
+
+    let venue = Venue::start(Knobs::default()).await;
+    let ran = go(&venue, Some("BEGIN arm"), &[]).await;
+    assert!(ran.report.contains("Monaco's testnet"), "{}", ran.report);
+    assert!(!ran.printed.contains("REAL MONEY") && !ran.report.contains("PRODUCTION"));
+}
+
+/// With the flag the defaults are production's, and without it the testnet's.
+#[test]
+fn the_flag_chooses_the_origins_and_the_lease_directory() {
+    let dir = Dir::new();
+    let parsed = |more: &[&str]| {
+        let mut line = line(&dir, "", "", more);
+        for flag in ["--rest-url", "--ws-url", "--lease-dir"] {
+            let at = line.iter().position(|a| a == flag).expect("a flag");
+            line.drain(at..=at + 1);
+        }
+        options(line)
+    };
+    for (more, rest, ws, leases) in [
+        (
+            &["--production"][..],
+            "https://apimonaco.xyz",
+            "wss://ws.apimonaco.xyz",
+            "monaco_production",
+        ),
+        (
+            &[],
+            "https://staging.apimonaco.xyz",
+            "wss://ws-staging.apimonaco.xyz",
+            "monaco_testnet",
+        ),
+    ] {
+        let opts = parsed(more);
+        assert_eq!((opts.rest_url.as_str(), opts.ws_url.as_str()), (rest, ws));
+        assert!(opts.lease_dir.ends_with(leases), "{:?}", opts.lease_dir);
+        assert_eq!(opts.production, !more.is_empty());
+    }
+    assert!(args::USAGE.contains("THE MONEY IS REAL"));
+}
+
+/// A size of the testnet's is refused once the pair is read: nothing signs in and nothing is placed.
+#[tokio::test]
+async fn a_production_size_that_is_not_the_smallest_is_refused() {
+    for size in ["0.0002", "0.0015", "0.00005"] {
+        let venue = Venue::start(Knobs::default()).await;
+        let dir = Dir::new();
+        let (rest, ws) = (venue.stub.http_url(""), venue.stub.ws_url(""));
+        let mut line = line(&dir, &rest, &ws, &["--production"]);
+        let at = line.iter().position(|a| a == "--size").expect("a flag");
+        line[at + 1] = size.to_owned();
+        let out = Rc::new(RefCell::new(Vec::new()));
+        let refused = run::run(&options(line), &environment, out, std::future::pending()).await;
+        let refused = refused.expect_err("a size that is not the smallest");
+        assert!(refused.contains("--size"), "{refused}");
+        assert!(!refused.contains(size), "{refused}");
+        let state = venue.state();
+        assert_eq!((state.places, state.set, state.keys.len()), (0, 0, 0));
+        assert!(venue.stub.connections().is_empty());
+    }
+}
+
+/// Each network's origins are refused under the other's flag, before anything connects.
+#[tokio::test]
+async fn an_origin_of_the_other_network_is_refused() {
+    let test = (args::TESTNET_REST, args::TESTNET_WS);
+    let production = (args::PRODUCTION_REST, args::PRODUCTION_WS);
+    for (more, (rest, ws)) in [
+        (&["--production"][..], test),
+        (&["--production"], (production.0, test.1)),
+        (&["--production"], (test.0, production.1)),
+        (&[], production),
+        (&[], (test.0, production.1)),
+    ] {
+        let dir = Dir::new();
+        let opts = options(line(&dir, rest, ws, more));
+        let out = Rc::new(RefCell::new(Vec::new()));
+        let refused = run::run(&opts, &environment, Rc::clone(&out) as _, async {}).await;
+        let refused = refused.expect_err("the other network's");
+        assert!(refused.contains("monaco."), "{refused}");
+        assert!(out.borrow().is_empty() && !dir.0.join("evidence").exists());
+    }
+}
+
+/// The market is seeded only once the position read flat just before: at the first session, and at
+/// the one after a restart, whose resting order Stop then cancels on a market never seeded.
+#[tokio::test]
+async fn a_position_found_before_a_seed_stops_the_run() {
+    let at_first: fn(&venue::State) -> bool = |state| state.set > 0;
+    let at_restart: fn(&venue::State) -> bool = |state| state.places >= 6;
+    for (once, step, places) in [(at_first, "arm", 0), (at_restart, "restart", 6)] {
+        let knobs = Knobs {
+            position_once: Some(once),
+            ..Knobs::default()
+        };
+        let venue = Venue::start(knobs).await;
+        let ran = go(&venue, None, &["--production"]).await;
+        assert!(!ran.ok);
+        let said = ran.step(step);
+        assert!(said.contains("shows a position"), "{said}\n{}", ran.printed);
+        assert_eq!(venue.state().places, places, "{}", ran.printed);
+        assert_eq!(venue.state().resting(), 0, "{}", ran.printed);
+    }
+}
+
+/// Refused for where it runs, whatever it asked, the run places nothing more and signs in no more.
+#[tokio::test]
+async fn a_region_refusal_ends_the_run() {
+    let place = |n| Knobs {
+        region_from: Some(n),
+        ..Knobs::default()
+    };
+    let timer = |n| Knobs {
+        region_timer: Some(n),
+        ..Knobs::default()
+    };
+    for (knobs, places) in [(place(1), 1), (place(2), 2), (timer(0), 0), (timer(3), 3)] {
+        let venue = Venue::start(knobs).await;
+        let ran = go(&venue, None, &["--production"]).await;
+        assert!(!ran.ok, "{}", ran.printed);
+        assert_eq!(venue.state().places, places, "{}", ran.printed);
+        assert_eq!(venue.state().resting(), 0, "{}", ran.printed);
+        assert!(ran.report.contains("(451)"), "{}", ran.report);
+        // The step that goes on past a refusal ends for it, before it asks for another place.
+        let mut lines = ran.printed.lines();
+        let ended = lines.any(|l| l.starts_with("FAILED") && l.contains("(451)"));
+        assert!(ended || places != 2, "{}", ran.printed);
+        assert!(!ran.printed.contains("BEGIN timer-1"), "{}", ran.printed);
+        assert!(!ran.printed.contains("registered again"), "{}", ran.printed);
+    }
 }
 
 #[tokio::test]

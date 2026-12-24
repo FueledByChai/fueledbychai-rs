@@ -35,8 +35,9 @@ use fbc_journal::{
 };
 use fbc_live::sweep::{RateHold, Sweep, SweepEnd, SweepState};
 use fbc_oms::{
-    CancelChoice, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig, MarketCapsConfig,
-    OrdState, OrderRecord, PermittedCommand, PreTradeCaps, Registry, TerminalKind, TestnetRun,
+    CancelChoice, CodProbeRun, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig,
+    MarketCapsConfig, OrdState, OrderRecord, PermittedCommand, PreTradeCaps, Registry,
+    TerminalKind, TestnetRun,
 };
 use fbc_runtime::{
     Connector, DeadManAuthority, DeadManSettings, DrainBound, ExecControl, ExecOrders, ExecSession,
@@ -47,6 +48,7 @@ use fbc_venue_monaco::Monaco;
 use fbc_venue_monaco::auth::{REFRESH_LEAD, SIGN_IN_WAIT};
 use fbc_venue_monaco::exec::{
     KEY_EXEC_MODE, KEY_LEVERAGE, KEY_MARGIN_MODE, KEY_RECHECK_WAIT, MODE_ORDERS,
+    MODE_PRODUCTION_PROBE,
 };
 use rust_decimal::prelude::ToPrimitive;
 use tokio::sync::Notify;
@@ -61,9 +63,10 @@ use crate::report::{Came, Report};
 use crate::testnet::{ACCT, Counting, HighWater, INST, Lines, Out, latest_resync, wall_now};
 use crate::testnet::{cap_lots, snapshot_max};
 
-/// The venue and account labels of the lease files: never an id of the account's.
+/// The venue's label in the lease files.
 const VENUE: &str = "MONACO";
-const ACCOUNT_LABEL: &str = "testnet";
+/// The status Monaco refuses a write with from a place it does not serve.
+const REGION_REFUSED: u16 = 451;
 /// The journal's shard number.
 const SHARD: u16 = 0;
 /// The pause between two reads of a list or an order.
@@ -133,6 +136,8 @@ struct Timer {
     accepted: bool,
     /// How many were accepted.
     count: u32,
+    /// Whether Monaco refused a request of the session's for where it came from.
+    region: bool,
 }
 
 /// The run's journal sink, which notes when the timer is set and passes every record on.
@@ -160,11 +165,14 @@ impl<S> TimerSink<S> {
                 timer.waiting = Some(tag);
             }
             RecordRef::HttpResult { tag, result, .. } => {
-                answered(&mut timer, tag, result.is_ok_and(|r| r.status == 200));
+                let status = result.ok().map(|r| r.status);
+                timer.region |= status == Some(REGION_REFUSED);
+                answered(&mut timer, tag, status == Some(200));
             }
             RecordRef::Owned(Record::HttpResult { tag, result, .. }) => {
-                let ok = result.as_ref().is_ok_and(|r| r.status == 200);
-                answered(&mut timer, *tag, ok);
+                let status = result.as_ref().ok().map(|r| r.status);
+                timer.region |= status == Some(REGION_REFUSED);
+                answered(&mut timer, *tag, status == Some(200));
             }
             _ => return,
         }
@@ -269,6 +277,8 @@ struct Run<'a> {
     asked: Rc<RefCell<Option<String>>>,
     /// Whether the waits go on when asked to Stop: at Stop, and while a position is held.
     steady: bool,
+    /// Whether Stop has begun.
+    stopping: bool,
     link: Rc<RefCell<Link>>,
     /// The far touch last read, which the caps are judged at.
     mark: Ticks,
@@ -325,12 +335,17 @@ fn moved(px: Ticks, bps: u32, up: bool) -> Ticks {
 impl<'a> Run<'a> {
     /// Checks what can be checked, reads the pair and the touch, and builds what the run keeps.
     async fn prepare(opts: &'a Options, lookup: Lookup<'a>, out: Out) -> Result<Run<'a>, String> {
-        // The origins first: with order entry on, the adapter's caps refuse any origin but
-        // Monaco's testnet or a loopback one, naming its key. Nothing has connected.
+        // The origins first: with order entry on, the adapter's caps refuse any origin but the
+        // mode's own or a loopback one, naming its key. Nothing has connected.
         let mut cfg = monaco::config(&opts.pair());
         auth_monaco::account(lookup, &mut cfg)?;
+        let mode = if opts.production {
+            MODE_PRODUCTION_PROBE
+        } else {
+            MODE_ORDERS
+        };
         for (key, value) in [
-            (KEY_EXEC_MODE, MODE_ORDERS.to_owned()),
+            (KEY_EXEC_MODE, mode.to_owned()),
             (KEY_RECHECK_WAIT, ms(Duration::from_secs(1))),
             (KEY_LEVERAGE, opts.leverage.clone()),
             (KEY_MARGIN_MODE, opts.margin_mode.clone()),
@@ -359,12 +374,21 @@ impl<'a> Run<'a> {
             out,
             t0: std::time::Instant::now(),
         });
-        let what = if opts.rest_url == crate::args::TESTNET_REST {
-            "Monaco's testnet"
-        } else {
-            "a loopback test stub, not Monaco"
+        let what = match opts.rest_url.as_str() {
+            crate::args::TESTNET_REST => "Monaco's testnet",
+            crate::args::PRODUCTION_REST => "Monaco's production",
+            _ => "a loopback test stub, not Monaco",
         };
-        report.line(format_args!("TESTNET {what}: {}", opts.symbol));
+        if opts.production {
+            report.line(format_args!("PRODUCTION {what}: {}", opts.symbol));
+            // On the terminal alone, never in the report (decision 0113).
+            report.line(format_args!(
+                "CAPS yours, in REAL MONEY: at most {} USD resting a side and {} USD held",
+                opts.resting_cap_usd, opts.inventory_cap_usd
+            ));
+        } else {
+            report.line(format_args!("TESTNET {what}: {}", opts.symbol));
+        }
         report.line(format_args!("{}", warning(opts)));
 
         let connector = Connector::new(opts.proxy.clone());
@@ -384,6 +408,12 @@ impl<'a> Run<'a> {
         let qty = size.ok_or("--size: not a whole number of the pair's size steps")?;
         if qty < spec.min_size || spec.max_order_size.is_some_and(|max| qty > max) {
             return Err("--size: outside the smallest and largest order of the pair".to_owned());
+        }
+        if opts.production && qty != spec.min_size {
+            return Err(
+                "--size: with --production, only the pair's smallest order (decision 0193)"
+                    .to_owned(),
+            );
         }
 
         // The reader's own refresh falls due as soon as the cycle lets it, so that the run sees
@@ -417,7 +447,7 @@ impl<'a> Run<'a> {
             wake: Rc::clone(&wake),
         })));
 
-        let keys = LeaseKeys::new(VENUE, ACCOUNT_LABEL, &order_caps)
+        let keys = LeaseKeys::new(VENUE, account_label(opts), &order_caps)
             .with_market(INST, spec.venue_symbol.clone());
         // Zero caps until the touch is read ([`Run::sign_in`]).
         let caps = MarketCapsConfig {
@@ -450,6 +480,7 @@ impl<'a> Run<'a> {
             wake,
             asked: Rc::default(),
             steady: false,
+            stopping: false,
             link,
             mark: Ticks(0),
             live: None,
@@ -478,8 +509,16 @@ impl<'a> Run<'a> {
 
     // -- waiting
 
-    /// Why the run was asked to Stop, unless the waits go on regardless.
+    /// Why the run was asked to Stop, or that Monaco takes no order from here, unless the waits go
+    /// on regardless.
     fn halted(&self) -> Did {
+        if self.timer.get().region && !self.steady {
+            return Err(
+                "Monaco refuses orders from where this runs (451): nothing more is sent \
+                        but what Stop needs"
+                    .into(),
+            );
+        }
         match self.asked.borrow().as_ref() {
             Some(why) if !self.steady => Err(Halt::Asked(why.clone())),
             _ => Ok(()),
@@ -537,7 +576,8 @@ impl<'a> Run<'a> {
     // -- sessions
 
     /// Opens a session on the current link: signed in, its timer set and its resync applied, the
-    /// market seeded and Started.
+    /// market seeded and Started. A market that does not read flat is not: the steps end there,
+    /// and Stop goes on to cancel on it.
     async fn open(&mut self) -> Did {
         self.since = None;
         let from = self.link.borrow().notes().len();
@@ -607,11 +647,24 @@ impl<'a> Run<'a> {
             let seen = snapshot_max(&snapshot);
             self.mint = Some(CidMint::new(lease, self.persisted, seen, wall_now()));
         }
+        let known = self.link.borrow().registry().position_known(INST);
+        if !known {
+            self.reader.renew(RENEW).await?;
+            if let Err(why) = self.reads_flat().await {
+                if !self.stopping {
+                    return Err(why);
+                }
+                self.report.line(format_args!(
+                    "NOTE the position does not read flat: this session only cancels"
+                ));
+                return Ok(());
+            }
+        }
         let mut link = self.link.borrow_mut();
         let reg = link.reg();
-        if !reg.position_known(INST) {
-            // By hand, as a declared testnet run may (decision 0067): the account was read flat
-            // before the first order, and nothing here restarts holding a position.
+        if !known {
+            // By hand, as a declared testnet run (decision 0067) or a declared probe (0193) may:
+            // the position was read flat just now.
             reg.seed_position(INST, SignedLots(0))
                 .map_err(|e| format!("the market could not be seeded: {e:?}"))?;
             if let Some(former) = self.former.take() {
@@ -620,7 +673,7 @@ impl<'a> Run<'a> {
             let lease = MarketLease::acquire(
                 &self.opts.lease_dir,
                 VENUE,
-                ACCOUNT_LABEL,
+                account_label(self.opts),
                 &self.spec.venue_symbol,
             );
             let lease = lease.map_err(|e| format!("the market's lease is held: {e}"))?;
@@ -1240,6 +1293,12 @@ impl<'a> Run<'a> {
                 self.report.early = Some(why);
             }
         }
+        if self.timer.get().region {
+            self.report.owner(format_args!(
+                "Monaco refuses what is sent from where this runs (451): run it only from a place \
+                 it serves"
+            ));
+        }
     }
 
     /// The sample's own session, the text its wallet signed, one refresh, and an account with
@@ -1782,6 +1841,7 @@ impl<'a> Run<'a> {
     /// until it shows nothing of ours, waiting the timer out when a list could be wrong.
     async fn stop(&mut self) {
         self.steady = true;
+        self.stopping = true;
         self.report.begin("stop");
         if self.opened > 0 {
             if let Err(Halt::Broken(why) | Halt::Asked(why)) = self.settle().await {
@@ -2043,6 +2103,10 @@ impl<'a> Run<'a> {
             let why = "the sample never signed in".to_owned();
             return self.report.end(Came::NotRun(why));
         }
+        if self.timer.get().region {
+            let why = "Monaco refuses what is sent from where this runs".to_owned();
+            return self.report.end(Came::NotRun(why));
+        }
         let again = match auth_monaco::secrets(self.lookup) {
             Ok(creds) => self.reader.register_again(creds).await,
             Err(e) => Err(e),
@@ -2060,6 +2124,14 @@ impl<'a> Run<'a> {
 
     fn finish(mut self) -> Result<Outcome, String> {
         let head = vec![
+            if self.opts.production {
+                "network: Monaco's PRODUCTION, real money, every order of the pair's smallest size; \
+                 a declared probe's registry, seeded flat by hand (decision 0193)"
+            } else {
+                "network: Monaco's testnet; a declared testnet run's registry, seeded flat by hand \
+                 (decision 0067)"
+            }
+            .to_owned(),
             format!("market: {}", self.opts.symbol),
             format!(
                 "timer: {} s, set again every {} ms; it was accepted {} times",
@@ -2152,7 +2224,18 @@ fn warning(opts: &Options) -> String {
     )
 }
 
-/// A registry declared an owner-assisted testnet run (decision 0067), its ledger and its link.
+/// The account's label in the lease files: never an id of the account's.
+fn account_label(opts: &Options) -> &'static str {
+    if opts.production {
+        "production"
+    } else {
+        "testnet"
+    }
+}
+
+/// A registry whose market may be seeded flat by hand, its ledger and its link: declared an
+/// owner-assisted testnet run (decision 0067), or on production a probe's place stages on this one
+/// market, which never arms any other seed (0148, 0193).
 fn link(
     caps: MarketCapsConfig,
     keys: &LeaseKeys,
@@ -2162,9 +2245,12 @@ fn link(
     let caps = PreTradeCaps::new()
         .with_market(INST, caps)
         .map_err(|e| format!("the caps: {e:?}"))?;
-    let reg = Registry::with_caps(caps)
-        .for_testnet_run(TestnetRun::owner_assisted())
-        .with_lease_keys(keys.clone());
+    let reg = Registry::with_caps(caps).with_lease_keys(keys.clone());
+    let reg = if opts.production {
+        reg.for_cod_probe(CodProbeRun::owner_supervised_places(INST))
+    } else {
+        reg.for_testnet_run(TestnetRun::owner_assisted())
+    };
     let bounds = LedgerConfig {
         max_age: Duration::from_secs(2 * 3_600),
         max_entries: 10_000,

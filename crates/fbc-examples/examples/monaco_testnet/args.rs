@@ -13,6 +13,9 @@ use crate::testnet::{
 
 pub const TESTNET_REST: &str = "https://staging.apimonaco.xyz";
 pub const TESTNET_WS: &str = "wss://ws-staging.apimonaco.xyz";
+/// Monaco's production, which `--production` alone reaches (decision 0193).
+pub const PRODUCTION_REST: &str = "https://apimonaco.xyz";
+pub const PRODUCTION_WS: &str = "wss://ws.apimonaco.xyz";
 
 /// The wait the pair's read is configured with; nothing here subscribes market data.
 pub const MONACO_RESUBSCRIBE_WAIT_MS: u64 = 2_000;
@@ -28,10 +31,15 @@ pub struct MonacoOpts {
 
 /// The help text `--help` prints.
 pub const USAGE: &str = "\
-monaco_testnet: a fixed list of order-entry steps on one perpetual of Monaco's TESTNET, and a
-report of what Monaco did. TESTNET ONLY: any origin but Monaco's testnet or a loopback stub is
-refused before anything connects. A declared owner-assisted testnet run (decision 0067): the market
-is seeded by hand, flat, since Monaco's order snapshot may lag.
+monaco_testnet: a fixed list of order-entry steps on one perpetual of Monaco, and a report of what
+Monaco did. Its TESTNET, unless --production is given: any origin but Monaco's testnet or a loopback
+stub is then refused before anything connects. The market is seeded by hand, flat, since Monaco's
+order snapshot may lag: a declared owner-assisted testnet run (decision 0067), or with --production a
+declared probe's (decision 0193).
+
+WITH --production THE MONEY IS REAL. Every order is of the pair's smallest size, on the account of
+MONACO_OWNER_ID. The run drops its connection with an order resting, three or four times, to see
+what Monaco does: an order may fill, and you may have to cancel one or close a position by hand.
 
 THE TIMER CANCELS EVERYTHING ON THE MARKET. Monaco's dead-man timer, which protects the orders this
 program places, cancels every order the account has on the market when it fires, one you placed by
@@ -55,7 +63,8 @@ Required:
                             65535
   --symbol <BASE/QUOTE>     the perpetual, e.g. BTC/USDC
   --side <buy|sell>         the side of every order that rests, and of the one that takes
-  --size <DEC>              the size of every order, a whole number of the pair's size steps
+  --size <DEC>              the size of every order, a whole number of the pair's size steps; with
+                            --production the pair's smallest order, and nothing else
   --away-bps <N>            how far behind the touch the orders that rest are placed, 100 to 2000
   --resting-cap-usd <USD>   your resting cap per side
   --inventory-cap-usd <USD> your inventory cap
@@ -68,6 +77,8 @@ Required:
                             written there. The journal holds account data; keep it to yourself
 
 Options:
+  --production              run on Monaco's production, with real money, in place of its testnet: any
+                            other origin but a loopback stub is refused before anything connects
   --allow-fill <BPS>        also take: an IOC limit order priced this far through the touch, 1 to
                             100, then a reduce-only one that flattens it. Without it nothing here
                             may fill on purpose
@@ -75,11 +86,14 @@ Options:
                             place one order by hand on the market in Monaco's app, far from the
                             touch, to see the timer cancel it too
   --wait-s <N>              how long each awaited thing may take, 1 to 60 (default 15)
-  --rest-url <URL>          REST origin (default https://staging.apimonaco.xyz)
-  --ws-url <URL>            WebSocket origin (default wss://ws-staging.apimonaco.xyz)
+  --rest-url <URL>          REST origin (default https://staging.apimonaco.xyz, with --production
+                            https://apimonaco.xyz)
+  --ws-url <URL>            WebSocket origin (default wss://ws-staging.apimonaco.xyz, with
+                            --production wss://ws.apimonaco.xyz)
   --socks5 <HOST:PORT>      connect through this SOCKS5 proxy (default: directly)
   --lease-dir <DIR>         an absolute path where the leases and the client-id high-water mark are
-                            kept across runs (default $HOME/.fueledbychai/monaco_testnet)
+                            kept across runs (default $HOME/.fueledbychai/monaco_testnet, with
+                            --production $HOME/.fueledbychai/monaco_production)
   -h, --help                print this help
 
 The steps, each a BEGIN line, FACT lines and an OK or FAILED line:
@@ -105,6 +119,8 @@ OWNER lines say what is left for you to do. Ctrl-C Stops: press it once and wait
 /// What to do and how.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
+    /// On Monaco's production, with real money.
+    pub production: bool,
     pub namespace: u16,
     pub symbol: String,
     pub side: Side,
@@ -165,8 +181,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let (mut resting, mut inventory, mut leverage, mut mode) = (None, None, None, None);
     let (mut timer, mut duration, mut evidence) = (None, None, None);
     let (mut allow_fill, mut by_hand, mut wait) = (None, None, 15);
-    let mut rest_url = TESTNET_REST.to_owned();
-    let mut ws_url = TESTNET_WS.to_owned();
+    let (mut rest_url, mut ws_url, mut production) = (None, None, false);
     let (mut proxy, mut lease_dir, mut sole) = (ProxyConfig::Direct, None, false);
     let mut args = args.into_iter();
     // The position of the argument read last, from 1: a refusal names it, not what was typed.
@@ -183,6 +198,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         match flag.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
             "--sole-trader" => sole = true,
+            "--production" => production = true,
             "--namespace" => namespace = Some(bounded(&flag, &value()?, 1, 65_535)? as u16),
             "--symbol" => pair = Some(symbol(&value()?)?),
             "--side" => {
@@ -209,8 +225,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--allow-fill" => allow_fill = Some(bounded(&flag, &value()?, 1, 100)? as u32),
             "--by-hand" => by_hand = Some(seconds(bounded(&flag, &value()?, 10, 600)?)),
             "--wait-s" => wait = bounded(&flag, &value()?, 1, 60)?,
-            "--rest-url" => rest_url = value()?,
-            "--ws-url" => ws_url = value()?,
+            "--rest-url" => rest_url = Some(value()?),
+            "--ws-url" => ws_url = Some(value()?),
             "--socks5" => proxy = socks5(&value()?)?,
             "--lease-dir" => lease_dir = Some(directory(&flag, &value()?)?),
             // Named only when shaped like a flag: anything else may be a pasted secret.
@@ -231,14 +247,22 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         );
     }
     let need = |name: &str| format!("{name} is required; --help says what it is");
-    let testnet = rest_url == TESTNET_REST && ws_url == TESTNET_WS;
-    let target = if testnet {
+    let (rest, ws, leases) = if production {
+        (PRODUCTION_REST, PRODUCTION_WS, "monaco_production")
+    } else {
+        (TESTNET_REST, TESTNET_WS, "monaco_testnet")
+    };
+    let rest_url = rest_url.unwrap_or_else(|| rest.to_owned());
+    let ws_url = ws_url.unwrap_or_else(|| ws.to_owned());
+    // Whichever of Monaco's networks it is, a proxy may reach it.
+    let target = if rest_url == rest && ws_url == ws {
         Target::Testnet
     } else {
         Target::LoopbackStub
     };
     direct_to_stub(target, &proxy)?;
     let opts = Options {
+        production,
         namespace: namespace.ok_or_else(|| need("--namespace"))?,
         symbol: pair.ok_or_else(|| need("--symbol"))?,
         side: side.ok_or_else(|| need("--side"))?,
@@ -259,7 +283,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         proxy,
         lease_dir: match lease_dir {
             Some(dir) => dir,
-            None => lease_dir_named(std::env::var_os("HOME"), "monaco_testnet")?,
+            None => lease_dir_named(std::env::var_os("HOME"), leases)?,
         },
     };
     Ok(Parsed::Run(Box::new(opts)))

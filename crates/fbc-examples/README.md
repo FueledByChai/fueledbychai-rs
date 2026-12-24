@@ -13,7 +13,7 @@ program's flags.
 | `paradex_testnet_acceptance` | Paradex TESTNET only: FBC-8xr's acceptance run. It writes the evidence report that the snapshot-trust decision (FBC-2f7w) cites (FBC-xji8). |
 | `mainnet_smoke` | Paradex MAINNET, real money: testnet_trade's round trip (one post-only order of `--order-usd`, the operator's own size, well away from the touch, its cancel, Stop, the session's drain and the audit after it) on a separate small account, behind `--mainnet` and `--sole-trader` (FBC-p0aa). It Starts only after a trustworthy resync seeded the market (Paradex's snapshot source is trustworthy, decision 0094) and the account is flat. See below. |
 | `qfex_preprod_probe` | QFEX PRE-PRODUCTION, or with `--production` QFEX PRODUCTION (decision 0143): stage one of decision 0132 item 7's probe (FBC-l931). It arms cancel-on-disconnect once per account and records what answers the arm, placing nothing; with `--hold-secs` it first holds one trade connection that never arms and records each server ping and close (decision 0146); with `--production --trades-by-order` it makes the read-only capture of decision 0164 item 5's per-order `get_user_trades` read that decision 0164 item 11 asks for (FBC-cz6w). See below. With `--production --place-stages`, the place stages (FBC-9sk2, decision 0148): each named account's drop test, then on each in turn a crossing post-only, a taker IOC whose fill is flattened, and stage three's pages at a page size of 1, its report answering decision 0132's list for each named account. |
-| `monaco_testnet` | Monaco's TESTNET only: a fixed list of order-entry steps on one perpetual through fbc-oms, the account's lists compared with the stream after each, then Stop and a report of what Monaco did (FBC-hwz4). The dead-man timer it sets cancels EVERY order the account has on the market, one placed by hand included. See below. |
+| `monaco_testnet` | Monaco's testnet, or with `--production` its production with real money at the pair's smallest size (decision 0193): a fixed list of order-entry steps on one perpetual through fbc-oms, the account's lists compared with the stream after each, then Stop and a report of what Monaco did (FBC-hwz4). The dead-man timer it sets cancels EVERY order the account has on the market, one placed by hand included. See below. |
 
 ## md_watch
 
@@ -1037,10 +1037,10 @@ runs every stage against a QFEX-shaped conformance stub on loopback origins.
 
 ## monaco_testnet
 
-Monaco's TESTNET only (FBC-hwz4): any origin but Monaco's testnet or a loopback stub is refused
-before anything connects. It is a declared owner-assisted testnet run (decision 0067): the market is
-seeded by hand, flat, after the account was read flat with no open order on it. A market that is not
-empty is left alone.
+Monaco's testnet (FBC-hwz4), or its production with `--production`, below: any other origin but a
+loopback stub is refused before anything connects. The market is seeded by hand, flat, each time just
+after the position read flat; one that does not read flat ends the steps. A market that is not empty
+at the start is left alone.
 
 **The timer cancels everything on the market.** Monaco's dead-man timer, which protects the orders
 the program places, cancels every order the account has on that market when it fires, one you placed
@@ -1062,6 +1062,19 @@ cargo run -p fbc-examples --example monaco_testnet -- --sole-trader --namespace 
 longest the steps may take have no default. Without `--allow-fill` nothing takes. With `--by-hand`
 the first timer step waits for you to place one order by hand, far from the touch, to see whether the
 timer cancels it too.
+
+**With `--production` the money is real** (FBC-es3s, decision 0193). The same steps run on Monaco's
+production, on the account of `MONACO_OWNER_ID`, under the adapter's `production_probe`, which refuses
+any order above the pair's smallest:
+
+- `--size` must be the pair's smallest order, or the program ends before it signs in.
+- It prints first that the money is real and what your two caps are. The caps are not in the report.
+- It can cost fees, the spread twice with `--allow-fill`, and a fill of an order that was to rest,
+  which you close by hand. It drops its connection with an order resting, three or four times: if
+  Monaco's timer does not cancel one, the program cancels it on a new connection, or tells you to.
+- Trade nothing else on that market while it runs, and stay beside it until it says `DONE`.
+- Use a client id Monaco issued you for production, and an account holding only what the run needs.
+- If Monaco refuses the place you run it from (HTTP 451), the steps end and nothing more is placed.
 
 What the report (`report.md`) says, and what it rests on:
 

@@ -586,9 +586,61 @@ fn order_entry_is_refused_on_a_production_origin_by_name() {
     }
 }
 
+/// The configuration of the owner's run on production (decision 0193).
+fn probe() -> VenueConfig {
+    let mut cfg = wire::config();
+    cfg.insert(exec::KEY_EXEC_MODE, exec::MODE_PRODUCTION_PROBE);
+    cfg.insert(KEY_REST_URL, "https://apimonaco.xyz");
+    cfg.insert(KEY_WS_URL, "wss://ws.apimonaco.xyz");
+    cfg
+}
+
+#[test]
+fn production_probe_is_monacos_production_or_this_machine_and_nothing_else() {
+    let named = |cfg: &VenueConfig| match refused(cfg) {
+        ConfigError::Invalid { key, .. } => key,
+        other => panic!("{other:?}"),
+    };
+    let orders = Monaco.caps(&wire::config()).unwrap();
+    assert_eq!(Monaco.caps(&probe()).unwrap(), orders);
+    assert!(Monaco.exec_codec(&probe(), creds()).unwrap().is_ok());
+    let planned = Monaco.plan_exec(&probe()).unwrap();
+    assert_eq!(planned.len(), 1);
+    for (rest, ws) in [
+        ("https://APIMONACO.xyz:443/", "wss://ws.apimonaco.xyz:443"),
+        ("http://127.0.0.1:8080", "ws://[::1]:9000"),
+        ("http://localhost:1", "ws://127.0.0.1:1"),
+    ] {
+        let mut cfg = probe();
+        cfg.insert(KEY_REST_URL, rest);
+        cfg.insert(KEY_WS_URL, ws);
+        assert!(Monaco.caps(&cfg).unwrap().exec.is_some(), "{rest} {ws}");
+    }
+    for (key, bad) in [
+        (KEY_REST_URL, "https://staging.apimonaco.xyz"),
+        (KEY_REST_URL, "https://ws.apimonaco.xyz"),
+        (KEY_REST_URL, "https://apimonaco.xyz.example"),
+        (KEY_REST_URL, "https://xapimonaco.xyz"),
+        (KEY_REST_URL, "https://10.0.0.1"),
+        // One origin on this machine and the other not.
+        (KEY_REST_URL, "http://127.0.0.1:8080"),
+        (KEY_WS_URL, "wss://ws-staging.apimonaco.xyz"),
+        (KEY_WS_URL, "wss://apimonaco.xyz"),
+        (KEY_WS_URL, "wss://ws.apimonaco.xyz.example"),
+        (KEY_WS_URL, "ws://127.0.0.1:9000"),
+    ] {
+        let mut cfg = probe();
+        cfg.insert(key, bad);
+        assert_eq!(named(&cfg), key, "{bad}");
+        let built = exec::MonacoExec::new(&cfg, creds()).unwrap_err();
+        assert!(matches!(built, ConfigError::Invalid { key: named, .. } if named == key));
+        assert!(Monaco.plan_exec(&cfg).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn a_mode_or_wait_that_cannot_be_read_is_refused_by_its_key() {
-    for mode in ["", "Orders", "orders ", "true", "production"] {
+    for mode in ["", "Orders", "orders ", "true", "production", "probe"] {
         let mut cfg = wire::config();
         cfg.insert(exec::KEY_EXEC_MODE, mode);
         let named =

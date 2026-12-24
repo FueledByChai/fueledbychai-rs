@@ -38,8 +38,9 @@ impl MonacoOrders {
     /// time, or why it was not sent, with nothing asked for and nothing held.
     ///
     /// [`Unsupported`](NotSentReason::Unsupported) is a form [`caps`](super::caps) does not
-    /// declare, a cancel or query with no venue id among them, and every place once Monaco has
-    /// refused the region ([`Self::region_refused`]).
+    /// declare, a cancel or query with no venue id among them, every place once Monaco has refused
+    /// the region ([`Self::region_refused`]), and one above the pair's smallest order under
+    /// [`MODE_PRODUCTION_PROBE`](super::MODE_PRODUCTION_PROBE) (decision 0193).
     /// [`FlagConflict`](NotSentReason::FlagConflict) is a post-only IOC.
     /// [`Unencodable`](NotSentReason::Unencodable) is a value that cannot be written exactly: an
     /// instrument with no pair id, no quantity, a price not above zero or past Monaco's highest,
@@ -114,6 +115,9 @@ impl MonacoOrders {
             Side::Sell => "SELL",
         };
         let (spec, pair) = market(order.inst, specs)?;
+        if self.settings.smallest_only && order.qty > spec.min_size {
+            return Err(NotSentReason::Unsupported);
+        }
         let price = spec.price_grid.px_of(px).and_then(|px| px.to_decimal());
         let price = price.filter(|px| *px > Decimal::ZERO && *px <= MAX_PRICE);
         let quantity = Decimal::from(order.qty.get()).checked_mul(spec.size_step.get());

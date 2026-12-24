@@ -78,7 +78,8 @@ pub struct Knobs {
     pub flatten_of_three: bool,
     /// How long the end of an order placed by hand is behind when read by its id.
     pub hand_end_lag: Duration,
-    /// The order of this place fills in part a moment after it came to rest.
+    /// The order of this place, while it rests, fills in part as the next connection signs in, so
+    /// that only that connection's readings tell it.
     pub fills_resting: Option<usize>,
     /// The orders the timer cancels had filled in part, which no socket said.
     pub fills_unheard: bool,
@@ -119,6 +120,12 @@ pub struct Knobs {
     pub shouted_key: bool,
     /// An order is on the market before the run.
     pub order_before: bool,
+    /// The place, counted from 1, from which each is refused for where it came from.
+    pub region_from: Option<usize>,
+    /// The timer is refused so once the run has placed this many.
+    pub region_timer: Option<usize>,
+    /// Once this holds, the position list as the sample itself asks it shows a position.
+    pub position_once: Option<fn(&State) -> bool>,
     /// An order placed by hand appears once the run has placed this many.
     pub hand_after: Option<usize>,
 }
@@ -291,7 +298,6 @@ impl Venue {
                 loop {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     let mut state = state.lock().unwrap();
-                    trade_due(&mut state, &push);
                     let now = Instant::now();
                     for (_, event) in state.later.extract_if(.., |(at, _)| *at <= now) {
                         let _ = push.send(("orders", event));
@@ -322,14 +328,10 @@ impl Venue {
     }
 }
 
-/// The part of a resting order that trades, a moment after it came to rest.
+/// The part that trades of a resting order [`Knobs::fills_resting`] names.
 fn trade_due(state: &mut State, push: &Pushes) {
     let id = state.knobs.fills_resting.map(order_id);
-    let due = |o: &&Order| {
-        Some(&o.id) == id.as_ref()
-            && o.filled.is_zero()
-            && o.placed.elapsed() > Duration::from_millis(200)
-    };
+    let due = |o: &&Order| Some(&o.id) == id.as_ref() && o.filled.is_zero() && o.ended.is_none();
     if let Some(id) = state.orders.iter().find(due).map(|o| o.id.clone()) {
         trade(state, &id, push);
     }
@@ -410,7 +412,10 @@ fn greet(
     let asked: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let text = |v: Value| Frame::Text(v.to_string());
     Ok(match asked["type"].as_str() {
-        Some("Authenticate") => vec![text(private("authenticated"))],
+        Some("Authenticate") => {
+            trade_due(state, push);
+            vec![text(private("authenticated"))]
+        }
         Some("Subscribe") => {
             let channels = asked["channels"].as_array().ok_or("no channels")?;
             let names: Vec<String> = channels
@@ -597,6 +602,10 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
         let query = request.query.as_deref().unwrap_or_default();
         let by_timer = |o: &&Order| o.reason == Some("CANCEL_ALL_AFTER");
         let fired = state.orders.iter().find(by_timer).and_then(|o| o.ended);
+        if state.knobs.position_once.is_some_and(|once| once(state)) && !query.contains("pageToken")
+        {
+            return ok(private("positions_list"));
+        }
         if let Some((within, refuses)) = state.knobs.positions_wrong
             && !query.contains("pageToken")
             && fired.is_some_and(|at| at.elapsed() < within)
@@ -702,6 +711,9 @@ fn place(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Http
     let text = |key: &str| asked[key].as_str().unwrap_or_default().to_owned();
     let number = |key: &str| text(key).parse::<Decimal>().expect("a decimal");
     state.places += 1;
+    if state.knobs.region_from.is_some_and(|n| state.places >= n) {
+        return region();
+    }
     let mut order = Order {
         id: order_id(state.places),
         cid: Some(text("clientOrderId")),
@@ -858,6 +870,9 @@ fn cancel(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Htt
 fn timer(state: &mut State, request: &HttpRequest, _: &Pushes) -> Option<HttpReply> {
     let asked = body(request);
     assert_eq!(asked["tradingPairId"], BTC);
+    if state.knobs.region_timer.is_some_and(|n| state.places >= n) {
+        return region();
+    }
     let length = Duration::from_millis(asked["timeoutMs"].as_u64().expect("a length"));
     state.deadline = Some(Instant::now() + length);
     state.set += 1;
@@ -948,6 +963,11 @@ fn body(request: &HttpRequest) -> Value {
 
 fn ok(body: Value) -> Option<HttpReply> {
     reply(200, body)
+}
+
+/// Monaco's refusal of a write from a place it does not serve.
+fn region() -> Option<HttpReply> {
+    reply(451, fixture("exec/replies", "refusal_region"))
 }
 
 fn refused(status: u16, class: &str, code: Option<&str>) -> Option<HttpReply> {
