@@ -1066,8 +1066,8 @@ timer cancels it too.
 What the report (`report.md`) says, and what it rests on:
 
 - **A fill of an order that was to rest ends the steps**, yours placed by hand included, and so does
-  a position the list still shows after `--wait-s`: nothing more is placed, and the report says a
-  position is left for you to close.
+  a position the list still shows after `--wait-s`, which may be one since closed: nothing more is
+  placed, and Stop says whether a position is left for you to close.
 - **An order missing from a list is never taken for a cancelled one**, since Monaco's lists may lag.
   An order is over when its own event, or its row read by its id, says so. At the end each order of
   the run is read by its id. When the run may have placed an order whose id it never learnt, it waits
