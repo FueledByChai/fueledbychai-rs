@@ -693,6 +693,55 @@ async fn a_watching_socket_cut_off_is_said() {
     assert!(!step.contains("did not reach the stream"), "{step}");
 }
 
+/// A frame it cannot read may have been of an order: nothing it told is then taken for all.
+#[tokio::test]
+async fn a_watching_socket_sent_what_it_cannot_read_says_so() {
+    for (sent, whole) in [
+        ("not json", false),
+        (r#"{"type":"Event","channel":"orders","data":{}}"#, false),
+        (r#"{"type":"Added","data":{"orderId":7}}"#, false),
+        (r#"{"type":"Added","data":{"more":7}}"#, true),
+    ] {
+        let knobs = Knobs {
+            watch_sent: Some(sent),
+            ..Knobs::default()
+        };
+        let venue = Venue::start(knobs).await;
+        let ran = go(&venue, Some("BEGIN timer-1"), &["--allow-fill", "10"]).await;
+        for step in ["fill", "reconnect"] {
+            let step = ran.step(step);
+            let said = "could not be read: what the stream alone told is not known whole";
+            assert_eq!(!step.contains(said), whole, "{sent}\n{step}");
+        }
+    }
+}
+
+/// The order list still shows the run's own order after the timer ended it, within the wait and
+/// past it: its lag is timed from that end.
+#[tokio::test]
+async fn a_list_behind_after_the_timer_is_timed_from_the_orders_end() {
+    tokio::join!(timer_listed(2, 0), timer_listed(6, 2));
+}
+
+async fn timer_listed(listed_s: u64, misses: u64) {
+    let knobs = Knobs {
+        timer_listed: Duration::from_secs(listed_s),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &[]).await;
+    assert_eq!(ran.ok, misses == 0, "{}\n{}", ran.printed, ran.report);
+    let (missed, longest) = ran.lag("open orders");
+    assert_eq!(missed, misses, "{}", ran.report);
+    // One that never came round is timed to its last reading, within `--wait-s`.
+    let least = listed_s.min(4) * 1_000 - 1_000;
+    assert!(
+        (least..least + 2_500).contains(&longest),
+        "{listed_s} {longest}"
+    );
+    left_clean(&venue, &ran);
+}
+
 #[tokio::test]
 async fn a_timer_that_fires_early_is_a_failure() {
     let knobs = Knobs {
@@ -848,6 +897,21 @@ async fn an_order_to_rest_that_filled_ends_the_steps() {
     }
 }
 
+/// The first order fills in part as it is cancelled, which every list then agrees on.
+#[tokio::test]
+async fn a_fill_that_a_cancel_met_ends_the_steps() {
+    let knobs = Knobs {
+        fills_at_cancel: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--allow-fill", "10"]).await;
+    let step = ran.step("cross");
+    assert!(step.contains("filled: nothing more is placed"), "{step}");
+    assert_eq!(venue.state().places, 1, "{}", ran.printed);
+    assert!(ran.step("stop").contains("a position is left"));
+}
+
 /// A member Monaco adds is passed over, and named once at WARN, never one that could be an id.
 #[tokio::test]
 async fn a_member_added_is_named_once_and_passed_over() {
@@ -931,11 +995,56 @@ async fn fills_never_told_fail_the_step() {
         "{}",
         ran.report
     );
+    for list in ["position", "trades"] {
+        let (missed, longest) = ran.lag(list);
+        assert_eq!(missed, 1, "{list}\n{}", ran.report);
+        assert!((5_000..8_000).contains(&longest), "{list} {longest}");
+    }
     assert!(
         ran.step("stop").contains("a position is left"),
         "{}",
         ran.report
     );
+}
+
+/// Before an order that is to rest the position list is read again until it is flat, for the wait;
+/// one that shows a position, or cannot be read, ends the steps after it.
+#[tokio::test]
+async fn an_order_that_is_to_rest_waits_for_a_flat_position() {
+    let run = |within, refuses, places| async move {
+        let knobs = Knobs {
+            positions_wrong: Some((Duration::from_secs(within), refuses)),
+            ..Knobs::default()
+        };
+        let venue = Venue::start(knobs).await;
+        let ran = go(&venue, None, &[]).await;
+        assert!(!ran.ok);
+        assert_eq!(venue.state().places, places, "{refuses}\n{}", ran.printed);
+        assert_eq!(venue.state().resting(), 0, "{}", ran.printed);
+    };
+    tokio::join!(
+        run(6, false, 6),
+        run(6, true, 6),
+        run(600, false, 4),
+        run(600, true, 4)
+    );
+}
+
+/// The order list cannot be read after the owner's order ended: that is said, and not that it
+/// still shows the order.
+#[tokio::test]
+async fn an_order_list_not_read_after_the_order_by_hand_ends_the_steps() {
+    let knobs = Knobs {
+        hand_after: Some(4),
+        orders_fail: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--by-hand", "20"]).await;
+    let step = ran.step("timer-1");
+    let said = "the open orders could not be read after the order by hand ended";
+    assert!(step.contains(said), "{step}");
+    assert_eq!(venue.state().places, 4, "{}", ran.printed);
 }
 
 /// How long the order list goes on showing the owner's order after its end: within the wait, past
@@ -967,7 +1076,7 @@ async fn hand_listed(listed_s: u64, misses: u64, places: usize) {
     );
     let step = ran.step("timer-1");
     assert_eq!(
-        step.contains("still shows the order placed by hand"),
+        step.contains("still shows an order that has ended"),
         listed_s > 14,
         "{step}"
     );
@@ -987,7 +1096,7 @@ async fn a_position_from_an_order_never_listed_ends_the_steps() {
     let ran = go(&venue, None, &["--by-hand", "10"]).await;
     let step = ran.step("timer-2");
     assert!(
-        step.contains("a position is held: nothing more is placed"),
+        step.contains("the position list shows a position"),
         "{step}"
     );
     assert_eq!(venue.state().places, 4, "{}", ran.printed);

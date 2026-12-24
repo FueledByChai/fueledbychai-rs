@@ -88,6 +88,15 @@ pub struct Knobs {
     pub hand_listed: Duration,
     /// The order placed by hand fills in part before it is listed at all.
     pub hand_never_listed: bool,
+    /// How long the order list shows an order of the run's after the timer ended it.
+    pub timer_listed: Duration,
+    /// An order fills in part as its cancel arrives.
+    pub fills_at_cancel: bool,
+    /// What a socket of the orders channel alone is sent as it opens.
+    pub watch_sent: Option<&'static str>,
+    /// For this long after the timer first fired, the position list as the sample itself asks it is
+    /// refused, or shows a position there is not.
+    pub positions_wrong: Option<(Duration, bool)>,
     /// The first challenge is answered 500.
     pub first_challenge_fails: bool,
     /// The order list says that there is one more order than it lists.
@@ -274,7 +283,7 @@ impl Venue {
                 loop {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     let mut state = state.lock().unwrap();
-                    trade(&mut state, &push);
+                    trade_due(&mut state, &push);
                     fire(&mut state, &push);
                 }
             }
@@ -302,16 +311,22 @@ impl Venue {
 }
 
 /// The part of a resting order that trades, a moment after it came to rest.
-fn trade(state: &mut State, push: &Pushes) {
+fn trade_due(state: &mut State, push: &Pushes) {
     let id = state.knobs.fills_resting.map(order_id);
-    let due = |o: &&mut Order| {
+    let due = |o: &&Order| {
         Some(&o.id) == id.as_ref()
             && o.filled.is_zero()
             && o.placed.elapsed() > Duration::from_millis(200)
     };
-    let Some(order) = state.orders.iter_mut().find(due) else {
-        return;
-    };
+    if let Some(id) = state.orders.iter().find(due).map(|o| o.id.clone()) {
+        trade(state, &id, push);
+    }
+}
+
+/// A part of the order `id` trades.
+fn trade(state: &mut State, id: &str, push: &Pushes) {
+    let order = state.orders.iter_mut().find(|o| o.id == id);
+    let order = order.expect("an order of the model's");
     let part: Decimal = "0.0004".parse().unwrap();
     order.filled = part;
     order.status = "PARTIALLY_FILLED";
@@ -396,6 +411,11 @@ fn greet(
             let mut frames: Vec<Frame> = names.iter().map(snapshot).collect();
             if names == ["orders"] && state.knobs.watch_closes {
                 let _ = push.send(("", json!({"close": conn})));
+            }
+            if names == ["orders"]
+                && let Some(sent) = state.knobs.watch_sent
+            {
+                frames.push(Frame::Text(sent.to_owned()));
             }
             if state.knobs.replays {
                 let over: Vec<Order> = state
@@ -527,6 +547,13 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
             if o.cid.is_none() && state.knobs.hand_never_listed {
                 return false;
             }
+            let timer = state.knobs.timer_listed;
+            if o.reason == Some("CANCEL_ALL_AFTER")
+                && o.cid.is_some()
+                && o.ended.is_some_and(|at| at.elapsed() < timer)
+            {
+                return true;
+            }
             if o.cid.is_none() && o.ended.is_some_and(|at| at.elapsed() < listed) {
                 return true;
             }
@@ -543,7 +570,20 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
             json!({"total": total, "totalCapped": capped, "orders": rows, "nextPageToken": "made-up/1=="}),
         )
     });
-    route(Method::GET, "/api/v1/positions", |state, _, _| {
+    route(Method::GET, "/api/v1/positions", |state, request, _| {
+        // The adapter's own reading names a page.
+        let query = request.query.as_deref().unwrap_or_default();
+        let by_timer = |o: &&Order| o.reason == Some("CANCEL_ALL_AFTER");
+        let fired = state.orders.iter().find(by_timer).and_then(|o| o.ended);
+        if let Some((within, refuses)) = state.knobs.positions_wrong
+            && !query.contains("pageToken")
+            && fired.is_some_and(|at| at.elapsed() < within)
+        {
+            if refuses {
+                return refused(500, "INTERNAL_ERROR", None);
+            }
+            return ok(private("positions_list"));
+        }
         let held = state.position_at(before(state.knobs.lists_lag.max(state.knobs.positions_lag)));
         if state.knobs.unnamed_position {
             let mut list = private("positions_list");
@@ -766,6 +806,9 @@ fn cancel(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Htt
     let id = asked["orderId"].as_str().unwrap_or_default();
     if !state.orders.iter().any(|o| o.id == id) {
         return refused(404, "NOT_FOUND", Some("ORDER_NOT_FOUND"));
+    }
+    if state.knobs.fills_at_cancel {
+        trade(state, id, push);
     }
     let Some(event) = state.end(id, "USER_REQUESTED") else {
         // As Monaco answers for an order that has ended: a plain refusal, no code.

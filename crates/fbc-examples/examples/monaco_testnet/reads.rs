@@ -348,6 +348,8 @@ struct Log {
     ended: Vec<Ended>,
     /// The socket closed or failed: nothing after is known.
     cut: bool,
+    /// A frame that may have named an order could not be read.
+    unread: bool,
 }
 
 /// The kinds of order event Monaco documents, and whether each ends its order.
@@ -366,6 +368,16 @@ impl Log {
     fn take(&mut self, frame: &Value) {
         let event = &frame["data"];
         let Some(vid) = event["order_id"].as_str() else {
+            // A frame of another kind is passed over, unless it may be of an order (0186).
+            let names = || {
+                let text = frame.to_string();
+                text.contains("order_id") || text.contains("orderId")
+            };
+            self.unread |= match frame["type"].as_str() {
+                None | Some("Event") => true,
+                Some("Snapshot") => false,
+                Some(_) => names(),
+            };
             return;
         };
         let said = event["event_type"].as_str();
@@ -434,6 +446,16 @@ impl Watch {
     /// Whether the socket closed or failed: what it did not show is then not known.
     pub fn cut(&self) -> bool {
         self.log.borrow().cut
+    }
+
+    /// Why what it told may not be all that Monaco sent, if so.
+    pub fn missing(&self) -> Option<&'static str> {
+        let log = self.log.borrow();
+        match (log.cut, log.unread) {
+            (true, _) => Some("closed"),
+            (_, true) => Some("was sent a frame that could not be read"),
+            _ => None,
+        }
     }
 
     /// The events heard of the order `vid`, in order, by kind and the trades each covers.
