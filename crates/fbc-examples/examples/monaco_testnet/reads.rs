@@ -45,11 +45,11 @@ pub struct Stands {
 }
 
 impl Stands {
-    /// Whether it rests no more.
+    /// Whether it rests no more: only a status Monaco documents as an end says so.
     pub fn ended(&self) -> bool {
-        !matches!(
+        matches!(
             self.status.as_str(),
-            "PENDING" | "SUBMITTED" | "PARTIALLY_FILLED"
+            "FILLED" | "SETTLED" | "SETTLED_ON_CHAIN" | "CANCELLED" | "REJECTED" | "EXPIRED"
         )
     }
 }

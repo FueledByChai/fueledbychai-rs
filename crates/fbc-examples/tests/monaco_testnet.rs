@@ -275,7 +275,8 @@ async fn every_step_runs_and_the_report_says_what_was_seen() {
         ("fill", "told it as: OrderPlaced, OrderFilled (trades: 3)"),
         ("fill", "told it as: OrderPlaced, OrderFilled (trades: 1)"),
         ("fill", "flat again"),
-        ("reconnect", "the new session came to 0 fills"),
+        // Its REST readings may bring a fill again.
+        ("reconnect", "fills (0 unexplained)"),
         ("reconnect", "was sent 0 order events from before it"),
         ("timer-1", "its reason CANCEL_ALL_AFTER"),
         ("timer-2", "its reason CANCEL_ALL_AFTER"),
@@ -470,8 +471,15 @@ async fn a_timers_cancel_the_stream_does_not_show_is_said() {
 /// The stream says that the order ended and it did not: Stop reads it by its id and says so.
 #[tokio::test]
 async fn an_order_still_resting_at_the_end_is_a_failure_whatever_the_stream_said() {
+    // Listed, and shown by its id alone.
+    tokio::join!(still_resting(false), still_resting(true));
+}
+
+async fn still_resting(hidden_orders: bool) {
     let knobs = Knobs {
         false_ends: true,
+        no_timer: true,
+        hidden_orders,
         ..Knobs::default()
     };
     let venue = Venue::start(knobs).await;
@@ -489,7 +497,12 @@ async fn an_order_still_resting_at_the_end_is_a_failure_whatever_the_stream_said
 /// the timer.
 #[tokio::test]
 async fn a_stop_with_the_order_forgotten_finds_it() {
-    let venue = Venue::start(Knobs::default()).await;
+    let knobs = Knobs {
+        // The first reading of the new session does not show it.
+        orders_lag: Duration::from_secs(2),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
     let press = "everything known of the order resting was forgotten";
     let ran = go(&venue, Some(press), &[]).await;
     left_clean(&venue, &ran);
@@ -517,6 +530,70 @@ async fn an_order_nothing_shows_is_waited_out() {
     assert_eq!(state.orders[0].reason, Some("CANCEL_ALL_AFTER"));
 }
 
+/// The same, the list refused once the timer has fired: an earlier reading is not told as the last.
+#[tokio::test]
+async fn a_list_refused_at_the_end_is_said() {
+    let knobs = Knobs {
+        silent_place: Some(1),
+        unheard_place: true,
+        hidden_place: true,
+        orders_fail: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &[]).await;
+    let stop = ran.step("stop");
+    assert!(
+        stop.contains("orders could not be read at the end"),
+        "{stop}"
+    );
+    assert!(!stop.contains("the last read lists no order"), "{stop}");
+}
+
+/// An order never answered nor heard, which traded, and lists that do not show it yet: a flat
+/// position is not believed at once.
+#[tokio::test]
+async fn a_flat_position_is_not_believed_at_once_with_an_order_in_doubt() {
+    let knobs = Knobs {
+        silent_place: Some(3),
+        unheard_place: true,
+        lists_wait_the_timer: Some(Duration::from_secs(5)),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--allow-fill", "10"]).await;
+    let stop = ran.step("stop");
+    assert!(stop.contains("a position is left"), "{stop}");
+    assert_eq!(venue.state().places, 3);
+}
+
+/// A position held is closed though the order book cannot be read for a while.
+#[tokio::test]
+async fn a_read_refused_does_not_leave_the_position() {
+    let knobs = Knobs {
+        books_fail: Some((3, 3)),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN reconnect"), &["--allow-fill", "10"]).await;
+    assert!(ran.step("fill").contains("flat again"), "{}", ran.report);
+    left_clean(&venue, &ran);
+}
+
+/// A Stop asked before the order that takes is sent opens no position; one asked after waits until
+/// it is closed.
+#[tokio::test]
+async fn a_stop_before_the_order_that_takes_opens_nothing() {
+    for (press, orders) in [("BEGIN fill", 0), ("FACT an IOC, answered in", 2)] {
+        let venue = Venue::start(Knobs::default()).await;
+        let ran = go(&venue, Some(press), &["--allow-fill", "10"]).await;
+        left_clean(&venue, &ran);
+        let state = venue.state();
+        let took = state.orders.iter().filter(|o| o.tif == "IOC").count();
+        assert_eq!(took, orders, "{press}:\n{}", ran.printed);
+    }
+}
+
 /// An order traded that should not have, the position list behind: the owner is told.
 #[tokio::test]
 async fn a_position_left_is_told_whatever_a_lagging_list_shows() {
@@ -526,8 +603,10 @@ async fn a_position_left_is_told_whatever_a_lagging_list_shows() {
         ..Knobs::default()
     };
     let venue = Venue::start(knobs).await;
-    let ran = go(&venue, Some("BEGIN fill"), &[]).await;
+    let ran = go(&venue, None, &["--allow-fill", "10"]).await;
     assert!(!ran.ok);
+    // The one that rested and the one that traded: none after it, though no fill was heard yet.
+    assert_eq!(venue.state().places, 2, "{}", ran.printed);
     assert!(
         ran.step("stop").contains("a position is left"),
         "{}",
@@ -734,8 +813,13 @@ async fn a_list_that_is_not_whole_is_not_taken_for_an_empty_market() {
         second_positions: true,
         ..Knobs::default()
     };
+    let capped = Knobs {
+        capped_orders: true,
+        ..Knobs::default()
+    };
     for (knobs, why) in [
         (short, "it does not list them all"),
+        (capped, "it does not list them all"),
         (second, "a second list beside them"),
     ] {
         let venue = Venue::start(knobs).await;
@@ -749,16 +833,29 @@ async fn a_list_that_is_not_whole_is_not_taken_for_an_empty_market() {
 /// The caps are the owner's in USD: a price that rose since they were read in lots is judged too.
 #[tokio::test]
 async fn an_order_beyond_a_cap_at_the_price_now_is_not_sent() {
-    let knobs = Knobs {
-        ask_after: Some((1, "150000.00")),
-        ..Knobs::default()
-    };
-    let venue = Venue::start(knobs).await;
-    let ran = go(&venue, None, &[]).await;
-    let step = ran.step("cross");
-    assert!(step.contains("beyond a cap"), "{step}");
-    left_clean(&venue, &ran);
-    assert_eq!(venue.state().places, 1);
+    // Either cap alone, then an order whose own price is far below the ask, judged at the ask.
+    for (places, step, resting, inventory) in [
+        (1, "cross", "200", "1000"),
+        (1, "cross", "1000", "200"),
+        (2, "reconnect", "200", "200"),
+    ] {
+        let knobs = Knobs {
+            ask_after: Some((places, "150000.00")),
+            ..Knobs::default()
+        };
+        let venue = Venue::start(knobs).await;
+        let caps = [
+            "--resting-cap-usd",
+            resting,
+            "--inventory-cap-usd",
+            inventory,
+        ];
+        let ran = go(&venue, None, &caps).await;
+        let said = ran.step(step);
+        assert!(said.contains("beyond a cap"), "{said}");
+        left_clean(&venue, &ran);
+        assert_eq!(venue.state().places, places);
+    }
 }
 
 /// Every refusal here comes before a directory, a line or a connection.

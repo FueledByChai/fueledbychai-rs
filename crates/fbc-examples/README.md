@@ -1071,6 +1071,9 @@ What the report (`report.md`) says, and what it rests on:
   until the timer would have ended that order before it believes a list.
 - **A position left is told whatever a list shows.** The run begins flat, so what its orders filled,
   each read by its id, is its position; a flat list is not taken over that.
+- **A Stop before the order that takes is sent opens nothing**; one after it waits until the position
+  is closed. A read of the order book that fails is made again for `--wait-s`, so that the position
+  is not left for want of one.
 - **Your caps are in USD at the price now**: an order beyond one at the touch just read is not sent.
 - **A place that is never answered is not sent again** (decision 0005): the step fails and the run
   Stops, cancelling the order once the account shows it.
