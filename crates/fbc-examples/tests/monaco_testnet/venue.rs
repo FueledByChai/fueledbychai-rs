@@ -72,6 +72,12 @@ pub struct Knobs {
     /// A refresh grants less than the run wants left, and once the run has placed the first, this
     /// many are refused.
     pub refreshes_fail: Option<(usize, usize)>,
+    /// An order placed by hand fills in part at once.
+    pub hand_fills: bool,
+    /// A flatten is over three trades too.
+    pub flatten_of_three: bool,
+    /// How long the end of an order placed by hand is behind when read by its id.
+    pub hand_end_lag: Duration,
     /// The first challenge is answered 500.
     pub first_challenge_fails: bool,
     /// The order list says that there is one more order than it lists.
@@ -427,6 +433,14 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
     route(Method::GET, "/api/v1/orders/{id}", |state, request, _| {
         let id = request.param("id").unwrap_or_default();
         match state.orders.iter().find(|o| o.id == id) {
+            Some(order)
+                if order.cid.is_none()
+                    && order
+                        .ended
+                        .is_some_and(|at| at.elapsed() < state.knobs.hand_end_lag) =>
+            {
+                ok(row(order, "SUBMITTED", None))
+            }
             Some(order) => ok(row(order, order.status, order.reason)),
             None => refused(404, "NOT_FOUND", Some("ORDER_NOT_FOUND")),
         }
@@ -592,7 +606,8 @@ fn place(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Http
     if takes {
         assert!(crosses, "the sample's IOCs cross");
         // The size taken over three trades, each of its own; a reduce-only one over one.
-        let parts = if order.reduce_only { 1 } else { 3 };
+        let one = order.reduce_only && !state.knobs.flatten_of_three;
+        let parts = if one { 1 } else { 3 };
         let price = if buys { ask } else { bid };
         let step: Decimal = "0.00001".parse().unwrap();
         let part = ((order.qty / Decimal::from(parts) / step).floor()) * step;
@@ -653,7 +668,17 @@ fn place(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Http
     let id = order.id.clone();
     state.orders.push(order);
     if state.knobs.hand_after == Some(state.places) {
-        state.orders.push(by_hand(state.places));
+        let mut hand = by_hand(state.places);
+        if state.knobs.hand_fills {
+            hand.filled = "0.0004".parse().unwrap();
+            hand.status = "PARTIALLY_FILLED";
+            let held = state.position() + hand.filled;
+            state.positions.push((Instant::now(), held));
+        }
+        let version = state.version();
+        let shown = event("order_placed", &hand, version, json!({}));
+        let _ = push.send(("orders", shown));
+        state.orders.push(hand);
     }
     if silent {
         return None;

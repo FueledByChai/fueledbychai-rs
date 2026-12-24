@@ -740,6 +740,25 @@ async fn an_order_by_hand_the_timer_left_is_told() {
     assert!(step.contains("by hand is not shown ended"), "{step}");
     assert!(step.contains("FAILED: the timer is not shown"), "{step}");
     assert!(ran.report.contains("- cancel the order you placed by hand"));
+    assert_eq!(venue.state().places, 4, "{}", ran.printed);
+}
+
+/// What the owner's order filled is in no cap of the run's: nothing is placed beside it.
+#[tokio::test]
+async fn an_order_by_hand_that_filled_ends_the_steps() {
+    let knobs = Knobs {
+        hand_after: Some(4),
+        hand_fills: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--by-hand", "20"]).await;
+    assert!(!ran.ok);
+    assert_eq!(venue.state().places, 4, "{}", ran.printed);
+    let step = ran.step("timer-1");
+    assert!(step.contains("filled: nothing more is placed"), "{step}");
+    assert!(ran.report.contains("- the order you placed by hand filled"));
+    assert!(ran.step("stop").contains("a position is left"));
 }
 
 /// The owner's order ended by another hand than the timer's is no evidence of the timer.
@@ -782,9 +801,73 @@ async fn a_position_list_behind_for_a_little_longer_than_the_wait_is_a_failure()
     assert_eq!(venue.state().position(), Decimal::ZERO);
 }
 
+/// The trade list says what the order that takes filled, so while it is behind the stream does not:
+/// both lists are timed from the answer all the same.
+#[tokio::test]
+async fn both_lists_behind_for_longer_than_the_wait_are_failures() {
+    let knobs = Knobs {
+        lists_lag: Duration::from_secs(6),
+        flatten_of_three: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN reconnect"), &["--allow-fill", "10"]).await;
+    assert!(ran.step("fill").contains("FAILED: "), "{}", ran.report);
+    assert!(ran.step("fill").contains("flat again"), "{}", ran.report);
+    for list in ["| position", "| trades"] {
+        let row = ran.report.lines().find(|l| l.starts_with(list));
+        let cells: Vec<&str> = row.expect("a row").split('|').map(str::trim).collect();
+        // The order that takes and the flatten.
+        assert_eq!(cells[3], "2", "{cells:?}\n{}", ran.printed);
+        let took: u64 = cells[4].trim_end_matches(" ms").parse().expect("a time");
+        assert!((5_500..8_000).contains(&took), "{cells:?}");
+    }
+    left_clean(&venue, &ran);
+}
+
+/// Only a cancel for the timer's reason is the timer's, and only a status Monaco documents an end.
+#[test]
+fn how_an_order_ended_is_read_from_what_monaco_documents() {
+    let stands = |status: &str, reason: Option<&str>| reads::Stands {
+        filled: 0,
+        status: status.to_owned(),
+        reason: reason.map(str::to_owned),
+    };
+    for (status, reason, ended, by_timer) in [
+        ("CANCELLED", Some("CANCEL_ALL_AFTER"), true, true),
+        ("CANCELLED", Some("USER_REQUESTED"), true, false),
+        ("CANCELLED", None, true, false),
+        ("FILLED", Some("CANCEL_ALL_AFTER"), true, false),
+        ("SUBMITTED", None, false, false),
+        ("A_STATUS_NOT_KNOWN", None, false, false),
+    ] {
+        let stands = stands(status, reason);
+        assert_eq!(
+            (stands.ended(), stands.by_timer()),
+            (ended, by_timer),
+            "{stands:?}"
+        );
+    }
+}
+
+/// The order list still shows the owner's order after its end: the next session waits for it.
+#[tokio::test]
+async fn an_order_by_hand_still_listed_holds_back_the_next_session() {
+    let knobs = Knobs {
+        hand_after: Some(4),
+        orders_lag: Duration::from_secs(2),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &["--by-hand", "20"]).await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    left_clean(&venue, &ran);
+}
+
 #[tokio::test]
 async fn an_order_placed_by_hand_is_watched_and_the_run_goes_on() {
     let knobs = Knobs {
+        hand_end_lag: Duration::from_secs(1),
         // After the resting order, the refused one, the reconnect's and the first timer's.
         hand_after: Some(4),
         ..Knobs::default()
