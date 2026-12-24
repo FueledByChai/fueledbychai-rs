@@ -23,7 +23,7 @@ pub struct Lag {
     pub agreed: u32,
     /// Those it did not agree in within the wait.
     pub never: u32,
-    /// The longest it took to agree.
+    /// The longest one was behind, which may have gone on when it did not agree.
     pub longest: Duration,
 }
 
@@ -124,6 +124,13 @@ impl Report {
             }
             None => lag.never += 1,
         }
+    }
+
+    /// The comparison for `list` that ran past the wait, having taken `took` or longer.
+    pub fn missed(&mut self, list: &'static str, took: Duration) {
+        let lag = self.lags.entry(list).or_default();
+        lag.never += 1;
+        lag.longest = lag.longest.max(took);
     }
 
     /// Whether every step ran and ended well.
