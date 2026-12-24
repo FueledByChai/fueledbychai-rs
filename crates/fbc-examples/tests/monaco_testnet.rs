@@ -526,6 +526,8 @@ async fn an_order_nothing_shows_is_waited_out() {
     assert!(!ran.ok);
     left_clean(&venue, &ran);
     let state = venue.state();
+    let said = "no position, though not every order of ours could be read by its id";
+    assert!(ran.step("stop").contains(said), "{}", ran.report);
     assert_eq!(state.places, 1);
     assert_eq!(state.orders[0].reason, Some("CANCEL_ALL_AFTER"));
 }
@@ -574,10 +576,22 @@ async fn a_read_refused_does_not_leave_the_position() {
         books_fail: Some((3, 3)),
         ..Knobs::default()
     };
+    closes_it(knobs).await;
+    let knobs = Knobs {
+        refreshes_fail: Some((3, 2)),
+        ..Knobs::default()
+    };
+    closes_it(knobs).await;
+}
+
+async fn closes_it(knobs: Knobs) {
     let venue = Venue::start(knobs).await;
     let ran = go(&venue, Some("BEGIN reconnect"), &["--allow-fill", "10"]).await;
     assert!(ran.step("fill").contains("flat again"), "{}", ran.report);
     left_clean(&venue, &ran);
+    let knobs = &venue.state().knobs;
+    let refused = knobs.books_fail.or(knobs.refreshes_fail);
+    assert_eq!(refused, Some((3, 0)));
 }
 
 /// A Stop asked before the order that takes is sent opens no position; one asked after waits until
@@ -597,9 +611,14 @@ async fn a_stop_before_the_order_that_takes_opens_nothing() {
 /// An order traded that should not have, the position list behind: the owner is told.
 #[tokio::test]
 async fn a_position_left_is_told_whatever_a_lagging_list_shows() {
+    // Its fills heard before the steps end, and not.
+    tokio::join!(position_left(0), position_left(9));
+}
+
+async fn position_left(lag_s: u64) {
     let knobs = Knobs {
         cross_trades: true,
-        lists_lag: Duration::from_secs(9),
+        lists_lag: Duration::from_secs(lag_s),
         ..Knobs::default()
     };
     let venue = Venue::start(knobs).await;
@@ -719,7 +738,48 @@ async fn an_order_by_hand_the_timer_left_is_told() {
     let ran = go(&venue, None, &["--by-hand", "20"]).await;
     let step = ran.step("timer-1");
     assert!(step.contains("by hand is not shown ended"), "{step}");
+    assert!(step.contains("FAILED: the timer is not shown"), "{step}");
     assert!(ran.report.contains("- cancel the order you placed by hand"));
+}
+
+/// The owner's order ended by another hand than the timer's is no evidence of the timer.
+#[tokio::test]
+async fn an_order_by_hand_that_something_else_ended_is_told() {
+    let knobs = Knobs {
+        hand_after: Some(4),
+        hand_reason: Some("USER_REQUESTED"),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN timer-2"), &["--by-hand", "20"]).await;
+    let step = ran.step("timer-1");
+    assert!(step.contains("by something other than the timer"), "{step}");
+    assert!(step.contains("FAILED: the timer is not shown"), "{step}");
+}
+
+/// A position list that comes round after the wait, and before a second one: a failure, its lag
+/// timed from the answer.
+#[tokio::test]
+async fn a_position_list_behind_for_a_little_longer_than_the_wait_is_a_failure() {
+    let knobs = Knobs {
+        positions_lag: Duration::from_secs(6),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN reconnect"), &["--allow-fill", "10"]).await;
+    let step = ran.step("fill");
+    assert!(
+        step.contains("FAILED: the position read did not agree"),
+        "{step}"
+    );
+    let row = ran.report.lines().find(|l| l.starts_with("| position"));
+    let row = row.expect("a row");
+    let took = row.split('|').nth(4).expect("a cell").trim();
+    let took: u64 = took.trim_end_matches(" ms").parse().expect("a time");
+    assert!((5_500..8_000).contains(&took), "{row}");
+    let missed = row.split('|').nth(3).expect("a cell").trim();
+    assert_ne!(missed, "0", "{row}");
+    assert_eq!(venue.state().position(), Decimal::ZERO);
 }
 
 #[tokio::test]
@@ -734,7 +794,7 @@ async fn an_order_placed_by_hand_is_watched_and_the_run_goes_on() {
     assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
     let step = ran.step("timer-1");
     assert!(
-        step.contains("the order placed by hand was cancelled too"),
+        step.contains("the order placed by hand was cancelled by the timer too"),
         "{step}"
     );
     left_clean(&venue, &ran);
@@ -813,6 +873,10 @@ async fn a_list_that_is_not_whole_is_not_taken_for_an_empty_market() {
         second_positions: true,
         ..Knobs::default()
     };
+    let unnamed = Knobs {
+        unnamed_position: true,
+        ..Knobs::default()
+    };
     let capped = Knobs {
         capped_orders: true,
         ..Knobs::default()
@@ -821,6 +885,7 @@ async fn a_list_that_is_not_whole_is_not_taken_for_an_empty_market() {
         (short, "it does not list them all"),
         (capped, "it does not list them all"),
         (second, "a second list beside them"),
+        (unnamed, "a row names no market"),
     ] {
         let venue = Venue::start(knobs).await;
         let ran = go(&venue, None, &[]).await;

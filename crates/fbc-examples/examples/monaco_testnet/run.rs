@@ -56,7 +56,7 @@ use crate::args::Options;
 use crate::auth_monaco::{self, ChallengeText, Reader};
 use crate::link::{Link, LinkHandler, Note, shown};
 use crate::monaco;
-use crate::reads::{Market, Touch, Watch, code};
+use crate::reads::{Market, Stands, Touch, Watch, code};
 use crate::report::{Came, Report};
 use crate::testnet::{ACCT, Counting, HighWater, INST, Lines, Out, latest_resync, wall_now};
 use crate::testnet::{cap_lots, snapshot_max};
@@ -76,8 +76,6 @@ const SNAPSHOT_LAG: Duration = Duration::from_secs(10);
 const READ_AGAIN: Duration = Duration::from_millis(500);
 /// How long a socket just opened is listened to for what Monaco replays.
 const REPLAY: Duration = Duration::from_secs(2);
-/// The reason Monaco gives for an order its timer cancelled.
-const BY_TIMER: &str = "CANCEL_ALL_AFTER";
 /// The wait between two sign-ins, and before a refresh is tried again.
 const SIGN_IN_AGAIN: Duration = Duration::from_secs(2);
 /// How far through the far touch the post-only that would cross is priced: far enough that a
@@ -294,7 +292,10 @@ struct Run<'a> {
     /// The order resting that a restart forgot, until a reading shows it.
     sought: Option<ClientOrderId>,
     /// When the last thing the lists must show was answered, for [`Run::compare`] to time from.
-    since: Option<Instant>,
+    since: Option<(Instant, BTreeSet<&'static str>)>,
+    /// The link forgotten, kept for the market's lease its registry holds until the next session
+    /// takes it.
+    former: Option<Rc<RefCell<Link>>>,
     /// The order the owner placed by hand.
     by_hand: Option<String>,
 }
@@ -460,6 +461,7 @@ impl<'a> Run<'a> {
             doubt: false,
             sought: None,
             since: None,
+            former: None,
             by_hand: None,
         })
     }
@@ -609,6 +611,9 @@ impl<'a> Run<'a> {
             // before the first order, and nothing here restarts holding a position.
             reg.seed_position(INST, SignedLots(0))
                 .map_err(|e| format!("the market could not be seeded: {e:?}"))?;
+            if let Some(former) = self.former.take() {
+                former.borrow_mut().reg().disarm(INST);
+            }
             let lease = MarketLease::acquire(
                 &self.opts.lease_dir,
                 VENUE,
@@ -699,8 +704,9 @@ impl<'a> Run<'a> {
         self.filled_before = self.filled();
         self.noted += self.problems();
         self.placed.clear();
-        self.link.borrow_mut().reg().disarm(INST);
-        self.link = link(self.caps, &self.keys, &self.order_caps, self.opts)?;
+        let fresh = link(self.caps, &self.keys, &self.order_caps, self.opts)?;
+        let old = std::mem::replace(&mut self.link, fresh);
+        self.former.get_or_insert(old);
         Ok(())
     }
 
@@ -771,7 +777,7 @@ impl<'a> Run<'a> {
         let within = self.opts.rest_timeout() + self.opts.wait;
         let outcome = self.wait(within, |l| l.outcome_of(rpc)).await?;
         let took = sent.elapsed();
-        self.since = Some(Instant::now());
+        self.since = Some((Instant::now(), BTreeSet::new()));
         let outcome = outcome.ok_or("a place had no outcome in time: it may rest")?;
         let vid = {
             let link = self.link.borrow();
@@ -846,7 +852,7 @@ impl<'a> Run<'a> {
         let answered = self.need("a cancel had no outcome", |l| l.outcome_of(rpc));
         let outcome = answered.await?;
         let answer = sent.elapsed().as_millis();
-        self.since = Some(Instant::now());
+        self.since = Some((Instant::now(), BTreeSet::new()));
         if !matches!(outcome, SubmitOutcome::Accepted { .. }) {
             return Err(Halt::Broken(format!("the cancel: {outcome:?}")));
         }
@@ -1017,11 +1023,12 @@ impl<'a> Run<'a> {
     async fn compare(&mut self) -> Did {
         // A renewal that fails ends nothing here, where a position may be held: the reads say.
         let renewed = self.reader.renew(RENEW).await;
-        let began = self.since.take().unwrap_or_else(Instant::now);
+        let since = self.since.take();
+        let (began, mut behind) = since.unwrap_or_else(|| (Instant::now(), BTreeSet::new()));
         let until = Instant::now() + self.opts.wait;
         let mut left = vec!["open orders", "position", "trades"];
         let why = renewed.err().map(|e| format!(" ({e})"));
-        let (mut why, mut behind) = (why.unwrap_or_default(), BTreeSet::new());
+        let mut why = why.unwrap_or_default();
         while !left.is_empty() && Instant::now() < until {
             let mut still = Vec::new();
             for list in left {
@@ -1343,7 +1350,8 @@ impl<'a> Run<'a> {
     /// many trades the list shows. The stream's own fills may wait for that list, so the readings
     /// are kept and judged once it has said all.
     async fn follow(&mut self, placed: &Placed, ours: &BTreeSet<String>) -> Did<usize> {
-        let answered = self.since.take().unwrap_or_else(Instant::now);
+        let since = self.since.take();
+        let (answered, mut behind) = since.unwrap_or_else(|| (Instant::now(), BTreeSet::new()));
         let until = Instant::now() + self.opts.wait;
         let (mut positions, mut sums, mut listed) = (Vec::new(), Vec::new(), 0);
         loop {
@@ -1369,15 +1377,27 @@ impl<'a> Run<'a> {
             let trades = right_since(&sums, filled);
             let shown = whole && position.is_some() && trades.is_some();
             if shown || Instant::now() >= until {
-                // What never came round is a failure of the comparison after this.
-                if whole {
-                    if let Some(took) = position {
-                        self.report.lag("position", Some(took));
+                // One that did not come round has failed, and nothing more: the comparison after
+                // this goes on timing it from the same answer.
+                let lists = [
+                    ("position", position, positions.is_empty()),
+                    ("trades", trades, sums.is_empty()),
+                ];
+                for (list, took, unread) in lists.into_iter().filter(|_| whole) {
+                    if let Some(took) = took {
+                        self.report.lag(list, Some(took));
+                        continue;
                     }
-                    if let Some(took) = trades {
-                        self.report.lag("trades", Some(took));
+                    self.report.lag(list, None);
+                    self.report.fail(format!(
+                        "the {list} read did not agree with the stream within {} s",
+                        self.opts.wait.as_secs()
+                    ));
+                    if !unread {
+                        behind.insert(list);
                     }
                 }
+                self.since = Some((answered, behind));
                 return Ok(listed);
             }
             self.pause(POLL).await?;
@@ -1506,22 +1526,32 @@ impl<'a> Run<'a> {
             };
             self.report.fail(why.to_owned());
         }
-        if stands.reason.as_deref() != Some(BY_TIMER) {
+        if !stands.by_timer() {
             let why = "something other than the timer ended the order".to_owned();
             self.report.fail(why);
         }
         if let Some(hand) = self.by_hand.take() {
-            let gone = self.market().order(&hand).await;
-            let gone = matches!(gone, Ok(Some(stands)) if stands.ended());
-            self.report.fact(format_args!(
-                "the order placed by hand {}",
-                if gone {
-                    "was cancelled too"
-                } else {
-                    "is not shown ended"
+            let until = Instant::now() + self.opts.wait;
+            let ended = loop {
+                let read = self.market().order(&hand).await.ok().flatten();
+                let ended = read.filter(Stands::ended);
+                if ended.is_some() || Instant::now() >= until {
+                    break ended;
                 }
-            ));
-            if !gone {
+                self.pause(POLL).await?;
+            };
+            let (said, by_timer) = match &ended {
+                Some(stands) if stands.by_timer() => ("was cancelled by the timer too", true),
+                Some(_) => ("was ended by something other than the timer", false),
+                None => ("is not shown ended", false),
+            };
+            self.report
+                .fact(format_args!("the order placed by hand {said}"));
+            if !by_timer {
+                let why = "the timer is not shown to cancel an order placed by hand".to_owned();
+                self.report.fail(why);
+            }
+            if ended.is_none() {
                 self.report
                     .owner(format_args!("cancel the order you placed by hand"));
             }
@@ -1618,7 +1648,9 @@ impl<'a> Run<'a> {
             self.last_look().await;
             // Only now does the market's lease go: until the last read, and while the timer may
             // still end an order in doubt, no other program of ours may quote here.
-            self.link.borrow_mut().reg().disarm(INST);
+            for link in self.former.take().iter().chain([&self.link]) {
+                link.borrow_mut().reg().disarm(INST);
+            }
         } else {
             self.report.fact(format_args!(
                 "no order-entry session was opened: nothing was placed"

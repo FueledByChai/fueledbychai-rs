@@ -65,6 +65,13 @@ pub struct Knobs {
     pub capped_orders: bool,
     /// Once the run has placed the first, this many reads of the order book are refused.
     pub books_fail: Option<(usize, usize)>,
+    /// The position list has a row that names no market.
+    pub unnamed_position: bool,
+    /// The reason given for the end of an order placed by hand, when not the timer's.
+    pub hand_reason: Option<&'static str>,
+    /// A refresh grants less than the run wants left, and once the run has placed the first, this
+    /// many are refused.
+    pub refreshes_fail: Option<(usize, usize)>,
     /// The first challenge is answered 500.
     pub first_challenge_fails: bool,
     /// The order list says that there is one more order than it lists.
@@ -287,10 +294,12 @@ fn fire(state: &mut State, push: &Pushes) {
     let left = |o: &&Order| o.cid.is_none() && state.knobs.hand_survives;
     let resting = state.orders.iter().filter(|o| o.ended.is_none());
     let resting = resting.filter(|o| !left(o));
-    let ids: Vec<String> = resting.map(|o| o.id.clone()).collect();
+    let (hand, ours) = (state.knobs.hand_reason, state.knobs.timer_reason);
+    let ids = resting.map(|o| (o.id.clone(), if o.cid.is_none() { hand } else { ours }));
+    let ids: Vec<(String, Option<&'static str>)> = ids.collect();
     state.fired += usize::from(!ids.is_empty());
-    for id in ids {
-        let event = state.end(&id, state.knobs.timer_reason.unwrap_or("CANCEL_ALL_AFTER"));
+    for (id, reason) in ids {
+        let event = state.end(&id, reason.unwrap_or("CANCEL_ALL_AFTER"));
         if let (Some(event), false) = (event, state.knobs.quiet_timer) {
             let _ = push.send(("orders", event));
         }
@@ -377,7 +386,15 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
     );
     route(Method::POST, "/api/v1/auth/refresh", |state, _, _| {
         state.refreshes += 1;
-        ok(granted("refresh"))
+        let places = state.places;
+        let Some((from, left)) = &mut state.knobs.refreshes_fail else {
+            return ok(granted("refresh"));
+        };
+        if places >= *from && *left > 0 {
+            *left -= 1;
+            return refused(500, "INTERNAL_ERROR", None);
+        }
+        ok(granted_for("refresh", Duration::from_secs(50)))
     });
     route(Method::GET, "/api/v1/market/pairs", |_, request, _| {
         let second = request.query.as_deref().unwrap_or("").contains("page=2");
@@ -441,6 +458,12 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
     });
     route(Method::GET, "/api/v1/positions", |state, _, _| {
         let held = state.position_at(before(state.knobs.lists_lag.max(state.knobs.positions_lag)));
+        if state.knobs.unnamed_position {
+            let mut list = private("positions_list");
+            let row = list["positions"][0].as_object_mut().expect("a row");
+            row.remove("tradingPairId").expect("its market");
+            return ok(list);
+        }
         if state.knobs.second_positions {
             return ok(json!({"positions": [], "more": [{}]}));
         }
@@ -772,7 +795,11 @@ fn reply(status: u16, body: Value) -> Option<HttpReply> {
 
 /// An answer of the sign-in, everything it grants lasting [`GRANTED`] from now.
 fn granted(name: &str) -> Value {
-    let ends = SystemTime::now() + GRANTED;
+    granted_for(name, GRANTED)
+}
+
+fn granted_for(name: &str, within: Duration) -> Value {
+    let ends = SystemTime::now() + within;
     let seconds = ends
         .duration_since(UNIX_EPOCH)
         .expect("after 1970")

@@ -44,7 +44,15 @@ pub struct Stands {
     pub reason: Option<String>,
 }
 
+/// The reason Monaco gives for an order its timer cancelled.
+const BY_TIMER: &str = "CANCEL_ALL_AFTER";
+
 impl Stands {
+    /// Whether Monaco's timer cancelled it: nothing else that ended it is the timer's doing.
+    pub fn by_timer(&self) -> bool {
+        self.status == "CANCELLED" && self.reason.as_deref() == Some(BY_TIMER)
+    }
+
     /// Whether it rests no more: only a status Monaco documents as an end says so.
     pub fn ended(&self) -> bool {
         matches!(
@@ -89,6 +97,10 @@ impl Market<'_> {
         // The history is newest first, so a full page of it holds this run's trades.
         if rows.len() >= PAGE && name != "trades" {
             return Err(format!("the read of {name}: more than one page"));
+        }
+        // A row that names no market may be on this one.
+        if rows.iter().any(|row| !row["tradingPairId"].is_string()) {
+            return Err(format!("the read of {name}: a row names no market"));
         }
         let here = |row: &Value| row["tradingPairId"] == self.pair();
         Ok(rows.into_iter().filter(here).collect())
