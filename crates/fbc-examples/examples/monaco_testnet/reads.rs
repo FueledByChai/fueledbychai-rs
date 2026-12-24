@@ -348,7 +348,7 @@ struct Log {
     ended: Vec<Ended>,
     /// The socket closed or failed: nothing after is known.
     cut: bool,
-    /// A frame that may have named an order could not be read.
+    /// A frame that may have named an order could not be read, or Monaco sent an error.
     unread: bool,
 }
 
@@ -374,7 +374,7 @@ impl Log {
                 text.contains("order_id") || text.contains("orderId")
             };
             self.unread |= match frame["type"].as_str() {
-                None | Some("Event") => true,
+                None | Some("Event" | "Error") => true,
                 Some("Snapshot") => false,
                 Some(_) => names(),
             };
@@ -453,7 +453,7 @@ impl Watch {
         let log = self.log.borrow();
         match (log.cut, log.unread) {
             (true, _) => Some("closed"),
-            (_, true) => Some("was sent a frame that could not be read"),
+            (_, true) => Some("was sent an error, or a frame that could not be read"),
             _ => None,
         }
     }
@@ -489,13 +489,21 @@ impl Drop for Watch {
     }
 }
 
+/// What a data frame holds, null when it is not JSON or not text; `None` for a control frame.
+fn value(frame: &Message) -> Option<Value> {
+    match frame {
+        Message::Text(text) => Some(serde_json::from_str(text).unwrap_or_default()),
+        Message::Binary(_) => Some(Value::Null),
+        _ => None,
+    }
+}
+
 /// Reads frames until one of type `wanted`, keeping each event that came before it.
 async fn until(socket: &mut WebSocket, wanted: &str, log: &Rc<RefCell<Log>>) -> Result<(), String> {
     loop {
         let frame = socket.next().await.ok_or("closed as it opened")?;
         let frame = frame.map_err(|e| format!("{e}"))?;
-        let Message::Text(text) = frame else { continue };
-        let frame: Value = serde_json::from_str(&text).unwrap_or_default();
+        let Some(frame) = value(&frame) else { continue };
         match frame["type"].as_str() {
             Some(kind) if kind == wanted => return Ok(()),
             Some("Error") => return Err(format!("refused before its {wanted}")),
@@ -516,11 +524,11 @@ async fn read(mut socket: WebSocket, log: Rc<RefCell<Log>>) {
             }
         };
         match frame {
-            Some(Ok(Message::Text(text))) => {
-                let frame: Value = serde_json::from_str(&text).unwrap_or_default();
-                log.borrow_mut().take(&frame);
+            Some(Ok(frame)) => {
+                if let Some(frame) = value(&frame) {
+                    log.borrow_mut().take(&frame);
+                }
             }
-            Some(Ok(_)) => {}
             _ => {
                 log.borrow_mut().cut = true;
                 return;

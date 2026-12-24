@@ -1019,6 +1019,16 @@ impl<'a> Run<'a> {
                 let now = orders.now().0;
                 for note in &link.notes()[read..] {
                     if let Note::Outcome {
+                        rpc,
+                        outcome: SubmitOutcome::Accepted { .. },
+                        ..
+                    } = note
+                        && link.is_cancel_on(*rpc, INST)
+                    {
+                        // An order whose end came first ends the sweep there and then.
+                        self.since = Some(Instant::now());
+                    }
+                    if let Note::Outcome {
                         outcome: SubmitOutcome::Rejected(r),
                         ..
                     } = note
@@ -1068,8 +1078,7 @@ impl<'a> Run<'a> {
         let renewed = self.reader.renew(RENEW).await;
         let began = self.since.take().unwrap_or_else(Instant::now);
         let mut behind = BTreeMap::new();
-        let start = Instant::now();
-        let until = start + longest;
+        let until = Instant::now() + longest;
         let mut left = vec!["open orders", "position", "trades"];
         let why = renewed.err().map(|e| format!(" ({e})"));
         let mut why = why.unwrap_or_default();
@@ -1091,7 +1100,7 @@ impl<'a> Run<'a> {
                 if agrees {
                     let took = began.elapsed();
                     let first = !behind.contains_key(list);
-                    if first || start.elapsed() <= self.opts.wait {
+                    if first || took <= self.opts.wait {
                         let lag = if first { Duration::ZERO } else { took };
                         self.report.lag(list, Some(lag));
                     } else {

@@ -103,6 +103,12 @@ fn line(dir: &Dir, rest: &str, ws: &str, more: &[&str]) -> Vec<String> {
     let fixed = "--sole-trader --namespace 7 --symbol BTC/USDC --side buy --size 0.0015 \
                  --away-bps 200 --resting-cap-usd 200 --inventory-cap-usd 200 --leverage 10 \
                  --margin-mode isolated --timer-s 5 --duration-s 300 --wait-s 4";
+    let sells = more.starts_with(&["--side", "sell"]);
+    let fixed = if sells {
+        fixed.replace("--side buy ", "")
+    } else {
+        fixed.to_owned()
+    };
     let mut line: Vec<String> = fixed.split_whitespace().map(str::to_owned).collect();
     line.extend(["--evidence-dir".to_owned(), at("evidence")]);
     line.extend(["--lease-dir".to_owned(), at("leases")]);
@@ -698,6 +704,8 @@ async fn a_watching_socket_cut_off_is_said() {
 async fn a_watching_socket_sent_what_it_cannot_read_says_so() {
     for (sent, whole) in [
         ("not json", false),
+        ("", false),
+        (r#"{"type":"Error","code":"MADE_UP"}"#, false),
         (r#"{"type":"Event","channel":"orders","data":{}}"#, false),
         (r#"{"type":"Added","data":{"orderId":7}}"#, false),
         (r#"{"type":"Added","data":{"more":7}}"#, true),
@@ -714,6 +722,32 @@ async fn a_watching_socket_sent_what_it_cannot_read_says_so() {
             assert_eq!(!step.contains(said), whole, "{sent}\n{step}");
         }
     }
+}
+
+/// The end of an order a sweep cancelled comes late, and the order list later still: the list is
+/// timed from the cancel's answer, not from where the comparison began.
+#[tokio::test]
+async fn a_list_behind_after_a_sweep_is_timed_from_the_cancels_answer() {
+    tokio::join!(cancels_late(1_500, 0), cancels_late(2_500, 2));
+}
+
+async fn cancels_late(late_ms: u64, misses: u64) {
+    let knobs = Knobs {
+        cancels_late: Duration::from_millis(late_ms),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, &[]).await;
+    assert_eq!(ran.ok, misses == 0, "{}\n{}", ran.printed, ran.report);
+    let (missed, longest) = ran.lag("open orders");
+    // The sweeps of the reconnect and the restart.
+    assert_eq!(missed, misses, "{}\n{}", ran.printed, ran.report);
+    let least = late_ms * 2 - 200;
+    assert!(
+        (least..least + 1_400).contains(&longest),
+        "{late_ms} {longest}"
+    );
+    left_clean(&venue, &ran);
 }
 
 /// The order list still shows the run's own order after the timer ended it, within the wait and
@@ -1045,6 +1079,39 @@ async fn an_order_list_not_read_after_the_order_by_hand_ends_the_steps() {
     let said = "the open orders could not be read after the order by hand ended";
     assert!(step.contains(said), "{step}");
     assert_eq!(venue.state().places, 4, "{}", ran.printed);
+}
+
+/// Of an order whose fills are never told, only the list behind Monaco's own count is counted: the
+/// position, short here, is right by it.
+#[tokio::test]
+async fn a_position_list_that_is_right_by_the_count_is_not_behind() {
+    let knobs = Knobs {
+        trades_lag: Duration::from_secs(60),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let more = ["--side", "sell", "--allow-fill", "10", "--wait-s", "2"];
+    let ran = go(&venue, None, &more).await;
+    assert!(venue.state().position() < Decimal::ZERO);
+    assert_eq!(ran.lag("position").0, 0, "{}", ran.report);
+    assert_eq!(ran.lag("trades").0, 1, "{}", ran.report);
+}
+
+/// The stream did not show the end, and sent something else that could not be read: which of the
+/// two it was is not known.
+#[tokio::test]
+async fn an_end_that_may_have_been_the_unread_frame_is_not_known() {
+    let knobs = Knobs {
+        quiet_timer: true,
+        watch_sent: Some("not json"),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, Some("BEGIN timer-2"), &[]).await;
+    let step = ran.step("timer-1");
+    let said = "whether the timer's cancel reaches the stream is not known";
+    assert!(step.contains(said), "{step}");
+    assert!(!step.contains("did not reach the stream"), "{step}");
 }
 
 /// How long the order list goes on showing the owner's order after its end: within the wait, past
