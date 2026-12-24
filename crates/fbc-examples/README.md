@@ -1080,8 +1080,9 @@ What the report (`report.md`) says, and what it rests on:
 - **Your caps are in USD at the price now**: an order beyond one at the touch just read is not sent.
 - **A place that is never answered is not sent again** (decision 0005): the step fails and the run
   Stops, cancelling the order once the account shows it.
-- After each step the open orders, the position and the trades are read until they agree with the
-  stream. The table gives the longest each was seen behind.
+- After each step before Stop the open orders, the position and the trades are read until they
+  agree with the stream. The table gives the longest each was seen behind. Stop's own last look
+  waits for the account to show nothing left, and is not in the table.
 - The timer steps drop the socket, so nothing sets the timer again, and watch the order from a
   second connection: when it ended, for what reason, and whether the stream showed it. If that
   connection itself closed, the report says that it does not know.

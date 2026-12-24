@@ -92,11 +92,17 @@ pub struct Knobs {
     pub timer_listed: Duration,
     /// An order fills in part as its cancel arrives.
     pub fills_at_cancel: bool,
-    /// What a socket of the orders channel alone is sent as it opens.
+    /// What a socket of the orders channel alone is sent as it opens, in a binary frame when it is
+    /// empty.
     pub watch_sent: Option<&'static str>,
     /// For this long after the timer first fired, the position list as the sample itself asks it is
     /// refused, or shows a position there is not.
     pub positions_wrong: Option<(Duration, bool)>,
+    /// From the third place on, how long after a cancel's answer the socket tells the order's end;
+    /// the order list shows the order for twice that.
+    pub cancels_late: Duration,
+    /// How far behind the trade list alone is.
+    pub trades_lag: Duration,
     /// The first challenge is answered 500.
     pub first_challenge_fails: bool,
     /// The order list says that there is one more order than it lists.
@@ -165,6 +171,8 @@ pub struct State {
     /// The channels each connection subscribed.
     channels: BTreeMap<usize, BTreeSet<String>>,
     version: u64,
+    /// The frames the socket sends later, and when.
+    later: Vec<(Instant, Value)>,
 }
 
 impl State {
@@ -284,6 +292,10 @@ impl Venue {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     let mut state = state.lock().unwrap();
                     trade_due(&mut state, &push);
+                    let now = Instant::now();
+                    for (_, event) in state.later.extract_if(.., |(at, _)| *at <= now) {
+                        let _ = push.send(("orders", event));
+                    }
                     fire(&mut state, &push);
                 }
             }
@@ -415,7 +427,10 @@ fn greet(
             if names == ["orders"]
                 && let Some(sent) = state.knobs.watch_sent
             {
-                frames.push(Frame::Text(sent.to_owned()));
+                frames.push(match sent {
+                    "" => Frame::Binary(vec![1, 2]),
+                    sent => Frame::Text(sent.to_owned()),
+                });
             }
             if state.knobs.replays {
                 let over: Vec<Order> = state
@@ -547,6 +562,13 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
             if o.cid.is_none() && state.knobs.hand_never_listed {
                 return false;
             }
+            let late = state.knobs.cancels_late * 2;
+            if o.reason == Some("USER_REQUESTED")
+                && o.id >= order_id(3)
+                && o.ended.is_some_and(|at| at.elapsed() < late)
+            {
+                return true;
+            }
             let timer = state.knobs.timer_listed;
             if o.reason == Some("CANCEL_ALL_AFTER")
                 && o.cid.is_some()
@@ -623,7 +645,10 @@ fn router(state: &Arc<Mutex<State>>, push: &Pushes) -> HttpRouter {
             if value("pageToken=").is_some() || state.kept_back() {
                 return ok(json!({"trades": []}));
             }
-            let (then, order) = (before(state.knobs.lists_lag), value("orderId="));
+            let (then, order) = (
+                before(state.knobs.lists_lag.max(state.knobs.trades_lag)),
+                value("orderId="),
+            );
             let template = private("trades_of_three")["trades"][0].clone();
             let shown = state.trades.iter().enumerate().rev();
             let shown =
@@ -814,7 +839,12 @@ fn cancel(state: &mut State, request: &HttpRequest, push: &Pushes) -> Option<Htt
         // As Monaco answers for an order that has ended: a plain refusal, no code.
         return refused(400, "BAD_REQUEST", None);
     };
-    let _ = push.send(("orders", event));
+    if state.places >= 3 {
+        let at = Instant::now() + state.knobs.cancels_late;
+        state.later.push((at, event));
+    } else {
+        let _ = push.send(("orders", event));
+    }
     if state.knobs.false_ends {
         let order = state.orders.iter_mut().find(|o| o.id == id);
         let order = order.expect("found above");
