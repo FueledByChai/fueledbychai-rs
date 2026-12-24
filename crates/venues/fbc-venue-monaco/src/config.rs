@@ -1,10 +1,10 @@
 //! The configuration Monaco reads: where its REST API is, how long a request to it waits, where
 //! its WebSocket is, and how long the market-data codec waits for the snapshot a resubscribe of
 //! its own asks for. Each of these is required and none has a default. The only hosts written in
-//! the crate's source are the testnet's, for the guard below.
+//! the crate's source are Monaco's own, for the guard below.
 //!
 //! Order entry is off unless [`KEY_EXEC_MODE`] turns it on. Then an order's settings are required
-//! too ([`OrderSettings`]), and both origins must be Monaco's testnet or this machine
+//! too ([`OrderSettings`]), and both origins must be those of the mode, or this machine
 //! ([`order_entry`]).
 
 use core::time::Duration;
@@ -83,11 +83,14 @@ pub const KEY_LEVERAGE: &str = "monaco.leverage";
 /// each margin account (the same page).
 pub const KEY_MARGIN_MODE: &str = "monaco.margin_mode";
 
-/// Turns order entry on: [`MODE_ORDERS`], and no other value. Without it the adapter is market data
-/// alone and reads no other key of order entry.
+/// Turns order entry on: [`MODE_ORDERS`] or [`MODE_PRODUCTION_PROBE`], and no other value. Without it
+/// the adapter is market data alone and reads no other key of order entry.
 pub const KEY_EXEC_MODE: &str = "monaco.exec.mode";
-/// The one value of [`KEY_EXEC_MODE`]: orders are sent.
+/// Orders are sent, on Monaco's testnet or a loopback host alone.
 pub const MODE_ORDERS: &str = "orders";
+/// Orders are sent on Monaco's production, or on loopback hosts, for the owner's own first run there
+/// (decision 0193): a place above the pair's smallest order is refused unsent.
+pub const MODE_PRODUCTION_PROBE: &str = "production_probe";
 /// How long the codec waits before it reads again what a read did not settle, in whole
 /// milliseconds (`2000ms`; zero refused). Monaco's reads lag what it has done, by a time no page
 /// bounds.
@@ -100,8 +103,9 @@ pub const ORDER_FIELDS: &[FieldSpec] = &[
         key: KEY_EXEC_MODE,
         scope: ConfigScope::Account,
         unit: FieldUnit::Dimensionless,
-        doc: "orders: order entry on, on Monaco's testnet or a loopback host alone; left out: \
-              market data only, no other order-entry key read",
+        doc: "orders: order entry on, on Monaco's testnet or a loopback host alone; \
+              production_probe: on its production, or loopback hosts, each place at most the \
+              pair's smallest order; left out: market data only, no other order-entry key read",
     },
     FieldSpec {
         key: KEY_RECHECK_WAIT,
@@ -143,40 +147,56 @@ pub(crate) const SCHEMA: &[FieldSpec] = &{
     all
 };
 
-/// Monaco's testnet, by key: its REST and WebSocket hosts
-/// (<https://docs.0xmonaco.com/testnet.md>, Endpoints).
+/// The hosts of each mode, by key: Monaco's REST and WebSocket ones of its testnet and of its
+/// production (<https://docs.0xmonaco.com/testnet.md>, Endpoints).
 const TESTNET: [(&str, &str); 2] = [
     (KEY_REST_URL, "staging.apimonaco.xyz"),
     (KEY_WS_URL, "ws-staging.apimonaco.xyz"),
 ];
+const PRODUCTION: [(&str, &str); 2] = [
+    (KEY_REST_URL, "apimonaco.xyz"),
+    (KEY_WS_URL, "ws.apimonaco.xyz"),
+];
 
-/// Whether `cfg` turns order entry on. Refused, naming the key, when it does so on an origin that is
-/// neither Monaco's testnet nor this machine: no order goes to production until FBC-u93h's run on
-/// testnet has measured what the capabilities assume (decision 0190).
+/// How `cfg` turns order entry on, if it does. Refused, naming the key, when it does so on an origin
+/// that is neither its mode's nor this machine's. [`MODE_ORDERS`] names no production host: no order
+/// goes there but the smallest, under [`MODE_PRODUCTION_PROBE`], until FBC-u93h's run has measured
+/// what the capabilities assume (decision 0193). That mode takes both origins on this machine or
+/// neither.
 pub(crate) fn order_entry(cfg: &VenueConfig) -> Result<bool, ConfigError> {
-    match cfg.get(KEY_EXEC_MODE) {
+    let (hosts, reason) = match cfg.get(KEY_EXEC_MODE) {
         None => return Ok(false),
-        Some(MODE_ORDERS) => {}
+        Some(MODE_ORDERS) => (
+            TESTNET,
+            "order entry is on, and this is neither Monaco's testnet nor a loopback host",
+        ),
+        Some(MODE_PRODUCTION_PROBE) => (
+            PRODUCTION,
+            "the mode is production_probe, and this is not Monaco's production, nor are both \
+             origins loopback hosts",
+        ),
         Some(_) => {
             return Err(ConfigError::Invalid {
                 key: KEY_EXEC_MODE,
-                reason: "not `orders`; leave it out for market data alone",
+                reason: "neither `orders` nor `production_probe`; leave it out for market data \
+                         alone",
             });
         }
-    }
+    };
     let settings = Settings::read(cfg)?;
-    for ((key, testnet), origin) in TESTNET
-        .into_iter()
-        .zip([&settings.rest_origin, &settings.ws_origin])
-    {
-        let host = origin.split_once("://").and_then(|(_, rest)| host_of(rest));
-        let ours = |host: &str| host.eq_ignore_ascii_case(testnet) || is_loopback(host);
-        if !host.is_some_and(ours) {
-            return Err(ConfigError::Invalid {
-                key,
-                reason: "order entry is on, and this is neither Monaco's testnet nor a loopback \
-                         host",
-            });
+    let host = |origin: &str| {
+        let (_, rest) = origin.split_once("://")?;
+        host_of(rest).map(str::to_owned)
+    };
+    let ours = [&settings.rest_origin, &settings.ws_origin].map(|origin| host(origin));
+    let local = |host: &Option<String>| host.as_deref().is_some_and(is_loopback);
+    let mixed = local(&ours[0]) != local(&ours[1]) && hosts == PRODUCTION;
+    for ((key, theirs), host) in hosts.into_iter().zip(&ours) {
+        let named = host
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(theirs));
+        if !named && (mixed || !local(host)) {
+            return Err(ConfigError::Invalid { key, reason });
         }
     }
     Ok(true)
@@ -191,6 +211,8 @@ pub(crate) struct OrderSettings {
     pub margin_mode: &'static str,
     /// How long a request waits.
     pub rest_timeout: Duration,
+    /// No place is above the pair's smallest order ([`MODE_PRODUCTION_PROBE`]).
+    pub smallest_only: bool,
 }
 
 impl OrderSettings {
@@ -220,6 +242,7 @@ impl OrderSettings {
             leverage: leverage.normalize(),
             margin_mode,
             rest_timeout: millis(cfg, KEY_REST_TIMEOUT)?,
+            smallest_only: cfg.get(KEY_EXEC_MODE) == Some(MODE_PRODUCTION_PROBE),
         })
     }
 }

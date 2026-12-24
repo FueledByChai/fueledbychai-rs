@@ -1,6 +1,7 @@
-//! monaco_testnet (FBC-hwz4): a fixed list of order-entry steps on one perpetual of Monaco's
-//! TESTNET, run by hand by the owner, and a report of what Monaco did. Never in CI, and never on
-//! mainnet: any origin but Monaco's testnet or a loopback stub is refused before anything connects.
+//! monaco_testnet (FBC-hwz4): a fixed list of order-entry steps on one perpetual of Monaco, run by
+//! hand by the owner, and a report of what Monaco did. Never in CI. It runs on Monaco's testnet, or
+//! with `--production` (FBC-es3s, decision 0193) on its production at the pair's smallest size: any
+//! other origin but a loopback stub is refused before anything connects.
 //!
 //! ```text
 //! export MONACO_AGENT_WALLET_KEY=... MONACO_SESSION_SEED=... MONACO_OWNER_ID=... MONACO_CLIENT_ID=...

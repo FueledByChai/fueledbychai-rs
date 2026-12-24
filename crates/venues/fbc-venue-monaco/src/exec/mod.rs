@@ -60,7 +60,7 @@ use fbc_core::{
 
 pub use crate::config::{
     KEY_EXEC_MODE, KEY_LEVERAGE, KEY_MARGIN_MODE, KEY_RECHECK_WAIT, MODE_ORDERS,
-    ORDER_FIELDS as FIELDS,
+    MODE_PRODUCTION_PROBE, ORDER_FIELDS as FIELDS,
 };
 pub use caps::{caps, limits};
 pub use codec::MonacoExec;

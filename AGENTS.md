@@ -397,7 +397,8 @@ holds two of them for one pull request. The rules after the three roles bind all
   `/ws/market` codec (0129) and status poll (0130) and its offline signer (`src/sign`, built
   from `Secrets` by `src/auth`), `crates/venues/fbc-venue-monaco` with its factory, discovery and
   public `/ws` codec (0180), its signer and delegated agent's sign-in (`src/sign`, `src/auth`,
-  0184) and its order entry, on Monaco's testnet alone (`src/exec`, 0190), `crates/fbc-live` with its link, its
+  0184) and its order entry, on Monaco's testnet, or at the smallest size on its production under
+  `production_probe` (`src/exec`, 0190, 0193), `crates/fbc-live` with its link, its
   classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
   check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
   `src/reconcile.rs`, the samples' glue moved there, 0155) and its Exit path (`src/exit.rs`,
@@ -2223,8 +2224,14 @@ holds two of them for one pull request. The rules after the three roles bind all
     conversion to lots and the lease directory) by path. Every sample that trades, the probe
     included, routes its sessions through `fbc_live::link` and its `LinkHandler`, whose wake is a
     boxed closure; the re-export shim the probe included by path is gone (FBC-bddu, 0155 item 9).
-    And `examples/monaco_testnet/` (FBC-hwz4): Monaco's TESTNET only, a declared testnet run
-    (0067), one perpetual, a fixed list of steps and a report. It refuses before anything connects
+    And `examples/monaco_testnet/` (FBC-hwz4): Monaco's testnet, a declared testnet run (0067), or
+    with `--production` (FBC-es3s, 0193) its production under `production_probe`; one perpetual, a
+    fixed list of steps and a report. With the flag every order is of the pair's smallest size, any
+    other `--size` refused once the pair is read, the first lines say the money is real and what both
+    caps are, on the terminal alone (0113), the leases are its own, and each registry is declared
+    `CodProbeRun::owner_supervised_places`. On either network a market is seeded only once the
+    position read flat just before, else the steps end and Stop only cancels, and a 451 to any request
+    of the session's ends them with no further place. It refuses before anything connects
     any origin the adapter's order entry refuses (0190), a missing variable by its name and an
     evidence directory that exists; its size, distance, caps, timer and duration are required flags;
     it says first and at its end that the timer cancels every order the account has on the market.
@@ -2561,8 +2568,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     (`tests/exec_encode.rs`, its goldens matched byte for byte, and `tests/exec_replies.rs`, through
     an fbc-oms registry and a real `RateLimiter`, `fbc-oms` a dev-dependency); and the codec that
     joins them (FBC-rpu3, 0190), `exec::MonacoExec`, which the factory builds only where
-    `monaco.exec.mode` is `orders` and each origin is Monaco's testnet host or a loopback one,
-    any other refused by its key (`config::order_entry`, `tests/factory.rs`), with a second key of
+    `monaco.exec.mode` is `orders` and each origin is Monaco's testnet host or a loopback one, or is
+    `production_probe` (FBC-es3s, 0193) and both are Monaco's production hosts or both loopback ones,
+    any other refused by its key (`config::order_entry`, `tests/factory.rs`), the probe's codec
+    refusing unsent, `Unsupported`, any place above the pair's `min_size`, a reducing one included
+    (`tests/exec_encode.rs`), its caps otherwise the same; with a second key of
     its own, `monaco.recheck_wait`: one connection to `/ws`, on one session an epoch, authenticated
     once `orders`, `positions` and `account` each have a snapshot or Monaco's word that it cannot
     read one, a refused or replaced session or a sign-in that will not pass asking for a reconnect;

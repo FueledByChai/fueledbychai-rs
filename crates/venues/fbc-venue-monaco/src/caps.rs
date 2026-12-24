@@ -93,8 +93,8 @@ const CONNECTS_PER_MINUTE: u32 = 6;
 /// Monaco's capabilities.
 pub(crate) fn caps() -> VenueCaps {
     VenueCaps {
-        // Market data only: order entry is gated on its own build and a testnet run (decision
-        // 0180 item 7), so no order or fill capability is declared (0015).
+        // Market data only: order entry is gated on its own mode and FBC-u93h's run (decisions
+        // 0180 item 7, 0193), so no order or fill capability is declared (0015).
         exec: None,
         matching: MatchingCaps {
             // Every new order and replace that is not post-only is held, crossing or not;
@@ -210,7 +210,7 @@ pub(crate) fn caps() -> VenueCaps {
             },
         ],
         exec_limits: None,
-        // Until FBC-u93h's run on testnet.
+        // Until FBC-u93h's run (decision 0193).
         readiness_ceiling: Readiness::Record,
     }
 }

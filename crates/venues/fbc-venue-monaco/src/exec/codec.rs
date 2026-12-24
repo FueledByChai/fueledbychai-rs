@@ -268,7 +268,7 @@ const SESSION_OVER: &str = "the Monaco session ended";
 impl MonacoExec {
     /// For the account `creds` and `cfg` name, with nothing opened. Refused naming the key that is
     /// missing or cannot work, never a value: the mode's where it does not turn order entry on,
-    /// and an origin's that is neither Monaco's testnet nor a loopback host (decision 0190).
+    /// and an origin's that is neither the mode's nor a loopback host (decisions 0190, 0193).
     pub fn new(cfg: &VenueConfig, creds: Secrets) -> Result<MonacoExec, ConfigError> {
         if !order_entry(cfg)? {
             return Err(ConfigError::Missing(KEY_EXEC_MODE));

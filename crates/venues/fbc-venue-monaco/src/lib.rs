@@ -22,9 +22,10 @@
 //!
 //! # Order entry
 //!
-//! [`KEY_EXEC_MODE`](exec::KEY_EXEC_MODE) turns it on, and only on Monaco's testnet or a loopback
-//! host: a production origin is refused, naming its key, until a run on testnet has measured what
-//! the capabilities assume (FBC-u93h). Without it the capabilities declare `exec: None` (decision
+//! [`KEY_EXEC_MODE`](exec::KEY_EXEC_MODE) turns it on. `orders` does on Monaco's testnet or a loopback
+//! host alone, a production origin refused by its key until the owner's run has measured what the
+//! capabilities assume (FBC-u93h). `production_probe`, for that run, does on Monaco's production
+//! alone (or loopback hosts), each place at most the pair's smallest order (decision 0193). Without it the capabilities declare `exec: None` (decision
 //! 0015), nothing is planned, and no credential and none of its keys is read.
 //!
 //! - [`sign`] signs Monaco's requests and its WebSocket's `Authenticate` with a session key, and
