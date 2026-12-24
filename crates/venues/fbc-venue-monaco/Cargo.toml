@@ -1,6 +1,6 @@
 [package]
 name = "fbc-venue-monaco"
-description = "Monaco venue adapter: instrument discovery from its trading pairs; public market data from its WebSocket (book, touch, trades, mark, index, funding, stats and trading status); and order entry for a delegated agent (signed HTTP requests, the private stream and the resync), on Monaco's testnet alone."
+description = "Monaco venue adapter: instrument discovery from its trading pairs; public market data from its WebSocket (book, touch, trades, mark, index, funding, stats and trading status); and order entry for a delegated agent (signed HTTP requests, the private stream and the resync), on Monaco's testnet, or at the smallest size on its production."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

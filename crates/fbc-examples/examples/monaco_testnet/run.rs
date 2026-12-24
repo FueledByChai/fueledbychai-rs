@@ -206,6 +206,8 @@ struct Live {
     orders: ExecOrders,
     control: ExecControl,
     task: tokio::task::JoinHandle<()>,
+    /// Whether it has authenticated, resynced and had its timer accepted: it can cancel.
+    up: bool,
     /// Why its run ended, once it did.
     ended: Rc<RefCell<Option<String>>>,
 }
@@ -374,11 +376,7 @@ impl<'a> Run<'a> {
             out,
             t0: std::time::Instant::now(),
         });
-        let what = match opts.rest_url.as_str() {
-            crate::args::TESTNET_REST => "Monaco's testnet",
-            crate::args::PRODUCTION_REST => "Monaco's production",
-            _ => "a loopback test stub, not Monaco",
-        };
+        let what = whose(opts);
         if opts.production {
             report.line(format_args!("PRODUCTION {what}: {}", opts.symbol));
             // On the terminal alone, never in the report (decision 0113).
@@ -576,8 +574,9 @@ impl<'a> Run<'a> {
     // -- sessions
 
     /// Opens a session on the current link: signed in, its timer set and its resync applied, the
-    /// market seeded and Started. A market that does not read flat is not: the steps end there,
-    /// and Stop goes on to cancel on it.
+    /// market seeded and Started. One that does not read flat is not, and the steps end there. At
+    /// Stop the session only cancels: nothing is read, seeded or Started first, so nothing of the
+    /// kind can keep a cancel back.
     async fn open(&mut self) -> Did {
         self.since = None;
         let from = self.link.borrow().notes().len();
@@ -617,6 +616,7 @@ impl<'a> Run<'a> {
             orders: orders.clone(),
             control,
             task,
+            up: false,
             ended,
         });
 
@@ -643,6 +643,13 @@ impl<'a> Run<'a> {
             "a session opened, its timer set and its first reading applied, in {took} ms"
         ));
 
+        if let Some(live) = &mut self.live {
+            live.up = true;
+        }
+        if self.stopping {
+            return Ok(());
+        }
+
         if let Some(lease) = self.ns_lease.take() {
             let seen = snapshot_max(&snapshot);
             self.mint = Some(CidMint::new(lease, self.persisted, seen, wall_now()));
@@ -650,15 +657,7 @@ impl<'a> Run<'a> {
         let known = self.link.borrow().registry().position_known(INST);
         if !known {
             self.reader.renew(RENEW).await?;
-            if let Err(why) = self.reads_flat().await {
-                if !self.stopping {
-                    return Err(why);
-                }
-                self.report.line(format_args!(
-                    "NOTE the position does not read flat: this session only cancels"
-                ));
-                return Ok(());
-            }
+            self.reads_flat().await?;
         }
         let mut link = self.link.borrow_mut();
         let reg = link.reg();
@@ -1884,10 +1883,10 @@ impl<'a> Run<'a> {
         let ended = self
             .live
             .as_ref()
-            .is_some_and(|l| l.ended.borrow().is_some());
-        // One the run was stopped in the middle of opening holds no lease: it is opened again.
-        let known = self.link.borrow().registry().position_known(INST);
-        if ended || !known {
+            .is_some_and(|l| l.ended.borrow().is_some() || !l.up);
+        // One the run was stopped in the middle of opening is opened again. One that is up cancels
+        // at once, whether or not its market was seeded.
+        if ended {
             self.end_session().await;
         }
         let resting = self.doubt || !self.link.borrow().live_on(INST).is_empty();
@@ -2233,9 +2232,32 @@ fn account_label(opts: &Options) -> &'static str {
     }
 }
 
-/// A registry whose market may be seeded flat by hand, its ledger and its link: declared an
-/// owner-assisted testnet run (decision 0067), or on production a probe's place stages on this one
-/// market, which never arms any other seed (0148, 0193).
+/// Whose the origins are, however they are spelled: the adapter admitted them, so they are this
+/// machine's or those of the network asked for.
+pub(crate) fn whose(opts: &Options) -> &'static str {
+    let host = opts.rest_url.split_once("://").map_or("", |(_, rest)| rest);
+    let local = ["localhost", "127.", "[::1]"];
+    if local.iter().any(|name| host.starts_with(name)) {
+        "a loopback test stub, not Monaco"
+    } else if opts.production {
+        "Monaco's production"
+    } else {
+        "Monaco's testnet"
+    }
+}
+
+/// `reg` declared so that its market may be seeded flat by hand: an owner-assisted testnet run
+/// (decision 0067), or on production a probe's place stages on this one market, which never arms any
+/// other seed (0148, 0193).
+pub(crate) fn declared(reg: Registry, production: bool) -> Registry {
+    if production {
+        reg.for_cod_probe(CodProbeRun::owner_supervised_places(INST))
+    } else {
+        reg.for_testnet_run(TestnetRun::owner_assisted())
+    }
+}
+
+/// A registry so declared, its ledger and its link.
 fn link(
     caps: MarketCapsConfig,
     keys: &LeaseKeys,
@@ -2246,11 +2268,7 @@ fn link(
         .with_market(INST, caps)
         .map_err(|e| format!("the caps: {e:?}"))?;
     let reg = Registry::with_caps(caps).with_lease_keys(keys.clone());
-    let reg = if opts.production {
-        reg.for_cod_probe(CodProbeRun::owner_supervised_places(INST))
-    } else {
-        reg.for_testnet_run(TestnetRun::owner_assisted())
-    };
+    let reg = declared(reg, opts.production);
     let bounds = LedgerConfig {
         max_age: Duration::from_secs(2 * 3_600),
         max_entries: 10_000,

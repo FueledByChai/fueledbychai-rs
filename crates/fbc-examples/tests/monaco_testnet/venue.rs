@@ -124,6 +124,8 @@ pub struct Knobs {
     pub region_from: Option<usize>,
     /// The timer is refused so once the run has placed this many.
     pub region_timer: Option<usize>,
+    /// Once the run has placed this many, the timer is refused for this long after the last.
+    pub timer_fails: Option<(usize, Duration)>,
     /// Once this holds, the position list as the sample itself asks it shows a position.
     pub position_once: Option<fn(&State) -> bool>,
     /// An order placed by hand appears once the run has placed this many.
@@ -341,7 +343,12 @@ fn trade_due(state: &mut State, push: &Pushes) {
 fn trade(state: &mut State, id: &str, push: &Pushes) {
     let order = state.orders.iter_mut().find(|o| o.id == id);
     let order = order.expect("an order of the model's");
-    let part: Decimal = "0.0004".parse().unwrap();
+    // Less than the whole of a pair's smallest order too.
+    let part = if order.qty > Decimal::new(4, 4) {
+        Decimal::new(4, 4)
+    } else {
+        Decimal::new(4, 5)
+    };
     order.filled = part;
     order.status = "PARTIALLY_FILLED";
     let order = order.clone();
@@ -872,6 +879,13 @@ fn timer(state: &mut State, request: &HttpRequest, _: &Pushes) -> Option<HttpRep
     assert_eq!(asked["tradingPairId"], BTC);
     if state.knobs.region_timer.is_some_and(|n| state.places >= n) {
         return region();
+    }
+    let since = state.orders.last().map(|o| o.placed.elapsed());
+    if let (Some((from, within)), Some(since)) = (state.knobs.timer_fails, since)
+        && state.places >= from
+        && since < within
+    {
+        return refused(500, "INTERNAL_ERROR", None);
     }
     let length = Duration::from_millis(asked["timeoutMs"].as_u64().expect("a length"));
     state.deadline = Some(Instant::now() + length);
