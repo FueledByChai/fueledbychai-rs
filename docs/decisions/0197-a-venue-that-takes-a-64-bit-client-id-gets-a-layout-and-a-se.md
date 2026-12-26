@@ -9,9 +9,10 @@ Date: 2026-12-26
 in 64 bits. `CidMint` also starts each sequence at the wall clock's milliseconds times 4096, so that ids never
 repeat even when the stored high-water mark is lost. In 2026 that start needs 53 bits. With the namespace it is 69.
 
-GRVT's client id is an unsigned 64-bit number written in decimal
-(https://api-docs.grvt.io/trading_api/, `client_order_id`). It asks API clients to use 2^63 to 2^64 - 1, since its
-own web interface draws from below that. It refuses an id that an active order of the sub-account already has.
+GRVT's client id is an unsigned 64-bit number written in decimal (https://api-docs.grvt.io/trading_api/,
+`client_order_id`). It asks API clients to generate a random id from 2^63 to 2^64 - 1, since its own web interface
+draws from below that. Ours are in that range but not random, so that they can be recognised as ours. It refuses an
+id that an active order of the sub-account already has.
 
 `ClientIdFormat::Numeric` takes 20 digits as its limit, but refuses every id minted today as too long for it. Such a
 session would send no order at all.
@@ -45,10 +46,11 @@ session would send no order at all.
 ## Consequences
 
 - The floor lasts until 2060.
-- The high-water mark matters more than it did. A start that has lost it can repeat ids if it comes within the
-  same second, or if the last run minted more than 256 for each second it lasted, a short burst included. GRVT
-  refuses a repeat only while the first order is active, so a late event of an ended order could then be read as
-  the new one's. The consumer that loses the mark waits, or takes another namespace.
+- The high-water mark matters more than it did. A start that has lost it repeats ids whenever its floor is not above
+  every sequence the namespace has already minted. That happens within the same second, after a clock set back, or
+  after any earlier run, not only the last, minted faster than 256 a second and the clock has not yet caught up.
+  GRVT refuses a repeat only while the first order is active, so a late event of an ended order could then be read
+  as the new one's. The consumer that loses the mark waits, or takes another namespace.
 - A mark written under another format is too large for this one. A namespace stays with one format.
 - The check is weak: 9 bits. Of random ids at or above 2^63 from other software, one in 512 reads as canonical,
   and one in about 34 million as our own namespace's. The first kind changes nothing, since fbc-oms treats
