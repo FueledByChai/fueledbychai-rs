@@ -9,9 +9,9 @@ Date: 2026-12-26
 same value on every connection. It names what would show it wrong: "a venue that wants a credential header whose
 value changes per connection".
 
-GRVT is one (https://api-docs.grvt.io/api_setup/). An API key posted to its login endpoint returns a session cookie, in
-`Set-Cookie`, and an account id, in `X-Grvt-Account-Id`. The WebSocket's handshake must carry both. The cookie
-expires, and no page says when. A cookie fetched once at the start would fail on a reconnect hours later, when the
+GRVT is one (https://api-docs.grvt.io/api_setup/). An API key posted to its login endpoint returns a session cookie,
+in `Set-Cookie`, and an account id, in `X-Grvt-Account-Id`. The WebSocket's handshake must carry both. No page says
+how long the cookie lasts. A cookie fetched once at the start could fail on a reconnect hours later, when the
 consumer most needs the connection back.
 
 Nothing runs before a connection opens today: a codec's requests belong to an epoch, and an epoch starts at the

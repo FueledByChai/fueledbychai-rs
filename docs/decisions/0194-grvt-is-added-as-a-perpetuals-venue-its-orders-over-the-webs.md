@@ -5,8 +5,8 @@ Date: 2026-12-26
 
 ## Context
 
-On 2026-12-26 the owner asked for GRVT (https://api-docs.grvt.io) to be added to this library as Monaco was
-(0180), and chose the full plan, order entry included. 0117 leaves GRVT "a later place in the roadmap".
+On 2026-12-26 the owner asked for GRVT (https://api-docs.grvt.io) to be added to this library as Monaco was (0180),
+and chose the full plan, order entry included. 0117 has GRVT keep its "later place in the roadmap".
 
 What GRVT's pages say, read 2026-12-26, that shapes the work:
 
