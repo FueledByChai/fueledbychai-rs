@@ -535,3 +535,86 @@ Depends on BT-803.
   and a duration, naming what is missing (0113).
 - Stop cancels every order of ours, and a read of the account afterwards shows none resting.
 - A position that disagrees with the fills after one re-read stops the session (0094).
+
+## Epic I: GRVT
+
+The owner asked for GRVT on 2026-12-26. Decision 0194 adds it and keeps its first version small. GRVT takes
+orders over its WebSocket, after a login whose result the handshake carries (0195). Its protection is one timer
+for the whole sub-account (0196), and its client id is a 64-bit number (0197). BT-901 gives the shared crates
+all three, under no venue's name. The first order-entry run is on production, under a fence its own record
+sets (0194). Whether someone may trade on GRVT is for each consumer of this library and GRVT's terms. Fixtures are
+hand-built and SYNTHETIC until the owner's run.
+
+### BT-901 — A login before the handshake, an account-wide timer and a 64-bit client id
+
+**Status:** Proposed  
+**User story:** As a trading program on a venue that wants a fresh login for each connection, protects a whole
+account with one timer and takes only a 64-bit client id, I want the one runtime to handle all three, so that a
+reconnect needs no help from me and no order rests unprotected or unrecognised.
+
+**Acceptance criteria:**
+
+- Each connection attempt logs in afresh. A login that is refused, or never answered, fails that attempt under the
+  consumer's pacing, with nothing opened (0195).
+- No API key, cookie or account id appears in a journal, a log line or an error (0195).
+- On a venue with an account-wide timer, no market takes a place before the timer's first refresh on that epoch is
+  accepted, nor from the margin before the protection ends. A cancel is written in each of those states (0196).
+- A second session for an account whose lease a session holds is refused, and so is one without the consumer's authority
+  for the whole account (0196).
+- A 64-bit client id reads back as the id it was made from, is at least 2^63, and stays above every earlier one
+  after a restart that kept the high-water mark (0197).
+
+### BT-902 — GRVT public market data, recorded and replayed
+
+**Status:** Proposed  
+**User story:** As a user of this library evaluating GRVT, I want its book, touch, trades, funding and trading
+status through the same runtime, so that I can record the venue before any order path exists.
+
+**Acceptance criteria:**
+
+- Discovery lists each active perpetual on the order book with its exact tick, smallest size, smallest order value
+  and signing parameters, and refuses an answer that lacks one, naming the field.
+- The book built from the delta channel equals a snapshot taken at the same event time. A broken link gaps that
+  book until its next snapshot.
+- A ticker frame that carries only what changed never clears a value it leaves out.
+- Trades sent as history on subscribing are never reported as live.
+- `md_watch` prints a GRVT market's touch, trades and book with no credential.
+- Decoder replay of a recorded journal gives the same events (0006).
+
+### BT-903 — GRVT order entry, proven on production by a small run
+
+**Status:** Proposed  
+**User story:** As a user of this library, I want to place and cancel GRVT orders through fbc-oms with a key that
+can only trade, resting on what a run on GRVT showed, so that I do not rely on behaviour someone only read about.
+
+Depends on BT-901, BT-902 and BT-502's conformance suite.
+
+**Acceptance criteria:**
+
+- The signer matches vectors made by an independent implementation, on synthetic keys.
+- Every place and cancel goes through an fbc-oms authorization (0013), and a place whose fate is not known is never
+  sent again (0005).
+- GRVT's answer to a cancel ends no order, and a create that arrives after its cancel expired is still found and
+  cancelled (0194).
+- A fill counts once, whether heard live, read again after a reconnect, or both.
+- The named conformance suite passes on the GRVT factory (0025), and every `ExecCaps` value cites a GRVT page or a
+  captured fixture.
+- The owner's run reports, with scrubbed evidence, each of: whether the timer cancels on time, covers orders already
+  open and protects again once set after it fired; how far the open orders, positions and fills lag the stream; how
+  soon a place and a cancel are answered; and what a reconnect shows. Each item not shown is named as not shown.
+- Order entry on production stays refused outside that run's mode until a merged record admits it on that evidence.
+
+### BT-904 — A supervised GRVT production session
+
+**Status:** Proposed  
+**User story:** As the owner, I want one short supervised session on GRVT under my own caps, so that I can decide
+whether the venue goes to the private consumer.
+
+Depends on BT-903.
+
+**Acceptance criteria:**
+
+- The session refuses to start without the production flag, the sole-trader flag, both caps, a timer length and a
+  duration, naming what is missing (0113).
+- Stop cancels every order of ours, and a read of the account afterwards shows none resting.
+- A position that disagrees with the fills after one re-read stops the session (0094).
