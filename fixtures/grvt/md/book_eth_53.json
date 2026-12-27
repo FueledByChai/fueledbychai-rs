@@ -1,0 +1,1 @@
+{"stream":"v1.book.d","selector":"ETH_USDT_Perp@50","sequence_number":"53","feed":{"event_time":"1790000000160000000","instrument":"ETH_USDT_Perp","bids":[{"price":"2999.95","size":"1.0","num_orders":1}],"asks":[]},"prev_sequence_number":"52"}

@@ -1,0 +1,1 @@
+{"stream":"v1.trade","selector":"BTC_USDT_Perp@50","sequence_number":"503","feed":{"event_time":"1790000000030000000","instrument":"BTC_USDT_Perp","is_taker_buyer":false,"size":"0.5","price":"64249.9","mark_price":"64250.5","index_price":"64260.25","interest_rate":"0.0","forward_price":"0.0","trade_id":"900003-1","venue":"RFQ","is_rpi":false},"prev_sequence_number":"502"}

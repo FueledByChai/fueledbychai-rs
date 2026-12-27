@@ -6,7 +6,9 @@ use std::sync::Mutex;
 
 use fbc_core::{HttpResponse, PlanStep, VenueConfig, VenueFactory, dispatch_market_data};
 use fbc_venue_grvt::discover::INSTRUMENTS_TAG;
-use fbc_venue_grvt::{Grvt, KEY_DATA_REST_URL, KEY_REST_TIMEOUT};
+use fbc_venue_grvt::{
+    Grvt, KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_REST_TIMEOUT, KEY_RESUBSCRIBE_WAIT,
+};
 use log::{LevelFilter, Log, Metadata, Record};
 use serde_json::{Value, json};
 
@@ -34,6 +36,8 @@ fn run(answer: &Value) -> (bool, Vec<String>) {
     let mut cfg = VenueConfig::new();
     cfg.insert(KEY_DATA_REST_URL, "https://market-data.testnet.grvt.io");
     cfg.insert(KEY_REST_TIMEOUT, "5000ms");
+    cfg.insert(KEY_DATA_WS_URL, "wss://market-data.testnet.grvt.io");
+    cfg.insert(KEY_RESUBSCRIBE_WAIT, "2000ms");
     let body = answer.to_string();
     LINES.lock().unwrap().clear();
     let caps = Grvt.caps(&cfg).unwrap();

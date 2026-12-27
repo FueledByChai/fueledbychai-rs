@@ -1,0 +1,9 @@
+Synthetic market-data frames (decision 0009). Nothing in this directory was received from GRVT or
+belongs to an account.
+
+- Every frame is hand-built in the shape GRVT publishes for its market-data WebSocket; README.md
+  cites the source of each shape, and says which were seen on the public WebSocket.
+- Every price, size, order count, volume, open interest, rate, trade id, sequence number and
+  timestamp is a made-up value, chosen for what the frame pins. None states what GRVT showed.
+
+This marker covers fixtures/grvt/md/ only. Recorded GRVT frames never go here.

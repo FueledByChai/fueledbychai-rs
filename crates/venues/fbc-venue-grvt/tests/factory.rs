@@ -1,36 +1,31 @@
-//! FBC-tw23's factory half: GRVT is declared with no order entry (`exec: None`,
-//! `Readiness::Record`, no order-entry codec, endpoint or credential; decision 0194 item 9) and no
-//! feed decoded yet, its matching values and its rate limit as GRVT documents them; both
-//! configuration keys are required with no default and checked; and until the market-data codec
-//! lands (FBC-asng) no feed is planned and the codec decodes nothing.
+//! GRVT's factory (FBC-tw23, FBC-asng): declared with no order entry (`exec: None`,
+//! `Readiness::Record`, no order-entry codec, endpoint or credential; decision 0194 item 9), its
+//! feeds, its matching values and its rate limits as GRVT documents them; every
+//! configuration key required with no default and checked; and one connection planned to `/ws/full`
+//! until the streams pass the 150 GRVT allows, every subscription checked first.
+
+mod common;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use fbc_core::{
-    BookId, ConfigError, ConfigScope, ConnTopology, DecodeError, Effects, Encoding, EndpointPlan,
-    Feed, FeedSource, FieldUnit, FundingCaps, HttpFailure, HttpResponse, HttpTag, Inbound,
-    InboundSpans, InstrumentId, LimitScope, MatchingCaps, MdCaps, MdEvent, MdSink, MdTransport,
-    MonoNs, OpKind, RateLimit, RawFrame, Readiness, Secrets, SpecTable, SpeedBump, SpeedBumpScope,
-    StpScope, StreamId, Subscription, TagSet, TimerTag, TouchSourceId, TradeCaps, VenueCaps,
-    VenueConfig, VenueError, VenueFactory, VenueMeta, WallNs, WireUrl, dispatch_market_data,
+    BookCaps, BookId, Cadence, Channel, ConfigError, ConfigScope, ConnTopology, Continuity,
+    DecodeError, Effects, Encoding, ExchTsKind, Feed, FeedSource, FieldUnit, FundingCaps,
+    HttpFailure, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, LimitScope,
+    MatchingCaps, MdCaps, MdCodec, MdTransport, OpKind, QueueModelQuality, RateLimit, RawFrame,
+    Readiness, Secrets, SeqDomain, SpecTable, SpeedBump, SpeedBumpScope, StpScope, StreamId,
+    Subscription, TagSet, TouchSourceCaps, TouchSourceId, TradeCaps, VenueCaps, VenueConfig,
+    VenueError, VenueFactory, WireUrl, dispatch_market_data,
 };
-use fbc_venue_grvt::{Grvt, KEY_DATA_REST_URL, KEY_REST_TIMEOUT};
+use fbc_venue_grvt::{
+    Grvt, KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_REST_TIMEOUT, KEY_RESUBSCRIBE_WAIT,
+};
 
-const CONFIG: [(&str, &str); 2] = [
-    (KEY_DATA_REST_URL, "https://market-data.testnet.grvt.io"),
-    (KEY_REST_TIMEOUT, "5000ms"),
-];
-
-const BTC: InstrumentId = InstrumentId::new(1);
-
-fn config() -> VenueConfig {
-    let mut cfg = VenueConfig::new();
-    for (key, value) in CONFIG {
-        cfg.insert(key, value);
-    }
-    cfg
-}
+use common::{
+    BOOK, BTC, BTC_NAME, CONFIG, Kept, TICKER, book_sub, config, every_feed, many_specs, specs,
+    sub, subscribe,
+};
 
 fn without(key: &str) -> VenueConfig {
     let mut cfg = VenueConfig::new();
@@ -40,10 +35,6 @@ fn without(key: &str) -> VenueConfig {
         }
     }
     cfg
-}
-
-fn sub(feed: Feed) -> Subscription {
-    Subscription { inst: BTC, feed }
 }
 
 #[test]
@@ -62,7 +53,7 @@ fn the_factory_declares_no_order_entry_at_record_readiness() {
 }
 
 #[test]
-fn the_caps_declare_no_feed_yet_and_grvts_matching() {
+fn the_caps_declare_each_feed_and_grvts_matching() {
     let expected = VenueCaps {
         exec: None,
         matching: MatchingCaps {
@@ -77,34 +68,59 @@ fn the_caps_declare_no_feed_yet_and_grvts_matching() {
         },
         md: MdCaps {
             encoding: Encoding::Json,
-            touch_sources: Vec::new(),
-            books: Vec::new(),
+            touch_sources: vec![TouchSourceCaps {
+                channel: "v1.mini.d",
+                cadence: Cadence::Realtime,
+                seq_domain: SeqDomain::Own,
+                ts_kind: ExchTsKind::Unknown,
+                includes_channels: TagSet::of(&[Channel::Public]),
+            }],
+            books: vec![BookCaps {
+                channel: "v1.book.d",
+                max_depth: u16::MAX,
+                cadence: Cadence::Capped(Duration::from_millis(50)),
+                continuity: Continuity::PrevId,
+                windowed: false,
+                rest_anchor: false,
+                includes_channels: TagSet::of(&[Channel::Public]),
+                queue_model: QueueModelQuality::BracketOnly,
+            }],
             trades: TradeCaps {
-                source: FeedSource::None,
-                aggressor: false,
+                source: FeedSource::Stream,
+                aggressor: true,
+                // Two numbers joined by a hyphen, which no `TradeId` holds.
                 trade_id: false,
             },
             funding: FundingCaps {
-                source: FeedSource::None,
-                interval_reported: false,
-                next_time_reported: false,
+                source: FeedSource::Stream,
+                interval_reported: true,
+                next_time_reported: true,
             },
-            stats: FeedSource::None,
-            mark: FeedSource::None,
-            index: FeedSource::None,
-            status: FeedSource::None,
+            stats: FeedSource::Stream,
+            mark: FeedSource::Stream,
+            index: FeedSource::Stream,
+            status: FeedSource::Stream,
             ts_precision: Duration::from_nanos(1),
             topology: ConnTopology::Shared {
-                max_subscriptions: Some(150),
+                // 150 streams, two of them at most for one subscription.
+                max_subscriptions: Some(75),
             },
             max_conn_lifetime: None,
         },
-        limits: vec![RateLimit {
-            scope: LimitScope::Ip,
-            ops: TagSet::of(&[OpKind::Rest]),
-            per: Duration::from_secs(60),
-            units: 500,
-        }],
+        limits: vec![
+            RateLimit {
+                scope: LimitScope::Ip,
+                ops: TagSet::of(&[OpKind::Rest]),
+                per: Duration::from_secs(60),
+                units: 500,
+            },
+            RateLimit {
+                scope: LimitScope::Ip,
+                ops: TagSet::of(&[OpKind::Subscribe]),
+                per: Duration::from_secs(60),
+                units: 300,
+            },
+        ],
         exec_limits: None,
         readiness_ceiling: Readiness::Record,
     };
@@ -115,13 +131,19 @@ fn the_caps_declare_no_feed_yet_and_grvts_matching() {
 fn the_schema_names_every_key_the_venue_reads() {
     let schema = Grvt.config_schema();
     let keys: Vec<_> = schema.iter().map(|f| f.key).collect();
-    assert_eq!(keys, [KEY_DATA_REST_URL, KEY_REST_TIMEOUT]);
+    assert_eq!(keys, CONFIG.map(|(key, _)| key));
     assert_eq!(
-        (KEY_DATA_REST_URL, KEY_REST_TIMEOUT),
-        ("grvt.data_rest_url", "grvt.rest_timeout")
+        keys,
+        [
+            "grvt.data_rest_url",
+            "grvt.rest_timeout",
+            "grvt.data_ws_url",
+            "grvt.resubscribe_wait"
+        ]
     );
     let units: Vec<_> = schema.iter().map(|f| f.unit).collect();
-    assert_eq!(units, [FieldUnit::Dimensionless, FieldUnit::Duration]);
+    let (origin, wait) = (FieldUnit::Dimensionless, FieldUnit::Duration);
+    assert_eq!(units, [origin, wait, origin, wait]);
     assert!(schema.iter().all(|f| f.scope == ConfigScope::Process));
     assert!(schema.iter().all(|f| !f.doc.is_empty()));
     // No host is written into the schema's text: the consumer configures it.
@@ -190,6 +212,12 @@ fn an_invalid_origin_or_timeout_is_refused() {
         (KEY_REST_TIMEOUT, "0ms"),
         (KEY_REST_TIMEOUT, "+5ms"),
         (KEY_REST_TIMEOUT, "99999999999999999999ms"),
+        (KEY_DATA_WS_URL, "https://market-data.testnet.grvt.io"),
+        (KEY_DATA_WS_URL, "market-data.testnet.grvt.io"),
+        (KEY_DATA_WS_URL, "wss://market-data.testnet.grvt.io/ws/full"),
+        (KEY_DATA_WS_URL, "ws://market-data.testnet.grvt.io"),
+        (KEY_RESUBSCRIBE_WAIT, "2s"),
+        (KEY_RESUBSCRIBE_WAIT, "0ms"),
     ] {
         let mut cfg = config();
         cfg.insert(key, value);
@@ -222,106 +250,138 @@ fn an_invalid_origin_or_timeout_is_refused() {
 }
 
 #[test]
-fn plan_md_plans_nothing_and_refuses_every_feed_until_the_codec_lands() {
-    let cfg = config();
-    let specs = SpecTable::new();
-    assert_eq!(Grvt.plan_md(&cfg, &specs, &BTreeSet::new()), Ok(Vec::new()));
-    for feed in [
-        Feed::Book(BookId(0)),
-        Feed::Touch(TouchSourceId(0)),
-        Feed::Trades,
-        Feed::Mark,
-        Feed::Index,
-        Feed::Funding,
-        Feed::Stats,
+fn a_websocket_origin_is_wss_or_ws_to_a_loopback_host() {
+    for origin in [
+        "wss://market-data.grvt.io",
+        "wss://market-data.testnet.grvt.io/",
+        "ws://127.0.0.1:3456",
+        "ws://localhost",
     ] {
-        let s = sub(feed);
+        let mut cfg = config();
+        cfg.insert(KEY_DATA_WS_URL, origin);
+        let subs = BTreeSet::from([book_sub(BTC)]);
+        let plans = Grvt.plan_md(&cfg, &specs(), &subs).unwrap();
+        let url = format!("{}/ws/full", origin.trim_end_matches('/'));
         assert_eq!(
-            Grvt.plan_md(&cfg, &specs, &BTreeSet::from([s])),
-            Err(VenueError::UnsupportedFeed(s)),
-            "{feed:?}"
+            plans[0].transport,
+            MdTransport::Socket {
+                url: WireUrl::plain(url)
+            }
         );
     }
 }
 
-/// A sink that keeps what it is handed.
-#[derive(Default)]
-struct Kept(Vec<MdEvent>);
-
-impl MdSink for Kept {
-    fn push(&mut self, _meta: VenueMeta, event: MdEvent) {
-        self.0.push(event);
+#[test]
+fn plan_md_carries_a_set_on_one_connection_and_refuses_what_is_not_decoded() {
+    let cfg = config();
+    let specs = specs();
+    assert_eq!(Grvt.plan_md(&cfg, &specs, &BTreeSet::new()), Ok(Vec::new()));
+    let mut subs: BTreeSet<Subscription> = every_feed(BTC).into_iter().collect();
+    subs.insert(book_sub(common::ETH));
+    let plans = Grvt.plan_md(&cfg, &specs, &subs).unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].stream, StreamId(0));
+    assert_eq!(plans[0].subs, subs.iter().copied().collect::<Vec<_>>());
+    for feed in [Feed::Book(BookId(1)), Feed::Touch(TouchSourceId(1))] {
+        let s = sub(BTC, feed);
+        let set = BTreeSet::from([book_sub(BTC), s]);
+        let refused = Err(VenueError::UnsupportedFeed(s));
+        assert_eq!(Grvt.plan_md(&cfg, &specs, &set), refused, "{feed:?}");
     }
+    let unlisted = InstrumentId::new(99);
+    assert_eq!(
+        Grvt.plan_md(&cfg, &specs, &BTreeSet::from([book_sub(unlisted)])),
+        Err(VenueError::UnknownInstrument(unlisted))
+    );
 }
 
 #[test]
-fn the_codec_refuses_every_subscription_and_decodes_nothing() {
+fn a_set_past_what_a_connection_holds_is_split_by_whole_markets() {
     let cfg = config();
-    let ep = EndpointPlan {
-        stream: StreamId(0),
-        transport: MdTransport::Socket {
-            url: WireUrl::plain("wss://market-data.testnet.grvt.io/ws/full"),
-        },
-        subs: Vec::new(),
+    let specs = many_specs(80);
+    let subs_of = |feeds: &[Feed], n: u32| -> BTreeSet<Subscription> {
+        let insts = (1..=n).map(InstrumentId::new);
+        insts
+            .flat_map(|i| feeds.iter().map(move |f| sub(i, *f)))
+            .collect()
     };
-    let mut codec = Grvt.md_codec(&cfg, &ep);
-    let specs = SpecTable::new();
+    let sizes = |subs: &BTreeSet<Subscription>| -> Vec<usize> {
+        let plans = Grvt.plan_md(&cfg, &specs, subs).unwrap();
+        let carried: Vec<_> = plans.iter().flat_map(|p| p.subs.clone()).collect();
+        assert_eq!(carried, subs.iter().copied().collect::<Vec<_>>());
+        for (i, plan) in plans.iter().enumerate() {
+            assert_eq!(usize::from(plan.stream.0), i);
+        }
+        plans.iter().map(|p| p.subs.len()).collect()
+    };
+    // Two streams a market, its book and its ticker: 75 markets are 150 streams.
+    let book = [Feed::Book(fbc_venue_grvt::BOOK_DELTA)];
+    assert_eq!(sizes(&subs_of(&book, 75)), [75]);
+    assert_eq!(sizes(&subs_of(&book, 76)), [75, 1]);
+    // Seven subscriptions a market: ten markets are 70, and an eleventh would be 77.
+    let every: Vec<Feed> = every_feed(BTC).iter().map(|s| s.feed).collect();
+    assert_eq!(sizes(&subs_of(&every, 11)), [70, 7]);
+}
+
+#[test]
+fn the_factory_s_codec_subscribes_on_its_stream_and_needs_no_http_or_keepalive() {
+    let cfg = config();
+    let specs = specs();
+    let plan = Grvt.plan_md(&cfg, &specs, &BTreeSet::from([book_sub(BTC)]));
+    let mut codec = Grvt.md_codec(&cfg, &plan.unwrap()[0]);
     let mut fx = Effects::new();
     codec.on_open(&mut fx);
     assert!(fx.is_empty());
-    assert_eq!(codec.subscribe(&[], &[], &specs, &mut fx), Ok(()));
-    let trades = sub(Feed::Trades);
-    let mark = sub(Feed::Mark);
+    codec
+        .subscribe(&[book_sub(BTC)], &[], &specs, &mut fx)
+        .unwrap();
+    let frames: Vec<_> = fx.take().into_iter().filter_map(sent).collect();
     assert_eq!(
-        codec.subscribe(&[trades, mark], &[], &specs, &mut fx),
-        Err(VenueError::UnsupportedFeed(trades))
+        frames,
+        [subscribe(BOOK, BTC_NAME, 1), subscribe(TICKER, BTC_NAME, 2)]
     );
-    assert_eq!(
-        codec.subscribe(&[], &[mark], &specs, &mut fx),
-        Err(VenueError::UnsupportedFeed(mark))
-    );
-    assert!(fx.is_empty());
     let caps = Grvt.caps(&cfg).unwrap();
     let mut sink = Kept::default();
-    let frame = r#"{"stream":"v1.book.d"}"#;
-    let decoded = dispatch_market_data(&caps, |scope| {
-        codec.on_frame(RawFrame::Text(frame), scope, &specs, &mut sink, &mut fx)
-    });
-    assert_eq!(
-        decoded,
-        Err(DecodeError::Malformed("no GRVT feed is decoded yet"))
-    );
     let answered = dispatch_market_data(&caps, |scope| {
-        codec.on_http(
-            HttpTag(1),
-            Err(HttpFailure::NotSent),
-            scope,
-            &specs,
-            &mut sink,
-            &mut fx,
-        )
+        let failed = Err(HttpFailure::NotSent);
+        codec.on_http(HttpTag(1), failed, scope, &specs, &mut sink, &mut fx)
     });
-    assert_eq!(
-        answered,
-        Err(DecodeError::Malformed(
-            "no GRVT market-data request is made"
-        ))
-    );
-    codec.on_timer(TimerTag(1), MonoNs(1), WallNs(1), &mut sink, &mut fx);
-    assert!(sink.0.is_empty());
-    assert!(fx.is_empty());
+    let refused = DecodeError::Malformed("no GRVT market-data request is made");
+    assert_eq!(answered, Err(refused));
+    assert!(sink.0.is_empty() && fx.is_empty());
     assert_eq!(codec.keepalive(), None);
     let response = HttpResponse {
         status: 200,
         headers: &[],
         body: b"{}",
     };
-    assert_eq!(
-        codec.redact_inbound(Inbound::Frame(RawFrame::Text(frame))),
-        InboundSpans::NONE
-    );
-    assert_eq!(
-        codec.redact_inbound(Inbound::Http(HttpTag(1), response)),
-        InboundSpans::NONE
-    );
+    for input in [
+        Inbound::Frame(RawFrame::Text("{}")),
+        Inbound::Http(HttpTag(1), response),
+    ] {
+        assert_eq!(codec.redact_inbound(input), InboundSpans::NONE);
+    }
+}
+
+/// The frame an effect sends on the plan's stream, or `None` for a timer.
+fn sent(effect: fbc_core::Effect) -> Option<String> {
+    match effect {
+        fbc_core::Effect::Send { stream, frame, .. } => {
+            assert_eq!(stream, StreamId(0));
+            Some(String::from_utf8(frame.bytes().to_vec()).unwrap())
+        }
+        _ => None,
+    }
+}
+
+/// A codec under a configuration the factory refuses refuses every subscription with its error.
+#[test]
+fn a_codec_under_a_refused_configuration_takes_no_subscription() {
+    let cfg = without(KEY_RESUBSCRIBE_WAIT);
+    let mut codec = fbc_venue_grvt::GrvtMd::new(StreamId(0), &cfg);
+    let mut fx = Effects::new();
+    let missing = VenueError::Config(ConfigError::Missing(KEY_RESUBSCRIBE_WAIT));
+    let refused = codec.subscribe(&[book_sub(BTC)], &[], &specs(), &mut fx);
+    assert_eq!(refused, Err(missing));
+    assert!(fx.is_empty());
 }

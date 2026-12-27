@@ -2,22 +2,24 @@
 //! source; decision 0015: order and fill capabilities are declared together or not at all;
 //! decision 0194 item 9: `exec: None` and `Readiness::Record` until its order entry is built).
 //!
-//! This crate discovers instruments and decodes no feed yet: every feed is declared `None` or
-//! empty, and the market-data codec (FBC-asng) declares each with the code that decodes it. The
-//! fields `VenueCaps` makes mandatory that no feed decides take GRVT's documented values, or the
-//! conservative one where its pages leave a choice.
+//! Where GRVT's pages leave a value open, the conservative one is declared and the comment says so.
 //!
 //! Sources cited, each read 2026-12-26:
 //!
 //! - [API] GRVT's overview, <https://api-docs.grvt.io/>: a feed is "a continuous stream of JSON
 //!   objects"; its `event_time` is "in unix nanoseconds"; "For each WebSocket stream, users may
-//!   subscribe to multiple feeds". No connection lifetime is stated.
+//!   subscribe to multiple feeds"; that time is "stamped by our core cluster", which does not say
+//!   at what step; "Sequence Numbers are stamped at the gateway level", each stream's its own. No
+//!   connection lifetime is stated.
+//! - [STREAMS] GRVT's market-data streams, <https://api-docs.grvt.io/market_data_streams/>: each
+//!   stream's rates, depths and fields.
 //! - [TRADE] GRVT's trading API, <https://api-docs.grvt.io/trading_api/>: for an order whose
 //!   `post_only` is false, "order creation is currently subject to a speedbump of 25ms"; and the
 //!   reject reasons `SELF_TRADE_PROTECTION` and `SELF_MATCHED_SUBACCOUNT`, "the order matched with
 //!   another order from the same sub account".
 //! - [MD] GRVT's market data API, <https://api-docs.grvt.io/market_data_api/>: its ticker call has
-//!   "the standard rate limit for this endpoint, per IP address".
+//!   "the standard rate limit for this endpoint, per IP address"; its funding call's rate is in
+//!   "percentage points", each interval's.
 //! - [RATE] GRVT's rate limits,
 //!   <https://help.grvt.io/en/articles/9636566> (dated November 5, 2026): REST market data, "All
 //!   Others", 500 a minute at every tier; for the market-data WebSocket, 150 "Concurrent Streams"
@@ -26,15 +28,31 @@
 use core::time::Duration;
 
 use fbc_core::{
-    ConnTopology, Encoding, FeedSource, FundingCaps, LimitScope, MatchingCaps, MdCaps, OpKind,
-    RateLimit, Readiness, SpeedBump, SpeedBumpScope, StpScope, TagSet, TradeCaps, VenueCaps,
+    BookCaps, Cadence, Channel, ConnTopology, Continuity, Encoding, ExchTsKind, FeedSource,
+    FundingCaps, LimitScope, MatchingCaps, MdCaps, OpKind, QueueModelQuality, RateLimit, Readiness,
+    SeqDomain, SpeedBump, SpeedBumpScope, StpScope, TagSet, TouchSourceCaps, TradeCaps, VenueCaps,
 };
 
 /// The hold on an order that is not post-only [TRADE].
 const HOLD_MS: u64 = 25;
 
-/// The most concurrent market-data streams [RATE].
-const MAX_STREAMS: u32 = 150;
+/// The most concurrent market-data streams [RATE], one selector of one stream counted as one. That
+/// they are counted per connection is a reading: the page does not say.
+pub(crate) const MAX_STREAMS: usize = 150;
+
+/// The most streams one subscription can take: its own, and the ticker its market's trading status
+/// comes from ([`crate::md`]).
+const STREAMS_A_SUBSCRIPTION: usize = 2;
+
+/// The most subscriptions a connection is declared to carry: as many as fit within
+/// [`MAX_STREAMS`] whatever they are.
+pub(crate) const MAX_SUBSCRIPTIONS: usize = MAX_STREAMS / STREAMS_A_SUBSCRIPTION;
+
+/// The market-data WebSocket subscriptions a minute [RATE].
+const SUBSCRIPTIONS_PER_MINUTE: u32 = 300;
+
+/// How often the book stream sends, at the rate the codec asks for [STREAMS].
+const BOOK_PULSE: Duration = Duration::from_millis(50);
 
 /// The market-data REST requests a minute, the instrument, mini-ticker and ticker calls apart
 /// [RATE].
@@ -43,8 +61,8 @@ const REST_PER_MINUTE: u32 = 500;
 /// GRVT's capabilities.
 pub(crate) fn caps() -> VenueCaps {
     VenueCaps {
-        // Market data only, and none decoded yet: order entry is gated on its own build
-        // (decision 0194 item 9), so no order or fill capability is declared (0015).
+        // Market data only: order entry is gated on its own build (decision 0194 item 9), so no
+        // order or fill capability is declared (0015).
         exec: None,
         matching: MatchingCaps {
             // Every order that is not post-only is held, whether or not it would take [TRADE].
@@ -62,43 +80,81 @@ pub(crate) fn caps() -> VenueCaps {
         md: MdCaps {
             // Every WebSocket message is JSON [API].
             encoding: Encoding::Json,
-            // No feed is decoded yet (FBC-asng declares each with its codec).
-            touch_sources: Vec::new(),
-            books: Vec::new(),
+            // `v1.mini.d` at rate 0, "raw" [STREAMS]: every change, only what changed.
+            touch_sources: vec![TouchSourceCaps {
+                channel: "v1.mini.d",
+                cadence: Cadence::Realtime,
+                seq_domain: SeqDomain::Own,
+                ts_kind: ExchTsKind::Unknown,
+                includes_channels: TagSet::of(&[Channel::Public]),
+            }],
+            // `v1.book.d`: a snapshot of every level, then the levels that changed, at most once in
+            // 50 ms [STREAMS]. GRVT has orders only its own site's users can take
+            // (<https://api-docs.grvt.io/trading_streams/>, RPI), and no page says whether the book
+            // shows them; it is declared as showing public ones alone until a page or a recording
+            // says otherwise.
+            books: vec![BookCaps {
+                channel: "v1.book.d",
+                max_depth: u16::MAX,
+                cadence: Cadence::Capped(BOOK_PULSE),
+                continuity: Continuity::PrevId,
+                windowed: false,
+                rest_anchor: false,
+                includes_channels: TagSet::of(&[Channel::Public]),
+                // Changes are batched, so what happened within a batch is not seen.
+                queue_model: QueueModelQuality::BracketOnly,
+            }],
+            // `v1.trade` [STREAMS]: `is_taker_buyer` gives the aggressor. A `trade_id` is two
+            // numbers joined by a hyphen, neither a number nor a UUID, so no `TradeId` holds one
+            // and none is reported.
             trades: TradeCaps {
-                source: FeedSource::None,
-                aggressor: false,
+                source: FeedSource::Stream,
+                aggressor: true,
                 trade_id: false,
             },
+            // `v1.ticker.d`: a snapshot was seen on 2026-12-26 to state all three of
+            // `funding_rate`, `funding_interval_hours` and `next_funding_time`. The rate is a
+            // percentage by [MD] and that day's reading of both, against [STREAMS] and [MD]'s own
+            // ticker call, which say centibeeps (`md/ticker.rs`).
             funding: FundingCaps {
-                source: FeedSource::None,
-                interval_reported: false,
-                next_time_reported: false,
+                source: FeedSource::Stream,
+                interval_reported: true,
+                next_time_reported: true,
             },
-            stats: FeedSource::None,
-            mark: FeedSource::None,
-            index: FeedSource::None,
-            // Discovery's `status` is all a consumer has until a feed reports one.
-            status: FeedSource::None,
+            // All four from `v1.ticker.d` [STREAMS]; the open interest is rounded down to whole
+            // size steps, since it is stated finer than one.
+            stats: FeedSource::Stream,
+            mark: FeedSource::Stream,
+            index: FeedSource::Stream,
+            status: FeedSource::Stream,
             // `event_time` is in Unix nanoseconds [API].
             ts_precision: Duration::from_nanos(1),
-            // One connection carries many streams and feeds [API]. That [RATE]'s 150 concurrent
-            // streams are counted per connection is a reading: it does not say. Its 300
-            // subscriptions a minute are FBC-asng's to declare, with the codec that subscribes.
+            // One connection carries many streams and feeds [API], up to [RATE]'s 150, which hold
+            // this many subscriptions whatever they are.
             topology: ConnTopology::Shared {
-                max_subscriptions: Some(MAX_STREAMS),
+                max_subscriptions: Some(MAX_SUBSCRIPTIONS as u32),
             },
             // No connection lifetime is stated [API].
             max_conn_lifetime: None,
         },
-        // Discovery's one request is among [RATE]'s "All Others". [RATE] does not say what a
-        // public request is counted by; [MD] says a market-data call's limit is per IP address.
-        limits: vec![RateLimit {
-            scope: LimitScope::Ip,
-            ops: TagSet::of(&[OpKind::Rest]),
-            per: Duration::from_secs(60),
-            units: REST_PER_MINUTE,
-        }],
+        limits: vec![
+            // Discovery's one request is among [RATE]'s "All Others". [RATE] does not say what a
+            // public request is counted by; [MD] says a market-data call's limit is per IP address.
+            RateLimit {
+                scope: LimitScope::Ip,
+                ops: TagSet::of(&[OpKind::Rest]),
+                per: Duration::from_secs(60),
+                units: REST_PER_MINUTE,
+            },
+            // [RATE] does not say what these are counted by either. Per IP address is the widest a
+            // public connection can be told by, so it never lets more through than another reading.
+            RateLimit {
+                scope: LimitScope::Ip,
+                ops: TagSet::of(&[OpKind::Subscribe]),
+                per: Duration::from_secs(60),
+                units: SUBSCRIPTIONS_PER_MINUTE,
+            },
+        ],
         // Recording only: no order path exists (0194 item 9).
         exec_limits: None,
         readiness_ceiling: Readiness::Record,

@@ -1,0 +1,4 @@
+# Java-era common symbols for GRVT perpetuals: base/quote, as Grvt::parse_fbc_common_symbol reads.
+BTC/USDT
+ETH/USDT
+KPEPE/USDT

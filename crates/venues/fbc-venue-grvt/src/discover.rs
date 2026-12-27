@@ -86,7 +86,8 @@
 //!   against account/instrument"; that it counts each instrument apart is a reading.
 //! - Funding is [`FundingSpec::Unknown`]. A row states `funding_interval_hours` and a cap on the
 //!   rate, but no page gives the cap's unit, and [`FundingSpec::Known`] with no cap would say
-//!   GRVT sets none. FBC-asng settles GRVT's funding units.
+//!   GRVT sets none. The unit settled for the rate itself (`md/ticker.rs`) says nothing of the
+//!   cap's.
 //! - No session calendar: a row states no trading hours, and none is guessed from `asset_class`.
 //! - No largest order, quote grid, price band, fee schedule or order shapes: no field states one.
 //!
@@ -252,12 +253,23 @@ fn status(m: &Map<String, Value>) -> Result<Status<'_>, PlanError> {
         return Ok(Status::NotKnown(None));
     }
     Ok(match text(m, "status")? {
-        "ACTIVE" => Status::Listed(TradingStatus::Trading),
-        "REDUCE_ONLY" => Status::Listed(TradingStatus::ReduceOnly),
-        "MAINTENANCE" | "CLOSED" => Status::Listed(TradingStatus::CancelOnly),
-        "HALTED" | "PENDING" => Status::Listed(TradingStatus::Halted),
         "DELISTED" => Status::Delisted,
-        other => Status::NotKnown(Some(other)),
+        other => match trading_status(other) {
+            Some(status) => Status::Listed(status),
+            None => Status::NotKnown(Some(other)),
+        },
+    })
+}
+
+/// What an `InstrumentStatus` GRVT lists means for trading, a delisted market halted, or `None` for
+/// one it does not list. The market-data ticker states the same values ([`crate::md`]).
+pub(crate) fn trading_status(stated: &str) -> Option<TradingStatus> {
+    Some(match stated {
+        "ACTIVE" => TradingStatus::Trading,
+        "REDUCE_ONLY" => TradingStatus::ReduceOnly,
+        "MAINTENANCE" | "CLOSED" => TradingStatus::CancelOnly,
+        "HALTED" | "PENDING" | "DELISTED" => TradingStatus::Halted,
+        _ => return None,
     })
 }
 
@@ -393,7 +405,7 @@ fn positive(m: &Map<String, Value>, key: &'static str) -> Result<Decimal, PlanEr
 
 /// `s` read exactly when it is plain decimal digits with at most one decimal point and a digit on
 /// each side of it; `None` for anything else, though `Decimal`'s own parser reads some of it.
-fn plain_decimal(s: &str) -> Option<Decimal> {
+pub(crate) fn plain_decimal(s: &str) -> Option<Decimal> {
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let plain = match s.split_once('.') {
         Some((whole, fraction)) => digits(whole) && digits(fraction),
@@ -403,13 +415,22 @@ fn plain_decimal(s: &str) -> Option<Decimal> {
 }
 
 /// The most whole steps of `step` within `qty`, or `None` past what a [`Lots`] holds.
-fn steps_within(qty: Decimal, step: Decimal) -> Option<Lots> {
+pub(crate) fn steps_within(qty: Decimal, step: Decimal) -> Option<Lots> {
     let whole = qty.checked_sub(qty.checked_rem(step)?)?;
     whole.checked_div(step)?.to_i64().and_then(Lots::new)
 }
 
+/// `qty` as a whole number of steps of `step`, or `None` when it is off the step grid. That many
+/// steps must be `qty` exactly: a quotient past `Decimal`'s 28 digits rounds, so one off the grid
+/// by less than that would otherwise read as whole.
+pub(crate) fn whole_steps(qty: Decimal, step: Decimal) -> Option<Lots> {
+    let count = qty.checked_div(step)?;
+    let whole = count.fract().is_zero() && count.checked_mul(step) == Some(qty);
+    whole.then(|| count.to_i64()).flatten().and_then(Lots::new)
+}
+
 /// An amount of `asset`, exact in nanos.
-fn money(amount: Decimal, asset: AssetSym) -> Option<Money> {
+pub(crate) fn money(amount: Decimal, asset: AssetSym) -> Option<Money> {
     let nanos = amount.checked_mul(Decimal::from(NANOS))?;
     let nanos = nanos.fract().is_zero().then(|| nanos.to_i128()).flatten()?;
     Some(Money::new(nanos, asset))

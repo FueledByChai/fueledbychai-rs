@@ -17,7 +17,9 @@ use fbc_core::{
     dispatch_market_data,
 };
 use fbc_venue_grvt::discover::{INSTRUMENTS_BODY, INSTRUMENTS_PATH, INSTRUMENTS_TAG};
-use fbc_venue_grvt::{Grvt, KEY_DATA_REST_URL, KEY_REST_TIMEOUT};
+use fbc_venue_grvt::{
+    Grvt, KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_REST_TIMEOUT, KEY_RESUBSCRIBE_WAIT,
+};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 
@@ -43,6 +45,8 @@ fn cfg() -> VenueConfig {
     let mut cfg = VenueConfig::new();
     cfg.insert(KEY_DATA_REST_URL, ORIGIN);
     cfg.insert(KEY_REST_TIMEOUT, "5000ms");
+    cfg.insert(KEY_DATA_WS_URL, "wss://market-data.testnet.grvt.io");
+    cfg.insert(KEY_RESUBSCRIBE_WAIT, "2000ms");
     cfg
 }
 

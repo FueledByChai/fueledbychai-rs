@@ -399,7 +399,7 @@ holds two of them for one pull request. The rules after the three roles bind all
   public `/ws` codec (0180), its signer and delegated agent's sign-in (`src/sign`, `src/auth`,
   0184) and its order entry, on Monaco's testnet, or at the smallest size on its production under
   `production_probe` (`src/exec`, 0190, 0193), `crates/venues/fbc-venue-grvt` with its
-  discovery-only factory (0194), `crates/fbc-live` with its link, its
+  discovery and public `/ws/full` codec (0194), `crates/fbc-live` with its link, its
   classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
   check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
   `src/reconcile.rs`, the samples' glue moved there, 0155) and its Exit path (`src/exit.rs`,
@@ -2613,17 +2613,56 @@ holds two of them for one pull request. The rules after the three roles bind all
     `fixtures/monaco/private/`, and in `tests/no_leak.rs`; the named suite passes but
     `amend_ack`, `mixed_batch` and `legacy_symbols`, which its caps leave nothing to check, its live
     checks over the stub's HTTP orders behind the dead-man timer), and
-    `crates/venues/fbc-venue-grvt` (discovery only so far, FBC-tw23, decision 0194: `exec: None`
-    and `Readiness::Record` caps in `src/caps.rs` citing GRVT's pages, every feed `None` or empty,
-    JSON, nanosecond timestamps, one shared connection of at most 150 subscriptions, read as per
-    connection though GRVT does not say, and no lifetime stated; the 25 ms hold on an order that is
-    not post-only declared as `SpeedBumpScope::AllButCancels`, which overstates it until FBC-xmll;
-    self-trade prevention within a sub-account (`StpScope::Account`); 500 REST requests a minute an
-    IP; its two keys in `src/config.rs`, `grvt.data_rest_url` (`https://`, or `http://` to a
-    loopback host only, then `host[:port]` and nothing more) and `grvt.rest_timeout` (whole
-    milliseconds, zero refused), each required with no default and no host in its source; `plan_md`
-    planning nothing for an empty set and refusing every feed, and a codec in `src/md.rs` that
-    decodes nothing, until FBC-asng; the Java library's ticker rule, `X/USDT` alone; and discovery
+    `crates/venues/fbc-venue-grvt` (discovery, FBC-tw23, and public market data, FBC-asng, decision
+    0194: `exec: None` and `Readiness::Record` caps in `src/caps.rs` citing GRVT's pages: the
+    `v1.book.d` book, every level, `Capped` at its 50 ms rate, `PrevId` continuity, not windowed, no
+    REST anchor, bracket-only; the `v1.mini.d` touch at its raw rate (`Cadence::Realtime`, its own
+    sequence); trades with aggressor and no id, since GRVT's is two numbers joined by a hyphen;
+    stats, mark, index, status and funding all `FeedSource::Stream`, funding with its interval and
+    next time; JSON, nanosecond timestamps, `ExchTsKind::Unknown`, one shared connection of at most
+    75 subscriptions (150 streams, two a subscription at most), read as per connection though GRVT
+    does not say, and no lifetime stated; the 25 ms hold on an order that is not post-only declared
+    as `SpeedBumpScope::AllButCancels`, which overstates it until FBC-xmll; self-trade prevention
+    within a sub-account (`StpScope::Account`); 500 REST requests and 300 subscriptions a minute an
+    IP; its four keys in `src/config.rs`, `grvt.data_rest_url` (`https://`, or `http://` to a
+    loopback host only, then `host[:port]` and nothing more), `grvt.rest_timeout` (whole
+    milliseconds, zero refused), `grvt.data_ws_url` (`wss://`, or `ws://` to a loopback host only,
+    the same shape) and `grvt.resubscribe_wait` (whole milliseconds, zero refused), each required
+    with no default and no host in its source; `plan_md` (`src/md/`) one connection to `/ws/full`,
+    nothing for an empty set, a set past 150 streams or 75 subscriptions split by whole markets,
+    every subscription checked first; and the codec `GrvtMd`, each market named by its symbol: one
+    request a stream (`src/md/line.rs`), charged, each market with any subscription holding its
+    ticker for its status; a frame read only once its subscription is answered; a loss (a change not
+    numbered one past the one held or not naming it, one ahead of its snapshot or one that would
+    cross the book) gapping that stream's feeds alone, the stream ended at once and, once that is
+    answered, asked for again, read no further until its new snapshot (trades until the new answer),
+    and, found broken again before that, asked for nothing more until its wait ends; every stream
+    asked for given `grvt.resubscribe_wait` to send its snapshot, the first as well as a rebuilt one
+    (trades the first of the past ones the answer's `num_snapshots` announces, or a live one, the
+    answer alone when it announces none), one answered without it gapped and asked for again the
+    same way, and one unanswered, or already asked for again, bringing one reconnect an epoch, which
+    every market on the connection shares; a repeat ignored; a snapshot replacing the book whole,
+    one older than the change held passed over; the touch and the ticker's values merged from
+    partial frames (`src/md/mini.rs`, `src/md/ticker.rs`), a value never received never reported, a
+    touch pushed only when each side is empty or has a price and a size and the two do not cross;
+    past trades, numbered 0, never pushed, and one off the order book passed over; the trading
+    status once per change, one GRVT does not list, or a ticker refused or failed, halted, and the
+    status of a ticker frame that shows a loss reported only when more restrictive than the one in
+    force; the open interest rounded down to whole size steps, since GRVT states it finer; funding
+    exactly in 1e-12 from `funding_rate`, a percentage an interval by GRVT's REST funding page and a
+    public reading of 2026-12-26, against its streams page and its REST ticker call, which say
+    centibeeps (`src/md/ticker.rs`), its sign as stated, since no page says who pays when it is
+    positive, a finer rate left out and counted, its interval and next time only once received, and
+    no next time that is not after the frame's own; a stream's feeds `Refused` alone (0042) only on
+    an error code its pages list as condemning the request, any other failure (a server error, its
+    rate limit, an unlisted code, an answer not listing the stream) gapping them and having the
+    stream asked for again when its wait ends; its counts on `GrvtMd::counts` and its own copy of
+    each book on `GrvtMd::book_copy`; held to the hand-built `fixtures/grvt/md/`
+    (`tests/md_book.rs`, `tests/md_topics.rs`), the named conformance suite on
+    `fixtures/grvt/conformance/` (`tests/conformance.rs`), and a stub test on a paused clock with
+    decoder replay of its journal (`tests/md_stub.rs`, `fbc-runtime`, `fbc-conformance`,
+    `fbc-journal`, `fbc-book` and tokio as dev-dependencies); the Java library's ticker rule,
+    `X/USDT` alone; and discovery
     in `src/discover.rs` from one `POST /full/v1/all_instruments`, unpaged and asked with no
     `is_active` filter, since GRVT does not say which statuses it keeps: a row whose `kind` is not
     `PERPETUAL`, whose `venues` do not name `ORDERBOOK` or whose `status` is `DELISTED` left out,
@@ -2701,7 +2740,10 @@ holds two of them for one pull request. The rules after the three roles bind all
   and saying how the oracle was run.
   `fixtures/grvt/rest/` (marked `SYNTHETIC`) holds a hand-built answer of
   `POST /full/v1/all_instruments` in the shape GRVT's market data API page gives, every value made
-  up, its README citing each field's page and saying what each row pins.
+  up, its README citing each field's page and saying what each row pins; `fixtures/grvt/md/` (marked
+  `SYNTHETIC`) hand-built `/ws/full` frames and answers, one per file, in the shapes GRVT's
+  market-data streams page gives, its README citing each; and `fixtures/grvt/conformance/` (marked
+  `SYNTHETIC`) the conformance suite's cases built from them.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
   balance, a stop order and the `get_order_response` that answers an order query, which no
