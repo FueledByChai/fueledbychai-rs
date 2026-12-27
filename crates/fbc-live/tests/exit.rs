@@ -488,6 +488,7 @@ fn session<H: ExecHandler>(setup: Setup<'_>, handler: H) -> (ExecSession<H>, Exe
         account_wide_cod_authority: None,
         dead_man: None,
         dead_man_authority: None,
+        dead_man_lease: None,
         rpc_ids: setup.rpc_ids,
         ns: OWN_NS,
         specs: fbc_conformance::toy::specs(),

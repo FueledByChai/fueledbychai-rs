@@ -3,7 +3,8 @@
 //! Arming order entry for a market needs the [`MarketLease`] on (venue, account, symbol): one
 //! quoter per market and account. It is also the exclusive account-and-instrument lease that
 //! 0005's I7 and 0012 require before an instrument cancel-all. Where the venue's nonce scope is
-//! per account, arming also needs the [`AccountLease`] on (venue, account).
+//! per account, arming also needs the [`AccountLease`] on (venue, account). The one session that
+//! refreshes a dead-man timer covering a whole account holds that lease too (decision 0196 item 4).
 //!
 //! Both are keyed by stable names, never by [`InstrumentId`](crate::InstrumentId) or
 //! [`AccountKey`](crate::AccountKey): those numbers are assigned per process from its own spec
@@ -132,7 +133,10 @@ impl MarketLease {
 }
 
 /// The exclusive lease on one account of one venue: (venue, account), needed where the venue's
-/// nonce scope is per account. Held until it is dropped.
+/// nonce scope is per account, and by the session that refreshes a dead-man timer covering the
+/// whole account ([`DeadManScope::Account`](crate::DeadManScope::Account), decision 0196 item 4),
+/// which it keeps to one holder only on this machine, under the same name in the same lease
+/// directory: every process trading the account must use one directory. Held until it is dropped.
 #[derive(Debug)]
 pub struct AccountLease {
     venue: String,

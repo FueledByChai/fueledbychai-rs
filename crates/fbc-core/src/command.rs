@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use compact_str::CompactString;
 
-use crate::caps::{AmendCaps, AmendQty, Feature, OrderKindTag, RefKind, TagSet, TifTag};
+use crate::caps::{
+    AmendCaps, AmendQty, DeadManScope, Feature, OrderKindTag, RefKind, TagSet, TifTag,
+};
 use crate::codec::TrafficClass;
 use crate::event::VenueMode;
 use crate::ids::{ClientOrderId, InstrumentId, OrderRef, VenueOrderId};
@@ -214,6 +216,35 @@ pub enum CancelScope {
     Instrument(InstrumentId),
 }
 
+/// One of a venue's dead-man timers, as [`VenueCommand::RefreshDeadMan`] names it (decision 0196
+/// item 2).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub enum DeadManTimer {
+    /// The timer of this instrument, on a venue that keeps one for each.
+    Instrument(InstrumentId),
+    /// The one timer of the whole account.
+    Account,
+}
+
+impl DeadManTimer {
+    /// The scope of a venue that keeps such a timer.
+    pub const fn scope(self) -> DeadManScope {
+        match self {
+            DeadManTimer::Instrument(_) => DeadManScope::Instrument,
+            DeadManTimer::Account => DeadManScope::Account,
+        }
+    }
+
+    /// Whether it covers the orders on `inst`: its lapse cancels them, and its refresh keeps them
+    /// resting.
+    pub fn covers(self, inst: InstrumentId) -> bool {
+        match self {
+            DeadManTimer::Instrument(own) => own == inst,
+            DeadManTimer::Account => true,
+        }
+    }
+}
+
 /// A command for a venue. The OMS resolves every field from its record.
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
 pub enum VenueCommand {
@@ -229,18 +260,20 @@ pub enum VenueCommand {
     /// later final `Outcome` for the same request, since an order-entry session takes no place
     /// until a final acceptance (decision 0058).
     ArmCancelOnDisconnect(bool),
-    /// Start or restart the venue's dead-man timer on `inst`, to cancel every order the
-    /// account rests there `ttl` after the venue receives it (decision 0182 item 1). A codec
-    /// answers it as it answers an arm: one `ExecEvent::Outcome` naming its request, `Accepted`
-    /// at `AckLevel::Final` once the venue has set the timer, `Rejected` or `Unknown`. Only an
+    /// Start or restart the venue's dead-man timer `timer`, to cancel every order the account
+    /// rests in its reach `ttl` after the venue receives it (decisions 0182 item 1 and 0196 item
+    /// 2). A codec refuses a timer its venue does not have, one of the other
+    /// [`DeadManScope`], `NotSent(Unsupported)`, and otherwise answers it as it answers an arm:
+    /// one `ExecEvent::Outcome` naming its request, `Accepted` at `AckLevel::Final` once the venue
+    /// has set the timer, `Rejected` or `Unknown`. Only an
     /// order-entry session sends it, from its own turn; one a consumer submits is
     /// `NotSent(Unsupported)` (decision 0182 item 7).
     RefreshDeadMan {
-        /// The instrument whose timer it sets.
-        inst: InstrumentId,
+        /// The timer it sets: an instrument's, or the account's.
+        timer: DeadManTimer,
         /// The timer's length, within the venue's declared `min_ttl..=max_ttl`. A codec whose
         /// request cannot state it exactly refuses it, `NotSent(Unencodable)`, and never rounds
-        /// it: the session counts the market's protection from the length it named.
+        /// it: the session counts the protection from the length it named.
         ttl: Duration,
     },
     Query(QueryOrder),
@@ -781,7 +814,11 @@ mod tests {
             VenueCommand::CancelAll(CancelScope::Instrument(InstrumentId::new(1))),
             VenueCommand::ArmCancelOnDisconnect(true),
             VenueCommand::RefreshDeadMan {
-                inst: InstrumentId::new(1),
+                timer: DeadManTimer::Instrument(InstrumentId::new(1)),
+                ttl: Duration::from_secs(30),
+            },
+            VenueCommand::RefreshDeadMan {
+                timer: DeadManTimer::Account,
                 ttl: Duration::from_secs(30),
             },
             VenueCommand::Query(query),
@@ -794,5 +831,15 @@ mod tests {
         // Turning cancel-on-disconnect off removes protection, so it does not ride the safety
         // floor (Codex r4173389313).
         assert_eq!(class(VenueCommand::ArmCancelOnDisconnect(false)), normal);
+    }
+
+    #[test]
+    fn a_dead_man_timer_covers_its_instrument_or_every_one() {
+        let (one, other) = (InstrumentId::new(1), InstrumentId::new(2));
+        let timer = DeadManTimer::Instrument(one);
+        assert_eq!(timer.scope(), DeadManScope::Instrument);
+        assert!(timer.covers(one) && !timer.covers(other));
+        assert_eq!(DeadManTimer::Account.scope(), DeadManScope::Account);
+        assert!(DeadManTimer::Account.covers(one) && DeadManTimer::Account.covers(other));
     }
 }

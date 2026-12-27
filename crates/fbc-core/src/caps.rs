@@ -182,16 +182,18 @@ pub enum CancelOnDisconnect {
         /// (decision 0141).
         offers_disarm: bool,
     },
-    /// Not the drop: a timer for each instrument, which cancels every order the account rests
-    /// on it once its length has passed since the last refresh the venue received, whatever the
-    /// connection does (decision 0182 item 1). `RefreshDeadMan` names the instrument and the
-    /// length, and both starts and restarts that instrument's timer; the venue takes a length
-    /// from `min_ttl` to `max_ttl`, both included. It takes no arm, and offers no disarm by
-    /// definition ([`CancelOnDisconnect::offers_disarm`]). A consumer must explicitly authorize
-    /// this effect, which reaches every order on the market whoever placed it, for each market
-    /// before an execution session starts (item 12). A venue whose only timer covers the whole
-    /// account is not this, and needs a record of its own.
+    /// Not the drop: a timer, for each instrument or for the whole account as `scope` says,
+    /// which cancels every order the account rests in its reach once its length has passed since
+    /// the last refresh the venue received, whatever the connection does (decisions 0182 item 1
+    /// and 0196 item 1). `RefreshDeadMan` names the timer and the length, and both starts and
+    /// restarts that timer; the venue takes a length from `min_ttl` to `max_ttl`, both included.
+    /// It takes no arm, and offers no disarm by definition
+    /// ([`CancelOnDisconnect::offers_disarm`]). A consumer must explicitly authorize this effect,
+    /// which reaches every order there whoever placed it, before an execution session starts: for
+    /// each market (0182 item 12), or for the account (0196 item 5).
     DeadMan {
+        /// What one timer covers.
+        scope: DeadManScope,
         /// The shortest timer the venue accepts.
         min_ttl: Duration,
         /// The longest timer the venue accepts.
@@ -213,6 +215,17 @@ impl CancelOnDisconnect {
             | CancelOnDisconnect::AccountWide { offers_disarm } => offers_disarm,
         }
     }
+}
+
+/// What one of a venue's dead-man timers covers ([`CancelOnDisconnect::DeadMan`]; decision 0196
+/// item 1).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum DeadManScope {
+    /// One instrument: the venue keeps a timer for each, set apart from the others.
+    Instrument,
+    /// The whole account: the venue keeps one timer, which cancels every order of the account on
+    /// every instrument, and each refresh keeps every one of them resting.
+    Account,
 }
 
 /// How a venue amends an order.
@@ -917,6 +930,7 @@ mod tests {
         assert!(!CancelOnDisconnect::None.offers_disarm());
         // A dead-man timer is never stopped, whatever its range (decision 0182 item 2).
         let dead_man = CancelOnDisconnect::DeadMan {
+            scope: DeadManScope::Instrument,
             min_ttl: Duration::from_secs(5),
             max_ttl: Duration::from_secs(900),
         };
@@ -925,10 +939,19 @@ mod tests {
         assert_ne!(
             dead_man,
             CancelOnDisconnect::DeadMan {
+                scope: DeadManScope::Instrument,
                 min_ttl: Duration::from_secs(5),
                 max_ttl: Duration::from_secs(60),
             }
         );
+        // So are two scopes, and the account's is never stopped either (decision 0196).
+        let account = CancelOnDisconnect::DeadMan {
+            scope: DeadManScope::Account,
+            min_ttl: Duration::from_secs(5),
+            max_ttl: Duration::from_secs(900),
+        };
+        assert_ne!(dead_man, account);
+        assert!(!account.offers_disarm());
         // The same protection with and without a disarm are different capabilities.
         assert_ne!(
             CancelOnDisconnect::AccountWide {

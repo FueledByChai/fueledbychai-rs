@@ -23,9 +23,9 @@ use std::time::Duration;
 use common::Vectors;
 use fbc_core::{
     AccountKey, AckLevel, Channel, CidMint, ClientIdFormat, ClientOrderId, ConfigError, ConnState,
-    CtxCall, DecodeError, Effect, Effects, EncodeCtx, ExecCodec, ExecEvent, ExecSink, Header,
-    HttpFailure, HttpMethod, HttpResponse, HttpTag, Inbound, InboundSpans, ItemRef, Lots, MonoNs,
-    Namespace, NamespaceLease, NewOrder, NonceBlock, NotSentReason, OrderKind, OrderRef,
+    CtxCall, DeadManTimer, DecodeError, Effect, Effects, EncodeCtx, ExecCodec, ExecEvent, ExecSink,
+    Header, HttpFailure, HttpMethod, HttpResponse, HttpTag, Inbound, InboundSpans, ItemRef, Lots,
+    MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock, NotSentReason, OrderKind, OrderRef,
     PathStamps, QueryOrder, RawFrame, RejectKind, RpcCall, RpcId, Secret, Secrets, Side, SpecTable,
     StreamId, SubmitOutcome, Ticks, Tif, TimerTag, TrafficClass, VenueCommand, VenueConfig,
     VenueError, VenueMeta, VenueOrderId, WallNs, dispatch, encode_cid,
@@ -1094,7 +1094,7 @@ fn a_query_the_codec_cannot_send_is_refused_with_no_effect() {
     // Commands the encoder refuses go nowhere either, and are not waited on.
     for cmd in [
         VenueCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         },
         VenueCommand::FeeQuery,

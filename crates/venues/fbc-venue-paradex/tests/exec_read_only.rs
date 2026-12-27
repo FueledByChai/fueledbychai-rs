@@ -25,12 +25,12 @@ use std::time::Duration;
 use common::{Vectors, secrets};
 use fbc_core::{
     AmendOrder, CancelOrder, CancelScope, Channel, CidMint, ClientOrderId, ConfigError, ConnState,
-    CtxCall, DecodeError, Effect, Effects, EncodeCtx, ExecCodec, ExecEvent, ExecSink, HttpFailure,
-    HttpMethod, HttpResponse, HttpTag, Inbound, InboundSpans, Lots, MonoNs, NamespaceLease,
-    NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind, OrderRef, PathStamps, QueryOrder,
-    RateCharge, RawFrame, Reject, RejectKind, RpcId, Secret, Secrets, Side, SpecTable, StreamId,
-    SubmitOutcome, Ticks, Tif, TimerTag, TrafficClass, VenueCommand, VenueConfig, VenueError,
-    VenueMeta, WallNs, WireSlice, dispatch,
+    CtxCall, DeadManTimer, DecodeError, Effect, Effects, EncodeCtx, ExecCodec, ExecEvent, ExecSink,
+    HttpFailure, HttpMethod, HttpResponse, HttpTag, Inbound, InboundSpans, Lots, MonoNs,
+    NamespaceLease, NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind, OrderRef, PathStamps,
+    QueryOrder, RateCharge, RawFrame, Reject, RejectKind, RpcId, Secret, Secrets, Side, SpecTable,
+    StreamId, SubmitOutcome, Ticks, Tif, TimerTag, TrafficClass, VenueCommand, VenueConfig,
+    VenueError, VenueMeta, WallNs, WireSlice, dispatch,
 };
 use fbc_venue_paradex::auth::{
     ACCOUNT_ADDRESS, CHAIN_ID, REFRESH, REST_URL, SIGNATURE_LIFETIME, SIGNING_KEY, TIMEOUT,
@@ -912,7 +912,7 @@ fn every_command() -> Vec<VenueCommand> {
         VenueCommand::ArmCancelOnDisconnect(true),
         VenueCommand::ArmCancelOnDisconnect(false),
         VenueCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         },
         VenueCommand::Query(query),

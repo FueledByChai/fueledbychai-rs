@@ -29,13 +29,13 @@ use fbc_conformance::suite::{self, Failure, Setup, Subject, Verdict};
 use fbc_conformance::toy::{self, ToyExec, ToyFactory, ToySigner};
 use fbc_core::{
     AccountSummary, AmendOrder, AssetKey, Batch, CancelBatch, CancelOnDisconnect, CancelScope,
-    Channel, ConfigError, CtxCall, DecodeError, Effect, Effects, EncodeCtx, EncodeReceipt,
-    EndpointPlan, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, Feature, FieldSpec, HttpFailure,
-    HttpPlan, HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentSpec, InstrumentSpecDraft,
-    Lots, MdCodec, Money, MonoNs, NonceBlock, NotSentReason, OrderCaps, OrderKindTag, OrderRef,
-    PathStamps, RawFrame, RefKind, RpcId, Secrets, Side, SpecTable, StreamId, Subscription,
-    Support, SymbolError, TagSet, Ticks, TifTag, TimerTag, VenueCaps, VenueCommand, VenueConfig,
-    VenueError, VenueFactory, VenueMeta, VenueOrderId, WallNs,
+    Channel, ConfigError, CtxCall, DeadManScope, DecodeError, Effect, Effects, EncodeCtx,
+    EncodeReceipt, EndpointPlan, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, Feature, FieldSpec,
+    HttpFailure, HttpPlan, HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentSpec,
+    InstrumentSpecDraft, Lots, MdCodec, Money, MonoNs, NonceBlock, NotSentReason, OrderCaps,
+    OrderKindTag, OrderRef, PathStamps, RawFrame, RefKind, RpcId, Secrets, Side, SpecTable,
+    StreamId, Subscription, Support, SymbolError, TagSet, Ticks, TifTag, TimerTag, VenueCaps,
+    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderId, WallNs,
 };
 
 const FIXTURES: &str = concat!(
@@ -142,6 +142,9 @@ enum Twist {
     UuidVenueIds,
     /// The toy's dead-man codec, [`ToyExec::dead_man`], untwisted (decision 0182).
     DeadMan,
+    /// The toy's account-wide dead-man codec, [`ToyExec::account_dead_man`], untwisted (decision
+    /// 0196).
+    AccountDeadMan,
 }
 
 /// What a broken toy's factory builds for order entry.
@@ -272,6 +275,7 @@ impl Twisted {
     fn new(twist: Twist) -> Twisted {
         let inner = match twist {
             Twist::DeadMan => ToyExec::dead_man(Box::new(ToySigner)),
+            Twist::AccountDeadMan => ToyExec::account_dead_man(Box::new(ToySigner)),
             _ => ToyExec::new(Box::new(ToySigner)),
         };
         Twisted {
@@ -1074,6 +1078,7 @@ fn operations_the_caps_declare_are_controls_the_codec_must_send() {
         let o = order(caps);
         o.cancel_all_account = Support::Native;
         o.cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+            scope: DeadManScope::Instrument,
             min_ttl: std::time::Duration::from_secs(5),
             max_ttl: std::time::Duration::from_secs(10),
         };
@@ -1208,6 +1213,7 @@ fn a_dead_man_timer_has_its_arm_and_disarm_probed_as_absences() {
     // item 2).
     let broken = Broken::declaring(|caps| {
         order(caps).cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+            scope: DeadManScope::Instrument,
             min_ttl: std::time::Duration::from_secs(5),
             max_ttl: std::time::Duration::from_secs(10),
         };
@@ -1274,6 +1280,7 @@ fn a_dead_man_lie_about_either_end_of_the_range_or_the_timer_itself_is_named() {
             |caps| {
                 *caps = toy::dead_man_caps();
                 order(caps).cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+                    scope: DeadManScope::Instrument,
                     min_ttl: toy::DEAD_MAN_MIN_TTL - std::time::Duration::from_secs(1),
                     max_ttl: toy::DEAD_MAN_MAX_TTL,
                 };
@@ -1285,6 +1292,7 @@ fn a_dead_man_lie_about_either_end_of_the_range_or_the_timer_itself_is_named() {
             |caps| {
                 *caps = toy::dead_man_caps();
                 order(caps).cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+                    scope: DeadManScope::Instrument,
                     min_ttl: toy::DEAD_MAN_MIN_TTL,
                     max_ttl: toy::DEAD_MAN_MAX_TTL + std::time::Duration::from_secs(1),
                 };
@@ -1307,6 +1315,44 @@ fn a_dead_man_lie_about_either_end_of_the_range_or_the_timer_itself_is_named() {
         assert!(said(&failure, capability).starts_with(what), "{failure}");
         assert_eq!(failure.breaches.len(), 1, "{failure}");
     }
+}
+
+#[test]
+fn a_lie_about_what_a_dead_man_timer_covers_is_named_whichever_way_it_goes() {
+    // Decision 0196 items 1 and 2: caps naming the scope the codec does not write make its
+    // declared refreshes refused, and send the one they make unsupported.
+    const REFUSED: &str = "refused as NotSent(Unsupported) though the caps declare it";
+    const SENT: &str = "sent (1 effect(s)) where the caps make it NotSent(Unsupported)";
+    let on = |builds, caps| Broken {
+        caps: Some(caps),
+        builds: Builds::Codec(builds),
+    };
+    for (lie, undeclared) in [
+        (
+            on(Twist::DeadMan, |caps| *caps = toy::account_dead_man_caps()),
+            "OrderCaps.cancel_on_disconnect has no dead-man timer of an instrument (refresh)",
+        ),
+        (
+            on(Twist::AccountDeadMan, |caps| *caps = toy::dead_man_caps()),
+            "OrderCaps.cancel_on_disconnect has no dead-man timer of the account (refresh)",
+        ),
+    ] {
+        let failure = failed(lie.caps_truthful());
+        assert!(said(&failure, undeclared).starts_with(SENT), "{failure}");
+        for end in ["min_ttl", "max_ttl"] {
+            let control = format!("control: dead-man timer (refresh at {end})");
+            assert!(said(&failure, &control).starts_with(REFUSED), "{failure}");
+        }
+        assert_eq!(failure.breaches.len(), 3, "{failure}");
+    }
+    // With no timer declared at all, a codec refreshing the account's is caught too.
+    let none = on(Twist::AccountDeadMan, |caps| {
+        order(caps).cancel_on_disconnect = CancelOnDisconnect::None;
+    });
+    let failure = failed(none.caps_truthful());
+    let account = "OrderCaps.cancel_on_disconnect has no dead-man timer of the account (refresh)";
+    assert!(said(&failure, account).starts_with(SENT), "{failure}");
+    assert_eq!(failure.breaches.len(), 1, "{failure}");
 }
 
 #[test]

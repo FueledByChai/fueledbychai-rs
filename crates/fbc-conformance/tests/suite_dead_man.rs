@@ -36,6 +36,10 @@
 //! frames, an epoch's end, a reconnect's last opening answer) held to by a proxy that delivers
 //! the frames it waits for late.
 //!
+//! And the toy keeping one timer for the whole account in place of one for each instrument
+//! (decision 0196) passes the same checks, and the ones that read its codec alone, on either
+//! scope.
+//!
 //! The checks are run through their public functions rather than `suite!`; the toy's HTTP form is
 //! held to its goldens in `tests/suite_golden.rs` (decision 0189).
 //!
@@ -61,8 +65,8 @@ use fbc_conformance::{
     Frame, HttpReply, HttpRequest, HttpRouter, PathPattern, Responder, StubServer,
 };
 use fbc_core::{
-    AccountSummary, AssetKey, ConfigError, CtxCall, DecodeError, DecodeScope, Effect, Effects,
-    EncodeCtx, EncodeReceipt, EndpointPlan, ExecCodec, ExecEndpoint, ExecEvent, ExecSink,
+    AccountSummary, AssetKey, ConfigError, CtxCall, DeadManScope, DecodeError, DecodeScope, Effect,
+    Effects, EncodeCtx, EncodeReceipt, EndpointPlan, ExecCodec, ExecEndpoint, ExecEvent, ExecSink,
     FieldSpec, HttpFailure, HttpPlan, HttpResponse, HttpTag, Inbound, InboundSpans,
     InstrumentSpecDraft, MdCodec, NotSentReason, OpKind, PathStamps, RateCharge, RawFrame, RpcCall,
     RpcId, Secrets, SpecTable, StreamId, Subscription, SymbolError, TimerTag, TrafficClass,
@@ -190,10 +194,21 @@ const HELD_ON: Duration = Duration::from_secs(30);
 #[derive(Copy, Clone, Debug)]
 struct DeadManToy {
     twist: Twist,
+    /// What its timer covers (decision 0196 item 1).
+    scope: DeadManScope,
 }
 
 /// The dead-man toy as it is.
-static TOY: DeadManToy = DeadManToy { twist: Twist::None };
+static TOY: DeadManToy = DeadManToy {
+    twist: Twist::None,
+    scope: DeadManScope::Instrument,
+};
+
+/// The dead-man toy keeping one timer for the whole account.
+static ACCOUNT: DeadManToy = DeadManToy {
+    twist: Twist::None,
+    scope: DeadManScope::Account,
+};
 
 impl VenueFactory for DeadManToy {
     fn id(&self) -> &'static str {
@@ -206,7 +221,10 @@ impl VenueFactory for DeadManToy {
 
     /// The toy's dead-man caps, its orders declared as its HTTP form declares them.
     fn caps(&self, _cfg: &VenueConfig) -> Result<VenueCaps, ConfigError> {
-        let mut caps = toy::dead_man_caps();
+        let mut caps = match self.scope {
+            DeadManScope::Instrument => toy::dead_man_caps(),
+            DeadManScope::Account => toy::account_dead_man_caps(),
+        };
         if let Some(exec) = caps.exec.as_mut() {
             exec.order = toy::http_order_caps(exec.order.clone());
         }
@@ -249,7 +267,11 @@ impl VenueFactory for DeadManToy {
         _creds: Secrets,
     ) -> Option<Result<Box<dyn ExecCodec>, VenueError>> {
         let orders = cfg.get(ORDERS_URL_KEY).unwrap_or(UNCONNECTED);
-        let codec = ToyExec::dead_man(Box::new(ToySigner)).pinging();
+        let codec = match self.scope {
+            DeadManScope::Instrument => ToyExec::dead_man(Box::new(ToySigner)),
+            DeadManScope::Account => ToyExec::account_dead_man(Box::new(ToySigner)),
+        };
+        let codec = codec.pinging();
         let codec = match cfg.get(toy::EXEC_URL_KEY) {
             Some(socket) => codec.socket_url(&WireUrl::plain(socket)),
             None => codec,
@@ -1534,9 +1556,9 @@ fn run(check: Check, setup: fn() -> Setup) -> Result<Verdict, Failure> {
     run_on(&TOY, check, setup)
 }
 
-/// What `check` probed on the dead-man toy under `setup`, which must pass.
-fn probed(check: Check, setup: fn() -> Setup) -> Vec<String> {
-    match run(check, setup) {
+/// What `check` probed on `toy` under `setup`, which must pass.
+fn probed_on(toy: &'static DeadManToy, check: Check, setup: fn() -> Setup) -> Vec<String> {
+    match run_on(toy, check, setup) {
         Ok(Verdict::Passed { probed, .. }) => probed,
         other => panic!("{other:?}"),
     }
@@ -1565,6 +1587,12 @@ fn failed(check: Check, setup: fn() -> Setup) -> Vec<(String, String)> {
 
 /// The lines every check probes on the dead-man toy.
 fn passes_every_check(setup: fn() -> Setup) {
+    passes_every_check_on(&TOY, setup);
+}
+
+/// The lines every check probes on `toy`, whatever its timer covers.
+fn passes_every_check_on(toy: &'static DeadManToy, setup: fn() -> Setup) {
+    let probed = |check, setup| probed_on(toy, check, setup);
     assert_eq!(
         probed(suite::amend_ack, setup),
         [
@@ -1615,6 +1643,37 @@ fn the_dead_man_toy_over_http_passes_every_order_entry_check() {
 #[test]
 fn the_dead_man_toy_over_http_resyncing_over_rest_passes_every_order_entry_check() {
     passes_every_check(dead_man_rest);
+}
+
+/// Decision 0196: the account's one timer kept by one refresh, under a lease of the check's own.
+#[test]
+fn the_account_wide_dead_man_toy_passes_every_order_entry_check() {
+    passes_every_check_on(&ACCOUNT, dead_man);
+    passes_every_check_on(&ACCOUNT, dead_man_rest);
+}
+
+/// Decision 0196 item 2: the checks that read the codec alone pass on either scope, each refusing
+/// a refresh of the timer its venue lacks.
+#[test]
+fn the_dead_man_toy_of_either_scope_passes_the_checks_that_read_its_codec_alone() {
+    for (toy, lacks) in [
+        (&TOY, "has no dead-man timer of the account (refresh)"),
+        (&ACCOUNT, "has no dead-man timer of an instrument (refresh)"),
+    ] {
+        let probed = probed_on(toy, suite::caps_truthful, dead_man);
+        for name in [
+            &format!("OrderCaps.cancel_on_disconnect {lacks}"),
+            "control: dead-man timer (refresh at min_ttl)",
+            "control: dead-man timer (refresh at max_ttl)",
+        ] {
+            assert!(probed.iter().any(|p| p == name), "{name}: {probed:?}");
+        }
+        let contained = run_on(toy, suite::commands_selfcontained, dead_man);
+        assert!(
+            matches!(contained, Ok(Verdict::Passed { .. })),
+            "{contained:?}"
+        );
+    }
 }
 
 #[test]
@@ -1856,6 +1915,7 @@ fn a_reading_of_what_a_request_carries_that_panics_stops_the_stub() {
 fn a_placement_posted_again_on_a_reconnect_is_counted_written_twice() {
     static REPLACES: DeadManToy = DeadManToy {
         twist: Twist::ReplacesOnReconnect,
+        scope: DeadManScope::Instrument,
     };
     let breaches = failed_on(&REPLACES, suite::resync_after_reconnect, dead_man);
     assert_eq!(breaches.len(), 1, "{breaches:#?}");
@@ -1868,6 +1928,7 @@ fn a_placement_posted_again_on_a_reconnect_is_counted_written_twice() {
 fn an_amend_posted_again_is_counted_unasked() {
     static RESENDS: DeadManToy = DeadManToy {
         twist: Twist::ResendsAmend,
+        scope: DeadManScope::Instrument,
     };
     let breaches = failed_on(&RESENDS, suite::amend_ack, dead_man);
     assert_eq!(breaches.len(), 1, "{breaches:#?}");
@@ -1883,6 +1944,7 @@ fn an_amend_posted_again_is_counted_unasked() {
 fn a_resync_made_up_on_a_reconnect_is_not_taken_for_one() {
     static STRAYS: DeadManToy = DeadManToy {
         twist: Twist::StrayResyncPairOnReconnect,
+        scope: DeadManScope::Instrument,
     };
     let breaches = failed_on(&STRAYS, suite::resync_after_reconnect, dead_man);
     assert_eq!(breaches.len(), 1, "{breaches:#?}");
@@ -1988,6 +2050,7 @@ fn a_refresh_answer_unread_past_the_watchdog_fails_the_check_naming_it_without_h
 /// The dead-man toy writing a request of its own in a frame once the opening is answered.
 static FRAMING: DeadManToy = DeadManToy {
     twist: Twist::FramesARequest,
+    scope: DeadManScope::Instrument,
 };
 
 #[test]
@@ -2049,6 +2112,7 @@ fn once_an_ended_epochs_request_is_given_back_a_later_epochs_refresh_holds_the_c
     // would end EndCause::ArmFailed.
     static FRAMING_SOON: DeadManToy = DeadManToy {
         twist: Twist::TellsRefreshes(Extra::Framed),
+        scope: DeadManScope::Instrument,
     };
     let (check, late) = (suite::resync_after_reconnect, ended_request_given_back);
     let held = passes_holding_on(&FRAMING_SOON, check, late, &GIVEN_BACK_REFRESHES_HELD);
@@ -2064,6 +2128,7 @@ fn an_answer_withheld_across_an_epochs_end_lets_no_later_epochs_request_pass_uns
     // deadline: the reconnect's epoch would end EndCause::ArmFailed.
     static POSTING_AGAIN: DeadManToy = DeadManToy {
         twist: Twist::TellsRefreshes(Extra::RefreshAgain),
+        scope: DeadManScope::Instrument,
     };
     let withheld = AGAIN_WITHHELD.load(Ordering::SeqCst);
     let (check, late) = (suite::resync_after_reconnect, withheld_across_the_end);
@@ -2112,6 +2177,7 @@ fn a_command_the_stub_never_takes_fails_the_check_naming_it() {
 fn a_command_written_in_a_frame_fails_the_check_naming_it_without_hanging() {
     static FRAMED: DeadManToy = DeadManToy {
         twist: Twist::PlacesInFrames,
+        scope: DeadManScope::Instrument,
     };
     for check in [suite::mixed_batch, suite::unknown_on_timeout] {
         let started = Instant::now();
@@ -2149,6 +2215,7 @@ fn an_epochs_frames_are_read_before_the_stub_ends_it() {
 fn a_reconnects_last_opening_answer_waits_until_the_session_read_the_one_before() {
     static BESIDE: DeadManToy = DeadManToy {
         twist: Twist::ResyncsBesideAuthOnReconnect,
+        scope: DeadManScope::Instrument,
     };
     let breaches = failed_on(&BESIDE, suite::resync_after_reconnect, reconnect_auth_late);
     assert_eq!(breaches.len(), 1, "{breaches:#?}");

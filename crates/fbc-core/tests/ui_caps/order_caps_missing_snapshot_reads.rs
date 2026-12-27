@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use fbc_core::{
-    AckModel, CancelOnDisconnect, Channel, ClientIdFormat, NonceScope, OrderCaps, OrderKindTag,
-    OrderingKey, SnapshotSource, Support, TagSet, TifTag,
+    AckModel, CancelOnDisconnect, Channel, ClientIdFormat, DeadManScope, NonceScope, OrderCaps,
+    OrderKindTag, OrderingKey, SnapshotSource, Support, TagSet, TifTag,
 };
 
 fn main() {
@@ -26,6 +26,7 @@ fn main() {
         cancel_all_account: Support::Unsupported,
         cancel_all_instrument: Support::Unsupported,
         cancel_on_disconnect: CancelOnDisconnect::DeadMan {
+            scope: DeadManScope::Instrument,
             min_ttl: Duration::from_secs(5),
             max_ttl: Duration::from_secs(10),
         },

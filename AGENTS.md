@@ -456,11 +456,13 @@ holds two of them for one pull request. The rules after the three roles bind all
     Each `CancelOnDisconnect` variant that takes an arm (`PerConnection`,
     `AccountWide { offers_disarm }`) states `offers_disarm`, whether the venue offers a disarm,
     `ArmCancelOnDisconnect(false)`; `None` takes neither (0141), and neither does
-    `DeadMan { min_ttl, max_ttl }`, a timer the venue keeps for each instrument and the shortest
-    and longest length it takes. `VenueCommand::RefreshDeadMan { inst, ttl }`, safety traffic,
-    starts and restarts that instrument's timer for `ttl`, a codec refusing `Unencodable` a
-    length its frame cannot state exactly and never rounding it; fbc-oms's
-    `ControlCommand::RefreshDeadMan { inst, ttl }` carries the same two fields (0182).
+    `DeadMan { scope, min_ttl, max_ttl }`, a timer the venue keeps for each instrument or one for
+    the whole account (`DeadManScope`, `Instrument` or `Account`, mandatory; 0196) and the shortest
+    and longest length it takes. `VenueCommand::RefreshDeadMan { timer, ttl }`, safety traffic,
+    starts and restarts that timer (`DeadManTimer`, `Instrument(inst)` or `Account`) for `ttl`, a
+    codec refusing `Unsupported` the timer its venue lacks and `Unencodable` a length its frame
+    cannot state exactly, never rounding it; fbc-oms's
+    `ControlCommand::RefreshDeadMan { timer, ttl }` carries the same two fields (0182).
     `HttpFailure` says why an HTTP request got no response: `NotSent`, no byte of it written;
     `Stale`, none written because an order-affecting command's authorization had gone stale;
     `TimedOut` and `Lost`, after which the venue may have acted on it; and
@@ -719,7 +721,22 @@ holds two of them for one pull request. The rules after the three roles bind all
     and authority, encodes every refresh whose context the journal holds and counts as sent only
     those followed by their frame or HTTP request (`tests/exec_dead_man.rs`, on the conformance
     toy's dead-man form against a stub that keeps each market's timer and cancels its orders when
-    it fires; `IngestClock::with_wall` the wall clock its test sets);
+    it fires; `IngestClock::with_wall` the wall clock its test sets); where the venue's one timer
+    covers the whole account (`DeadManScope::Account`, 0196) all of this holds with the account in
+    a market's place: one refresh, naming the account, due and in flight at a time, no market
+    placing until the epoch's first is accepted nor from the margin before the one end; its
+    authority is `DeadManAuthority::for_account` (the account by key and by the venue and name its
+    lease is under, and the markets the session trades, which limit the session, not the timer),
+    one that names markets refused there and one for an account refused where each instrument has a
+    timer; the session requires `ExecSessionConfig::dead_man_lease`, the `AccountLease` that
+    authority names, and holds it until it is itself dropped, run or not, on a shard host or off,
+    so a second session on that machine, under the same name in the same lease directory, has none
+    to give, and every process trading the account must use one directory; a venue whose nonces are
+    per account is refused; each refusal a `DeadManRefusal` of its own; an order of ours a resync
+    shows on a market not listed that the spec table holds, which each refresh keeps resting, is
+    told as unprotected, one on any other market untold; a consumer restarting after a crash under
+    another namespace lets the timer run out first; and `ExecReplay`, given that authority, takes no
+    lease (FBC-a9ll, `tests/exec_dead_man.rs`, on the toy's account-wide form);
     a command carried as exactly one HTTP request naming it and no frame is sent when it is an
     order query, the fee query, the session's own dead-man refresh, a cancel, a cancel-many or
     an instrument cancel-all, on any venue, or a place, a batch or an amend on a venue whose
@@ -1059,7 +1076,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     on a stood-in venue whose protection is a dead-man timer, an arm refused and a timer kept
     for each instrument, started and restarted by each refresh in the declared range for its
     length, whose lapse cancels that instrument's orders alone, the earliest lapse due first,
-    and a length its frame cannot state `Unencodable`, 0182 (`tests/sim_venue.rs`);
+    and a length its frame cannot state `Unencodable`, 0182, or, where the timer is the account's,
+    one timer whose lapse cancels every order, a refresh of the other scope refused, 0196
+    (`tests/sim_venue.rs`);
     a prune or a clear of one side moving no simulated order in its queue under any bracket, and
     an order to rest on a side the book shows no level of refused like unknown depth, 0124;
     crossing orders meeting SimVenue's own resting orders under the stood-in venue's
@@ -1118,7 +1137,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     a timer for each instrument of `DEAD_MAN_MIN_TTL` to `DEAD_MAN_MAX_TTL`, each refresh one
     `deadman` frame answered by one item, a length outside that range or of no whole number of
     milliseconds `Unencodable`, and an arm or a disarm `Unsupported`, every other frame the
-    toy's byte for byte; and its HTTP form (`ToyExec::orders_over_http`, 0181), which combines
+    toy's byte for byte, and its account-wide one (`ToyExec::account_dead_man`,
+    `account_dead_man_caps`, 0196), its one timer the account's, named `scope=account` in the frame,
+    its nonces random, each form refusing the other's refresh `Unsupported`; and its HTTP form
+    (`ToyExec::orders_over_http`, 0181), which combines
     with every other: each order-affecting command and dead-man refresh one `POST` to
     `ORDER_PATH` tagged `order_tag`, its body the frame the toy writes otherwise, byte for byte,
     the answer's body read whole for the toy's `item` and `reject` records, an item it leaves out,
@@ -1142,8 +1164,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     `NotSent(Unsupported)` with no effect, a disarm where the protection offers none included,
     every flag conflict `NotSent(FlagConflict)`, an instrument cancel-all never widened, a
     control per operation sent, a disarm only where one is offered, 0141; on a dead-man timer
-    the arm and the disarm both refused and a refresh at each end of its range sent, and on any
-    other protection a refresh refused, 0182) and
+    the arm and the disarm both refused, a refresh of its scope at each end of its range sent and
+    one of the other scope refused, and on any other protection a refresh of either refused, 0182,
+    0196) and
     `commands_selfcontained` (every amend, cancel and query by each declared reference encoded
     by a fresh codec, alike after it saw the placement), `signing_golden` (each golden command
     the setup lists, encoded under its own `EncodeCtx` by a fresh codec, is one frame or one
@@ -1175,12 +1198,14 @@ holds two of them for one pull request. The rules after the three roles bind all
     wait still unmet at the watchdog failing the check naming what the session holds and what
     the stub has open; and behind a dead-man timer
     (0182) the setup's settings (`Replier::dead_man`) handed to the session with an authority for
-    the first instrument, a setup stating none, or answering nothing over HTTP (a limit of this
+    the first instrument, or, for an account-wide timer (0196), for the account trading it, with a
+    lease of the check's own, a setup stating none, or answering nothing over HTTP (a limit of this
     kit), failing each check saying so, an epoch the session ends `ArmFailed` (its first refresh
     refused, unanswered or not sent) or `DeadManLapsed`, on any connection epoch, failing it
     naming that epoch, a later refresh refused or unanswered failing nothing while one accepted
     after it keeps the protection from running out, and a first refresh withheld before its epoch
-    places failing it at once; the conformance toy so declared and so answered passing all six,
+    places failing it at once; the conformance toy so declared and so answered passing all six on
+    either scope,
     and failing the check that reads it when twisted to post a placement or an amend again, to
     make up a resync, or to write a request or a placement in a frame, a proxy holding back what
     the stub sends or takes showing each of the stub's waits holds, refreshes' requests before

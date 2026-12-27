@@ -611,6 +611,7 @@ fn session_at<H: ExecHandler>(
             margin: Duration::from_secs(5),
         }),
         dead_man_authority: dead_man.then(|| DeadManAuthority::new(ACCT, [INST_A])),
+        dead_man_lease: None,
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: fbc_conformance::toy::specs(),

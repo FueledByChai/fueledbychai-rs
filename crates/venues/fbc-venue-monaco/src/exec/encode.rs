@@ -8,8 +8,8 @@
 use core::time::Duration;
 
 use fbc_core::{
-    CancelOrder, Channel, Effect, Effects, EncodeCtx, EncodeReceipt, HttpMethod, HttpTag,
-    InstrumentId, InstrumentSpec, NewOrder, NotSentReason, OpKind, OrderKind, PathStage,
+    CancelOrder, Channel, DeadManTimer, Effect, Effects, EncodeCtx, EncodeReceipt, HttpMethod,
+    HttpTag, InstrumentId, InstrumentSpec, NewOrder, NotSentReason, OpKind, OrderKind, PathStage,
     PathStamps, QueryOrder, RateCharge, RpcId, Side, SpecTable, Tif, VenueCommand, VenueNativeId,
     VenueOrderId, WireSlice, encode_cid,
 };
@@ -64,13 +64,21 @@ impl MonacoOrders {
         let ask = match cmd {
             VenueCommand::Place(order) => self.place(order, specs),
             VenueCommand::Cancel(cancel) => cancel_order(cancel),
-            VenueCommand::RefreshDeadMan { inst, ttl } => timer(*inst, *ttl, specs),
+            VenueCommand::RefreshDeadMan {
+                timer: DeadManTimer::Instrument(inst),
+                ttl,
+            } => timer(*inst, *ttl, specs),
             VenueCommand::Query(query) => query_order(query, specs),
             VenueCommand::PlaceBatch(_)
             | VenueCommand::Amend(_)
             | VenueCommand::CancelMany(_)
             | VenueCommand::CancelAll(_)
             | VenueCommand::ArmCancelOnDisconnect(_)
+            // A delegated session sets a pair's timer alone (decision 0196 item 2).
+            | VenueCommand::RefreshDeadMan {
+                timer: DeadManTimer::Account,
+                ..
+            }
             | VenueCommand::FeeQuery => Err(NotSentReason::Unsupported),
         }?;
         let req = t.span(PathStage::Sign, || {

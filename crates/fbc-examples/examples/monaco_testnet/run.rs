@@ -708,6 +708,7 @@ impl<'a> Run<'a> {
             // --sole-trader and the warning printed first: the timer cancels the market's orders
             // for the whole account.
             dead_man_authority: Some(DeadManAuthority::new(ACCT, [INST])),
+            dead_man_lease: None,
             rpc_ids: self.rpc_ids.clone(),
             ns: Namespace::new(self.opts.namespace),
             specs,

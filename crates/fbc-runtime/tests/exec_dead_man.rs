@@ -47,6 +47,17 @@
 //! table does not hold among them, in a replay too; and an order resting from an earlier epoch
 //! holds no market the authority names, and one on a market it does not name is told as
 //! unprotected.
+//!
+//! And FBC-a9ll's done line (decision 0196), on the toy's account-wide form
+//! (`ToyExec::account_dead_man`), whose one timer covers the account, over the same gate and the
+//! same session: no market takes a place before the epoch's one first refresh is accepted, nor
+//! from the margin before the protection ends, a cancel written in each of those states; one
+//! refresh is in flight for the account; the protection's end ends the epoch, and the stub's
+//! timer cancels what rests on every market; a drop renews nothing, and neither a stop nor a
+//! drain refreshes or stops the timer; the session holds the account's lease until it is dropped,
+//! off and on a shard host, polled or not, so a second is refused; each construction refusal by
+//! its name; an order of ours on a market not listed is told as unprotected; and its journal
+//! replays to the same events, every frame matched.
 
 mod armed_oms;
 mod common;
@@ -74,14 +85,15 @@ use common::ScriptedWs;
 use common::causes::HeardLog;
 use exec_toy::{INST_A, INST_B, OWN_NS, ToyExec, ToySigner};
 use fbc_core::{
-    AccountKey, AccountSummary, AssetKey, CancelReason, ClientOrderId, ConfigError, ConnKey,
-    ConnState, CtxCall, DecodeError, DecodeScope, Effect, Effects, EncodeCtx, EncodeReceipt,
-    EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, FieldSpec, HttpFailure,
-    HttpPlan, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentSpecDraft,
-    LimitScope, MdCodec, NonceBlock, NonceSource, NotSentReason, OpKind, PathStamps, RateLimit,
-    RawFrame, RpcId, Secrets, SpecTable, SpeedBump, SpeedBumpScope, StreamId, SubmitHandle,
-    Subscription, SymbolError, TagSet, TimerTag, VenueCaps, VenueCommand, VenueConfig, VenueError,
-    VenueFactory, VenueMeta, VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl, encode_cid,
+    AccountKey, AccountLease, AccountSummary, AssetKey, CancelReason, ClientOrderId, ConfigError,
+    ConnKey, ConnState, CtxCall, DeadManTimer, DecodeError, DecodeScope, Effect, Effects,
+    EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent, ExecSink,
+    FieldSpec, HttpFailure, HttpPlan, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId,
+    InstrumentSpecDraft, LimitScope, MdCodec, NamedLeaseError, NonceBlock, NonceScope, NonceSource,
+    NotSentReason, OpKind, PathStamps, RateLimit, RawFrame, RpcId, Secrets, SpecTable, SpeedBump,
+    SpeedBumpScope, StreamId, SubmitHandle, Subscription, SymbolError, TagSet, TimerTag, VenueCaps,
+    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderSnapshot,
+    VenueOrderState, WallNs, WireUrl, encode_cid,
 };
 use fbc_journal::{
     JournalReader, JournalWriter, Record, RedactionKey, SinkConfig, WriterThread, journal_queue,
@@ -90,8 +102,8 @@ use fbc_oms::{Authorization, ControlCommand};
 use fbc_runtime::{
     DeadManAuthority, DeadManRefusal, DeadManSettings, DrainBound, EndCause, ExecControl,
     ExecHandler, ExecOrders, ExecReplay, ExecReplayConfig, ExecSession, ExecSessionConfig,
-    ExecSessionError, IngestClock, Journal, Liveness, RateLimiter, ResyncRefusal, SafetyReserve,
-    WallClock,
+    ExecSessionError, IngestClock, Journal, Ladder, Liveness, Member, RateLimiter, ResyncRefusal,
+    SafetyReserve, ShardHost, WallClock,
 };
 use tokio::time::{Instant, advance};
 
@@ -155,6 +167,11 @@ struct DeadManToy {
     plans: AtomicUsize,
     control: Arc<Mutex<Option<ExecControl>>>,
     encode: Stall,
+    /// Whether it is the account-wide form (`exec_toy::account_dead_man_caps`), its one timer the
+    /// account's.
+    whole: bool,
+    /// The nonce scope it declares, where not its form's.
+    nonces: Option<NonceScope>,
 }
 
 impl DeadManToy {
@@ -186,6 +203,14 @@ impl DeadManToy {
         }))
     }
 
+    /// The venue keeping one timer for the whole account (decision 0196).
+    fn whole() -> &'static DeadManToy {
+        Box::leak(Box::new(DeadManToy {
+            whole: true,
+            ..DeadManToy::default()
+        }))
+    }
+
     /// The venue whose codec has `fault`.
     fn faulty(fault: Fault) -> &'static DeadManToy {
         Box::leak(Box::new(DeadManToy {
@@ -198,10 +223,10 @@ impl DeadManToy {
         self.calls.lock().unwrap().clone()
     }
 
-    /// Each refresh its codecs were asked to encode: its market and request.
-    fn refreshes(&self) -> Vec<(InstrumentId, RpcId)> {
+    /// Each refresh its codecs were asked to encode: its timer and request.
+    fn refreshes(&self) -> Vec<(DeadManTimer, RpcId)> {
         let refresh = |call: &Call| match call {
-            Call::Encode(VenueCommand::RefreshDeadMan { inst, .. }, rpc) => Some((*inst, *rpc)),
+            Call::Encode(VenueCommand::RefreshDeadMan { timer, .. }, rpc) => Some((*timer, *rpc)),
             _ => None,
         };
         self.calls().iter().filter_map(refresh).collect()
@@ -224,9 +249,14 @@ impl VenueFactory for DeadManToy {
 
     fn caps(&self, _: &VenueConfig) -> Result<VenueCaps, ConfigError> {
         let mut caps = held_caps();
-        let dead_man = exec_toy::dead_man_caps().exec.unwrap().order;
+        let form = match self.whole {
+            true => exec_toy::account_dead_man_caps(),
+            false => exec_toy::dead_man_caps(),
+        };
+        let dead_man = form.exec.unwrap().order;
         let exec = caps.exec.as_mut().unwrap();
         exec.order.cancel_on_disconnect = dead_man.cancel_on_disconnect;
+        exec.order.nonce_scope = self.nonces.unwrap_or(dead_man.nonce_scope);
         exec.max_conn_lifetime = self.lifetime;
         caps.matching.speed_bump = self.bump;
         if let Some(limits) = &self.limits {
@@ -271,7 +301,10 @@ impl VenueFactory for DeadManToy {
         _: &VenueConfig,
         _: Secrets,
     ) -> Option<Result<Box<dyn ExecCodec>, VenueError>> {
-        let inner = ToyExec::dead_man(Box::new(ToySigner));
+        let inner = match self.whole {
+            true => ToyExec::account_dead_man(Box::new(ToySigner)),
+            false => ToyExec::dead_man(Box::new(ToySigner)),
+        };
         let calls = Arc::clone(&self.calls);
         let fault = self.fault;
         let control = Arc::clone(&self.control);
@@ -787,7 +820,8 @@ impl Peer {
     }
 }
 
-/// A refresh frame as the toy writes it: `deadman|rpc=<n>|sym=<symbol>|ttl=<ms>`.
+/// A refresh frame as the toy writes it: `deadman|rpc=<n>|sym=<symbol>|ttl=<ms>`, or, on its
+/// account-wide form, `scope=account` in place of the symbol, which `sym` then holds.
 #[derive(Clone, Debug, PartialEq)]
 struct Refreshed {
     rpc: u64,
@@ -800,16 +834,18 @@ impl Refreshed {
         let fields = frame
             .strip_prefix("deadman|")
             .unwrap_or_else(|| panic!("not a refresh: {frame}"));
-        let field = |name: &str| {
+        let named = |name: &str| {
             let prefix = format!("{name}=");
-            let found = fields.split('|').find_map(|f| f.strip_prefix(&prefix));
-            found
+            fields.split('|').find_map(|f| f.strip_prefix(&prefix))
+        };
+        let field = |name: &str| {
+            named(name)
                 .unwrap_or_else(|| panic!("no {name}: {frame}"))
                 .to_owned()
         };
         Refreshed {
             rpc: field("rpc").parse().unwrap(),
-            sym: field("sym"),
+            sym: named("sym").map_or_else(|| field("scope"), str::to_owned),
             ttl: field("ttl").parse().unwrap(),
         }
     }
@@ -973,8 +1009,20 @@ async fn no_refresh_is_written_before_the_epochs_resync_has_ended() {
     let [
         Call::Resync,
         Call::Encode(VenueCommand::Cancel(_), _),
-        Call::Encode(VenueCommand::RefreshDeadMan { inst: a, ttl }, _),
-        Call::Encode(VenueCommand::RefreshDeadMan { inst: b, .. }, _),
+        Call::Encode(
+            VenueCommand::RefreshDeadMan {
+                timer: DeadManTimer::Instrument(a),
+                ttl,
+            },
+            _,
+        ),
+        Call::Encode(
+            VenueCommand::RefreshDeadMan {
+                timer: DeadManTimer::Instrument(b),
+                ..
+            },
+            _,
+        ),
     ] = &calls[..]
     else {
         panic!("{calls:?}");
@@ -1559,7 +1607,7 @@ async fn one_refresh_is_in_flight_a_market() {
     let refresh = |rpc| {
         Call::Encode(
             VenueCommand::RefreshDeadMan {
-                inst: INST_A,
+                timer: DeadManTimer::Instrument(INST_A),
                 ttl: secs(15),
             },
             rpc,
@@ -2339,8 +2387,8 @@ async fn a_first_refresh_the_buckets_refuse_ends_the_epoch() {
     drop(thaw);
     assert_eq!(session.counters().arm_failures, 1);
     assert_eq!(keep.log.causes.of(CONN)[0], EndCause::ArmFailed);
-    let refreshed: Vec<InstrumentId> = venue.refreshes().iter().map(|r| r.0).collect();
-    assert_eq!(refreshed, [INST_A, INST_B]);
+    let refreshed: Vec<DeadManTimer> = venue.refreshes().iter().map(|r| r.0).collect();
+    assert_eq!(refreshed, [INST_A, INST_B].map(DeadManTimer::Instrument));
 }
 
 /// Items 4 and 8: a first refresh the codec refuses, and one the buckets hold, each end their
@@ -2396,8 +2444,8 @@ async fn a_replay_fails_the_epoch_where_the_live_session_wrote_no_first_refresh(
         assert_eq!(session.counters().arm_failures, 1, "{name}");
         assert_eq!(keep.log.causes.of(CONN)[0], EndCause::ArmFailed, "{name}");
         let live = venue.refreshes();
-        let markets: Vec<InstrumentId> = live.iter().map(|r| r.0).collect();
-        assert_eq!(markets, [INST_A], "{name}");
+        let markets: Vec<DeadManTimer> = live.iter().map(|r| r.0).collect();
+        assert_eq!(markets, [DeadManTimer::Instrument(INST_A)], "{name}");
         drop(session);
         writer.close().unwrap();
         let (replay, again) = replayed(venue, cfg, &root, |_| None);
@@ -2464,8 +2512,9 @@ async fn a_held_later_refresh_waits_for_the_next_interval_and_a_replay_agrees() 
     let c = session.counters();
     assert_eq!((c.arm_failures, c.dead_man_lapses), (0, 0));
     let live = venue.refreshes();
-    let markets: Vec<InstrumentId> = live.iter().map(|r| r.0).collect();
-    assert_eq!(markets, [INST_A, INST_B, INST_A, INST_B, INST_A, INST_B]);
+    let markets: Vec<DeadManTimer> = live.iter().map(|r| r.0).collect();
+    let thrice = [INST_A, INST_B, INST_A, INST_B, INST_A, INST_B];
+    assert_eq!(markets, thrice.map(DeadManTimer::Instrument));
     drop(session);
     writer.close().unwrap();
     let (replay, again) = replayed(venue, cfg, &root, |_| None);
@@ -2575,7 +2624,7 @@ async fn a_consumers_refresh_and_arm_are_each_unsupported() {
         let mut peer = server.accept().await;
         ready(&mut peer, &orders, 2, &[]).await;
         let refresh = ControlCommand::RefreshDeadMan {
-            inst: INST_A,
+            timer: DeadManTimer::Instrument(INST_A),
             ttl: secs(30),
         };
         let submitted = [
@@ -3175,8 +3224,9 @@ async fn a_stop_or_a_drain_between_two_markets_refreshes_holds_the_second() {
         let (run, ()) = tokio::join!(session.run(), script);
         run.unwrap();
         drop(thaw);
-        let markets: Vec<InstrumentId> = venue.refreshes().iter().map(|r| r.0).collect();
-        assert_eq!(markets, [INST_A, INST_B, INST_A], "{how:?}");
+        let markets: Vec<DeadManTimer> = venue.refreshes().iter().map(|r| r.0).collect();
+        let expected = [INST_A, INST_B, INST_A].map(DeadManTimer::Instrument);
+        assert_eq!(markets, expected, "{how:?}");
         let cause = match how {
             Ending::Stop => EndCause::Stopped,
             Ending::Drain => EndCause::Drained,
@@ -3208,7 +3258,7 @@ async fn a_consumers_refresh_is_unsupported_on_a_venue_with_no_dead_man_timer() 
         resynced(&peer, &wm, &[]);
         settle(|| orders.may_place()).await;
         let refresh = ControlCommand::RefreshDeadMan {
-            inst: INST_A,
+            timer: DeadManTimer::Instrument(INST_A),
             ttl: secs(30),
         };
         let rpc = orders.submit_control(refresh).unwrap();
@@ -3233,4 +3283,695 @@ async fn a_consumers_refresh_is_unsupported_on_a_venue_with_no_dead_man_timer() 
     }
     assert!(contexts.contains(&Some(RpcId(1))), "{contexts:?}");
     assert!(!contexts.contains(&Some(rpc)), "{contexts:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// One timer for the whole account (FBC-a9ll, decision 0196).
+// ---------------------------------------------------------------------------------------------
+
+/// The name the account's leases and authorities are under.
+const DESK: &str = "desk";
+
+/// A lease directory of the test's own, holding the lease on [`DESK`] of the toy at will.
+struct Leases(PathBuf);
+
+impl Leases {
+    fn new(name: &str) -> Leases {
+        let dir = fresh_dir(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Leases(dir)
+    }
+
+    /// The lease on `account` on `venue`, taken now.
+    fn on(&self, venue: &str, account: &str) -> Result<AccountLease, NamedLeaseError> {
+        AccountLease::acquire(&self.0, venue, account)
+    }
+
+    /// The lease on [`DESK`], taken now.
+    fn take(&self) -> Result<AccountLease, NamedLeaseError> {
+        self.on("TOY-DEAD-MAN", DESK)
+    }
+
+    /// Whether another holds the lease on [`DESK`].
+    fn held(&self) -> bool {
+        match self.take() {
+            Ok(_) => false,
+            Err(NamedLeaseError::Held { .. }) => true,
+            Err(other) => panic!("{other}"),
+        }
+    }
+}
+
+/// The owner's authority for the whole of [`ACCT`], [`DESK`], its session trading `markets`.
+fn whole(markets: &[InstrumentId]) -> DeadManAuthority {
+    let markets = markets.iter().copied();
+    DeadManAuthority::for_account(ACCT, "TOY-DEAD-MAN", DESK, markets)
+}
+
+/// [`config`] with `dead_man`, for the whole account, trading `markets`, holding `lease`.
+fn whole_config(
+    venue: &'static DeadManToy,
+    url: &str,
+    dead_man: DeadManSettings,
+    markets: &[InstrumentId],
+    lease: Option<AccountLease>,
+) -> ExecSessionConfig {
+    let mut config = config(venue, url, Some(dead_man), Some(whole(markets)));
+    config.dead_man_lease = lease;
+    config
+}
+
+/// In a state that holds every market: a place, a batch and an amend `oms` authorizes, each to
+/// be reported held, and a cancel, which is written.
+async fn held_in(orders: &ExecOrders, oms: &mut Oms, peer: &mut Peer) -> [RpcId; 3] {
+    assert!(!orders.may_place_on(INST_A) && !orders.may_place_on(INST_B));
+    let held = [oms.place(), oms.batch(2), oms.amend()].map(|auth| orders.submit(auth).unwrap());
+    let cancel = orders.submit(oms.cancel()).unwrap();
+    let written = peer.recv().await;
+    assert!(is(&written, "cancel", cancel), "{written}");
+    held
+}
+
+/// The first two states of an epoch: until its resync has ended nothing is refreshed, and until
+/// its one first refresh is accepted no market takes a place, a batch or an amend, a cancel
+/// written in each. One refresh is written, naming the account, whatever markets the session
+/// trades, and its acceptance opens every one. A consumer's own refresh of it is
+/// `NotSent(Unsupported)`.
+#[tokio::test(start_paused = true)]
+async fn no_market_takes_a_place_before_the_accounts_first_refresh_is_accepted() {
+    let thaw = freeze();
+    let leases = Leases::new("account-first");
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::whole();
+    let lease = Some(leases.take().unwrap());
+    let config = whole_config(venue, &server.url(), usual(), &[INST_A, INST_B], lease);
+    let (mut session, control, orders, keep) = keep_session(config);
+    let log = Rc::clone(&keep.log);
+    let mut oms = Oms::armed();
+    let script = async move {
+        let mut peer = server.accept().await;
+        let wm = login(&mut peer).await;
+        advance(secs(20)).await;
+        churn().await;
+        assert!(peer.quiet());
+        let early = held_in(&orders, &mut oms, &mut peer).await;
+        resynced(&peer, &wm, &[]);
+        let first = refresh(&mut peer).await;
+        assert_eq!((first.sym.as_str(), first.ttl), ("account", 30_000));
+        churn().await;
+        assert!(peer.quiet());
+        let mut again = Oms::armed();
+        let late = held_in(&orders, &mut again, &mut peer).await;
+        let got = receipts(&log, &[early, late].concat()).await;
+        assert_eq!(got, [Err(NotSentReason::Disconnected); 6]);
+        let own = ControlCommand::RefreshDeadMan {
+            timer: DeadManTimer::Account,
+            ttl: secs(30),
+        };
+        let own = orders.submit_control(own).unwrap();
+        let got = receipts(&log, &[own]).await;
+        assert_eq!(got, [Err(NotSentReason::Unsupported)]);
+        assert!(peer.quiet());
+        accept(&peer, first.rpc);
+        settle(|| orders.may_place()).await;
+        assert!(orders.may_place_on(INST_A) && orders.may_place_on(INST_B));
+        let place = orders.submit(oms.place()).unwrap();
+        let written = peer.recv().await;
+        assert!(is(&written, "place", place), "{written}");
+        drop(control);
+        while peer.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    assert_eq!(venue.refreshes().len(), 1);
+    assert_eq!(venue.refreshes()[0].0, DeadManTimer::Account);
+    let c = session.counters();
+    assert_eq!((c.unready_refusals, c.margin_refusals), (6, 0));
+}
+
+/// The end of an epoch's protection: refreshes refused, unanswered and answered past their
+/// deadline each leave the first's end standing, counted from that refresh's start, so from the
+/// margin before it no market takes a place, a cancel still written; at the end itself the epoch
+/// ends, the cancel waiting written first, and the venue's timer cancels what rests on every
+/// market. The next epoch holds every market until its own first refresh is accepted.
+#[tokio::test(start_paused = true)]
+async fn the_accounts_margin_holds_every_market_and_its_protections_end_ends_the_epoch() {
+    let thaw = freeze();
+    let leases = Leases::new("account-lapse");
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::whole();
+    let lease = Some(leases.take().unwrap());
+    let config = whole_config(venue, &server.url(), usual(), &[INST_A, INST_B], lease);
+    let (mut session, control, orders, keep) = keep_session(config);
+    let log = Rc::clone(&keep.log);
+    let mut oms = Oms::armed();
+    let resting = [oms.resting, cid()];
+    let script = async move {
+        let mut timers = Timers::default();
+        let [a, b] = resting;
+        let on_b = venue_cancel(b, "V-8").replace("TOYA", "TOYB");
+        let rest = vec![venue_cancel(a, "V-1"), on_b.clone()];
+        timers.resting.insert("account".to_owned(), rest);
+        let mut peer = server.accept().await;
+        let wm = login(&mut peer).await;
+        let start = Instant::now();
+        resynced(&peer, &wm, &[]);
+        let first = refresh(&mut peer).await;
+        advance(secs(3)).await;
+        // The venue counts from when it received it, never earlier than the session's start.
+        timers.accept(&peer, &first);
+        settle(|| orders.may_place()).await;
+        advance_to(start + secs(10)).await;
+        let second = refresh(&mut peer).await;
+        refuse(&peer, second.rpc);
+        advance_to(start + secs(20)).await;
+        let third = refresh(&mut peer).await;
+        advance_to(start + ms(24_900)).await;
+        assert!(orders.may_place_on(INST_A) && orders.may_place_on(INST_B));
+        let place = orders.submit(oms.place()).unwrap();
+        let written = peer.recv().await;
+        assert!(is(&written, "place", place), "{written}");
+        advance_to(start + secs(25)).await;
+        // Its deadline handed on, it is accepted too late to count.
+        settle(|| answered(&log, third.rpc)).await;
+        accept(&peer, third.rpc);
+        churn().await;
+        let held = held_in(&orders, &mut oms, &mut peer).await;
+        let got = receipts(&log, &held).await;
+        assert_eq!(got, [Err(NotSentReason::Disconnected); 3]);
+        assert!(peer.quiet());
+        advance_to(start + ms(29_900)).await;
+        assert_eq!(epochs_ended(&log), 0);
+        let last = orders.submit(oms.cancel_amendable()).unwrap();
+        advance(ms(100)).await;
+        let written = peer.recv().await;
+        assert!(is(&written, "cancel", last), "{written}");
+        assert_eq!(peer.next().await, None);
+        assert_eq!(epochs_ended(&log), 1);
+
+        let mut next = reconnected(&mut server).await;
+        let wm = login(&mut next).await;
+        advance_to(start + secs(33)).await;
+        assert_eq!(timers.fire(&next), ["account"]);
+        let cancelled = |log: &Log, inst| {
+            let by_venue = VenueOrderState::Canceled(CancelReason::Venue);
+            let of = |h: &Heard| {
+                matches!(h, Heard::Event(ExecEvent::Order(u))
+                    if u.state == by_venue && u.inst == inst)
+            };
+            log.borrow().iter().any(of)
+        };
+        settle(|| cancelled(&log, INST_A) && cancelled(&log, INST_B)).await;
+        resynced(&next, &wm, &[]);
+        let again = refresh(&mut next).await;
+        churn().await;
+        assert!(next.quiet() && !orders.may_place());
+        accept(&next, again.rpc);
+        settle(|| orders.may_place()).await;
+        assert!(orders.may_place_on(INST_A) && orders.may_place_on(INST_B));
+        drop(control);
+        while next.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let c = session.counters();
+    assert_eq!((c.dead_man_lapses, c.margin_refusals), (1, 3));
+    assert_eq!((c.arm_failures, venue.refreshes().len()), (0, 4));
+    assert_eq!(keep.log.causes.of(CONN)[0], EndCause::DeadManLapsed);
+}
+
+/// One refresh is in flight for the account, whatever markets the session trades: with the
+/// interval equal to the toy's request deadline, the next is asked only once the codec has been
+/// handed the last one's.
+#[tokio::test(start_paused = true)]
+async fn one_refresh_is_in_flight_for_the_account() {
+    let thaw = freeze();
+    let leases = Leases::new("account-in-flight");
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::whole();
+    let dead_man = settings(secs(15), secs(5), secs(5));
+    let lease = Some(leases.take().unwrap());
+    let config = whole_config(venue, &server.url(), dead_man, &[INST_A, INST_B], lease);
+    let (mut session, control, orders, _keep) = keep_session(config);
+    let mut oms = Oms::armed();
+    let script = async move {
+        let mut peer = server.accept().await;
+        let start = Instant::now();
+        ready(&mut peer, &orders, 1, &[]).await;
+        advance_to(start + secs(5)).await;
+        refresh(&mut peer).await;
+        advance_to(start + secs(7)).await;
+        let cancel = orders.submit(oms.cancel()).unwrap();
+        let written = peer.recv().await;
+        assert!(is(&written, "cancel", cancel), "{written}");
+        assert!(peer.quiet());
+        advance_to(start + secs(10)).await;
+        refresh(&mut peer).await;
+        churn().await;
+        assert!(peer.quiet());
+        drop(control);
+        while peer.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    let of = |call: &Call| match call {
+        Call::Encode(VenueCommand::RefreshDeadMan { timer, .. }, _) => Some(Some(*timer)),
+        Call::Timeout(_) => Some(None),
+        _ => None,
+    };
+    let calls: Vec<Option<DeadManTimer>> = venue.calls().iter().filter_map(of).collect();
+    let refreshed = Some(DeadManTimer::Account);
+    assert_eq!(calls[..4], [refreshed, refreshed, None, refreshed]);
+}
+
+/// A first refresh of the account refused, and one unanswered at its deadline, each end the epoch
+/// as a failed arm does, no market having taken a place.
+#[tokio::test(start_paused = true)]
+async fn the_accounts_first_refresh_refused_or_unanswered_ends_the_epoch() {
+    let thaw = freeze();
+    let leases = Leases::new("account-refused");
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::whole();
+    let lease = Some(leases.take().unwrap());
+    let config = whole_config(venue, &server.url(), usual(), &[INST_A, INST_B], lease);
+    let (mut session, control, orders, keep) = keep_session(config);
+    let script = async move {
+        let mut peer = server.accept().await;
+        for refused in [true, false] {
+            let wm = login(&mut peer).await;
+            resynced(&peer, &wm, &[]);
+            let first = refresh(&mut peer).await;
+            match refused {
+                true => refuse(&peer, first.rpc),
+                false => advance(secs(5)).await,
+            }
+            assert_eq!(peer.next().await, None);
+            assert!(!orders.may_place());
+            peer = reconnected(&mut server).await;
+        }
+        login(&mut peer).await;
+        drop(control);
+        while peer.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    assert_eq!(session.counters().arm_failures, 2);
+    let told = keep.log.causes.of(CONN);
+    assert_eq!(told[..2], [EndCause::ArmFailed, EndCause::ArmFailed]);
+}
+
+/// Connections that drop before their resync ends renew nothing, so the venue's timer fires at
+/// the first refresh's end and cancels what rests on every market.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_keeps_dropping_never_renews_the_accounts_timer() {
+    let thaw = freeze();
+    let leases = Leases::new("account-drops");
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::whole();
+    let lease = Some(leases.take().unwrap());
+    let config = whole_config(venue, &server.url(), usual(), &[INST_A, INST_B], lease);
+    let (mut session, control, orders, keep) = keep_session(config);
+    let log = Rc::clone(&keep.log);
+    let leases = &leases;
+    let script = async move {
+        let mut timers = Timers::default();
+        let rest = vec![venue_cancel(cid(), "V-1")];
+        timers.resting.insert("account".to_owned(), rest);
+        let mut peer = server.accept().await;
+        let start = Instant::now();
+        let first = ready(&mut peer, &orders, 1, &[]).await;
+        timers.accept(&peer, &first[0]);
+        peer.drop_conn();
+        loop {
+            let mut next = reconnected(&mut server).await;
+            login(&mut next).await;
+            assert!(leases.held(), "given up as an epoch dropped");
+            advance(secs(8)).await;
+            churn().await;
+            assert!(next.quiet() && !orders.may_place());
+            if timers.fire(&next).is_empty() {
+                next.drop_conn();
+                continue;
+            }
+            assert!(Instant::now() >= start + secs(30));
+            settle(|| venue_cancelled(&log)).await;
+            drop(control);
+            while next.next().await.is_some() {}
+            break;
+        }
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    assert_eq!(venue.refreshes().len(), 1);
+}
+
+/// A stop and a drain asked as the next refresh comes due: the session writes no refresh and
+/// nothing that stops the timer, which runs out by itself.
+#[tokio::test(start_paused = true)]
+async fn a_stop_and_a_drain_neither_refresh_nor_stop_the_accounts_timer() {
+    for (name, drains) in [("account-stop", false), ("account-drain", true)] {
+        let thaw = freeze();
+        let leases = Leases::new(name);
+        let mut server = Stub::start().await;
+        let venue = DeadManToy::whole();
+        let lease = Some(leases.take().unwrap());
+        let config = whole_config(venue, &server.url(), usual(), &[INST_A, INST_B], lease);
+        let (mut session, control, orders, keep) = keep_session(config);
+        let script = async move {
+            let mut peer = server.accept().await;
+            let start = Instant::now();
+            ready(&mut peer, &orders, 1, &[]).await;
+            advance_to(start + ms(9_900)).await;
+            let control = match drains {
+                true => {
+                    control.drain_then_stop(DrainBound::new(secs(1)).unwrap());
+                    Some(control)
+                }
+                false => {
+                    drop(control);
+                    None
+                }
+            };
+            advance(ms(200)).await;
+            assert_eq!(peer.next().await, None, "{name}");
+            control
+        };
+        let (run, _control) = tokio::join!(session.run(), script);
+        run.unwrap();
+        drop(thaw);
+        assert_eq!(venue.refreshes().len(), 1, "{name}");
+        let cause = match drains {
+            true => EndCause::Drained,
+            false => EndCause::Stopped,
+        };
+        assert_eq!(keep.log.causes.of(CONN), [cause], "{name}");
+    }
+}
+
+/// Item 6: an order of ours a resync shows on a market the session does not trade, which each
+/// refresh keeps resting, is told as unprotected once the epoch places; the listed market places,
+/// and a place on the other is `NotSent(Unencodable)`, a cancel there written.
+#[tokio::test(start_paused = true)]
+async fn an_order_on_a_market_the_account_session_does_not_list_is_told_as_unprotected() {
+    let thaw = freeze();
+    let leases = Leases::new("account-unlisted");
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::whole();
+    let lease = Some(leases.take().unwrap());
+    let config = whole_config(venue, &server.url(), usual(), &[INST_B], lease);
+    let (mut session, control, orders, keep) = keep_session(config);
+    let log = Rc::clone(&keep.log);
+    let mut oms = Oms::armed();
+    let (listed, unlisted) = (cid(), oms.resting);
+    let script = async move {
+        let mut peer = server.accept().await;
+        let rows = [
+            row(listed, "V-7", "TOYB-PERP"),
+            row(unlisted, "V-1", "TOYA-PERP"),
+        ];
+        let first = ready(&mut peer, &orders, 1, &rows).await;
+        assert_eq!(first[0].sym, "account");
+        let told: Vec<Vec<String>> = log
+            .borrow()
+            .iter()
+            .filter_map(|h| match h {
+                Heard::Unprotected(o) => Some(o.iter().map(|o| o.vid.as_str().into()).collect()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [["V-1"]]);
+        assert!(orders.may_place_on(INST_B) && !orders.may_place_on(INST_A));
+        let place = orders.submit(oms.place()).unwrap();
+        let cancel = orders.submit(oms.cancel()).unwrap();
+        let written = peer.recv().await;
+        assert!(is(&written, "cancel", cancel), "{written}");
+        let got = receipts(&log, &[place]).await;
+        assert_eq!(got, [Err(NotSentReason::Unencodable)]);
+        assert!(peer.quiet());
+        drop(control);
+        while peer.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+}
+
+/// Items 4 and 5: each construction refused by its name, with nothing planned: no authority, one
+/// that names markets, one for another account or on another venue, a venue whose nonces are per
+/// account, no lease, as a second session for a held account has none to give, and a lease on
+/// another account or venue; and, on a venue with a timer for each market, an authority for the
+/// account and an account's lease. A refused session keeps no lease.
+#[test]
+fn an_account_session_is_refused_by_name_without_its_authority_and_its_lease() {
+    let leases = Leases::new("account-refusals");
+    let venue = DeadManToy::whole();
+    let url = "ws://127.0.0.1:1/exec";
+    let given = |authority: Option<DeadManAuthority>, lease: Option<AccountLease>| {
+        let mut config = config(venue, url, Some(usual()), authority);
+        config.dead_man_lease = lease;
+        config
+    };
+    let ours = || Some(whole(&[INST_A]));
+    let another = DeadManAuthority::for_account(AccountKey::new(9), "TOY-DEAD-MAN", DESK, [INST_A]);
+    let elsewhere = DeadManAuthority::for_account(ACCT, "ANOTHER-VENUE", DESK, [INST_A]);
+    for (authority, why) in [
+        (None, DeadManRefusal::NoAuthority),
+        (Some(authority(&[INST_A])), DeadManRefusal::NamesMarkets),
+        (Some(another), DeadManRefusal::OtherAccount),
+        (Some(elsewhere), DeadManRefusal::OtherVenue),
+        (Some(whole(&[])), DeadManRefusal::NoMarket),
+    ] {
+        let refusal = refused(venue, given(authority, Some(leases.take().unwrap())));
+        assert_eq!(refusal, ExecSessionError::DeadMan(why));
+        assert!(!leases.held(), "{why:?}");
+    }
+    let refusal = refused(venue, given(ours(), None));
+    assert_eq!(refusal, ExecSessionError::DeadMan(DeadManRefusal::NoLease));
+    for (on, name) in [("TOY-DEAD-MAN", "another"), ("ANOTHER-VENUE", DESK)] {
+        let lease = Some(leases.on(on, name).unwrap());
+        let refusal = refused(venue, given(ours(), lease));
+        assert_eq!(
+            refusal,
+            ExecSessionError::DeadMan(DeadManRefusal::OtherLease)
+        );
+    }
+
+    let per_account: &'static DeadManToy = Box::leak(Box::new(DeadManToy {
+        whole: true,
+        nonces: Some(NonceScope::PerAccountMonotonic),
+        ..DeadManToy::default()
+    }));
+    let lease = Some(leases.take().unwrap());
+    let refusal = refused(
+        per_account,
+        whole_config(per_account, url, usual(), &[INST_A], lease),
+    );
+    let why = DeadManRefusal::AccountNonces;
+    assert_eq!(refusal, ExecSessionError::DeadMan(why));
+
+    let each = DeadManToy::leak();
+    let refusal = refused(each, whole_config(each, url, usual(), &[INST_A], None));
+    let why = DeadManRefusal::NamesAccount;
+    assert_eq!(refusal, ExecSessionError::DeadMan(why));
+    let mut config = usual_config(each, url);
+    config.dead_man_lease = Some(leases.take().unwrap());
+    let why = DeadManRefusal::LeaseNotTaken;
+    assert_eq!(refused(each, config), ExecSessionError::DeadMan(why));
+}
+
+/// Item 4: the session holds the account's lease until it is itself dropped, so none can be taken
+/// for a second: built and never run; while it runs; once its run was dropped mid-epoch; once its
+/// run has returned; and, on a shard host, as a member never polled, as one polled, its run
+/// dropped, and once the host's run has returned. Dropped, each gives it up.
+#[tokio::test(start_paused = true)]
+async fn a_session_holds_the_accounts_lease_until_it_is_dropped() {
+    let thaw = freeze();
+    let leases = Leases::new("account-lease");
+    let venue = DeadManToy::whole();
+    let build = |url: &str| {
+        let lease = Some(leases.take().unwrap());
+        let config = whole_config(venue, url, usual(), &[INST_A], lease);
+        let host = ShardHost::new(config.clock.clone());
+        let (session, control, orders, _keep) = keep_session(config);
+        (session, control, orders, host)
+    };
+    // Built, and never run.
+    let (session, _control, _orders, _host) = build("ws://127.0.0.1:1/exec");
+    assert!(leases.held());
+    assert!(matches!(leases.take(), Err(NamedLeaseError::Held { .. })));
+    drop(session);
+    assert!(!leases.held());
+
+    for hosted in [false, true] {
+        let mut server = Stub::start().await;
+        let (mut session, control, orders, mut host) = build(&server.url());
+        let mut decide = |_: &[InstrumentId], _: &mut Ladder| {};
+        // A run dropped before its first poll, then one dropped in an epoch that places.
+        for polled in [false, true] {
+            let script = async {
+                let mut peer = server.accept().await;
+                ready(&mut peer, &orders, 1, &[]).await;
+                assert!(leases.held());
+            };
+            if hosted {
+                let run = host.run(vec![Member::exec(&mut session)], &mut decide);
+                drop_run(run, polled.then_some(script)).await;
+            } else {
+                drop_run(session.run(), polled.then_some(script)).await;
+            }
+            assert!(leases.held(), "hosted {hosted}, polled {polled}");
+        }
+        drop(control);
+        drop((host, session));
+        assert!(!leases.held(), "hosted {hosted}");
+
+        // A run that returned, its session kept.
+        let mut server = Stub::start().await;
+        let (mut session, control, orders, mut host) = build(&server.url());
+        let script = async {
+            let mut peer = server.accept().await;
+            ready(&mut peer, &orders, 1, &[]).await;
+            drop(control);
+            while peer.next().await.is_some() {}
+        };
+        if hosted {
+            let members = vec![Member::exec(&mut session)];
+            let (run, ()) = tokio::join!(host.run(members, &mut decide), script);
+            run.unwrap();
+        } else {
+            let (run, ()) = tokio::join!(session.run(), script);
+            run.unwrap();
+        }
+        assert!(leases.held(), "hosted {hosted}");
+        drop((host, session));
+        assert!(!leases.held(), "hosted {hosted}");
+    }
+    drop(thaw);
+}
+
+/// Notes whether the account's lease is held as it is told an epoch's end and as it is dropped.
+struct Last {
+    leases: Rc<Leases>,
+    held: Rc<RefCell<Vec<(&'static str, bool)>>>,
+}
+
+impl ExecHandler for Last {
+    fn on_exec(&mut self, _: Envelope<ExecEvent>) {}
+
+    fn on_epoch_end(&mut self, _: ConnKey) {
+        self.held.borrow_mut().push(("told", self.leases.held()));
+    }
+}
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        self.held.borrow_mut().push(("dropped", self.leases.held()));
+    }
+}
+
+/// A session dropped with an epoch its dropped run left open gives the lease up last: after its
+/// handler is told that epoch's end, and after the handler itself is dropped.
+#[tokio::test(start_paused = true)]
+async fn the_accounts_lease_is_given_up_after_the_handler_is_told_and_dropped() {
+    let thaw = freeze();
+    let leases = Rc::new(Leases::new("account-lease-last"));
+    let mut server = Stub::start().await;
+    let lease = Some(leases.take().unwrap());
+    let venue = DeadManToy::whole();
+    let config = whole_config(venue, &server.url(), usual(), &[INST_A], lease);
+    let held = Rc::new(RefCell::new(Vec::new()));
+    let last = Last {
+        leases: Rc::clone(&leases),
+        held: Rc::clone(&held),
+    };
+    let (mut session, _control) = ExecSession::new(config, last).unwrap();
+    let orders = session.orders();
+    let script = async {
+        let mut peer = server.accept().await;
+        ready(&mut peer, &orders, 1, &[]).await;
+    };
+    drop_run(session.run(), Some(script)).await;
+    assert!(held.borrow().is_empty());
+    drop(session);
+    assert_eq!(*held.borrow(), [("told", true), ("dropped", true)]);
+    assert!(!leases.held());
+    drop(thaw);
+}
+
+/// Polls `run` beside `script` until that ends, or not at all with none, then drops it.
+async fn drop_run<T>(run: impl Future<Output = T>, script: Option<impl Future<Output = ()>>) {
+    let mut run = pin!(run);
+    if let Some(script) = script {
+        tokio::select! {
+            biased;
+            () = script => {}
+            _ = &mut run => panic!("the run ended"),
+        }
+    }
+}
+
+/// A journaled session of the account's (its first refresh accepted, a later one refused, a
+/// lapse, and the next epoch's first) replays to the same events, every frame matched, given the
+/// same settings and authority and no lease; a replay given an authority for markets is refused.
+#[tokio::test(start_paused = true)]
+async fn a_replay_of_an_account_sessions_journal_gives_the_same_events() {
+    let thaw = freeze();
+    let leases = Leases::new("account-replay-leases");
+    let root = fresh_dir("account-replay");
+    let mut server = Stub::start().await;
+    let venue = DeadManToy::whole();
+    let lease = Some(leases.take().unwrap());
+    let config = whole_config(venue, &server.url(), usual(), &[INST_A, INST_B], lease);
+    let cfg = config.cfg.clone();
+    let (mut session, control, orders, keep) = keep_session(config);
+    let writer = journaled(&mut session, &root);
+    let log = Rc::clone(&keep.log);
+    let script = async move {
+        let mut peer = server.accept().await;
+        let start = Instant::now();
+        ready(&mut peer, &orders, 1, &[]).await;
+        advance_to(start + secs(10)).await;
+        let second = refresh(&mut peer).await;
+        refuse(&peer, second.rpc);
+        settle(|| answered(&log, second.rpc)).await;
+        advance_to(start + secs(20)).await;
+        refresh(&mut peer).await;
+        advance_to(start + secs(30)).await;
+        assert_eq!(peer.next().await, None);
+        let mut next = reconnected(&mut server).await;
+        ready(&mut next, &orders, 1, &[]).await;
+        drop(control);
+        while next.next().await.is_some() {}
+    };
+    let (run, ()) = tokio::join!(session.run(), script);
+    run.unwrap();
+    drop(thaw);
+    assert_eq!(session.counters().dead_man_lapses, 1);
+    let live = venue.calls();
+    writer_closed(session, writer);
+
+    let both = || Some(whole(&[INST_A, INST_B]));
+    let config = replay_config(venue, cfg.clone(), Some(usual()), both());
+    let (replay, again) = replayed_as(config, &root, |_| None);
+    assert_eq!(events(&again), events(&keep.log));
+    assert_eq!(venue.calls()[live.len()..], live[..]);
+    let exact = replay.exact().unwrap();
+    assert!(exact.is_exact() && exact.matched > 0, "{exact:?}");
+
+    let markets = Some(authority(&[INST_A]));
+    let config = replay_config(venue, cfg, Some(usual()), markets);
+    let refusal = ExecReplay::new(config, Keep::of_a_replay()).err();
+    let why = DeadManRefusal::NamesMarkets;
+    assert_eq!(refusal, Some(ExecSessionError::DeadMan(why)));
+}
+
+/// Drops `session`, whose journal `writer` then closes.
+fn writer_closed(session: ExecSession<Keep>, writer: WriterThread) {
+    drop(session);
+    writer.close().unwrap();
 }

@@ -37,8 +37,8 @@ use common::toy::{self, ToyVenue};
 use common::{Peer, ScriptedWs};
 use exec_toy::INST_A;
 use fbc_core::{
-    AccountKey, AssetSym, CidMatch, ClientOrderId, EndpointPlan, Envelope, ExecEvent, FillEvent,
-    FillIdent, FillOrigin, InstrumentId, Liquidity3, Lots, MdEvent, MdTransport, MonoNs,
+    AccountKey, AssetSym, CidMatch, ClientOrderId, DeadManTimer, EndpointPlan, Envelope, ExecEvent,
+    FillEvent, FillIdent, FillOrigin, InstrumentId, Liquidity3, Lots, MdEvent, MdTransport, MonoNs,
     NotSentReason, RpcId, Side, SubmitHandle, Ticks, TrafficClass, VenueCommand, VenueConfig,
     WallNs, WireUrl,
 };
@@ -755,7 +755,7 @@ impl Decide for HandBack {
         ladder.push_control(
             &self.unrun,
             ControlCommand::RefreshDeadMan {
-                inst: fbc_core::InstrumentId::new(1),
+                timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
                 ttl: std::time::Duration::from_secs(30),
             },
         );
@@ -892,7 +892,7 @@ async fn a_ladder_command_whose_session_ended_or_that_the_runs_end_left_is_hande
         Handed::Submitted(armed_oms::ACCT, RpcId(1), place),
         Handed::Withdrawn(armed_oms::ACCT, RpcId(1), None),
         Handed::Unsubmitted(Some(ControlCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         })),
     ];

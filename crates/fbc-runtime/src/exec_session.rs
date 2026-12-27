@@ -285,6 +285,20 @@
 //! authority names holds nothing; one on a market it does not name is covered by no timer, and the
 //! handler is told it as unprotected (FBC-nvxn's quarantine, below).
 //!
+//! **One timer for the whole account (FBC-a9ll, decision 0196).** Where the timer's scope is
+//! [`DeadManScope::Account`](fbc_core::DeadManScope::Account) all of this holds with the account in
+//! the place of a market: one refresh, naming the account, due and in flight at a time, the epoch
+//! placing once its first is accepted, and one end, whose margin holds every market. Its authority
+//! is [`DeadManAuthority::for_account`], whose markets are still the only ones that take a place,
+//! a batch or an amend; an order of ours on another is told as unprotected, since each refresh
+//! keeps it resting. The session takes the account's lease
+//! ([`ExecSessionConfig::dead_man_lease`]) and holds it until it is itself dropped, run or not, so
+//! one session at a time refreshes the timer on this machine, among those that take the lease
+//! under the same name in the same directory, which every process trading the account must use; a
+//! venue whose nonces are per account is refused, since arming its markets needs the same lease. A
+//! consumer that restarts after a crash under another client-id namespace first lets the timer run
+//! out, as that authority says.
+//!
 //! **The resync's deadline (FBC-nwpr, decisions 0013, 0053, 0058).** The resync an epoch asks
 //! must end within the consumer's [`ExecSessionConfig::resync_deadline`], which has no default
 //! (0009), counted from the time of the context the session gives the resync: its `mono`, which
@@ -382,7 +396,8 @@
 //! afterward, so this quarantine does not apply to that cap (0121). Behind a dead-man timer,
 //! whose accepted refresh covers the orders already open on its market, it applies only on the
 //! markets the consumer's authority does not name, which no refresh covers (decision 0182 items
-//! 10 and 12).
+//! 10 and 12), or, where one timer covers the whole account, whose orders each refresh keeps
+//! resting with no session working them (decision 0196 item 6).
 //!
 //! **An in-process stream (FBC-6mf, decision 0104).** [`ExecSession::in_process`] builds the
 //! same session over an [`InProcessStream`] with a codec of the consumer's: each epoch opens the
@@ -509,13 +524,13 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use fbc_core::{
-    AccountKey, CancelOnDisconnect, ConnKey, ConnState, CtxCall, DecodeError, Effect, Effects,
-    EncodeCtx, EncodeReceipt, Envelope, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpResponse,
-    HttpTag, Inbound, InboundSpans, KernelRxNs, MonoNs, Namespace, NonceBlock, NonceRefused,
-    NonceSource, NotSentReason, OrderCaps, PathStamps, RawFrame, RpcCall, RpcId, Secrets,
-    SpecTable, SpeedBumpScope, Stamp, StreamId, SubmitHandle, Support, TimerTag, TrafficClass,
-    VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderSnapshot,
-    WallNs, dispatch,
+    AccountKey, AccountLease, CancelOnDisconnect, ConnKey, ConnState, CtxCall, DeadManTimer,
+    DecodeError, Effect, Effects, EncodeCtx, EncodeReceipt, Envelope, ExecCodec, ExecEvent,
+    ExecSink, HttpFailure, HttpResponse, HttpTag, Inbound, InboundSpans, KernelRxNs, MonoNs,
+    Namespace, NonceBlock, NonceRefused, NonceSource, NotSentReason, OrderCaps, PathStamps,
+    RawFrame, RpcCall, RpcId, Secrets, SpecTable, SpeedBumpScope, Stamp, StreamId, SubmitHandle,
+    Support, TimerTag, TrafficClass, VenueCaps, VenueCommand, VenueConfig, VenueError,
+    VenueFactory, VenueMeta, VenueOrderSnapshot, WallNs, dispatch,
 };
 use fbc_journal::{ControlEvent, NonceSourceId, Record};
 use futures_util::stream::FuturesUnordered;
@@ -640,8 +655,10 @@ pub trait ExecHandler {
     /// market's first dead-man refresh accepted), when there are any, on a venue that does not
     /// declare that an arm covers the orders already open (`covers_open_orders`), and, behind a
     /// venue's dead-man timer, only those on a market the consumer's authority does not name,
-    /// which no refresh covers (decision 0182 items 10 and 12). Until an order event or an order
-    /// query's answer shows each ended, the session takes no place or amend on its market
+    /// which no refresh covers (decision 0182 items 10 and 12), or, where one timer covers the
+    /// whole account, whose orders each refresh keeps resting with no session working them (0196
+    /// item 6). Until an order event or an order query's answer shows each ended, the session
+    /// takes no place or amend on its market
     /// ([`ExecOrders::may_place_on`]). The consumer cancels them, a Safety cancel per order built
     /// and authorized by fbc-oms ([`ExecOrders::submit`]); one whose registry already holds the
     /// order ended (a snapshot lagging an end heard on an earlier epoch) queries it instead
@@ -742,14 +759,22 @@ pub struct ExecSessionConfig {
     /// Required when the venue declares account-wide cancel-on-disconnect. `None` by default
     /// for other venues; this is never inferred from credentials or a local lease (0121).
     pub account_wide_cod_authority: Option<AccountWideCodAuthority>,
-    /// Required when the venue's protection is a dead-man timer for each instrument
+    /// Required when the venue's protection is a dead-man timer
     /// ([`CancelOnDisconnect::DeadMan`]): the timer's length, the refresh interval and the
     /// margin, with no default (decision 0182 item 3). Refused for any other venue.
     pub dead_man: Option<DeadManSettings>,
     /// Required with `dead_man`: the consumer's explicit authority for this account and the
-    /// markets whose timers the session sets, each one `specs` holds (decision 0182 item 12),
-    /// never inferred from a lease. Refused for any other venue.
+    /// markets whose timers the session sets, each one `specs` holds (decision 0182 item 12), or,
+    /// where the venue's one timer covers the whole account, for the account and the markets the
+    /// session trades (decision 0196 items 5 and 6); never inferred from a lease. Refused for any
+    /// other venue.
     pub dead_man_authority: Option<DeadManAuthority>,
+    /// Required where the venue's one dead-man timer covers the whole account, and refused
+    /// elsewhere: the lease on the account the authority names, which the session holds until it
+    /// is dropped (decision 0196 item 4). It keeps out another session only on this machine, under
+    /// the same name in the same lease directory, so every process trading the account must use
+    /// one directory: see [`DeadManAuthority::for_account`].
+    pub dead_man_lease: Option<AccountLease>,
     /// Where the session's request ids are given from: the account's one [`RpcIds`], a clone
     /// handed to every session built for it, so ids never repeat for the account (0057).
     pub rpc_ids: RpcIds,
@@ -1041,7 +1066,7 @@ pub struct ExecCounters {
     /// Epochs ended because a write did not complete within the write-stall window.
     pub write_stalls: u64,
     /// Epochs ended because their cancel-on-disconnect arm or, behind a dead-man timer, which
-    /// takes no arm, a market's first refresh on them failed (decisions 0058, 0182 item 4): the
+    /// takes no arm, a timer's first refresh on them failed (decisions 0058, 0182 item 4): the
     /// codec refused it, the buckets did not admit it, the venue rejected it, or it was
     /// unanswered at its deadline.
     pub arm_failures: u64,
@@ -1075,12 +1100,13 @@ pub struct ExecCounters {
     /// order of ours on their market rests unprotected from an earlier epoch (FBC-nvxn).
     pub unprotected_refusals: u64,
     /// Places, batches of places and amends refused because a market they name was within the
-    /// margin of the end of the protection its dead-man timer was given on the epoch, or because
-    /// any market's protection on it had ended (decision 0182 items 5 and 9), as their turn came,
-    /// with no nonce reserved, or once they were encoded, with their nonces reserved.
+    /// margin of the end of the protection its dead-man timer, or the account's, was given on the
+    /// epoch, or because any timer's protection on it had ended (decision 0182 items 5 and 9), as
+    /// their turn came, with no nonce reserved, or once they were encoded, with their nonces
+    /// reserved.
     pub margin_refusals: u64,
-    /// Epochs ended because the protection a market's dead-man timer was given on them ended
-    /// (decision 0182 item 9).
+    /// Epochs ended because the protection a dead-man timer was given on them ended (decision
+    /// 0182 item 9).
     pub dead_man_lapses: u64,
     /// Inbound frames and HTTP responses whose codec named credential spans that do not fit
     /// them (a codec defect): journaled with the whole body and every header hashed.
@@ -1154,7 +1180,7 @@ pub struct ExecSession<H: ExecHandler> {
     unprotected_refusals: u64,
     /// Places and amends refused within a dead-man margin (decision 0182 item 5).
     margin_refusals: u64,
-    /// Epochs ended because a market's dead-man protection on them ended (decision 0182 item 9).
+    /// Epochs ended because a dead-man timer's protection on them ended (decision 0182 item 9).
     dead_man_lapses: u64,
     /// The plan the session refreshes the venue's dead-man timers by, where its protection is
     /// one (decision 0182).
@@ -1194,6 +1220,10 @@ pub struct ExecSession<H: ExecHandler> {
     /// The endpoints planned after the first (FBC-tnsf, decision 0115).
     legs: Legs,
     handler: H,
+    /// The lease on the account whose one dead-man timer the session refreshes (decision 0196
+    /// item 4), held until the session is dropped. Declared last, so it is given up only after
+    /// the handler was told the epoch's end and was itself dropped.
+    _dead_man_lease: Option<AccountLease>,
 }
 
 /// A session dropped while a dropped run left its epoch connected tells the handler it ended
@@ -1357,6 +1387,7 @@ impl<H: ExecHandler> ExecSession<H> {
             silence,
             rotate_after,
             dead_man,
+            dead_man_lease,
             control,
         } = parts(config, entry)?;
         let session = ExecSession {
@@ -1401,6 +1432,7 @@ impl<H: ExecHandler> ExecSession<H> {
             conn,
             legs,
             handler,
+            _dead_man_lease: dead_man_lease,
         };
         session.orders.set_conn(session.core.current());
         Ok((session, control))
@@ -2626,7 +2658,7 @@ impl<H: ExecHandler> ExecSession<H> {
         }
     }
 
-    /// Refreshes, on epoch `key`, the venue's dead-man timer of each market whose refresh is
+    /// Refreshes, on epoch `key`, each of the venue's dead-man timers whose refresh is
     /// due, in the plan's order, as a request of the session's own (decision 0182 items 4 and
     /// 7): none on a venue with no such timer, once the session has stopped or its drain was
     /// asked, or on an epoch not authenticated or whose resync has not ended. False when the
@@ -2645,11 +2677,11 @@ impl<H: ExecHandler> ExecSession<H> {
         {
             let now = self.clock.now();
             let due = self.orders.gate.borrow().refresh_due(key.epoch, now);
-            let Some(inst) = due else {
+            let Some(timer) = due else {
                 break;
             };
             let refresh = Refresh {
-                inst,
+                timer,
                 length,
                 interval,
                 now,
@@ -2659,16 +2691,16 @@ impl<H: ExecHandler> ExecSession<H> {
         Ok(open)
     }
 
-    /// Sends `refresh` of its market's dead-man timer on epoch `key`, its context at the
+    /// Sends `refresh` of its dead-man timer on epoch `key`, its context at the
     /// instant the session found it due, which its interval and, once accepted, its protection
     /// run from; it may use the safety reserve (decision 0073), and go as one HTTP request, whose
     /// last check keeps it from being written once the epoch ended or its stream is no longer
     /// reported authenticated, its deadline passed, or a stop or a drain was asked (decision 0181
     /// items 1 and 2). One not sent leaves the earlier
-    /// end standing, and fails the epoch when it was the market's first on it (decision 0182
+    /// end standing, and fails the epoch when it was the timer's first on it (decision 0182
     /// items 4 and 7). Buckets that refuse a first one for now hold the next connection attempt
     /// until they would admit it, as for the arm, since the epoch ends; those that refuse a
-    /// later one hold nothing back, and the market's next refresh is tried once the interval has
+    /// later one hold nothing back, and the timer's next refresh is tried once the interval has
     /// passed. Frames that can never fit end the session with
     /// [`ExecSessionError::RefreshNeverFits`], and a request deadline that may outlast the
     /// interval with [`ExecSessionError::RefreshOutlastsInterval`]. False when the epoch ended.
@@ -2679,17 +2711,17 @@ impl<H: ExecHandler> ExecSession<H> {
         refresh: Refresh,
     ) -> Result<bool, ExecSessionError> {
         let Refresh {
-            inst,
+            timer,
             length,
             interval,
             now,
         } = refresh;
         let rpc = self.orders.next_rpc();
-        let cmd = VenueCommand::RefreshDeadMan { inst, ttl: length };
+        let cmd = VenueCommand::RefreshDeadMan { timer, ttl: length };
         self.orders
             .gate
             .borrow_mut()
-            .refresh_tried(key.epoch, inst, now);
+            .refresh_tried(key.epoch, timer, now);
         let bounds = Bounds {
             at: Some(now),
             longest: Some(interval),
@@ -2699,7 +2731,7 @@ impl<H: ExecHandler> ExecSession<H> {
                 self.orders
                     .gate
                     .borrow_mut()
-                    .refresh_sent(key.epoch, inst, rpc, now);
+                    .refresh_sent(key.epoch, timer, rpc, now);
                 // Carried by an HTTP request, it is asked again right before its first byte
                 // (decision 0181 item 2).
                 let last = LastCheck::refresh(self.asked_on(key.epoch));
@@ -2714,7 +2746,7 @@ impl<H: ExecHandler> ExecSession<H> {
                     .orders
                     .gate
                     .borrow_mut()
-                    .refresh_not_sent(key.epoch, inst);
+                    .refresh_not_sent(key.epoch, timer);
                 if let Unsent::Budget(Refused { ready_at: Some(at) }) = unsent
                     && first
                 {
@@ -3106,6 +3138,8 @@ struct Parts {
     rotate_after: Option<Duration>,
     /// The plan of the venue's dead-man timers, where its protection is one (decision 0182).
     dead_man: Option<DeadManPlan>,
+    /// The lease on the account whose one dead-man timer the session refreshes (decision 0196).
+    dead_man_lease: Option<AccountLease>,
     control: ExecControl,
 }
 
@@ -3133,13 +3167,18 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
     if account_wide && config.account_wide_cod_authority.map(|a| a.account) != Some(config.acct) {
         return Err(ExecSessionError::AccountWideCodAuthority);
     }
-    // A dead-man timer's settings and authority, before anything is planned or opened
-    // (decision 0182 items 3 and 12).
+    // A dead-man timer's settings, authority and lease, before anything is planned or opened
+    // (decisions 0182 items 3 and 12, and 0196 items 4 and 5).
     let dead_man = dead_man::plan(
+        venue.id(),
         exec.order.cancel_on_disconnect,
+        exec.order.nonce_scope,
         config.dead_man,
         config.dead_man_authority.as_ref(),
-        Some(config.acct),
+        Some(dead_man::Live {
+            acct: config.acct,
+            lease: config.dead_man_lease.as_ref(),
+        }),
         |inst| config.specs.get(inst).is_some(),
     )
     .map_err(ExecSessionError::DeadMan)?;
@@ -3272,6 +3311,7 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         silence,
         rotate_after,
         dead_man,
+        dead_man_lease: config.dead_man_lease,
         control,
     })
 }
@@ -3280,8 +3320,8 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
 /// 0058, 0080, 0121): whether its protection lapses with each connection, so every epoch arms it
 /// (an account-wide one is armed on each); whether an accepted arm covers the orders already
 /// open; and whether our client id names one venue order, its amends keeping the venue id (or
-/// none taken). A dead-man timer for each instrument is sent no arm, and an accepted refresh
-/// covers the orders already open on its market (decision 0182 items 2 and 10); the gate is
+/// none taken). A dead-man timer is sent no arm, and an accepted refresh covers the orders already
+/// open on its market, or on every one (decisions 0182 items 2 and 10, and 0196); the gate is
 /// given its plan apart ([`Shared::set_dead_man`]), and checks for itself the orders on a market
 /// the plan does not name. The protection itself when a session takes none of it: none. One
 /// function for the live session and its decoder replay (FBC-tgt).
@@ -3458,11 +3498,11 @@ struct Bounds {
     longest: Option<Duration>,
 }
 
-/// A dead-man refresh the session sends ([`ExecSession::refresh_one`]): its market, the length
+/// A dead-man refresh the session sends ([`ExecSession::refresh_one`]): its timer, the length
 /// it asks for, the interval its own deadline may not outlast, and its start.
 #[derive(Copy, Clone, Debug)]
 struct Refresh {
-    inst: fbc_core::InstrumentId,
+    timer: DeadManTimer,
     length: Duration,
     interval: Duration,
     now: At,
@@ -4216,6 +4256,7 @@ mod tests {
             ),
             (
                 ExecSessionError::CancelOnDisconnect(CancelOnDisconnect::DeadMan {
+                    scope: fbc_core::DeadManScope::Instrument,
                     min_ttl: std::time::Duration::from_secs(1),
                     max_ttl: std::time::Duration::from_secs(2),
                 }),
@@ -4224,7 +4265,8 @@ mod tests {
             ),
             (
                 ExecSessionError::DeadMan(DeadManRefusal::NoAuthority),
-                "a dead-man timer needs the consumer's explicit authority for its markets",
+                "a dead-man timer needs the consumer's explicit authority for its markets, or \
+                 for the account",
             ),
             (
                 ExecSessionError::RefreshOutlastsInterval,

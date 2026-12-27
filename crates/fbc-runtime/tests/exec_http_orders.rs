@@ -839,6 +839,7 @@ async fn run<T>(setup: Setup, script: impl AsyncFnOnce(&mut Desk) -> T) -> Ran<T
         limiter: rates.clone(),
         dead_man: dead_man.then(settings),
         dead_man_authority: dead_man.then(authority),
+        dead_man_lease: None,
         account_wide_cod_authority: account_wide.then(|| AccountWideCodAuthority::new(ACCT)),
         clock: IngestClock::with_wall(wall.clone()),
         in_flight: InFlight::new(in_flight),

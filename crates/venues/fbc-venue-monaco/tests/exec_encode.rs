@@ -16,8 +16,8 @@ use std::time::Duration;
 use common::{BTC, BTC_ID, DOGE, ETH};
 use fbc_core::{
     AckModel, AmendOrder, CancelOnDisconnect, CancelScope, Channel, Charset, ClientIdFormat,
-    ConfigError, ConfigScope, ConnKey, Decimal, Effect, Effects, ExecCaps, ExecEvent, Feature,
-    FillCaps, FillSource, HttpMethod, HttpRequest, HttpTag, InstrumentId, InstrumentSpec,
+    ConfigError, ConfigScope, ConnKey, DeadManTimer, Decimal, Effect, Effects, ExecCaps, ExecEvent,
+    Feature, FillCaps, FillSource, HttpMethod, HttpRequest, HttpTag, InstrumentId, InstrumentSpec,
     LimitScope, Lots, NewOrder, NonceScope, NotSentReason, OpKind, OrderKind, OrderKindTag,
     OrderRef, OrderingKey, PathEdge, PathMark, PathRecorder, PathStage, PathStamps, RateCharge,
     RefKind, RpcId, Side, SizeStep, SnapshotReads, SnapshotSource, SpecTable, StreamId,
@@ -373,7 +373,10 @@ fn a_value_that_cannot_be_written_exactly_is_refused_unsent() {
         Duration::from_secs(5) + Duration::from_nanos(1),
         Duration::MAX,
     ];
-    unencodable.extend(ttls.map(|ttl| VenueCommand::RefreshDeadMan { inst: BTC, ttl }));
+    unencodable.extend(ttls.map(|ttl| VenueCommand::RefreshDeadMan {
+        timer: DeadManTimer::Instrument(BTC),
+        ttl,
+    }));
     let mut desk = Desk::new();
     for cmd in &unencodable {
         refused(&mut desk, cmd, NotSentReason::Unencodable);
@@ -626,9 +629,15 @@ fn the_capabilities_are_those_the_requests_have() {
     assert_eq!(order.cancel_refs, TagSet::of(&[RefKind::Venue]));
     assert_eq!(order.query_refs, TagSet::of(&[RefKind::Venue]));
     assert!(!order.cancel_before_ack && order.cancel_is_signed);
-    let CancelOnDisconnect::DeadMan { min_ttl, max_ttl } = order.cancel_on_disconnect else {
+    let CancelOnDisconnect::DeadMan {
+        scope,
+        min_ttl,
+        max_ttl,
+    } = order.cancel_on_disconnect
+    else {
         panic!("a timer, not a connection's cancel");
     };
+    assert_eq!(scope, fbc_core::DeadManScope::Instrument);
     assert_eq!((min_ttl.as_secs(), max_ttl.as_secs()), (5, 900));
     assert_eq!(order.ack, AckModel::SinglePhase);
     assert_eq!(order.nonce_scope, NonceScope::None);

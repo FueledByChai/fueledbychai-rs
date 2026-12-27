@@ -36,11 +36,11 @@ use std::time::Duration;
 use fbc_conformance::toy::{EXEC_URL_KEY, INST_A, OWN_NS, SYMBOL_A, TOY_TOKEN, ToyFactory};
 use fbc_conformance::{Frame, HttpRouter, Pusher, Responded, Responder, StubServer, WsScript};
 use fbc_core::{
-    AccountKey, AccountLease, Channel, CidMint, ClientOrderId, ConnKey, Envelope, ExecEvent,
-    InstrumentId, Lots, MarketLease, MonoNs, NamespaceLease, NewOrder, NonceBlock, NonceSource,
-    NotSentReason, OrderCaps, OrderKind, RpcId, Secrets, Side, SignedLots, SubmitHandle,
-    SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig, VenueFactory, VenueOrderSnapshot, WallNs,
-    dispatch_market_data,
+    AccountKey, AccountLease, Channel, CidMint, ClientOrderId, ConnKey, DeadManTimer, Envelope,
+    ExecEvent, InstrumentId, Lots, MarketLease, MonoNs, NamespaceLease, NewOrder, NonceBlock,
+    NonceSource, NotSentReason, OrderCaps, OrderKind, RpcId, Secrets, Side, SignedLots,
+    SubmitHandle, SubmitOutcome, Ticks, Tif, VenueCommand, VenueConfig, VenueFactory,
+    VenueOrderSnapshot, WallNs, dispatch_market_data,
 };
 use fbc_live::exit::{ExitBuild, ExitCall, build_unheld};
 use fbc_live::link::{Link, LinkHandler, Note};
@@ -233,6 +233,7 @@ fn session<H: ExecHandler>(
         account_wide_cod_authority: None,
         dead_man: None,
         dead_man_authority: None,
+        dead_man_lease: None,
         rpc_ids,
         ns: OWN_NS,
         specs: fbc_conformance::toy::specs(),
@@ -668,7 +669,7 @@ impl Decide for Consumer {
                         ladder.push_control(
                             &self.orders,
                             fbc_oms::ControlCommand::RefreshDeadMan {
-                                inst: fbc_core::InstrumentId::new(1),
+                                timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
                                 ttl: std::time::Duration::from_secs(30),
                             },
                         );
@@ -688,7 +689,7 @@ impl Decide for Consumer {
                     ladder.push_control(
                         &self.unrun,
                         fbc_oms::ControlCommand::RefreshDeadMan {
-                            inst: fbc_core::InstrumentId::new(1),
+                            timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
                             ttl: std::time::Duration::from_secs(30),
                         },
                     );

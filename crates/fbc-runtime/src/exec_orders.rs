@@ -98,8 +98,8 @@ pub enum ResyncRefusal {
     Unsupported,
     /// The current epoch does not place ([`ExecOrders::may_place`] is false): not
     /// authenticated, its arm not accepted, its own resync not ended, or its rotation due
-    /// (decisions 0058, 0160); or, behind a venue's dead-man timer, a market's first refresh not
-    /// accepted, or the protection of one ended (decision 0182 items 4 and 9).
+    /// (decisions 0058, 0160); or, behind a venue's dead-man timer, a timer's first refresh not
+    /// accepted, or its protection ended (decisions 0182 items 4 and 9, 0196 item 3).
     NotReady,
     /// A request taken on this epoch has not ended: one resync in flight at a time (item 5).
     InFlight,
@@ -342,8 +342,8 @@ impl Shared {
         })
     }
 
-    /// The venue's protection is a dead-man timer for each instrument, refreshed by `plan`
-    /// (decision 0182; [`Gate::set_dead_man`]).
+    /// The venue's protection is a dead-man timer, for each instrument or for the account,
+    /// refreshed by `plan` (decisions 0182, 0196; [`Gate::set_dead_man`]).
     pub(crate) fn set_dead_man(&self, plan: DeadManPlan) {
         self.gate.borrow_mut().set_dead_man(plan);
     }
@@ -674,11 +674,12 @@ impl ExecOrders {
     /// command are not held. False once the session has ended or its drain has begun (decision
     /// 0169 item 5). An on-demand resync ([`ExecOrders::resync`]) changes nothing of it (decision
     /// 0171 item 4). Behind a venue's dead-man timer, which takes no arm, it waits in place of the
-    /// arm for every market's first refresh on the epoch, sent once the resync has ended, to be
-    /// accepted (decision 0182 item 4), and is false again on every market once one market's
+    /// arm for every timer's first refresh on the epoch, sent once the resync has ended, to be
+    /// accepted (decision 0182 item 4), and is false again on every market once one timer's
     /// protection on the epoch has ended, read now on the session's shard clock and wall time
     /// ([`ExecOrders::now`]), since that ends the epoch (item 9); [`ExecOrders::may_place_on`]
-    /// says where a market's margin holds it alone.
+    /// says where a timer's margin holds its market alone, or every market where the timer is the
+    /// account's (decision 0196 item 3).
     pub fn may_place(&self) -> bool {
         let gate = self.shared.gate.borrow();
         let places = |epoch| gate.places(epoch, || self.shared.clock.now());
@@ -748,13 +749,15 @@ impl ExecOrders {
 
     /// The orders of ours this or an earlier epoch's resync showed resting that rest still
     /// unprotected: placed on an earlier epoch, so the epoch's cancel-on-disconnect arm may not
-    /// cover them, on a venue that does not declare that it does (`covers_open_orders`); behind
-    /// a venue's dead-man timer, only those on a market the consumer's authority does not name,
-    /// which no refresh covers (decision 0182 items 10 and 12). Each holds its market until an
-    /// order event or an order query's answer shows it ended; the consumer cancels them through
-    /// fbc-oms ([`ExecHandler::on_unprotected`](crate::ExecHandler::on_unprotected)). Empty
-    /// before the resync has ended, and once the session has ended or its drain has begun
-    /// (decision 0169 item 5).
+    /// cover them, on a venue that does not declare that it does (`covers_open_orders`); behind a
+    /// venue's dead-man timer, only those on a market the consumer's authority does not name,
+    /// which no refresh covers (decision 0182 items 10 and 12), or, where one timer covers the
+    /// whole account, whose orders each refresh keeps resting with no session working them (0196
+    /// item 6). Each holds its market until an order event or an order query's answer shows it
+    /// ended; the consumer cancels them through fbc-oms
+    /// ([`ExecHandler::on_unprotected`](crate::ExecHandler::on_unprotected)). Empty before the
+    /// resync has ended, and once the session has ended or its drain has begun (decision 0169 item
+    /// 5).
     pub fn unprotected(&self) -> Vec<VenueOrderSnapshot> {
         if self.may_place() {
             self.shared.gate.borrow().unprotected()
@@ -1416,7 +1419,7 @@ mod tests {
         shared.set_ready(Some(3));
         let first = orders.submit_control(ControlCommand::FeeQuery);
         let second = orders.submit_control(ControlCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: fbc_core::DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         });
         assert_eq!((first, second), (Ok(RpcId(1)), Ok(RpcId(2))));

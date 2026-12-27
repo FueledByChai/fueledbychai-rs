@@ -43,9 +43,9 @@ use common::{ScriptedHttp, ScriptedWs};
 use exec_toy::{INST_A, OWN_NS, RPC_TIMEOUT, ToyExec, ToySigner};
 use fbc_core::{
     AccountKey, AccountSummary, AckLevel, AssetKey, CancelOnDisconnect, ConfigError, ConnKey,
-    ConnState, CtxCall, DecodeError, DecodeScope, Effect, Effects, EncodeCtx, EncodeReceipt,
-    EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, FieldSpec, HttpFailure,
-    HttpMethod, HttpPlan, HttpRequest, HttpResponse, HttpTag, Inbound, InboundSpans,
+    ConnState, CtxCall, DeadManScope, DecodeError, DecodeScope, Effect, Effects, EncodeCtx,
+    EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, FieldSpec,
+    HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse, HttpTag, Inbound, InboundSpans,
     InstrumentSpecDraft, MdCodec, NonceBlock, NonceSource, NotSentReason, OpKind, OrderRef,
     PathStamps, QueryOrder, RateCharge, RawFrame, RejectKind, RpcId, Secrets, SpecTable, StreamId,
     SubmitHandle, SubmitOutcome, Subscription, SymbolError, TimerTag, TrafficClass, VenueCaps,
@@ -180,6 +180,7 @@ impl VenueFactory for ReadyToy {
             }
             Some("deadman") => {
                 order.cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+                    scope: DeadManScope::Instrument,
                     min_ttl: Duration::from_secs(5),
                     max_ttl: Duration::from_secs(10),
                 };
@@ -493,6 +494,7 @@ fn setup(
         account_wide_cod_authority: None,
         dead_man: None,
         dead_man_authority: None,
+        dead_man_lease: None,
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: exec_toy::specs(),

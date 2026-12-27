@@ -20,9 +20,10 @@
 use core::time::Duration;
 
 use fbc_core::{
-    AckModel, CancelOnDisconnect, Channel, Charset, ClientIdFormat, ExecCaps, Feature, FillCaps,
-    FillSource, LimitScope, NonceScope, OpKind, OrderCaps, OrderKindTag, OrderingKey, RateLimit,
-    RefKind, SnapshotReads, SnapshotSource, Support, TagSet, TifTag, VenueFeeSign,
+    AckModel, CancelOnDisconnect, Channel, Charset, ClientIdFormat, DeadManScope, ExecCaps,
+    Feature, FillCaps, FillSource, LimitScope, NonceScope, OpKind, OrderCaps, OrderKindTag,
+    OrderingKey, RateLimit, RefKind, SnapshotReads, SnapshotSource, Support, TagSet, TifTag,
+    VenueFeeSign,
 };
 
 use crate::caps::{FRAME_BURST, FRAME_WINDOW};
@@ -90,7 +91,11 @@ pub fn caps() -> ExecCaps {
             // `cancelAllAfter` "cancels your resting orders at a deadline unless you call again
             // first"; "The account timer and each pair's timer are separate", and a delegated
             // session sets a pair's alone [ORDERS] (decision 0182).
-            cancel_on_disconnect: CancelOnDisconnect::DeadMan { min_ttl, max_ttl },
+            cancel_on_disconnect: CancelOnDisconnect::DeadMan {
+                scope: DeadManScope::Instrument,
+                min_ttl,
+                max_ttl,
+            },
             // The answer comes after matching: its `matchResult` holds the immediate fills, and
             // an IOC that cannot fill is `2xx` with the status `REJECTED` [FIELDS], [LIFE]. No
             // page names a check after it that could still refuse the order.

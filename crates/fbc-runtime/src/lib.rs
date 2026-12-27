@@ -93,13 +93,13 @@
 //! paced by the consumer's [`ReconnectPacing`]. It takes a venue whose cancel-on-disconnect
 //! is per connection (0058), or an account-wide venue only with explicit account-bound
 //! authority (0121), and arms it and resyncs before it places or amends. Behind a venue's
-//! dead-man timer for each instrument (decision 0182) it takes the consumer's
-//! [`DeadManSettings`] and [`DeadManAuthority`], sends no arm, refreshes each market it names from
-//! its own turn once the epoch's resync has ended, places on none until every first refresh is
-//! accepted, holds a market's places from the margin before its protection's end and ends the
-//! epoch when one ends. Why each connection
-//! epoch ended is told right before its end ([`ExecHandler::on_epoch_cause`], [`EndCause`];
-//! FBC-dmlw), live only.
+//! dead-man timer, for each instrument (decision 0182) or for the account (0196), it takes the
+//! consumer's [`DeadManSettings`] and [`DeadManAuthority`], sends no arm, refreshes each market it
+//! names, or the account's one timer under the account's lease, from its own turn once the epoch's
+//! resync has ended, places on none until every first refresh is accepted, holds a timer's market,
+//! or every market where it is the account's, from the margin before its protection's end and ends
+//! the epoch when one ends. Why each connection epoch ended is told right before its end
+//! ([`ExecHandler::on_epoch_cause`], [`EndCause`]; FBC-dmlw), live only.
 //! With a [`Journal`] set it records what crosses its boundary (FBC-2pr, decision 0078), and
 //! [`ExecReplay`] feeds that journal back to one codec of its venue through the same calls, with
 //! the recorded stamps and the contexts and nonces the journal holds, so a recorded session

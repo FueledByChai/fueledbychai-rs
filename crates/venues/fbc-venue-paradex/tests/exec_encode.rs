@@ -21,11 +21,11 @@ use std::time::Duration;
 use common::Vectors;
 use fbc_core::{
     AccountKey, AmendOrder, AmendWire, CancelOrder, CancelScope, CancelWire, Channel, CidMint,
-    ClientIdFormat, ClientOrderId, Effect, Effects, EncodeCtx, EncodeReceipt, InstrumentId, Lots,
-    MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind,
-    OrderRef, OrderSigner, PathEdge, PathMark, PathRecorder, PathStage, PathStamps, PlaceWire,
-    QueryOrder, RateCharge, RpcCall, RpcId, Side, Sig, SignError, SpecTable, StreamId, Ticks, Tif,
-    TrafficClass, VenueCommand, VenueOrderId, WallNs, dispatch, encode_cid,
+    ClientIdFormat, ClientOrderId, DeadManTimer, Effect, Effects, EncodeCtx, EncodeReceipt,
+    InstrumentId, Lots, MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock, NotSentReason,
+    OpKind, OrderKind, OrderRef, OrderSigner, PathEdge, PathMark, PathRecorder, PathStage,
+    PathStamps, PlaceWire, QueryOrder, RateCharge, RpcCall, RpcId, Side, Sig, SignError, SpecTable,
+    StreamId, Ticks, Tif, TrafficClass, VenueCommand, VenueOrderId, WallNs, dispatch, encode_cid,
 };
 use fbc_venue_paradex::exec::ParadexEncoder;
 use fbc_venue_paradex::factory::caps;
@@ -686,7 +686,7 @@ fn an_undeclared_time_in_force_reference_or_command_is_unsupported_with_no_effec
     // No dead-man timer and no fee query on the socket; the query is the codec's REST request.
     refused(
         &VenueCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         },
         NotSentReason::Unsupported,

@@ -404,6 +404,7 @@ fn setup(
         account_wide_cod_authority: None,
         dead_man: None,
         dead_man_authority: None,
+        dead_man_lease: None,
         rpc_ids: RpcIds::default(),
         ns: OWN_NS,
         specs: exec_toy::specs(),

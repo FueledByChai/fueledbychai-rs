@@ -856,7 +856,8 @@ fn market_of(cmd: &VenueCommand) -> Result<InstrumentId, IssueRefusal> {
 mod tests {
     use super::*;
     use fbc_core::{
-        AmendOrder, CancelOrder, Channel, OrderRef, QueryOrder, Side, Ticks, Tif, VenueCommand,
+        AmendOrder, CancelOrder, Channel, DeadManTimer, OrderRef, QueryOrder, Side, Ticks, Tif,
+        VenueCommand,
     };
 
     use crate::common::{cid, lots, placement};
@@ -1383,7 +1384,7 @@ mod tests {
             VenueCommand::Query(query),
             VenueCommand::FeeQuery,
             VenueCommand::RefreshDeadMan {
-                inst: btc,
+                timer: DeadManTimer::Instrument(btc),
                 ttl: core::time::Duration::from_secs(30),
             },
             VenueCommand::ArmCancelOnDisconnect(true),

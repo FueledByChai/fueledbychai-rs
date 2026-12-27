@@ -49,16 +49,16 @@ use std::time::Duration;
 
 use fbc_core::{
     AccountKey, AckLevel, AckModel, AssetSym, CancelOnDisconnect, CancelOrder, CancelScope,
-    Channel, CidMint, ClientOrderId, ConfigError, ConnKey, ConnState, DecodeError, Effect, Effects,
-    EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, Feature, FundingSpec, Inbound,
-    InstrumentId, InstrumentKind, InstrumentSpec, Lots, MonoNs, Namespace, NamespaceLease,
-    NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind, OrderKindTag, OrderRef, OrderShapes,
-    OrderingKey, PathStamps, PriceGrid, QueryOrder, RateCharge, RawFrame, Readiness, RefKind,
-    Reject, RejectKind, RpcCall, RpcId, Secret, Secrets, Side, SignError, SizeStep, SnapshotReads,
-    SnapshotSource, SpecTable, Stamp, SubmitOutcome, Support, TagSet, Ticks, Tif, TifTag,
-    TradingStatus, TrafficClass, UnderlyingId, VenueCaps, VenueCommand, VenueConfig, VenueError,
-    VenueFactory, VenueId, VenueMeta, VenueOrderId, Via, WallNs, check_redactions, dispatch,
-    dispatch_market_data,
+    Channel, CidMint, ClientOrderId, ConfigError, ConnKey, ConnState, DeadManTimer, DecodeError,
+    Effect, Effects, EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, Feature,
+    FundingSpec, Inbound, InstrumentId, InstrumentKind, InstrumentSpec, Lots, MonoNs, Namespace,
+    NamespaceLease, NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind, OrderKindTag, OrderRef,
+    OrderShapes, OrderingKey, PathStamps, PriceGrid, QueryOrder, RateCharge, RawFrame, Readiness,
+    RefKind, Reject, RejectKind, RpcCall, RpcId, Secret, Secrets, Side, SignError, SizeStep,
+    SnapshotReads, SnapshotSource, SpecTable, Stamp, SubmitOutcome, Support, TagSet, Ticks, Tif,
+    TifTag, TradingStatus, TrafficClass, UnderlyingId, VenueCaps, VenueCommand, VenueConfig,
+    VenueError, VenueFactory, VenueId, VenueMeta, VenueOrderId, Via, WallNs, check_redactions,
+    dispatch, dispatch_market_data,
 };
 use fbc_journal::{JournalReader, JournalWriter, Record, RedactionKey};
 use fbc_venue_qfex::auth::{self, TradeAuth};
@@ -1561,7 +1561,7 @@ fn the_probe_caps_declare_exactly_what_the_codec_sends() {
         ),
         (
             VenueCommand::RefreshDeadMan {
-                inst: fbc_core::InstrumentId::new(1),
+                timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
                 ttl: std::time::Duration::from_secs(30),
             },
             unsupported,
@@ -1841,7 +1841,7 @@ fn the_rest() -> Vec<VenueCommand> {
         VenueCommand::CancelAll(CancelScope::Account),
         VenueCommand::CancelAll(CancelScope::Instrument(AAPL)),
         VenueCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         },
         VenueCommand::FeeQuery,

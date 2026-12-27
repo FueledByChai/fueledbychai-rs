@@ -14,8 +14,8 @@ use core::str::FromStr;
 use core::time::Duration;
 
 use fbc_core::{
-    AssetSym, CancelReason, InstrumentId, Liquidity, Lots, MonoNs, NotAmendable, RejectKind, Side,
-    TerminalHint, Ticks, TifTag, WallNs,
+    AssetSym, CancelReason, DeadManTimer, InstrumentId, Liquidity, Lots, MonoNs, NotAmendable,
+    RejectKind, Side, TerminalHint, Ticks, TifTag, WallNs,
 };
 
 use crate::engine::RiskRefusal;
@@ -283,8 +283,9 @@ pub(crate) enum Command {
     },
     /// Cancel-on-disconnect turned on (`true`) or off.
     Protect(Head, bool),
-    /// One instrument's dead-man timer refreshed for a length (decision 0182 item 1).
-    Refresh(Head, InstrumentId, Duration),
+    /// A dead-man timer, an instrument's or the account's, refreshed for a length (decisions 0182
+    /// item 1 and 0196 item 2).
+    Refresh(Head, DeadManTimer, Duration),
 }
 
 /// What every command frame starts with: its request and when it left the client.
@@ -534,9 +535,14 @@ impl Command {
                 .field("wall", sent.wall.0)
                 .field("req", req),
             Command::Protect(head, on) => Writer::head("protect", *head).flag("on", *on),
-            Command::Refresh(head, inst, ttl) => Writer::head("refresh", *head)
-                .field("inst", inst.get())
-                .field("ttl", u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX)),
+            Command::Refresh(head, timer, ttl) => {
+                let w = Writer::head("refresh", *head);
+                let w = match timer {
+                    DeadManTimer::Instrument(inst) => w.field("inst", inst.get()),
+                    DeadManTimer::Account => w.flag("account", true),
+                };
+                w.field("ttl", u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX))
+            }
         }
         .finish()
     }
@@ -594,7 +600,11 @@ impl Command {
             "protect" => single(Command::Protect(head, r.flag("on")?)),
             "refresh" => single(Command::Refresh(
                 head,
-                r.inst()?,
+                match r.opt("account") {
+                    Some(_) if r.flag("account")? => DeadManTimer::Account,
+                    Some(_) => return Err(WireError("account")),
+                    None => DeadManTimer::Instrument(r.inst()?),
+                },
                 Duration::from_nanos(r.num("ttl")?),
             )),
             _ => Err(WireError("kind")),

@@ -13,10 +13,11 @@
 //! - an absent operation (amend, batch placement, batch cancel, an account or instrument
 //!   cancel-all, cancel-on-disconnect, a disarm where the protection offers none (decision
 //!   0141), an arm or a disarm of a dead-man timer, which takes neither (decision 0182 item 2),
-//!   or a dead-man refresh without a dead-man timer), a batch longer than its
-//!   `max_items` (one item, for a `max_items` of zero), and an amend, cancel, batch-cancel item
-//!   or query naming only references the caps leave out for it are refused
-//!   `NotSent(Unsupported)`;
+//!   a dead-man refresh without a dead-man timer, or a refresh of the timer of the other scope,
+//!   the account's where each instrument has one or an instrument's where the account has one
+//!   (decision 0196 item 2)), a batch longer than its `max_items` (one item, for a `max_items` of
+//!   zero), and an amend, cancel, batch-cancel item or query naming only references the caps leave
+//!   out for it are refused `NotSent(Unsupported)`;
 //! - a refusal asks for no effect: no frame, no HTTP request, no timer;
 //! - an instrument cancel-all the caps declare is sent charged as a cancel-all of that
 //!   instrument and nothing wider (an account-wide request's charge names no instrument), and
@@ -33,19 +34,20 @@
 //!
 //! Beside the probes, one control per operation the caps declare (the plainest allowed
 //! placement, batch, amend, cancel, batch cancel and query, an account cancel-all, arming
-//! cancel-on-disconnect, disarming it where the caps offer a disarm, a dead-man refresh for each
-//! end of the declared range of lengths, decision 0182 item 1) must be sent, carrying its
-//! request: a codec that refuses everything would otherwise pass (Codex r4188835150). Which
-//! amend fields may change (`AmendCaps`'s `price`, `qty` and `flags`) is not probed: an amend
-//! carries the whole amended order and no codec holds the original to compare it with, so those
-//! are the OMS's permits to hold.
+//! cancel-on-disconnect, disarming it where the caps offer a disarm, a refresh of a timer of the
+//! declared scope for each end of the declared range of lengths, decisions 0182 item 1 and 0196)
+//! must be sent, carrying its request: a codec that refuses everything would otherwise pass (Codex
+//! r4188835150). Which amend fields may change (`AmendCaps`'s `price`, `qty` and `flags`) is not
+//! probed: an amend carries the whole amended order and no codec holds the original to compare it
+//! with, so those are the OMS's permits to hold.
 //!
 //! A venue whose caps declare no order entry passes when its factory builds no order-entry
 //! codec, and fails when it builds one.
 
 use fbc_core::{
-    CancelBatch, CancelOnDisconnect, CancelScope, CapTag, Channel, Effect, Effects, Feature,
-    NotSentReason, OpKind, OrderCaps, OrderKindTag, RefKind, Support, TifTag, VenueCommand,
+    CancelBatch, CancelOnDisconnect, CancelScope, CapTag, Channel, DeadManScope, DeadManTimer,
+    Effect, Effects, Feature, NotSentReason, OpKind, OrderCaps, OrderKindTag, RefKind, Support,
+    TifTag, VenueCommand,
 };
 
 use super::harness::{Encoded, Harness, Ids, RPC, Shape, undeclared};
@@ -593,8 +595,8 @@ fn operations(h: &Harness<'_>, o: &OrderCaps, push: Push<'_>) {
     // Arming and disarming cancel-on-disconnect, and refreshing a dead-man timer: sent where
     // the caps declare them, refused where they do not. A variant that takes an arm states
     // whether it offers a disarm (decision 0141); a dead-man timer takes neither, only a
-    // refresh naming an instrument and a length in its declared range (decision 0182 items 1
-    // and 2).
+    // refresh naming a timer of its declared scope and a length in its declared range (decisions
+    // 0182 items 1 and 2, and 0196 item 2).
     let cod = o.cancel_on_disconnect;
     let expect = |declared| if declared { Expect::Sent } else { refused };
     let label = |declared: bool, what: &str| match declared {
@@ -603,15 +605,30 @@ fn operations(h: &Harness<'_>, o: &OrderCaps, push: Push<'_>) {
     };
     let arm = VenueCommand::ArmCancelOnDisconnect(true);
     let disarm = VenueCommand::ArmCancelOnDisconnect(false);
-    let refresh = |ttl| VenueCommand::RefreshDeadMan { inst: h.inst, ttl };
+    let timers = [DeadManTimer::Instrument(h.inst), DeadManTimer::Account];
+    let refresh = |timer, ttl| VenueCommand::RefreshDeadMan { timer, ttl };
     match cod {
-        CancelOnDisconnect::DeadMan { min_ttl, max_ttl } => {
+        CancelOnDisconnect::DeadMan {
+            scope,
+            min_ttl,
+            max_ttl,
+        } => {
             push(DEAD_MAN_NO_ARM.to_owned(), arm, refused);
             push(DEAD_MAN_NO_DISARM.to_owned(), disarm, refused);
-            // Each end of the declared range is a length the venue takes.
-            for (end, ttl) in [("min_ttl", min_ttl), ("max_ttl", max_ttl)] {
-                let what = format!("dead-man timer (refresh at {end})");
-                push(label(true, &what), refresh(ttl), Expect::Sent);
+            for timer in timers {
+                if timer.scope() != scope {
+                    let what = match timer.scope() {
+                        DeadManScope::Instrument => "dead-man timer of an instrument (refresh)",
+                        DeadManScope::Account => "dead-man timer of the account (refresh)",
+                    };
+                    push(label(false, what), refresh(timer, min_ttl), refused);
+                    continue;
+                }
+                // Each end of the declared range is a length the venue takes.
+                for (end, ttl) in [("min_ttl", min_ttl), ("max_ttl", max_ttl)] {
+                    let what = format!("dead-man timer (refresh at {end})");
+                    push(label(true, &what), refresh(timer, ttl), Expect::Sent);
+                }
             }
         }
         CancelOnDisconnect::None
@@ -628,11 +645,13 @@ fn operations(h: &Harness<'_>, o: &OrderCaps, push: Push<'_>) {
                 (declared, _) => label(declared, "protection (disarm)"),
             };
             push(disarm_label, disarm, expect(cod.offers_disarm()));
-            push(
-                label(false, "dead-man timer (refresh)"),
-                refresh(NO_TIMER_TTL),
-                refused,
-            );
+            for timer in timers {
+                let what = match timer.scope() {
+                    DeadManScope::Instrument => "dead-man timer (refresh)",
+                    DeadManScope::Account => "dead-man timer of the account (refresh)",
+                };
+                push(label(false, what), refresh(timer, NO_TIMER_TTL), refused);
+            }
         }
     }
 }
