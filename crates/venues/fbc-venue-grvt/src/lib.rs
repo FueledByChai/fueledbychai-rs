@@ -1,22 +1,25 @@
-//! The GRVT venue adapter: so far its configuration and instrument discovery, with no market
-//! data and no order entry (decision 0194).
+//! The GRVT venue adapter: its configuration, instrument discovery and public market data, with no
+//! order entry yet (decision 0194).
 //!
 //! Its capabilities declare `exec: None` (decision 0015) and
 //! [`Readiness::Record`](fbc_core::Readiness) (decision 0194 item 9): [`Grvt`] builds no
 //! order-entry codec, plans no order-entry connection and takes no credential. What the factory
 //! does:
 //!
-//! - [`caps`](VenueFactory::caps): the matching values and the REST rate limit GRVT documents,
-//!   every feed declared `None` or empty until the market-data codec decodes it (FBC-asng), each
-//!   value citing GRVT's pages (decision 0003; the citations are in `caps.rs`).
+//! - [`caps`](VenueFactory::caps): the feeds the codec decodes, the matching values and the rate
+//!   limits GRVT documents, each value citing GRVT's pages (decision 0003; the citations are in
+//!   `caps.rs`).
 //! - [`config_schema`](VenueFactory::config_schema): the market-data REST origin
-//!   ([`KEY_DATA_REST_URL`]) and its timeout ([`KEY_REST_TIMEOUT`]), each required with no
-//!   default, so no host is written in code.
+//!   ([`KEY_DATA_REST_URL`]) and its timeout ([`KEY_REST_TIMEOUT`]), and the market-data WebSocket
+//!   origin ([`KEY_DATA_WS_URL`]) and how long a stream asked for there has to send its snapshot
+//!   ([`KEY_RESUBSCRIBE_WAIT`]), each required with no default, so no host is written in code.
 //! - [`discover`](VenueFactory::discover): one `POST /full/v1/all_instruments`, read into a draft
 //!   per perpetual on the order book that is not delisted, with its trading status and its
 //!   `instrument_hash` as native id ([`discover`] says what is read and how).
-//! - [`plan_md`](VenueFactory::plan_md) plans nothing and refuses every feed, and
-//!   [`md_codec`](VenueFactory::md_codec) gives a codec that decodes nothing, until FBC-asng.
+//! - [`plan_md`](VenueFactory::plan_md): one connection to `/ws/full` on the WebSocket origin while
+//!   the set's streams fit the 150 GRVT allows, and [`md_codec`](VenueFactory::md_codec): a
+//!   [`GrvtMd`], which decodes the book ([`BOOK_DELTA`]), the touch ([`TOUCH_MINI`]), trades, mark,
+//!   index, funding and stats, and reports each subscribed market's trading status.
 //!
 //! # Sessions
 //!
@@ -33,17 +36,23 @@ mod unread;
 use std::collections::BTreeSet;
 
 use fbc_core::{
-    AccountSummary, AssetKey, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint, FieldSpec,
-    HttpPlan, InstrumentSpecDraft, MdCodec, Secrets, SpecTable, Subscription, SymbolError,
-    VenueCaps, VenueConfig, VenueError, VenueFactory,
+    AccountSummary, AssetKey, BookId, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint,
+    FieldSpec, HttpPlan, InstrumentSpecDraft, MdCodec, Secrets, SpecTable, Subscription,
+    SymbolError, TouchSourceId, VenueCaps, VenueConfig, VenueError, VenueFactory,
 };
 
-pub use config::{KEY_DATA_REST_URL, KEY_REST_TIMEOUT};
+pub use config::{KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_REST_TIMEOUT, KEY_RESUBSCRIBE_WAIT};
+pub use md::{GrvtMd, GrvtMdCounts};
 
 use crate::config::Settings;
-use crate::md::NoFeeds;
 
-/// The GRVT venue: configuration and discovery, no market data or order entry yet.
+/// The `v1.book.d` stream's book: the one book a market has.
+pub const BOOK_DELTA: BookId = BookId(0);
+
+/// The `v1.mini.d` stream's touch: the one touch source a market has.
+pub const TOUCH_MINI: TouchSourceId = TouchSourceId(0);
+
+/// The GRVT venue: configuration, discovery and public market data, no order entry yet.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct Grvt;
 
@@ -76,24 +85,23 @@ impl VenueFactory for Grvt {
         discover::plan(cfg)
     }
 
-    /// No endpoint: no feed is decoded yet (FBC-asng), so the configuration is checked and every
-    /// subscription refused as an unsupported feed. An empty set plans nothing.
+    /// Connections to `/ws/full` on the WebSocket origin: one, unless the set's streams pass the
+    /// 150 GRVT allows, each market's kept on one connection (the module `md` says which streams a
+    /// subscription takes). Every subscription is checked first: a feed the codec does not decode
+    /// is refused as unsupported, and an instrument with no spec as unknown. An empty set plans
+    /// nothing.
     fn plan_md(
         &self,
         cfg: &VenueConfig,
-        _specs: &SpecTable,
+        specs: &SpecTable,
         subs: &BTreeSet<Subscription>,
     ) -> Result<Vec<EndpointPlan>, VenueError> {
-        Settings::read(cfg)?;
-        match subs.first() {
-            Some(sub) => Err(VenueError::UnsupportedFeed(*sub)),
-            None => Ok(Vec::new()),
-        }
+        md::plan(&Settings::read(cfg)?, specs, subs)
     }
 
-    /// A codec that refuses every subscription and decodes nothing, until FBC-asng's.
-    fn md_codec(&self, _cfg: &VenueConfig, _ep: &EndpointPlan) -> Box<dyn MdCodec> {
-        Box::new(NoFeeds)
+    /// A [`GrvtMd`] writing to the endpoint's stream.
+    fn md_codec(&self, cfg: &VenueConfig, ep: &EndpointPlan) -> Box<dyn MdCodec> {
+        Box::new(GrvtMd::new(ep.stream, cfg))
     }
 
     /// None: no order entry (decisions 0015 and 0194 item 9).

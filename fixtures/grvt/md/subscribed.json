@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","result":{"stream":"v1.book.d","subs":["BTC_USDT_Perp@50"],"unsubs":[],"num_snapshots":[1],"first_sequence_number":["101"],"latest_sequence_number":["100"]},"id":1,"method":"subscribe"}

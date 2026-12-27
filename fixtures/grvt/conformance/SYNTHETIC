@@ -1,0 +1,9 @@
+Synthetic market-data frames (decision 0009). Nothing in this directory was received from GRVT or
+belongs to an account.
+
+- Every frame is a copy of one in fixtures/grvt/md/, hand-built in the shapes GRVT publishes; that
+  directory's README.md cites the source of each shape and its SYNTHETIC file says where the values
+  come from. The answers have an id, a selector and a first sequence number set to fit a case.
+- The tickers in legacy_symbols/ are made up in the Java library's form.
+
+This marker covers fixtures/grvt/conformance/ only. Recorded GRVT frames never go here.

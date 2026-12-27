@@ -1,0 +1,1 @@
+{"stream":"v1.trade","selector":"BTC_USDT_Perp@50","sequence_number":"506","feed":{"event_time":"1790000000060000000","instrument":"BTC_USDT_Perp","is_taker_buyer":false,"size":"0.002","price":"64250.4","mark_price":"64250.5","index_price":"64260.25","interest_rate":"0.0","forward_price":"0.0","trade_id":"900006-1","venue":"ORDERBOOK","is_rpi":false},"prev_sequence_number":"505"}

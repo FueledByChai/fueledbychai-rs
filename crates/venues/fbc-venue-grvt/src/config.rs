@@ -1,6 +1,7 @@
-//! The configuration GRVT reads so far: where its market-data API is and how long a request to it
-//! waits. Every key is required and none has a default, so no host is written in the crate's
-//! source: GRVT's hosts are named in the fixture README (`fixtures/grvt/rest/README.md`).
+//! The configuration GRVT reads so far: where its market-data API and WebSocket are, how long a
+//! request waits, and how long a stream asked for has to send its snapshot. Every key is required
+//! and none has a default, so no host is written in the crate's source: GRVT's hosts are named in
+//! the fixture READMEs (`fixtures/grvt/rest/README.md`, `fixtures/grvt/md/README.md`).
 
 use core::time::Duration;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -16,6 +17,15 @@ pub const KEY_DATA_REST_URL: &str = "grvt.data_rest_url";
 /// How long a request to the REST API waits for its answer, in whole milliseconds (`5000ms`;
 /// zero refused).
 pub const KEY_REST_TIMEOUT: &str = "grvt.rest_timeout";
+/// The market-data WebSocket origin: scheme, host and optional port, nothing more. `wss://`, or
+/// `ws://` to a loopback host for a test stub. The codec connects to `/ws/full` on it, the
+/// endpoint whose frames carry full field names (<https://api-docs.grvt.io/>, Encoding).
+pub const KEY_DATA_WS_URL: &str = "grvt.data_ws_url";
+/// How long the codec waits, in whole milliseconds (`2000ms`; zero refused), for a stream it asked
+/// for to send its snapshot, or for trades what its answer announces. Past it the codec asks for a
+/// stream that was answered once more, and for one that was not, or was already asked for again, it
+/// asks the runtime for a reconnect, once an epoch.
+pub const KEY_RESUBSCRIBE_WAIT: &str = "grvt.resubscribe_wait";
 
 pub(crate) const SCHEMA: &[FieldSpec] = &[
     FieldSpec {
@@ -32,6 +42,20 @@ pub(crate) const SCHEMA: &[FieldSpec] = &[
         doc: "how long a REST request waits for its answer, in whole milliseconds (e.g. 5000ms; \
               zero refused)",
     },
+    FieldSpec {
+        key: KEY_DATA_WS_URL,
+        scope: ConfigScope::Process,
+        unit: FieldUnit::Dimensionless,
+        doc: "market-data WebSocket origin (wss://host[:port], or ws:// to a loopback host for a \
+              test stub); the codec connects to /ws/full on it",
+    },
+    FieldSpec {
+        key: KEY_RESUBSCRIBE_WAIT,
+        scope: ConfigScope::Process,
+        unit: FieldUnit::Duration,
+        doc: "how long a market-data stream has to send its snapshot before the codec asks for it \
+              again, and then for a reconnect, in whole milliseconds (e.g. 2000ms; zero refused)",
+    },
 ];
 
 /// A configuration read and checked.
@@ -41,35 +65,61 @@ pub(crate) struct Settings {
     pub data_rest_origin: String,
     /// How long a REST request waits.
     pub rest_timeout: Duration,
+    /// The market-data WebSocket origin, without a trailing slash.
+    pub data_ws_origin: String,
+    /// How long a stream asked for has to send its snapshot.
+    pub resubscribe_wait: Duration,
 }
 
 impl Settings {
     /// Every key, each checked.
     pub fn read(cfg: &VenueConfig) -> Result<Settings, ConfigError> {
         Ok(Settings {
-            data_rest_origin: data_rest_origin(cfg)?.to_owned(),
-            rest_timeout: rest_timeout(cfg)?,
+            data_rest_origin: origin(cfg, KEY_DATA_REST_URL, &HTTP)?.to_owned(),
+            rest_timeout: millis(cfg, KEY_REST_TIMEOUT)?,
+            data_ws_origin: origin(cfg, KEY_DATA_WS_URL, &WS)?.to_owned(),
+            resubscribe_wait: millis(cfg, KEY_RESUBSCRIBE_WAIT)?,
         })
     }
 }
 
-/// Why an origin is refused.
-const NOT_AN_ORIGIN: &str = "not an https:// origin, or an http:// origin on a loopback host";
+/// The schemes an origin may have, and why any other is refused.
+struct Schemes {
+    /// The one that runs over TLS.
+    secure: &'static str,
+    /// The one that does not, for a loopback host alone.
+    plain: &'static str,
+    refused: &'static str,
+}
 
-/// The market-data REST origin without a trailing slash: `https://`, or `http://` to a loopback
-/// host, then `host[:port]` and nothing more.
-fn data_rest_origin(cfg: &VenueConfig) -> Result<&str, ConfigError> {
-    let raw = cfg
-        .get(KEY_DATA_REST_URL)
-        .ok_or(ConfigError::Missing(KEY_DATA_REST_URL))?;
+const HTTP: Schemes = Schemes {
+    secure: "https://",
+    plain: "http://",
+    refused: "not an https:// origin, or an http:// origin on a loopback host",
+};
+
+const WS: Schemes = Schemes {
+    secure: "wss://",
+    plain: "ws://",
+    refused: "not a wss:// origin, or a ws:// origin on a loopback host",
+};
+
+/// The origin `key` holds, without a trailing slash: the secure scheme, or the plain one to a
+/// loopback host, then `host[:port]` and nothing more.
+fn origin<'a>(
+    cfg: &'a VenueConfig,
+    key: &'static str,
+    schemes: &Schemes,
+) -> Result<&'a str, ConfigError> {
+    let raw = cfg.get(key).ok_or(ConfigError::Missing(key))?;
     let bad = ConfigError::Invalid {
-        key: KEY_DATA_REST_URL,
-        reason: NOT_AN_ORIGIN,
+        key,
+        reason: schemes.refused,
     };
     let origin = raw.strip_suffix('/').unwrap_or(raw);
-    let (authority, plain) = match origin.strip_prefix("https://") {
+    let (authority, plain) = match origin.strip_prefix(schemes.secure) {
         Some(authority) => (authority, false),
-        None => (origin.strip_prefix("http://").ok_or(bad)?, true),
+        None => (origin.strip_prefix(schemes.plain).ok_or(bad)?, true),
     };
     let host = host_of(authority).ok_or(bad)?;
     if plain && !is_loopback(host) {
@@ -78,18 +128,16 @@ fn data_rest_origin(cfg: &VenueConfig) -> Result<&str, ConfigError> {
     Ok(origin)
 }
 
-/// How long a REST request waits: a positive whole number of milliseconds written `<n>ms`.
-fn rest_timeout(cfg: &VenueConfig) -> Result<Duration, ConfigError> {
-    let raw = cfg
-        .get(KEY_REST_TIMEOUT)
-        .ok_or(ConfigError::Missing(KEY_REST_TIMEOUT))?;
+/// The duration `key` holds: a positive whole number of milliseconds written `<n>ms`.
+fn millis(cfg: &VenueConfig, key: &'static str) -> Result<Duration, ConfigError> {
+    let raw = cfg.get(key).ok_or(ConfigError::Missing(key))?;
     raw.strip_suffix("ms")
         .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|digits| digits.parse::<u64>().ok())
         .filter(|ms| *ms > 0)
         .map(Duration::from_millis)
         .ok_or(ConfigError::Invalid {
-            key: KEY_REST_TIMEOUT,
+            key,
             reason: "not a positive whole number of milliseconds (<n>ms)",
         })
 }

@@ -1,0 +1,1 @@
+{"stream":"v1.book.d","selector":"BTC_USDT_Perp@50","sequence_number":"101","feed":{"event_time":"1790000000050000000","instrument":"BTC_USDT_Perp","bids":[{"price":"64250.4","size":"0.7","num_orders":3}],"asks":[{"price":"64251.0","size":"0.0","num_orders":0},{"price":"64251.6","size":"1.0","num_orders":1}]},"prev_sequence_number":"100"}
