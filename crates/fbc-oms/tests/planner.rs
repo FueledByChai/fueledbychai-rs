@@ -60,7 +60,7 @@ fn mint() -> CidMint {
     static NEXT: AtomicU16 = AtomicU16::new(100);
     let ns = Namespace::new(NEXT.fetch_add(1, Ordering::Relaxed));
     let lease = NamespaceLease::acquire(&lease_dir(), AccountKey::new(2), ns).unwrap();
-    CidMint::new(lease, 0, 0, WallNs(0))
+    CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(0))
 }
 
 /// Replaced when the price moved 2 basis points (2 ticks at the tests' prices around 10 000)
@@ -2648,7 +2648,7 @@ fn a_planner_refuses_an_account_through_a_second_registry() {
 /// the same namespace, and their mints then issue the same client ids.
 fn mint_for(acct: AccountKey, ns: u16) -> CidMint {
     let lease = NamespaceLease::acquire(&lease_dir(), acct, Namespace::new(ns)).unwrap();
-    CidMint::new(lease, 0, 0, WallNs(0))
+    CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(0))
 }
 
 #[test]

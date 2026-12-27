@@ -467,7 +467,13 @@ pub fn cid(n: usize) -> ClientOrderId {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), GOLDEN_NS).unwrap();
-        let mut mint = CidMint::new(lease, 0, 0, WallNs(1_759_400_000_000_000_000));
+        let mut mint = CidMint::new(
+            lease,
+            fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+            0,
+            0,
+            WallNs(1_759_400_000_000_000_000),
+        );
         let cids = (0..3).map(|_| mint.mint().unwrap()).collect();
         drop(mint);
         let _ = std::fs::remove_dir_all(&dir);

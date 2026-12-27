@@ -1100,7 +1100,13 @@ fn common_cid() -> fbc_core::ClientOrderId {
         let dir = std::env::temp_dir().join(format!("fbc-submit-tests-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lease = fbc_core::NamespaceLease::acquire(&dir, ACCT, OWN_NS).unwrap();
-        Mutex::new(fbc_core::CidMint::new(lease, 0, 0, fbc_core::WallNs(0)))
+        Mutex::new(fbc_core::CidMint::new(
+            lease,
+            exec_toy::caps().exec.unwrap().order.client_id,
+            0,
+            0,
+            fbc_core::WallNs(0),
+        ))
     });
     mint.lock().unwrap().mint().unwrap()
 }

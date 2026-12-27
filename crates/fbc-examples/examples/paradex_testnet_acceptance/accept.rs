@@ -1480,6 +1480,7 @@ impl Run {
             let lease = self.ns_lease.take().ok_or("the namespace lease is gone")?;
             self.mint = Some(CidMint::new(
                 lease,
+                order_caps_fmt(),
                 self.persisted,
                 ours_max,
                 trade_wall_now(),

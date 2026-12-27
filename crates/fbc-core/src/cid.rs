@@ -4,12 +4,14 @@
 //! sequence, plus a check value. Adapters supply only the wire format ([`ClientIdFormat`]);
 //! they never see or build a [`ClientOrderId`]'s fields. Decoding accepts exactly what encoding
 //! produces, so an id minted by any other system (a Java broker's millisecond counter, a random
-//! UUID, a typed-in label) or a corrupted one decodes as [`CidMatch::Unparseable`].
+//! UUID, a typed-in label) or a corrupted one decodes as [`CidMatch::Unparseable`]. The one
+//! exception is [`ClientIdFormat::U64`], whose check is too short to tell every such id apart.
 //!
 //! # Layouts
 //!
 //! Every layout carries the tag, the namespace and the sequence in fixed positions, so they
-//! all decode to the same [`ClientOrderId`]:
+//! all decode to the same [`ClientOrderId`]. [`ClientIdFormat::U64`] has no room for the tag and
+//! holds a shorter sequence (decision 0197):
 //!
 //! - [`ClientIdFormat::Uuid`]: an RFC 9562 version 8 UUID, lowercase and hyphenated. Bits from
 //!   the top: tag (8), namespace (16), seq bits 63..40 (24), version `8` (4), seq bits 39..28
@@ -25,6 +27,11 @@
 //! - [`ClientIdFormat::Alnum`]: the 120-bit number tag (8) | namespace (16) | seq (64) |
 //!   check (32), in base 62 (`0-9A-Za-z`, 21 characters) or base 36 (`0-9a-z`, 24
 //!   characters), left-padded with `0`.
+//! - [`ClientIdFormat::U64`]: a 64-bit number in decimal with no leading zero. Bits from the
+//!   top: `1` (1), which stands for the tag, namespace (16), seq (38), check (9). Every id is at
+//!   least 2^63. The check is weak: of random ids from 2^63 up, one in 512 reads as canonical,
+//!   and about one in 34 million as our own namespace's, which would be taken for ours. A venue
+//!   may tell every client to draw its ids from that range (decision 0197).
 //!
 //! The check value is a fixed mixing hash of the format, tag, namespace and seq. It guards
 //! against misreading a foreign or corrupted id as ours; it is not a signature.
@@ -73,10 +80,38 @@ pub enum ClientIdFormat {
         /// The exact number of digits the venue requires.
         len: u8,
     },
+    /// An unsigned 64-bit number written in decimal, at least 2^63 (decision 0197).
+    U64,
+}
+
+impl ClientIdFormat {
+    /// The highest seq an id in this format can carry, zero when it can carry none:
+    /// [`CidMint`](crate::CidMint) mints none above it (decision 0197).
+    pub fn last_seq(&self) -> u64 {
+        let whole = |fits: bool| if fits { u64::MAX } else { 0 };
+        match *self {
+            ClientIdFormat::Uuid => u64::MAX,
+            ClientIdFormat::Hex { len } => {
+                whole((HEX_DIGITS..=MAX_WIRE_LEN).contains(&usize::from(len)))
+            }
+            ClientIdFormat::Alnum { max_len, charset } => {
+                whole(alnum_params(charset).1 <= usize::from(max_len))
+            }
+            ClientIdFormat::Numeric { max_digits } => {
+                let digits = usize::from(max_digits).saturating_sub(NUMERIC_FIXED);
+                // No room for 10^digits in a u64 means every seq fits.
+                10u64
+                    .checked_pow(digits as u32)
+                    .map_or(u64::MAX, |end| end - 1)
+            }
+            ClientIdFormat::U64 => U64_LAST_SEQ,
+        }
+    }
 }
 
 /// The canonical wire spelling of `cid` in `fmt`, or [`IdError::DoesNotFit`] when the format is
-/// too small to carry the payload.
+/// too small to carry the payload. In [`ClientIdFormat::U64`], [`IdError::Exhausted`] when the
+/// seq is past the last one it carries.
 pub fn encode_cid(fmt: &ClientIdFormat, cid: ClientOrderId) -> Result<WireCid, IdError> {
     let (ns, seq) = (cid.namespace().get(), cid.seq());
     let mut out = WireCid::new();
@@ -98,6 +133,13 @@ pub fn encode_cid(fmt: &ClientIdFormat, cid: ClientOrderId) -> Result<WireCid, I
             let (radix, width, digits) = alnum_params(charset);
             fits(width, usize::from(max_len))?;
             push_radix(&mut out, alnum_value(ns, seq), radix, width, digits);
+        }
+        ClientIdFormat::U64 => {
+            if seq > U64_LAST_SEQ {
+                return Err(IdError::Exhausted);
+            }
+            // At most 20 digits.
+            let _ = core::fmt::write(&mut out, format_args!("{}", u64_value(ns, seq)));
         }
     }
     Ok(out)
@@ -122,11 +164,13 @@ pub fn decode_cid(fmt: &ClientIdFormat, own: Namespace, wire: &str) -> CidMatch 
     }
 }
 
-/// Only the canonical spelling decodes: exactly, for the case-sensitive alphanumeric layouts,
-/// and in either case for hex and UUIDs, which venues may echo in upper case.
+/// Only the canonical spelling decodes: exactly, for the case-sensitive alphanumeric layouts
+/// and the decimal ones, and in either case for hex and UUIDs, which venues may echo in upper case.
 fn is_canonical(fmt: &ClientIdFormat, canonical: &str, wire: &str) -> bool {
     match fmt {
-        ClientIdFormat::Alnum { .. } | ClientIdFormat::Numeric { .. } => canonical == wire,
+        ClientIdFormat::Alnum { .. } | ClientIdFormat::Numeric { .. } | ClientIdFormat::U64 => {
+            canonical == wire
+        }
         ClientIdFormat::Uuid | ClientIdFormat::Hex { .. } => canonical.eq_ignore_ascii_case(wire),
     }
 }
@@ -176,6 +220,13 @@ fn parse(fmt: &ClientIdFormat, wire: &str) -> Option<(u16, u64)> {
             }
             split_wide(parse_radix(wire, radix, digits)?, KIND_ALNUM)
         }
+        ClientIdFormat::U64 => {
+            // A sign or a leading zero parses here, and `decode_cid` refuses the spelling.
+            let value = wire.parse::<u64>().ok()?;
+            let ns = (value >> (U64_SEQ_BITS + U64_CHECK_BITS)) as u16;
+            let seq = (value >> U64_CHECK_BITS) & U64_LAST_SEQ;
+            (value == u64_value(ns, seq)).then_some((ns, seq))
+        }
     }
 }
 
@@ -183,6 +234,14 @@ const KIND_UUID: u8 = 1;
 const KIND_HEX: u8 = 2;
 const KIND_NUMERIC: u8 = 3;
 const KIND_ALNUM: u8 = 4;
+const KIND_U64: u8 = 5;
+
+/// The seq's bits in the 64-bit layout, below its top bit and the namespace.
+const U64_SEQ_BITS: u32 = 38;
+/// The check value's bits in the 64-bit layout, at the bottom.
+const U64_CHECK_BITS: u32 = 9;
+/// The last seq the 64-bit layout carries.
+const U64_LAST_SEQ: u64 = (1 << U64_SEQ_BITS) - 1;
 
 const UUID_CHECK_MASK: u64 = (1 << 34) - 1;
 const HEX_DIGITS: usize = 30;
@@ -234,6 +293,15 @@ fn hex_value(ns: u16, seq: u64) -> u128 {
 
 fn alnum_value(ns: u16, seq: u64) -> u128 {
     wide(KIND_ALNUM, ns, seq)
+}
+
+/// The 64-bit layout: one bit set | ns (16) | seq (38) | check (9). `seq` is at most
+/// [`U64_LAST_SEQ`].
+fn u64_value(ns: u16, seq: u64) -> u64 {
+    1 << 63
+        | u64::from(ns) << (U64_SEQ_BITS + U64_CHECK_BITS)
+        | seq << U64_CHECK_BITS
+        | check(KIND_U64, ns, seq) & ((1 << U64_CHECK_BITS) - 1)
 }
 
 fn uuid_bits(ns: u16, seq: u64) -> u128 {

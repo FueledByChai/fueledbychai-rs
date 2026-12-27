@@ -1616,7 +1616,13 @@ async fn an_order_event_the_registry_cannot_place_fails_the_run_though_every_ste
     let (stray_lease, _s) = temp_dir("lease-stray-mint");
     let lease =
         NamespaceLease::acquire(&stray_lease, AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, u64::MAX / 2, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        u64::MAX / 2,
+        0,
+        WallNs(1_000_000_000),
+    );
     let fmt = fbc_venue_paradex::exec::exec_caps().order.client_id;
     let stray = encode_cid(&fmt, mint.mint().unwrap()).unwrap().to_string();
     let venue = new_venue(true, true);

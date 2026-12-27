@@ -1402,9 +1402,15 @@ fn stranger() -> fbc_core::ClientOrderId {
     let ns = fbc_core::Namespace::new(7);
     let lease = fbc_core::NamespaceLease::acquire(&dir, fbc_core::AccountKey::new(9), ns);
     let start = fbc_core::WallNs(0);
-    let cid = fbc_core::CidMint::new(lease.unwrap(), 0, 0, start)
-        .mint()
-        .unwrap();
+    let cid = fbc_core::CidMint::new(
+        lease.unwrap(),
+        toy::caps().exec.unwrap().order.client_id,
+        0,
+        0,
+        start,
+    )
+    .mint()
+    .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     cid
 }

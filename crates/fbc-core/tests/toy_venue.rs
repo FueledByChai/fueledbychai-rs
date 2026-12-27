@@ -1154,7 +1154,7 @@ fn mint() -> ClientOrderId {
     let dir = std::env::temp_dir().join(format!("fbc-toy-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let lease = NamespaceLease::acquire(&dir, fbc_core::AccountKey::new(1), OWN_NS).unwrap();
-    let cid = CidMint::new(lease, 0, 0, WallNs(1_759_363_200_000_000_000)).mint();
+    let cid = CidMint::new(lease, CID_FORMAT, 0, 0, WallNs(1_759_363_200_000_000_000)).mint();
     let _ = std::fs::remove_dir_all(&dir);
     cid.unwrap()
 }

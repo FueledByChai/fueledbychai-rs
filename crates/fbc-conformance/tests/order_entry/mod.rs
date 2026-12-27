@@ -581,7 +581,13 @@ pub fn play_journaled<T>(
         seen: Vec::new(),
     }));
     let lease = NamespaceLease::acquire(&dir.0, ACCT, OWN_NS).unwrap();
-    let mint = CidMint::new(lease, 0, 0, WallNs(1));
+    let mint = CidMint::new(
+        lease,
+        toy::caps().exec.unwrap().order.client_id,
+        0,
+        0,
+        WallNs(1),
+    );
     let mut steps = opening(0);
     let opened = steps.len();
     steps.extend(script.steps);

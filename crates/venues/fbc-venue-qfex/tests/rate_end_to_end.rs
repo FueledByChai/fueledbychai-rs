@@ -1134,7 +1134,13 @@ impl Account {
         reg.start(AAPL, Leases::market(market).with_account(account_lease))
             .unwrap();
         let ns = NamespaceLease::acquire(&leases.0, acct, NS).unwrap();
-        let mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+        let mint = CidMint::new(
+            ns,
+            fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+            0,
+            0,
+            WallNs(1_760_000_000_000_000_000),
+        );
         let watch = Watch::default();
         watch.0.borrow_mut().reg = Some(reg);
         let (venue, calls) = Recorded::venue();

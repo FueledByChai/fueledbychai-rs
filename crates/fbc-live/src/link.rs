@@ -2936,7 +2936,13 @@ mod tests {
             std::env::temp_dir().join(format!("fbc-live-link-requests-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), OWN_NS).unwrap();
-        let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+        let mut mint = CidMint::new(
+            lease,
+            fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+            0,
+            0,
+            WallNs(1_000_000_000),
+        );
         let (a, b) = (mint.mint().unwrap(), mint.mint().unwrap());
         let session = session();
         let orders = session.0.orders();
@@ -3004,9 +3010,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fbc-live-link-unit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), Namespace::new(1)).unwrap();
-        let cid = CidMint::new(lease, 0, 0, WallNs(1_000_000_000))
-            .mint()
-            .unwrap();
+        let cid = CidMint::new(
+            lease,
+            fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+            0,
+            0,
+            WallNs(1_000_000_000),
+        )
+        .mint()
+        .unwrap();
         let toy = fbc_conformance::toy::caps();
         let vid = dispatch_market_data(&toy, |s| s.venue_order_id("v-1")).unwrap();
         let inst = InstrumentId::new(7);
@@ -3118,9 +3130,15 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), Namespace::new(1)).unwrap();
-        let cid = CidMint::new(lease, 0, 0, WallNs(1_000_000_000))
-            .mint()
-            .unwrap();
+        let cid = CidMint::new(
+            lease,
+            fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+            0,
+            0,
+            WallNs(1_000_000_000),
+        )
+        .mint()
+        .unwrap();
         let toy = fbc_conformance::toy::caps();
         let vid = dispatch_market_data(&toy, |s| s.venue_order_id("v-1")).unwrap();
         let inst = InstrumentId::new(7);

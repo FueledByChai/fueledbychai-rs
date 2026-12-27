@@ -853,7 +853,13 @@ fn play_storm() -> Played {
         // not show is Lost.
         ladder: LadderConfig::new(secs(1), Duration::ZERO, secs(10), 1).unwrap(),
         orders: None,
-        mint: CidMint::new(lease, 0, 0, WallNs(1)),
+        mint: CidMint::new(
+            lease,
+            toy::caps().exec.unwrap().order.client_id,
+            0,
+            0,
+            WallNs(1),
+        ),
         sent: HashMap::new(),
         collecting: None,
         authenticated_at: None,

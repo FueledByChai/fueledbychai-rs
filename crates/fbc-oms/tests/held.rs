@@ -316,7 +316,7 @@ fn a_planner_pass_quotes_a_side_a_dropped_place_had_filled() {
     let mut reg = registry();
     drop(reg.place(buy(RESTING)).unwrap());
     let lease = NamespaceLease::acquire(&common::lease_dir(), ACCT, Namespace::new(951)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(0));
     let mut p = ExecutionPlanner::new(
         PlannerConfig::new(Bps(2.0), lots(2), Duration::from_millis(100)).unwrap(),
     );
@@ -356,7 +356,7 @@ fn a_refused_planner_pass_still_releases_a_place_dropped_before() {
     let mut bound = registry();
     let mut other = registry();
     let lease = NamespaceLease::acquire(&common::lease_dir(), ACCT, Namespace::new(952)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(0));
     let mut p = ExecutionPlanner::new(
         PlannerConfig::new(Bps(2.0), lots(2), Duration::from_millis(100)).unwrap(),
     );

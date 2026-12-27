@@ -2196,7 +2196,7 @@ fn caps_of_three_minimum_sizes_admit_three_resting_orders() {
     reg.start(market::INST, Leases::market(lease.unwrap()))
         .unwrap();
     let ns = NamespaceLease::acquire(&dir, acct, Namespace::new(places.namespace)).unwrap();
-    let mut mint = CidMint::new(ns, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(ns, fbc_venue_qfex::exec::CLIENT_ID_FORMAT, 0, 0, WallNs(0));
     let px = market::rest_price(&found.spec, places.side, QUOTE, places.away_bps).unwrap();
     let mut place = |reg: &mut fbc_oms::Registry| {
         reg.place(NewOrder {

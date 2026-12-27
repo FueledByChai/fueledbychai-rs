@@ -1,5 +1,5 @@
-//! Restart-safe client-id minting under a namespace lease (decisions 0004 and 0010, design
-//! §4.3).
+//! Restart-safe client-id minting under a namespace lease (decisions 0004, 0010 and 0197,
+//! design §4.3).
 //!
 //! A [`NamespaceLease`] is an exclusive file lock on one (account, namespace) pair, in a
 //! directory the caller supplies; the library names no path. [`CidMint`] is the only minter
@@ -11,6 +11,7 @@
 use core::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::cid::ClientIdFormat;
 use crate::ids::{AccountKey, ClientOrderId, IdError, Namespace};
 use crate::lease::{HeldLock, try_lock};
 use crate::time::WallNs;
@@ -111,7 +112,8 @@ impl std::error::Error for LeaseError {
     }
 }
 
-/// The only minter of [`ClientOrderId`]s, for the namespace of the lease it holds.
+/// The only minter of [`ClientOrderId`]s, for the namespace of the lease it holds and the
+/// client-id format of the venue its ids go to (`OrderCaps::client_id`).
 ///
 /// Its seq floor survives restarts: the first id it mints is one above the maximum of
 ///
@@ -120,30 +122,58 @@ impl std::error::Error for LeaseError {
 ///   the mints since the last write;
 /// - the highest own-namespace seq in the startup venue snapshot; and
 /// - `wall_ms(start) << 12`, which keeps the floor monotone across restarts even when the
-///   high-water file is lost.
+///   high-water file is lost; or, for [`ClientIdFormat::U64`], the seconds from 2026-01-01 00:00
+///   UTC to `start`, times 256, which lasts until 2060 (decision 0197).
+///
+/// It refuses to mint past the last seq its format carries ([`ClientIdFormat::last_seq`]), so an
+/// id that cannot be written is never made.
+///
+/// # A lost high-water mark under `U64`
+///
+/// Under [`ClientIdFormat::U64`] a start that has lost the mark repeats ids whenever its floor is
+/// not above every seq the namespace has already minted. That happens within the same second,
+/// after a clock set back, or after any earlier run, not only the last, minted faster than 256 a
+/// second and the clock has not yet caught up. A late event of an ended order could then be read
+/// as the new one's. A consumer that loses the mark waits, or takes another namespace.
+///
+/// # One format per namespace
+///
+/// A namespace stays with one format. A mark written under another format is too large for `U64`,
+/// and the mint then refuses every id.
 #[derive(Debug)]
 pub struct CidMint {
     lease: NamespaceLease,
     /// The last seq issued, or the floor before the first mint.
     last: u64,
+    /// The last seq the format carries.
+    end: u64,
 }
 
 impl CidMint {
-    /// A mint for the lease's namespace, holding the lease until it is dropped.
+    /// A mint for the lease's namespace and the venue's client-id format `fmt`, holding the
+    /// lease until it is dropped.
     pub fn new(
         lease: NamespaceLease,
+        fmt: ClientIdFormat,
         persisted_hwm: u64,
         snapshot_max: u64,
         start: WallNs,
     ) -> CidMint {
-        let last = persisted_hwm.max(snapshot_max).max(wall_floor(start));
-        CidMint { lease, last }
+        let last = persisted_hwm.max(snapshot_max).max(wall_floor(fmt, start));
+        CidMint {
+            lease,
+            last,
+            end: fmt.last_seq(),
+        }
     }
 
-    /// The next client id, or [`IdError::Exhausted`] once `u64::MAX` has been issued; never a
-    /// wrapped or repeated seq.
+    /// The next client id, or [`IdError::Exhausted`] once the format's last seq has been issued
+    /// or the floor is at or past it; never a wrapped or repeated seq.
     pub fn mint(&mut self) -> Result<ClientOrderId, IdError> {
-        let seq = self.last.checked_add(1).ok_or(IdError::Exhausted)?;
+        if self.last >= self.end {
+            return Err(IdError::Exhausted);
+        }
+        let seq = self.last + 1;
         self.last = seq;
         Ok(ClientOrderId::new(self.lease.ns, seq))
     }
@@ -164,11 +194,21 @@ impl CidMint {
     }
 }
 
-/// `wall_ms(start) << 12`; zero before the epoch. An `i64` of nanoseconds is under 2^44
-/// milliseconds, so the shift cannot overflow.
-fn wall_floor(start: WallNs) -> u64 {
-    let ms = u64::try_from(start.0).unwrap_or(0) / 1_000_000;
-    ms << 12
+/// 2026-01-01 00:00 UTC in Unix seconds, where the 64-bit format's floor starts.
+const U64_FLOOR_EPOCH_SECS: u64 = 1_767_225_600;
+
+/// The floor `start` gives under `fmt`: `wall_ms(start) << 12`, zero before 1970; for
+/// [`ClientIdFormat::U64`] the whole seconds since 2026-01-01 00:00 UTC times 256, zero before
+/// it. An `i64` of nanoseconds is under 2^44 milliseconds, so neither shift can overflow.
+fn wall_floor(fmt: ClientIdFormat, start: WallNs) -> u64 {
+    let ns = u64::try_from(start.0).unwrap_or(0);
+    match fmt {
+        ClientIdFormat::U64 => (ns / 1_000_000_000).saturating_sub(U64_FLOOR_EPOCH_SECS) << 8,
+        ClientIdFormat::Alnum { .. }
+        | ClientIdFormat::Uuid
+        | ClientIdFormat::Numeric { .. }
+        | ClientIdFormat::Hex { .. } => (ns / 1_000_000) << 12,
+    }
 }
 
 #[cfg(test)]
@@ -177,12 +217,27 @@ mod tests {
 
     #[test]
     fn the_wall_floor_is_milliseconds_shifted_by_twelve() {
-        assert_eq!(wall_floor(WallNs(i64::MIN)), 0);
-        assert_eq!(wall_floor(WallNs(999_999)), 0);
-        assert_eq!(wall_floor(WallNs(1_000_000)), 4_096);
+        let floor = |ns| wall_floor(ClientIdFormat::Uuid, WallNs(ns));
+        assert_eq!(floor(i64::MIN), 0);
+        assert_eq!(floor(999_999), 0);
+        assert_eq!(floor(1_000_000), 4_096);
+        assert_eq!(floor(i64::MAX), (i64::MAX as u64 / 1_000_000) << 12);
+    }
+
+    #[test]
+    fn the_64_bit_wall_floor_is_seconds_since_2026_times_256() {
+        const SEC: i64 = 1_000_000_000;
+        /// 2026-01-01T00:00:00Z.
+        const Y2026: i64 = 1_767_225_600 * SEC;
+        let floor = |ns| wall_floor(ClientIdFormat::U64, WallNs(ns));
+        assert_eq!(floor(i64::MIN), 0);
+        assert_eq!(floor(Y2026 - 1), 0);
+        assert_eq!(floor(Y2026 + SEC - 1), 0);
+        assert_eq!(floor(Y2026 + SEC), 256);
+        assert_eq!(floor(Y2026 + 3_600 * SEC), 3_600 * 256);
         assert_eq!(
-            wall_floor(WallNs(i64::MAX)),
-            (i64::MAX as u64 / 1_000_000) << 12
+            floor(i64::MAX),
+            (i64::MAX / SEC - 1_767_225_600) as u64 * 256
         );
     }
 }

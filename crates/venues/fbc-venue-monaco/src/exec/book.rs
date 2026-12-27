@@ -413,7 +413,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let account = fbc_core::AccountKey::new(3);
         let lease = fbc_core::NamespaceLease::acquire(&dir, account, Namespace::new(1)).unwrap();
-        let cid = fbc_core::CidMint::new(lease, 0, 0, fbc_core::WallNs(0))
+        let cid = fbc_core::CidMint::new(lease, format, 0, 0, fbc_core::WallNs(0))
             .mint()
             .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

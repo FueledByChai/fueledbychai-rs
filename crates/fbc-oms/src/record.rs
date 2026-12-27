@@ -2059,7 +2059,9 @@ mod tests {
             std::env::temp_dir().join(format!("fbc-oms-record-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), Namespace::new(3)).unwrap();
-        let cid = CidMint::new(lease, 0, 0, WallNs(0)).mint().unwrap();
+        let cid = CidMint::new(lease, fbc_core::ClientIdFormat::Uuid, 0, 0, WallNs(0))
+            .mint()
+            .unwrap();
         OrderRecord::new(NewOrder {
             cid,
             inst: InstrumentId::new(1),

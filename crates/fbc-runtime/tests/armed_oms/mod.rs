@@ -236,7 +236,7 @@ pub fn cid() -> ClientOrderId {
     static MINT: OnceLock<Mutex<CidMint>> = OnceLock::new();
     let mint = MINT.get_or_init(|| {
         let lease = NamespaceLease::acquire(&lease_dir(), ACCT, OWN_NS).unwrap();
-        Mutex::new(CidMint::new(lease, 0, 0, WallNs(1)))
+        Mutex::new(CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(1)))
     });
     mint.lock().unwrap().mint().unwrap()
 }

@@ -406,7 +406,7 @@ fn play(built_after: Duration, reads: usize, scenario: impl AsyncFnOnce(&mut Run
             orders: session.orders(),
             server: &server,
             seen,
-            mint: CidMint::new(lease, 0, 0, WallNs(1_000_000_000)),
+            mint: CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(1_000_000_000)),
             dir: &dir,
         };
         let driven = async {

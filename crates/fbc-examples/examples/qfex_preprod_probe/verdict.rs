@@ -748,7 +748,13 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("fbc-verdict-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), Namespace::new(7));
-            let mut mint = CidMint::new(lease.unwrap(), 0, 0, WallNs(0));
+            let mut mint = CidMint::new(
+                lease.unwrap(),
+                fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+                0,
+                0,
+                WallNs(0),
+            );
             let cids = (0..3).map(|_| mint.mint().unwrap()).collect();
             let _ = std::fs::remove_dir_all(&dir);
             cids

@@ -652,7 +652,13 @@ impl<'a> Run<'a> {
 
         if let Some(lease) = self.ns_lease.take() {
             let seen = snapshot_max(&snapshot);
-            self.mint = Some(CidMint::new(lease, self.persisted, seen, wall_now()));
+            self.mint = Some(CidMint::new(
+                lease,
+                self.order_caps.client_id,
+                self.persisted,
+                seen,
+                wall_now(),
+            ));
         }
         let known = self.link.borrow().registry().position_known(INST);
         if !known {

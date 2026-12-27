@@ -53,7 +53,7 @@ pub fn cid(n: usize) -> ClientOrderId {
         let dir = std::env::temp_dir().join(format!("fbc-monaco-orders-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(3), OWN).unwrap();
-        let mut mint = CidMint::new(lease, 0, 0, WallNs(START));
+        let mut mint = CidMint::new(lease, exec::caps().order.client_id, 0, 0, WallNs(START));
         let ids = (0..2).map(|_| mint.mint().unwrap()).collect();
         drop(mint);
         std::fs::remove_dir_all(&dir).unwrap();

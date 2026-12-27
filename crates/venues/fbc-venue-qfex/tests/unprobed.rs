@@ -992,7 +992,13 @@ async fn an_unprobed_session_against_the_conformance_stub_settles_a_place_and_it
         ladder(),
     )));
     let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let mut mint = CidMint::new(
+        ns,
+        CLIENT_ID_FORMAT,
+        0,
+        0,
+        WallNs(1_760_000_000_000_000_000),
+    );
     let heard = Heard::default();
     let ended = Rc::new(RefCell::new(Vec::new()));
     let handler = Handler {

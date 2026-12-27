@@ -600,7 +600,7 @@ async fn closed_loop(root: &Path) -> Run {
     let world: Shared = Rc::new(RefCell::new(World {
         link,
         orders: None,
-        mint: CidMint::new(ns, 0, 0, WallNs(1)),
+        mint: CidMint::new(ns, order_caps().client_id, 0, 0, WallNs(1)),
         leases: leases.clone(),
         submitted_on: Vec::new(),
         sent: BTreeMap::new(),

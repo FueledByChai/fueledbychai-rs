@@ -320,7 +320,7 @@ impl Rig {
         let dir = Dir::new();
         let link = Link::new(registry(), ledger(), order_caps(), ladder());
         let lease = NamespaceLease::acquire(&dir.0, ACCT, OWN_NS).unwrap();
-        let mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+        let mint = CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(1_000_000_000));
         let mut rig = Rig {
             link,
             clock: IngestClock::new(),

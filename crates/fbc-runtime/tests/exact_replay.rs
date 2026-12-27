@@ -177,7 +177,13 @@ fn golden_oms() -> Oms {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = fresh_dir(&format!("exact_replay_cids_{n}"));
     let lease = NamespaceLease::acquire(&dir, armed_oms::ACCT, OWN_NS).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1));
+    let mut mint = CidMint::new(
+        lease,
+        exec_toy::caps().exec.unwrap().order.client_id,
+        0,
+        0,
+        WallNs(1),
+    );
     Oms::minting(0, Box::new(move || mint.mint().unwrap()))
 }
 

@@ -1034,7 +1034,13 @@ fn minted() -> ClientOrderId {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let lease = NamespaceLease::acquire(&dir, AccountKey::new(4), NS).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        CLIENT_ID_FORMAT,
+        0,
+        0,
+        WallNs(1_760_000_000_000_000_000),
+    );
     let id = mint.mint().unwrap();
     drop(mint);
     let _ = fs::remove_dir_all(&dir);

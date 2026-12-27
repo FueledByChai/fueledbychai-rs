@@ -477,7 +477,7 @@ impl Reads {
 fn cids(n: usize) -> Vec<ClientOrderId> {
     let (dir, _removed) = temp_dir("drop-two-lease");
     let lease = fbc_core::NamespaceLease::acquire(&dir, fbc_core::AccountKey::new(1), NS).unwrap();
-    let mut mint = fbc_core::CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = fbc_core::CidMint::new(lease, CLIENT_ID_FORMAT, 0, 0, WallNs(0));
     (0..n).map(|_| mint.mint().unwrap()).collect()
 }
 

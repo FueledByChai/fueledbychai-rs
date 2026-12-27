@@ -51,7 +51,13 @@ fn cid(n: u64) -> ClientOrderId {
         let dir = std::env::temp_dir().join(format!("fbc-conformance-toy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), OWN_NS).unwrap();
-        let mut mint = CidMint::new(lease, 0, 0, WallNs(WALL));
+        let mut mint = CidMint::new(
+            lease,
+            toy::caps().exec.unwrap().order.client_id,
+            0,
+            0,
+            WallNs(WALL),
+        );
         let cids = (0..16).map(|_| mint.mint().unwrap()).collect();
         drop(mint);
         let _ = std::fs::remove_dir_all(&dir);

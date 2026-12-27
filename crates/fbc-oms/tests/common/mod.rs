@@ -28,7 +28,7 @@ pub fn cid() -> ClientOrderId {
     let mint = MINT.get_or_init(|| {
         let dir = lease_dir();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), NS).unwrap();
-        Mutex::new(CidMint::new(lease, 0, 0, WallNs(0)))
+        Mutex::new(CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(0)))
     });
     mint.lock().unwrap().mint().unwrap()
 }

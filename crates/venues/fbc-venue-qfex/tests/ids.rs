@@ -298,7 +298,7 @@ fn minted(name: &str, hwm: u64, start: WallNs, n: usize) -> Vec<ClientOrderId> {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let lease = NamespaceLease::acquire(&dir, AccountKey::new(4), NS).unwrap();
-    let mut mint = CidMint::new(lease, hwm, 0, start);
+    let mut mint = CidMint::new(lease, CLIENT_ID_FORMAT, hwm, 0, start);
     let ids = (0..n).map(|_| mint.mint().unwrap()).collect();
     if hwm == u64::MAX - n as u64 {
         // These were the last ids the namespace can issue.

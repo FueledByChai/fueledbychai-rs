@@ -83,7 +83,7 @@ fn mint() -> CidMint {
     static NEXT: AtomicU16 = AtomicU16::new(700);
     let ns = Namespace::new(NEXT.fetch_add(1, Ordering::Relaxed));
     let lease = NamespaceLease::acquire(&lease_dir(), AccountKey::new(2), ns).unwrap();
-    CidMint::new(lease, 0, 0, WallNs(0))
+    CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(0))
 }
 
 fn planner() -> ExecutionPlanner {

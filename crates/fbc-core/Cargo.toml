@@ -17,4 +17,5 @@ rust_decimal.workspace = true
 zeroize = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
+proptest.workspace = true
 trybuild.workspace = true

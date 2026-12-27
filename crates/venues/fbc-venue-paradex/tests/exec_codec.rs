@@ -148,7 +148,13 @@ fn cid(n: usize) -> ClientOrderId {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(3), OWN).unwrap();
-        let mut mint = CidMint::new(lease, 0, 0, WallNs(1_759_622_400_000_000_000));
+        let mut mint = CidMint::new(
+            lease,
+            fbc_venue_paradex::exec::exec_caps().order.client_id,
+            0,
+            0,
+            WallNs(1_759_622_400_000_000_000),
+        );
         let ids = (0..2).map(|_| mint.mint().unwrap()).collect();
         drop(mint);
         let _ = fs::remove_dir_all(&dir);

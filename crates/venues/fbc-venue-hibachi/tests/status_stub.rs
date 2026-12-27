@@ -728,7 +728,7 @@ fn quote_eth(status: TradingStatus) -> Quoted {
     )
     .unwrap();
     let lease = NamespaceLease::acquire(&dir, AccountKey::new(n), Namespace::new(n)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(lease, caps.client_id, 0, 0, WallNs(0));
     let config = PlannerConfig::new(Bps(2.0), lots(2), Duration::ZERO).unwrap();
     let mut planner = ExecutionPlanner::new(config);
     let acct = AccountKey::new(1);

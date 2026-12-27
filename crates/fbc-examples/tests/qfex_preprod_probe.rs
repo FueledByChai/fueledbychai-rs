@@ -3549,9 +3549,15 @@ fn our_cid() -> fbc_core::ClientOrderId {
         fbc_core::Namespace::new(1),
     )
     .unwrap();
-    fbc_core::CidMint::new(lease, 0, 0, WallNs(0))
-        .mint()
-        .unwrap()
+    fbc_core::CidMint::new(
+        lease,
+        fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+        0,
+        0,
+        WallNs(0),
+    )
+    .mint()
+    .unwrap()
 }
 
 /// A buy of one size step of `cid`'s order, keyed by the made-up trade id `trade` as both QFEX
