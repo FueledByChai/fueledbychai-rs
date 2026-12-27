@@ -2205,6 +2205,58 @@ async fn a_nonce_the_wall_clock_source_refuses_ends_the_session_with_the_place_u
     assert_eq!(read.iter().filter(places).count(), 0);
 }
 
+/// Randomness that gives the draws it holds, first to last, then fails.
+struct Draws(Vec<u32>);
+
+impl fbc_runtime::Randomness for Draws {
+    fn draw(&mut self) -> Result<u32, fbc_runtime::RandomnessFailed> {
+        if self.0.is_empty() {
+            return Err(fbc_runtime::RandomnessFailed);
+        }
+        Ok(self.0.remove(0))
+    }
+}
+
+/// FBC-fxrw: a source of random nonces whose randomness fails refuses the next place's nonce:
+/// the session ends with the refusal, nothing written for the place, and the journal holds no
+/// nonce for it and no context. The arm, signed under the one draw that did not fail, is the
+/// last frame the venue got but the resync's.
+#[tokio::test]
+async fn a_random_nonce_source_whose_draw_fails_ends_the_session_with_the_place_unwritten() {
+    const DRAWN: u32 = 0xF00D_0001;
+    let mut server = ScriptedWs::start().await;
+    let reserved = armed_oms::Reserved::default();
+    let mut config = armed_oms::session_config(&server.url(), &reserved);
+    config.nonces = Box::new(fbc_runtime::RandomNonces::new(Draws(vec![DRAWN])));
+    config.nonce_source = SOURCE;
+    let place = armed_oms::Oms::armed().place();
+    let run = journaled(
+        "exec_journal_random_nonce_refused",
+        config,
+        |orders, control, heard| async move {
+            let mut peer = server.accept().await;
+            armed_and_resynced(&mut peer, &orders, &heard).await;
+            orders.submit(place).unwrap();
+            // The session ends, closing the connection having written nothing more.
+            assert_eq!(peer.next().await, None);
+            drop(control);
+        },
+    )
+    .await;
+    let refused = fbc_core::NonceRefused::RandomnessFailed;
+    assert_eq!(run.ended, Err(ExecSessionError::NonceRefused(refused)));
+    let read: Vec<Seen> = run.entries.iter().map(|e| seen(&e.record)).collect();
+    let nonces: Vec<&Seen> = read
+        .iter()
+        .filter(|s| matches!(s, Seen::Nonce(_)))
+        .collect();
+    assert_eq!(nonces, [&Seen::Nonce(u64::from(DRAWN))]);
+    let encodes = read.iter().filter(|s| matches!(s, Seen::Ctx(Some(_), _)));
+    assert_eq!(encodes.count(), 1, "{read:#?}");
+    let places = |s: &&Seen| matches!(s, Seen::Out(text, ..) if text.starts_with("place|"));
+    assert_eq!(read.iter().filter(places).count(), 0);
+}
+
 /// A source resumed past its clock by more than the window, as after a restart whose clock is
 /// behind the journal, refuses the session's first reservation, its cancel-on-disconnect arm:
 /// the session ends before it may place, nothing reserved for it. The journal still names the

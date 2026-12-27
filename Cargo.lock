@@ -650,6 +650,7 @@ dependencies = [
  "fbc-journal",
  "fbc-oms",
  "futures-util",
+ "getrandom 0.3.4",
  "hmac",
  "http-body-util",
  "hyper",

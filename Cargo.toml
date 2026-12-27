@@ -57,7 +57,8 @@ hmac = { version = "=0.12.1", default-features = false }
 sha2 = { version = "=0.10.9", default-features = false }
 # The QFEX trade socket's authentication nonces (FBC-77aa): the operating system's random
 # source, pinned exactly; already in the lockfile, MIT OR Apache-2.0. A failure to draw fails the
-# session closed (fbc-venue-qfex's QfexNonces).
+# session closed (fbc-venue-qfex's QfexNonces). fbc-runtime's RandomNonces draws from it too
+# (FBC-fxrw).
 getrandom = { version = "=0.3.4", default-features = false }
 # The Hibachi signer (FBC-8mzv): ECDSA over secp256k1, its nonce by RFC 6979 and its s low, pinned
 # exactly, since a silent change here changes signatures; the owner reviews any move (0009).

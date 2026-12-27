@@ -163,6 +163,7 @@ mod liveness;
 mod md_venue;
 mod nonce;
 mod pacing;
+mod random_nonce;
 mod ratelimit;
 mod reconcile;
 mod replay;
@@ -227,6 +228,7 @@ pub use nonce::{
     WallClockNonces, last_nonce,
 };
 pub use pacing::{PacingError, ReconnectPacing};
+pub use random_nonce::{OsRandomness, RandomNonces, Randomness, RandomnessFailed};
 pub use ratelimit::{
     BucketKey, Charged, RateCounts, RateError, RateLimiter, RateUserKey, Refused, Request,
     SafetyReserve, ScopeCounts,
