@@ -85,7 +85,13 @@ impl Drop for LockDir {
 fn ours() -> [ClientOrderId; 2] {
     let dir = LockDir::new();
     let lease = NamespaceLease::acquire(&dir.0, ACCOUNT, OWN).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, START);
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        START,
+    );
     [mint.mint().unwrap(), mint.mint().unwrap()]
 }
 

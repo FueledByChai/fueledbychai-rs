@@ -565,7 +565,7 @@ fn mint() -> CidMint {
     let lease =
         NamespaceLease::acquire(&common::lease_dir(), AccountKey::new(3), Namespace::new(41))
             .unwrap();
-    CidMint::new(lease, 0, 0, WallNs(0))
+    CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(0))
 }
 
 /// A post-only GTC limit quote on the public book of `qty` at `px`.

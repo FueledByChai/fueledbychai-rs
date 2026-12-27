@@ -633,7 +633,13 @@ fn restored_as(
     use fbc_core::{AccountKey, CidMint, Namespace, NamespaceLease, WallNs, encode_cid};
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(1_000_000_000),
+    );
     let fmt = fbc_venue_paradex::exec::exec_caps().order.client_id;
     let orders: Vec<Restored> = ["1759500000000000901", "1759500000000000902"]
         .into_iter()
@@ -1860,7 +1866,13 @@ fn minted<const N: usize>() -> [fbc_core::ClientOrderId; N] {
     use fbc_core::{AccountKey, CidMint, Namespace, NamespaceLease, WallNs};
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(0),
+    );
     std::array::from_fn(|_| mint.mint().unwrap())
 }
 
@@ -2592,7 +2604,13 @@ fn the_snapshot_floor_is_the_highest_of_our_ids_it_shows() {
     use fbc_oms::ResyncSnapshot;
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 41, 0, WallNs(0));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        41,
+        0,
+        WallNs(0),
+    );
     let (a, b) = (mint.mint().unwrap(), mint.mint().unwrap());
     let vid = |v: &str| {
         let caps = fbc_venue_paradex::factory::caps();
@@ -3025,7 +3043,13 @@ fn an_order_of_ours_not_cancelled_when_the_run_ends_fails_it() {
     use fbc_oms::{LadderConfig, OrdState, OrderKey, Registry, ResyncSnapshot};
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(0),
+    );
     let (a, b) = (mint.mint().unwrap(), mint.mint().unwrap());
     let caps = fbc_venue_paradex::factory::caps();
     let vid = |v: &str| {
@@ -3770,7 +3794,13 @@ fn the_account_audit_counts_a_refused_resync_and_orders_of_ours_the_registry_doe
     // order event of another.
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(0),
+    );
     let (a, b) = (mint.mint().unwrap(), mint.mint().unwrap());
     let caps = fbc_venue_paradex::factory::caps();
     let vid = fbc_core::dispatch(&caps, Namespace::new(1), |s| s.venue_order_id("V-9")).unwrap();
@@ -3984,7 +4014,13 @@ fn an_order_of_ours_that_filled_since_the_run_took_it_on_is_reported_traded() {
     use fbc_oms::{LadderConfig, OrderKey, Registry, ResyncSnapshot};
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(0),
+    );
     let a = mint.mint().unwrap();
     let caps = fbc_venue_paradex::factory::caps();
     let vid = fbc_core::dispatch(&caps, Namespace::new(1), |s| s.venue_order_id("V-1")).unwrap();
@@ -4099,7 +4135,13 @@ fn the_orders_of_ours_resting_on_a_side_are_those_open_on_it() {
     use fbc_oms::{LadderConfig, OrderKey, Registry, ResyncSnapshot};
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(0),
+    );
     let (buy, sell, unheld) = (
         mint.mint().unwrap(),
         mint.mint().unwrap(),
@@ -4212,7 +4254,15 @@ fn the_account_audit_counts_an_amend_of_ours_and_every_problem_the_link_noted() 
     use fbc_oms::{Applied, Registry, Routed};
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let cid = CidMint::new(lease, 0, 0, WallNs(0)).mint().unwrap();
+    let cid = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(0),
+    )
+    .mint()
+    .unwrap();
     let reg = Registry::new();
     let amended = link::Note::Order(Routed::Ours(cid, Applied::Amended));
     let changes = trade::account_changes(&[amended], &reg, None, &[]);
@@ -4304,7 +4354,13 @@ fn the_fill_baseline_of_an_order_the_resync_restored_is_the_snapshots() {
     use fbc_oms::{LadderConfig, OrderKey, Registry, ResyncSnapshot};
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(0),
+    );
     let (a, other) = (mint.mint().unwrap(), mint.mint().unwrap());
     let caps = fbc_venue_paradex::factory::caps();
     let shown = |cid, vid: &str, inst, filled| VenueOrderSnapshot {
@@ -4358,7 +4414,13 @@ fn nothing_is_placed_while_the_current_connections_gate_is_closed() {
     use fbc_core::{AccountKey, CidMint, Lots, Namespace, NamespaceLease, WallNs};
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(0),
+    );
     let resting = [(mint.mint().unwrap(), Lots::new(9).unwrap())];
     let changed = ["a fill not of our orders came in".to_owned()];
     // The gate closed: refused whatever the audit and the side show.

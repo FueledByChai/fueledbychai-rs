@@ -49,7 +49,13 @@ fn cid(n: usize) -> ClientOrderId {
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), OWN_NS).unwrap();
-        let mut mint = CidMint::new(lease, 0, 0, WallNs(WALL));
+        let mut mint = CidMint::new(
+            lease,
+            toy::caps().exec.unwrap().order.client_id,
+            0,
+            0,
+            WallNs(WALL),
+        );
         let cids = (0..8).map(|_| mint.mint().unwrap()).collect();
         drop(mint);
         let _ = std::fs::remove_dir_all(&dir);

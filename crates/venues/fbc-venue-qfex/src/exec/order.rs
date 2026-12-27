@@ -336,7 +336,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(4), Namespace::new(7)).unwrap();
-        let mut mint = CidMint::new(lease, 0, 0, WallNs(1_760_000_000_000_000_000));
+        let mut mint = CidMint::new(
+            lease,
+            CLIENT_ID_FORMAT,
+            0,
+            0,
+            WallNs(1_760_000_000_000_000_000),
+        );
         let cid = mint.mint().unwrap();
         drop(mint);
         let _ = std::fs::remove_dir_all(&dir);

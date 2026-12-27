@@ -946,6 +946,7 @@ async fn from_a_fresh_start_every_safety_rule_holds_against_the_stub() {
     let stub = Stub::start(&book, &[11, 7]);
     let mut mint = CidMint::new(
         NamespaceLease::acquire(&dir, ACCT, NS).unwrap(),
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
         0,
         0,
         wall_now(),
@@ -1399,6 +1400,7 @@ async fn after_a_restart_flatten_writes_only_reduce_only_exits_that_never_cross_
     let stub = Stub::start(&book, &[7]);
     let mut mint = CidMint::new(
         NamespaceLease::acquire(&dir, ACCT, NS).unwrap(),
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
         0,
         0,
         wall_now(),

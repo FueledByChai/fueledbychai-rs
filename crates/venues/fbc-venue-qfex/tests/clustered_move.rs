@@ -606,7 +606,7 @@ async fn run(journaled: bool) -> Shown {
     let ns = NamespaceLease::acquire(dir.path(), ACCT, probe_harness::NS).unwrap();
     let done = Rc::new(Notify::new());
     let bench = Rc::new(RefCell::new(Bench {
-        mint: CidMint::new(ns, 0, 0, wall_now()),
+        mint: CidMint::new(ns, CLIENT_ID_FORMAT, 0, 0, wall_now()),
         dir,
         phase: Phase::Setup,
         pool: VecDeque::new(),

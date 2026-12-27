@@ -3068,7 +3068,13 @@ async fn session_on(
         unprobed_venue::ladder(),
     )));
     let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-    let mut mint = CidMint::new(ns, 0, 0, fbc_core::WallNs(1_760_000_000_000_000_000));
+    let mut mint = CidMint::new(
+        ns,
+        fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+        0,
+        0,
+        fbc_core::WallNs(1_760_000_000_000_000_000),
+    );
     let heard = Rc::new(RefCell::new(Heard::default()));
     let control = Rc::new(RefCell::new(None));
     let handler = Handler {

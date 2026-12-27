@@ -707,7 +707,13 @@ mod tests {
             let ns = Namespace::new(7);
             std::fs::create_dir_all(&dir).unwrap();
             let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), ns).unwrap();
-            let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+            let mut mint = CidMint::new(
+                lease,
+                fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+                0,
+                0,
+                WallNs(0),
+            );
             let cids = (0..4).map(|_| mint.mint().unwrap()).collect();
             let _ = std::fs::remove_dir_all(&dir);
             cids

@@ -112,7 +112,17 @@ fn cid() -> ClientOrderId {
         let dir = std::env::temp_dir().join(format!("fbc-sim-tests-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), NS).unwrap();
-        Mutex::new(CidMint::new(lease, 0, 0, WallNs(0)))
+        Mutex::new(CidMint::new(
+            lease,
+            caps(VenueFeeSign::PositiveIsCost)
+                .exec
+                .unwrap()
+                .order
+                .client_id,
+            0,
+            0,
+            WallNs(0),
+        ))
     });
     mint.lock().unwrap().mint().unwrap()
 }

@@ -516,13 +516,23 @@ fn ids_roundtrip_fails_a_client_id_format_too_small_for_our_ids() {
     let failure = failed(variant.run(suite::ids_roundtrip));
     let capability = "OrderCaps.client_id is Numeric { max_digits: 12 }";
     let said = said(&failure, capability);
-    // Every minted id, then the Java-era ids, which a numeric venue still reads as not ours.
-    assert_eq!(said.len(), 9, "{failure}");
+    // The mint makes no id the format cannot carry (decision 0197).
     assert_eq!(
-        said[0],
-        "our id of sequence number 1 does not round-trip: read back as Err(DoesNotFit { \
-         needed: 13, max: 12 })"
+        said,
+        [
+            "cannot mint: no sequence number fits: the namespace is spent, or the id's is past \
+             the last its format carries: the highest this format carries is 0"
+        ]
     );
+}
+
+#[test]
+fn ids_roundtrip_passes_the_64_bit_format() {
+    let variant = Variant::declaring(|caps| {
+        caps.exec.as_mut().unwrap().order.client_id = ClientIdFormat::U64;
+    });
+    let verdict = variant.run(suite::ids_roundtrip).unwrap();
+    assert!(matches!(verdict, Verdict::Passed { .. }), "{verdict:?}");
 }
 
 #[test]

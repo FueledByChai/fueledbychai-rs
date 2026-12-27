@@ -87,7 +87,13 @@ fn a_venue_time_absent_on_either_side_judges_by_when_each_was_seen() {
     let at = |secs: i64| Some(ExchNs(1_759_500_000_000_000_000 + secs * 1_000_000_000));
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+        0,
+        0,
+        WallNs(1_000_000_000),
+    );
     let mut cid = || mint.mint().unwrap();
     let buy = Side::Buy;
 
@@ -131,7 +137,13 @@ fn a_requote_that_never_rested_leaves_its_side_to_the_next_place_and_an_ended_on
     let at = |secs: i64| Some(ExchNs(1_759_500_000_000_000_000 + secs * 1_000_000_000));
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+        0,
+        0,
+        WallNs(1_000_000_000),
+    );
     let mut cid = || mint.mint().unwrap();
     let buy = Side::Buy;
 
@@ -171,7 +183,13 @@ fn cancels_not_ours_of_one_action_are_one_event_and_a_later_action_repeats_it() 
     let at = |secs: i64| Some(ExchNs(1_759_500_000_000_000_000 + secs * 1_000_000_000));
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+        0,
+        0,
+        WallNs(1_000_000_000),
+    );
     let mut cid = || mint.mint().unwrap();
     let (buy, sell) = (Side::Buy, Side::Sell);
     let mut seen = CancelsNotOurs::new(config(s(30)));
@@ -338,7 +356,13 @@ fn the_span_is_the_consumers_by_the_venues_times_and_by_when_each_was_seen() {
     let at = |secs: i64| Some(ExchNs(1_759_500_000_000_000_000 + secs * 1_000_000_000));
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+        0,
+        0,
+        WallNs(1_000_000_000),
+    );
     let mut cid = || mint.mint().unwrap();
     let buy = Side::Buy;
     let five = NotOursConfig::new(s(5), s(30)).unwrap();
@@ -375,7 +399,13 @@ fn the_span_and_the_window_hold_at_their_bounds_and_a_venue_time_before_counts_a
     let at = |secs: i64| Some(ExchNs(1_759_500_000_000_000_000 + secs * 1_000_000_000));
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+        0,
+        0,
+        WallNs(1_000_000_000),
+    );
     let mut cid = || mint.mint().unwrap();
     let (buy, sell) = (Side::Buy, Side::Sell);
 

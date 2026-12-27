@@ -557,7 +557,13 @@ impl Mint {
                 .to_owned()
         })?;
         Ok(Mint {
-            mint: Some(CidMint::new(lease, persisted, 0, start)),
+            mint: Some(CidMint::new(
+                lease,
+                fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+                persisted,
+                0,
+                start,
+            )),
             hwm,
             wait,
         })

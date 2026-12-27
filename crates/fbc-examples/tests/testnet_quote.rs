@@ -1646,7 +1646,13 @@ async fn an_earlier_runs_order_is_cancelled_before_the_first_place() {
     let venue = venue(vec![b0()]);
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(1_000_000_000),
+    );
     let fmt = fbc_venue_paradex::exec::exec_caps().order.client_id;
     let cid = encode_cid(&fmt, mint.mint().unwrap()).unwrap().to_string();
     lock(&venue).orders.push(Held {

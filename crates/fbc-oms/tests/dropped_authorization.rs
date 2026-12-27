@@ -533,7 +533,7 @@ fn a_command_reported_sent_and_then_not_sent_after_all_is_settled_as_never_sent(
 fn a_planner_pass_s_dropped_authorization_is_released_by_the_next_pass() {
     let mut reg = registry();
     let lease = NamespaceLease::acquire(&common::lease_dir(), ACCT, Namespace::new(953)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(0));
     let mut p = ExecutionPlanner::new(
         PlannerConfig::new(Bps(2.0), lots(2), Duration::from_millis(100)).unwrap(),
     );

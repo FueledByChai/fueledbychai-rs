@@ -10,14 +10,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fbc_core::{
-    AccountKey, AmendOrder, BookId, CancelOrder, CapTag, Channel, CidMint, ClientOrderId,
-    ConnState, ConnTopology, CtxCall, DecodeScope, Effect, Effects, EncodeCtx, EncodeReceipt,
-    EndpointPlan, ExecCodec, ExecEvent, ExecSink, Feature, Feed, HttpResponse, HttpTag,
-    InstrumentId, InstrumentSpec, Lots, MdCodec, MdTransport, Money, MonoNs, Namespace,
-    NamespaceLease, NewOrder, NonceBlock, NotSentReason, OrderCaps, OrderKind, OrderKindTag,
-    OrderRef, PathStamps, QueryOrder, RawFrame, RefKind, RpcId, Side, SpecTable, StreamId,
-    Subscription, TagSet, Ticks, TifTag, VenueCaps, VenueCommand, VenueMeta, VenueOrderId, WallNs,
-    WireUrl, dispatch, dispatch_market_data,
+    AccountKey, AmendOrder, BookId, CancelOrder, CapTag, Channel, CidMint, ClientIdFormat,
+    ClientOrderId, ConnState, ConnTopology, CtxCall, DecodeScope, Effect, Effects, EncodeCtx,
+    EncodeReceipt, EndpointPlan, ExecCodec, ExecEvent, ExecSink, Feature, Feed, HttpResponse,
+    HttpTag, IdError, InstrumentId, InstrumentSpec, Lots, MdCodec, MdTransport, Money, MonoNs,
+    Namespace, NamespaceLease, NewOrder, NonceBlock, NotSentReason, OrderCaps, OrderKind,
+    OrderKindTag, OrderRef, PathStamps, QueryOrder, RawFrame, RefKind, RpcId, Side, SpecTable,
+    StreamId, Subscription, TagSet, Ticks, TifTag, VenueCaps, VenueCommand, VenueMeta,
+    VenueOrderId, WallNs, WireUrl, dispatch, dispatch_market_data,
 };
 
 use super::{BootReply, Bootstrap, Failure, Subject};
@@ -371,8 +371,10 @@ impl<'s> Harness<'s> {
         self.cids_from(0, 0, WallNs(0), n)
     }
 
-    /// `n` client ids from a mint seeded with the high-water mark `hwm`, the snapshot's highest
-    /// sequence number `snapshot_max` and the start time `start` ([`CidMint::new`]).
+    /// `n` client ids from a mint of the declared `OrderCaps.client_id` seeded with the high-water
+    /// mark `hwm`, the snapshot's highest sequence number `snapshot_max` and the start time
+    /// `start` ([`CidMint::new`]). A format that cannot carry them fails the check naming
+    /// `OrderCaps.client_id` (decision 0197).
     pub fn cids_from(
         &self,
         hwm: u64,
@@ -380,7 +382,19 @@ impl<'s> Harness<'s> {
         start: WallNs,
         n: usize,
     ) -> Result<Vec<ClientOrderId>, Failure> {
-        mint(hwm, snapshot_max, start, n).map_err(|why| self.fail("setup", why))
+        // A market-data-only venue declares no format, and no id minted for it is ever written.
+        let exec = self.caps.exec.as_ref();
+        let fmt = exec.map_or(ClientIdFormat::Uuid, |exec| exec.order.client_id);
+        mint(fmt, hwm, snapshot_max, start, n).map_err(|e| match e {
+            Unminted::Setup(why) => self.fail("setup", why),
+            Unminted::Refused(e) => {
+                let what = format!(
+                    "cannot mint: {e}: the highest this format carries is {}",
+                    fmt.last_seq()
+                );
+                self.fail(&format!("OrderCaps.client_id is {fmt:?}"), what)
+            }
+        })
     }
 
     /// The venue's order ids for orders `0` to `n - 1`, as the setup's `venue_order_ids` writes
@@ -777,33 +791,49 @@ pub(crate) fn undeclared(declared: TagSet<RefKind>, all: &[RefKind]) -> Vec<RefK
         .collect()
 }
 
-/// `n` client ids minted under the suite's own lease, from a mint seeded as
+/// Why the suite minted no client ids.
+#[derive(Debug)]
+pub(crate) enum Unminted {
+    /// The machine gave it no directory or no lease.
+    Setup(String),
+    /// The mint refused one.
+    Refused(IdError),
+}
+
+/// `n` client ids of `fmt` minted under the suite's own lease, from a mint seeded as
 /// [`Harness::cids_from`] says, in a directory made for them and removed after.
-fn mint(
+pub(crate) fn mint(
+    fmt: ClientIdFormat,
     hwm: u64,
     snapshot_max: u64,
     start: WallNs,
     n: usize,
-) -> Result<Vec<ClientOrderId>, String> {
+) -> Result<Vec<ClientOrderId>, Unminted> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let k = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("fbc-conformance-{}-{k}", std::process::id()));
-    let cids = mint_in(&dir, (hwm, snapshot_max, start), n);
+    let cids = mint_in(&dir, fmt, (hwm, snapshot_max, start), n);
     let _ = fs::remove_dir_all(&dir);
     cids
 }
 
 /// `n` client ids minted under a lease taken in `dir`, created if missing, from a mint seeded
 /// with `seed` (the high-water mark, the snapshot's highest sequence number, the start time).
-fn mint_in(dir: &Path, seed: (u64, u64, WallNs), n: usize) -> Result<Vec<ClientOrderId>, String> {
+fn mint_in(
+    dir: &Path,
+    fmt: ClientIdFormat,
+    seed: (u64, u64, WallNs),
+    n: usize,
+) -> Result<Vec<ClientOrderId>, Unminted> {
     let shown = dir.display();
-    fs::create_dir_all(dir).map_err(|e| format!("cannot create {shown}: {e}"))?;
+    fs::create_dir_all(dir).map_err(|e| Unminted::Setup(format!("cannot create {shown}: {e}")))?;
     let lease = NamespaceLease::acquire(dir, ACCOUNT, NAMESPACE);
-    let lease = lease.map_err(|e| format!("cannot mint client ids in {shown}: {e}"))?;
+    let lease =
+        lease.map_err(|e| Unminted::Setup(format!("cannot mint client ids in {shown}: {e}")))?;
     let (hwm, snapshot_max, start) = seed;
-    let mut mint = CidMint::new(lease, hwm, snapshot_max, start);
+    let mut mint = CidMint::new(lease, fmt, hwm, snapshot_max, start);
     (0..n)
-        .map(|_| mint.mint().map_err(|e| format!("cannot mint: {e}")))
+        .map(|_| mint.mint().map_err(Unminted::Refused))
         .collect()
 }
 
@@ -916,9 +946,13 @@ mod tests {
         let file =
             std::env::temp_dir().join(format!("fbc-conformance-file-{}", std::process::id()));
         fs::write(&file, b"not a directory").unwrap();
-        let err = mint_in(&file.join("under"), (0, 0, WallNs(0)), 1).unwrap_err();
+        let uuid = ClientIdFormat::Uuid;
+        let err = mint_in(&file.join("under"), uuid, (0, 0, WallNs(0)), 1).unwrap_err();
         let _ = fs::remove_file(&file);
-        assert!(err.starts_with("cannot create"), "{err}");
+        assert!(
+            matches!(&err, Unminted::Setup(why) if why.starts_with("cannot create")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -926,9 +960,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fbc-conformance-held-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let held = NamespaceLease::acquire(&dir, ACCOUNT, NAMESPACE).unwrap();
-        let err = mint_in(&dir, (0, 0, WallNs(0)), 1).unwrap_err();
+        let err = mint_in(&dir, ClientIdFormat::Uuid, (0, 0, WallNs(0)), 1).unwrap_err();
         drop(held);
         let _ = fs::remove_dir_all(&dir);
-        assert!(err.starts_with("cannot mint client ids"), "{err}");
+        assert!(
+            matches!(&err, Unminted::Setup(why) if why.starts_with("cannot mint client ids")),
+            "{err:?}"
+        );
     }
 }

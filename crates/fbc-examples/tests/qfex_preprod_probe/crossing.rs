@@ -143,7 +143,7 @@ pub(super) fn heard_err(
 pub(super) fn minted(n: usize) -> Vec<ClientOrderId> {
     let (dir, _removed) = temp_dir("stage-two-cids");
     let lease = NamespaceLease::acquire(&dir, AccountKey::new(1), Namespace::new(7)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(lease, CLIENT_ID_FORMAT, 0, 0, WallNs(0));
     (0..n).map(|_| mint.mint().unwrap()).collect()
 }
 
@@ -733,6 +733,7 @@ fn the_characters_exercised_are_named_by_class_and_the_rest_not_measured() {
         1
     );
     assert_eq!(count(&fbc_core::ClientIdFormat::Hex { len: 30 }), 2);
+    assert_eq!(count(&fbc_core::ClientIdFormat::U64), 1);
 }
 
 #[test]

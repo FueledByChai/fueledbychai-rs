@@ -70,7 +70,13 @@ fn vid(n: u8) -> VenueOrderId {
 fn ours() -> Vec<pager::Ours> {
     let (dir, _removed) = temp_dir("pages-lease");
     let lease = fbc_core::NamespaceLease::acquire(&dir, fbc_core::AccountKey::new(1), NS).unwrap();
-    let mut mint = fbc_core::CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = fbc_core::CidMint::new(
+        lease,
+        fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+        0,
+        0,
+        WallNs(0),
+    );
     let venue = [Some(vid(1)), Some(vid(2)), None];
     (pager::NAMES.into_iter().zip(venue))
         .map(|(name, venue)| pager::Ours {

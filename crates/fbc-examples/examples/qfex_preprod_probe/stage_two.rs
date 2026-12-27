@@ -401,7 +401,7 @@ pub fn alphabet(fmt: &ClientIdFormat) -> Vec<Class> {
             class("the hyphen", '-'..='-'),
         ],
         ClientIdFormat::Hex { .. } => vec![digits, class("lowercase letters a to f", 'a'..='f')],
-        ClientIdFormat::Numeric { .. } => vec![digits],
+        ClientIdFormat::Numeric { .. } | ClientIdFormat::U64 => vec![digits],
         ClientIdFormat::Alnum { charset, .. } => {
             let mut classes = vec![digits, class("lowercase letters a to z", 'a'..='z')];
             if *charset == Charset::Alphanumeric {
@@ -515,6 +515,7 @@ pub fn full_length(fmt: &ClientIdFormat) -> usize {
         ClientIdFormat::Hex { len } => usize::from(len),
         ClientIdFormat::Alnum { max_len, .. } => usize::from(max_len),
         ClientIdFormat::Numeric { max_digits } => usize::from(max_digits),
+        ClientIdFormat::U64 => 20,
     }
 }
 

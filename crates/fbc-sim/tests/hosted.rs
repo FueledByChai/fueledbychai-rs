@@ -93,7 +93,13 @@ fn cid(acct: AccountKey) -> ClientOrderId {
     let mut mints = MINTS.get_or_init(Mutex::default).lock().unwrap();
     let mint = mints.entry(acct.get()).or_insert_with(|| {
         let lease = NamespaceLease::acquire(&lease_dir(), acct, NS).unwrap();
-        CidMint::new(lease, 0, 0, WallNs(1))
+        CidMint::new(
+            lease,
+            stood_caps().exec.unwrap().order.client_id,
+            0,
+            0,
+            WallNs(1),
+        )
     });
     mint.mint().unwrap()
 }

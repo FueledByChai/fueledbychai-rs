@@ -3,8 +3,9 @@
 //!
 //! # `ids_roundtrip`
 //!
-//! The suite mints ids at both ends of the sequence space and at a realistic start time
-//! ([`ROUNDTRIP_SEEDS`]), spells each in the venue's
+//! The suite mints ids at both ends of the sequence space the venue's format carries and at a
+//! realistic start time, 2026-10-02, past the 64-bit format's first floor (decision 0197;
+//! [`roundtrip_seeds`]), spells each in the venue's
 //! [`ClientIdFormat`](fbc_core::ClientIdFormat) (`OrderCaps.client_id`) with
 //! [`encode_cid`], and reads the spelling back through the decode scope the core lends for the
 //! venue's caps: in the suite's namespace it must be that id ([`CidMatch::Ours`]), and in
@@ -44,11 +45,12 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use fbc_core::{
-    CidMatch, ClientOrderId, ExecEvent, Namespace, VenueOrderState, WallNs, decode_cid, encode_cid,
+    CidMatch, ClientIdFormat, ClientOrderId, ExecEvent, Namespace, VenueOrderState, WallNs,
+    decode_cid, encode_cid,
 };
 
 use super::frames::{self, EXT};
-use super::harness::{Harness, NAMESPACE, WALL};
+use super::harness::{Harness, NAMESPACE};
 use super::{Breach, Failure, Subject, Verdict};
 
 const ROUNDTRIP: &str = "ids_roundtrip";
@@ -66,14 +68,20 @@ const OTHER: Namespace = Namespace::new(2);
 /// How many ids the suite's mint issued before the restart.
 pub const MINTED_BEFORE: usize = 8;
 
+/// The start time of `ids_roundtrip`'s realistic mint, 2026-10-02 00:00 UTC: after 2026-01-01,
+/// where the 64-bit format's floor starts from zero (decision 0197).
+const ROUNDTRIP_START: WallNs = WallNs(1_790_899_200_000_000_000);
+
 /// The mints `ids_roundtrip` draws from: the high-water mark, the start time and how many ids
-/// each issues. The first sequence numbers, those at the fixed encode time's wall floor, and
-/// the last three a namespace can issue.
-const ROUNDTRIP_SEEDS: [(u64, WallNs, usize); 3] = [
-    (0, WallNs(0), 3),
-    (0, WALL, 3),
-    (u64::MAX - 3, WallNs(0), 3),
-];
+/// each issues. The first sequence numbers, those at [`ROUNDTRIP_START`]'s wall floor, and the
+/// last three a namespace can issue in `fmt`: nine distinct ones in a format that carries them.
+fn roundtrip_seeds(fmt: ClientIdFormat) -> [(u64, WallNs, usize); 3] {
+    [
+        (0, WallNs(0), 3),
+        (0, ROUNDTRIP_START, 3),
+        (fmt.last_seq().saturating_sub(3), WallNs(0), 3),
+    ]
+}
 
 /// Runs `ids_roundtrip` against `subject`.
 pub fn ids_roundtrip(subject: &Subject<'_>) -> Result<Verdict, Failure> {
@@ -83,7 +91,7 @@ pub fn ids_roundtrip(subject: &Subject<'_>) -> Result<Verdict, Failure> {
     };
     let fmt = exec.order.client_id;
     let mut cids = Vec::new();
-    for (hwm, start, n) in ROUNDTRIP_SEEDS {
+    for (hwm, start, n) in roundtrip_seeds(fmt) {
         cids.extend(h.cids_from(hwm, 0, start, n)?);
     }
     let mut breaches = Vec::new();
@@ -227,5 +235,36 @@ fn finish(
         Ok(Verdict::Passed { check, probed })
     } else {
         Err(Failure { check, breaches })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::harness::mint;
+    use super::*;
+
+    /// The sequence numbers `ids_roundtrip` draws in `fmt`, in the order it mints them.
+    fn drawn(fmt: ClientIdFormat) -> Vec<u64> {
+        let seeds = roundtrip_seeds(fmt).into_iter();
+        let ids = seeds.flat_map(|(hwm, start, n)| mint(fmt, hwm, 0, start, n).unwrap());
+        ids.map(|cid| cid.seq()).collect()
+    }
+
+    #[test]
+    fn the_roundtrip_seeds_draw_both_ends_and_a_real_floor_in_each_format() {
+        // The floors of 2026-10-02 00:00 UTC: its Unix milliseconds times 4096, and the seconds
+        // since 2026-01-01 times 256.
+        for (fmt, floor, last) in [
+            (ClientIdFormat::Uuid, 1_790_899_200_000 << 12, u64::MAX),
+            (ClientIdFormat::U64, 23_673_600 << 8, (1 << 38) - 1),
+        ] {
+            let seqs = drawn(fmt);
+            let mut want = vec![1, 2, 3];
+            want.extend([floor + 1, floor + 2, floor + 3]);
+            want.extend([last - 2, last - 1, last]);
+            assert_eq!(seqs, want, "{fmt:?}");
+            assert_eq!(last, fmt.last_seq());
+            assert_eq!(seqs.iter().collect::<BTreeSet<_>>().len(), 9, "{fmt:?}");
+        }
     }
 }

@@ -269,7 +269,13 @@ impl Rig {
             .start(INST_A, Leases::market(market).with_account(account))
             .unwrap();
         let lease = NamespaceLease::acquire(&dir.0, ACCT, OWN_NS).unwrap();
-        let mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+        let mint = CidMint::new(
+            lease,
+            fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+            0,
+            0,
+            WallNs(1_000_000_000),
+        );
         Rig {
             link,
             orders,

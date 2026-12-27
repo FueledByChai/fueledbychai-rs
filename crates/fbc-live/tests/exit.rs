@@ -220,7 +220,7 @@ impl NonceSource for Counting {
 fn earlier_in(ns: Namespace, n: usize) -> Vec<ClientOrderId> {
     let dir = Dir::new();
     let lease = NamespaceLease::acquire(&dir.0, ACCT, ns).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(500_000_000));
+    let mut mint = CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(500_000_000));
     (0..n).map(|_| mint.mint().unwrap()).collect()
 }
 
@@ -577,7 +577,7 @@ impl<'a> Run<'a> {
             orders: of.0,
             pusher,
             venue: Arc::clone(venue),
-            mint: CidMint::new(lease, 0, 0, WallNs(1_000_000_000)),
+            mint: CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(1_000_000_000)),
             dir,
             hold: RateHold::new(WAIT).unwrap(),
             control: Some(of.1),

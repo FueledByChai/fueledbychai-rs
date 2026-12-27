@@ -307,7 +307,9 @@ impl OrderRef {
 /// What a client id read off the wire turned out to be.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum CidMatch {
-    /// One of ours: canonical, and minted in our namespace.
+    /// One of ours: canonical, and minted in our namespace; in
+    /// [`ClientIdFormat::U64`](crate::ClientIdFormat::U64), whose check is weak, about one random
+    /// id in 34 million of its range reads so too (decision 0197).
     Ours(ClientOrderId),
     /// Canonical, but minted in another namespace (another engine instance on the account).
     Foreign(Namespace),
@@ -337,7 +339,8 @@ pub enum IdError {
     },
     /// A formatted id, such as a UUID, does not match its required wire shape.
     InvalidFormat,
-    /// The namespace has issued its last sequence number.
+    /// The namespace has no sequence number left that its client-id format carries, or the id's
+    /// is past the last one the format carries, as one minted under another format may be.
     Exhausted,
 }
 
@@ -356,7 +359,10 @@ impl fmt::Display for IdError {
                 )
             }
             IdError::InvalidFormat => f.write_str("the venue id has an invalid format"),
-            IdError::Exhausted => f.write_str("the namespace has no sequence numbers left"),
+            IdError::Exhausted => f.write_str(
+                "no sequence number fits: the namespace is spent, or the id's is past the last \
+                 its format carries",
+            ),
         }
     }
 }
@@ -470,7 +476,8 @@ mod tests {
             ),
             (IdError::Empty, "empty"),
             (IdError::TooLong { len: 97, max: 96 }, "97 bytes"),
-            (IdError::Exhausted, "no sequence numbers left"),
+            (IdError::Exhausted, "the namespace is spent"),
+            (IdError::Exhausted, "past the last its format carries"),
         ];
         for (err, text) in cases {
             assert!(err.to_string().contains(text), "{err}");

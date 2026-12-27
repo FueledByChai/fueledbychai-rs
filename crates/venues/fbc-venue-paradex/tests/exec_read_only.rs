@@ -853,7 +853,15 @@ fn every_command() -> Vec<VenueCommand> {
     fs::create_dir_all(&dir).unwrap();
     let account = fbc_core::AccountKey::new(5);
     let lease = NamespaceLease::acquire(&dir, account, OWN).unwrap();
-    let cid: ClientOrderId = CidMint::new(lease, 0, 0, WallNs(0)).mint().unwrap();
+    let cid: ClientOrderId = CidMint::new(
+        lease,
+        fbc_venue_paradex::exec::exec_caps().order.client_id,
+        0,
+        0,
+        WallNs(0),
+    )
+    .mint()
+    .unwrap();
     let _ = fs::remove_dir_all(&dir);
     let qty = Lots::new(10).unwrap();
     let px = Ticks(1_000_000);

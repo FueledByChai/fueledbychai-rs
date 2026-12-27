@@ -578,7 +578,7 @@ fn play(caps: OrderCaps, venue: Venue, scenario: impl AsyncFnOnce(&mut Run)) {
             orders: session.orders(),
             pusher,
             venue,
-            mint: CidMint::new(lease, 0, 0, WallNs(1_000_000_000)),
+            mint: CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(1_000_000_000)),
             dir,
         };
         let driven = async {
@@ -926,7 +926,7 @@ fn never_run(caps: OrderCaps) -> NeverRun {
     }
     start(&mut link, &dir);
     let lease = NamespaceLease::acquire(&dir.0, ACCT, OWN_NS).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(1_000_000_000));
     let cids = [mint.mint().unwrap(), mint.mint().unwrap()];
     for (n, cid) in (10u64..).zip(cids) {
         let cmd = link.reg().place(new_order(cid)).unwrap();
@@ -1440,7 +1440,7 @@ fn an_acknowledged_unprotected_query_never_answered_is_dropped_after_the_intent_
     let orders = session.orders();
     link.attach(session.orders(), ACCT);
     let lease = NamespaceLease::acquire(&dir.0, ACCT, OWN_NS).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(1_000_000_000));
     let cids = [mint.mint().unwrap(), mint.mint().unwrap()];
     let before = link.now().unwrap().0;
     link.on_unprotected(&[earlier_runs(cids[0], "V-8"), earlier_runs(cids[1], "V-9")]);

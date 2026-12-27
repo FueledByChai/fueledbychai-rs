@@ -2043,7 +2043,13 @@ impl Driver {
                 ),
             );
         }
-        self.mint = Some(CidMint::new(ns_lease, persisted, ours_max, wall_now()));
+        self.mint = Some(CidMint::new(
+            ns_lease,
+            self.link.borrow().caps().client_id,
+            persisted,
+            ours_max,
+            wall_now(),
+        ));
         self.sweep("START").await?;
         self.swept = self.epochs;
         self.cycles().await

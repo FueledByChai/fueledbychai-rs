@@ -413,6 +413,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     `PathStamps`, whose marks reach the runtime's `PathRecorder` and give back no time (0034).
     It re-exports `rust_decimal::Decimal`, which its API hands out, so a crate depending on it
     names the type with no dependency of its own (0155 item 1).
+    `CidMint::new` takes the venue's declared `ClientIdFormat` and mints no seq past the last one
+    that format carries (`ClientIdFormat::last_seq`, `IdError::Exhausted`); `ClientIdFormat::U64`,
+    for a venue whose client id is a 64-bit number, holds a 38-bit seq, its floor the seconds since
+    2026-01-01 UTC times 256, so a namespace stays with one format and a lost high-water mark can
+    repeat ids (0197, `tests/client_ids.rs`, its properties on proptest, 0037).
     A spec states `signing: Option<SigningParams>` (`AssetDecimals { underlying, settlement }`,
     its contract id kept in `native_id`) and `sessions: Option<SessionCalendar>`
     (`src/calendar.rs`: an earliest open, a close that never reopens, dated `ClosedWindow`s (a

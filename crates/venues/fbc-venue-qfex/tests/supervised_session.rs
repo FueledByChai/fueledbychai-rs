@@ -2077,7 +2077,13 @@ async fn a_reconnecting_session_places_again_after_a_drop_holding_the_position_s
     let pacing = ReconnectPacing::new(wait, wait, 5, day, Duration::from_secs(10)).unwrap();
     let (mut session, control, orders, run, acct) = open_session(&cfg, Some(pacing));
     let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let mut mint = CidMint::new(
+        ns,
+        fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+        0,
+        0,
+        WallNs(1_760_000_000_000_000_000),
+    );
     let order = Qfex.caps(&cfg).unwrap().exec.unwrap().order;
     let glue = Rc::clone(&run.glue);
     let quote = |cid: ClientOrderId| {
@@ -2200,7 +2206,13 @@ async fn a_balance_refused_or_unreadable_costs_a_session_nothing() {
         let cfg = session_cfg(&server, PRODUCTION_RECONNECTING);
         let (mut session, control, orders, link, acct) = linked(&cfg);
         let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-        let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+        let mut mint = CidMint::new(
+            ns,
+            fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+            0,
+            0,
+            WallNs(1_760_000_000_000_000_000),
+        );
         let cid = mint.mint().unwrap();
         let mut control = Some(control);
         let script = async {
@@ -2259,7 +2271,13 @@ async fn a_venue_that_closes_after(answer: Vec<String>) {
     let pacing = ReconnectPacing::new(wait, wait, 5, day, Duration::from_secs(10)).unwrap();
     let (mut session, control, orders, link, acct) = linked_paced(&cfg, Some(pacing), |link| link);
     let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let mut mint = CidMint::new(
+        ns,
+        fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+        0,
+        0,
+        WallNs(1_760_000_000_000_000_000),
+    );
     let cid = mint.mint().unwrap();
     let mut control = Some(control);
     let asked = |conn: usize| {
@@ -2474,7 +2492,13 @@ async fn a_rehearsal_seeds_flat_starts_flattens_and_kills_with_no_hand_seed() {
     assert_eq!(before.err(), Some(ArmRefusal::PositionUnknown(xmpl)));
 
     let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let mut mint = CidMint::new(
+        ns,
+        fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+        0,
+        0,
+        WallNs(1_760_000_000_000_000_000),
+    );
     let cids: Vec<ClientOrderId> = (0..3).map(|_| mint.mint().unwrap()).collect();
     let glue = Rc::clone(&run.glue);
     let terminal = |cid: ClientOrderId| {
@@ -2650,7 +2674,13 @@ async fn a_quote_refused_for_the_price_band_ends_and_the_next_one_goes_out_on_th
         let cfg = session_cfg(&server, PRODUCTION_SUPERVISED);
         let (mut session, control, orders, run, acct) = open_session(&cfg, None);
         let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-        let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+        let mut mint = CidMint::new(
+            ns,
+            fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+            0,
+            0,
+            WallNs(1_760_000_000_000_000_000),
+        );
         let (first, second) = (mint.mint().unwrap(), mint.mint().unwrap());
         let glue = Rc::clone(&run.glue);
         let outcomes = |rpc: RpcId| -> Vec<SubmitOutcome> {
@@ -2886,7 +2916,13 @@ async fn a_refusal_of_a_place_made_final_is_told_once_and_its_order_rests_on() {
         let cfg = session_cfg(&server, PRODUCTION_SUPERVISED);
         let (mut session, control, orders, link, acct) = linked(&cfg);
         let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-        let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+        let mut mint = CidMint::new(
+            ns,
+            fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+            0,
+            0,
+            WallNs(1_760_000_000_000_000_000),
+        );
         let cid = mint.mint().unwrap();
         let mut control = Some(control);
         let script = async {
@@ -3044,7 +3080,13 @@ async fn the_ladder_queries(what: &str, left: &'static str) {
     let cfg = session_cfg(&server, PRODUCTION_SUPERVISED);
     let (mut session, control, orders, link, acct) = linked(&cfg);
     let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let mut mint = CidMint::new(
+        ns,
+        fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+        0,
+        0,
+        WallNs(1_760_000_000_000_000_000),
+    );
     let (first, second) = (mint.mint().unwrap(), mint.mint().unwrap());
     let mut control = Some(control);
     // Waits for `rpc`'s answers, `want`, with the first epoch still open.
@@ -3192,7 +3234,13 @@ async fn fbc_oms_keeps_an_orders_total_and_what_rests_of_it_through_its_partial_
         let cfg = session_cfg(&server, mode);
         let (mut session, control, orders, link, acct) = linked(&cfg);
         let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-        let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+        let mut mint = CidMint::new(
+            ns,
+            fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+            0,
+            0,
+            WallNs(1_760_000_000_000_000_000),
+        );
         let cid = mint.mint().unwrap();
         let mut control = Some(control);
         let script = async {
@@ -3340,7 +3388,13 @@ async fn a_crossing_quote_a_venue_cancel_and_two_cancels_of_one_order_reach_the_
     let writer = drain.spawn(writer).unwrap();
 
     let ns = NamespaceLease::acquire(&dir.0, acct, NS).unwrap();
-    let mut mint = CidMint::new(ns, 0, 0, WallNs(1_760_000_000_000_000_000));
+    let mut mint = CidMint::new(
+        ns,
+        fbc_venue_qfex::exec::CLIENT_ID_FORMAT,
+        0,
+        0,
+        WallNs(1_760_000_000_000_000_000),
+    );
     let quotes: Vec<ClientOrderId> = (0..3).map(|_| mint.mint().unwrap()).collect();
     let [rests, crosses, taken] = quotes[..] else {
         unreachable!()

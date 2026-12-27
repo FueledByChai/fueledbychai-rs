@@ -43,7 +43,13 @@ fn a_cancel_of_ours_covers_its_orders_only_once_the_session_reports_it_sent() {
     // ours still covers stays covered.
     let lease =
         NamespaceLease::acquire(&lease_dir(), AccountKey::new(1), Namespace::new(1)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+    let mut mint = CidMint::new(
+        lease,
+        fbc_conformance::toy::caps().exec.unwrap().order.client_id,
+        0,
+        0,
+        WallNs(1_000_000_000),
+    );
     let mut cid = || mint.mint().unwrap();
     let (a, b, c) = (cid(), cid(), cid());
     let mut covered = link::Coverage::default();

@@ -982,9 +982,9 @@ fn play(plan: Plan) -> Played {
                 reg: other_reg,
                 orders: other.orders(),
                 // From a later floor, so no client id of theirs is one of ours.
-                mint: CidMint::new(theirs, 0, 0, WallNs(2_000_000_000)),
+                mint: CidMint::new(theirs, order_caps().client_id, 0, 0, WallNs(2_000_000_000)),
             },
-            mint: CidMint::new(ours, 0, 0, WallNs(1_000_000_000)),
+            mint: CidMint::new(ours, order_caps().client_id, 0, 0, WallNs(1_000_000_000)),
             dir: dir.0.clone(),
         };
         let mut host = ShardHost::new(clock.clone());

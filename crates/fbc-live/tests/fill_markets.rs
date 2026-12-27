@@ -402,7 +402,7 @@ impl Rig {
         });
         let orders = session.0.orders();
         let lease = NamespaceLease::acquire(&dir.0, ACCT, OWN_NS).unwrap();
-        let mint = CidMint::new(lease, 0, 0, WallNs(1_000_000_000));
+        let mint = CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(1_000_000_000));
         let mut rig = Rig {
             link: link_over(registry()),
             orders,

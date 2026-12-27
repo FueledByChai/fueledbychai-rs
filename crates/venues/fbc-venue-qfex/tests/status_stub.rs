@@ -346,7 +346,7 @@ fn quoted(status: TradingStatus) -> Quoted {
     let lease = MarketLease::acquire(&dir, "synthetic", &account, &symbol).unwrap();
     reg.start(AAPL, Leases::market(lease)).unwrap();
     let lease = NamespaceLease::acquire(&dir, AccountKey::new(n), Namespace::new(n)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(lease, caps.client_id, 0, 0, WallNs(0));
     let config = PlannerConfig::new(Bps(2.0), lots(2), Duration::ZERO).unwrap();
     let mut planner = ExecutionPlanner::new(config);
     let mut pass = |book: &DesiredBook, reg: &mut Registry, status, now| {

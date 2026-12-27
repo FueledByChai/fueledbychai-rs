@@ -780,6 +780,7 @@ fn the_client_ids_full_length_is_the_formats_and_ack_latency_is_judged_against_t
     assert_eq!(stage_two::full_length(&alnum), 32);
     let numeric = ClientIdFormat::Numeric { max_digits: 19 };
     assert_eq!(stage_two::full_length(&numeric), 19);
+    assert_eq!(stage_two::full_length(&ClientIdFormat::U64), 20);
     let length = |sent, full, echoed| FullLength {
         length: 36,
         sent,

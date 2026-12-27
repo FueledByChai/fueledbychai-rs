@@ -389,7 +389,7 @@ fn a_planner_refuses_a_registry_an_authorization_bound_to_another_account() {
     let mut reg = registry();
     open(&mut reg, OTHER_ACCT, buy(1), "a");
     let lease = NamespaceLease::acquire(&common::lease_dir(), ACCT, Namespace::new(950)).unwrap();
-    let mut mint = CidMint::new(lease, 0, 0, WallNs(0));
+    let mut mint = CidMint::new(lease, order_caps().client_id, 0, 0, WallNs(0));
     let mut p = ExecutionPlanner::new(
         PlannerConfig::new(Bps(2.0), lots(2), Duration::from_millis(100)).unwrap(),
     );

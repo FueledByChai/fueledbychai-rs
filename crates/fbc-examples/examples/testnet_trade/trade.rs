@@ -1940,7 +1940,13 @@ impl Driver {
         // waits between the audit and the place.
         // The mint, floored by the mark kept from earlier runs, the highest of our ids the
         // resync shows, and the wall clock.
-        let mut mint = CidMint::new(ns_lease, persisted, ours_max, wall_now());
+        let mut mint = CidMint::new(
+            ns_lease,
+            self.link.borrow().caps().client_id,
+            persisted,
+            ours_max,
+            wall_now(),
+        );
         let cid = match mint.mint() {
             Ok(cid) => cid,
             Err(e) => {
