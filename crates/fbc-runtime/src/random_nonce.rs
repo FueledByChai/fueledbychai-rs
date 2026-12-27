@@ -25,9 +25,13 @@
 //! they are harmless, it is by the venue's rule, not by the odds.
 //!
 //! GRVT's trading page says that the same payload under the same nonce has the same signature,
-//! and that it takes such a payload as a duplicate and ignores it. It does not say what it does
-//! with a different payload under a used nonce. That this one changes nothing is a reading of
-//! that page, not yet shown on the venue. It rests on two things a codec must keep:
+//! and that it takes such a payload as a duplicate and ignores it. No page read says what it does
+//! with an order of a different payload under a used nonce. The one rule they state against reuse
+//! is for another signed message: a wallet login's address and nonce pair "can only be used once"
+//! (the same page's Authentication section, and <https://api-docs.grvt.io/>). That login is not
+//! used here (decision 0194) and the rule is not said of an order, but it is a reason for doubt.
+//! That a repeat changes nothing for an order is therefore a reading of the duplicate rule, not
+//! yet shown on the venue. It rests on two things a codec must keep:
 //!
 //! - The expiry it signs is the encode's wall time plus a fixed length, to the nanosecond and
 //!   never rounded, so an order signed again after a restart is a different payload. That an
