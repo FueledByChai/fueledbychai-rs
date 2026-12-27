@@ -18,6 +18,9 @@ use fbc_live::link;
 #[allow(dead_code)]
 #[path = "../md_watch/monaco.rs"]
 mod monaco;
+#[allow(dead_code)]
+#[path = "../md_watch/read.rs"]
+mod read;
 mod reads;
 mod report;
 mod run;

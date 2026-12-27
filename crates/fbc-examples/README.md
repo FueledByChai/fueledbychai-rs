@@ -7,7 +7,7 @@ program's flags.
 
 | Program | What it does |
 | --- | --- |
-| `md_watch` | Prints live Paradex, Binance USD-M, Hibachi and Monaco touches and books through fbc-runtime. No orders, no credentials. See below. |
+| `md_watch` | Prints live Paradex, Binance USD-M, Hibachi, Monaco and GRVT touches and books through fbc-runtime. No orders, no credentials. See below. |
 | `testnet_trade` | Paradex TESTNET only: places one post-only order well away from the touch through fbc-oms, cancels it, Stops, drains its session and audits after it (FBC-x69b; FBC-s3p2, decision 0169). |
 | `testnet_quote` | A plumbing test, not a strategy: keeps one post-only order a side a fixed offset behind the touch through fbc-oms's execution planner, cancel-and-replace only, until Ctrl-C, `--duration` or `--cycles`, then Stops (FBC-elg7). Paradex TESTNET, or with `--mainnet` a supervised short session on Paradex MAINNET (FBC-tyft). See below. |
 | `paradex_testnet_acceptance` | Paradex TESTNET only: FBC-8xr's acceptance run. It writes the evidence report that the snapshot-trust decision (FBC-2f7w) cites (FBC-xji8). |
@@ -24,13 +24,15 @@ the time the runtime stamped the input that brought it (a frame's or an HTTP ans
 time, the instant a codec's timer fired, or, for a `stale` line, the instant the runtime's
 silence alarm went off), and a
 `MARKET`, `COUNTS`, `RECONNECT` or `CLOSED` line, which no input carries, by the time md_watch
-printed it. Nothing in the repository runs it against a venue: its test (`tests/md_watch.rs`)
-drives each venue's wiring against the conformance stub on 127.0.0.1 with hand-built frames.
+printed it, as is the `STATUS` line of a GRVT market's listed status, printed at the start. Nothing
+in the repository runs it against a venue: its test (`tests/md_watch.rs`) drives each venue's wiring
+against the conformance stub on 127.0.0.1 with hand-built frames.
 
 ```text
 cargo run -p fbc-examples --example md_watch -- --paradex BTC-USD-PERP --binance BTCUSDT
 cargo run -p fbc-examples --example md_watch -- --hibachi ETH/USDT-P --binance ETHUSDT
 cargo run -p fbc-examples --example md_watch -- --monaco BTC/USDC --top 5
+cargo run -p fbc-examples --example md_watch -- --grvt BTC_USDT_Perp --top 5
 ```
 
 **Hibachi** (FBC-9o7e). `--hibachi <SYMBOL>` first reads the contract from
@@ -79,7 +81,8 @@ connection number after the socket's, and its end prints a `CLOSED` line of its 
 
 `COUNTS` prints what the market-data codec counted on the `/ws/market` connection (decision
 0129): each kind as it is first counted, and all of them before each of that connection's
-`RECONNECT` or `CLOSED` lines, `none` when it counted nothing. The defaults are
+`RECONNECT` or `CLOSED` lines, `none` when it counted nothing. `refused_frames` beside them is
+md_watch's own count of the frames the codec refused as not what it reads. The defaults are
 `--hibachi-rest https://data-api.hibachi.xyz`, `--hibachi-ws wss://data-api.hibachi.xyz`,
 `--hibachi-timeout 5000`, `--hibachi-depth 15`, `--hibachi-retry 2000`, `--hibachi-status 60`
 and `--hibachi-auction-halt 900`; the orderbook is subscribed at the contract's quote grid unless
@@ -182,6 +185,48 @@ The defaults are `--monaco-rest https://apimonaco.xyz`, `--monaco-ws wss://ws.ap
 it against Monaco yet: its test drives the wiring against the conformance stub with the
 hand-built frames of `fixtures/monaco/md/`, so the owner's first run is its first against the
 venue, and what it shows stays in the owner's private notes (decisions 0001, 0009).
+
+**GRVT** (FBC-127k). `--grvt <SYMBOL>` first reads the market from
+`POST /full/v1/all_instruments` on `--grvt-rest` through `fbc-venue-grvt`'s discovery, a public
+request with no credential: its tick, step and listed status, so nothing is decoded on a grid of
+md_watch's own. A symbol the read keeps no perpetual under (none listed, delisted, or off the order
+book) is refused by name before anything connects. Then it subscribes the market's `v1.mini.d`,
+`v1.trade` and `v1.book.d` streams on `/ws/full` of `--grvt-ws`, the codec adding the `v1.ticker.d`
+stream its trading status comes from, and prints:
+
+- `TOUCH grvt <symbol> mini.d`: the venue's own touch, as each frame leaves it.
+- `BOOK grvt <symbol> book.d`: the book's touch and, with `--top`, its best levels. A lost frame,
+  or one that would leave the book crossed, prints `HEALTH grvt <symbol> book.d gap`; the codec
+  subscribes the stream again and the next snapshot heals the book. md_watch sets
+  `grvt.resubscribe_wait` to 2 s: a stream whose snapshot has not come by then is asked for again
+  or reconnected, as the codec decides.
+- `TRADE grvt <symbol>`: each live trade on the order book, the side the taker's. The past trades
+  GRVT sends first on every connection, and trades agreed off the book, are counted and never
+  printed.
+- `STATUS grvt <symbol> <status>`: the market's trading status each time it changes. A market
+  listed but not trading is watched all the same: its listed status is printed right after the
+  first line, since GRVT may send nothing else of it, and again only once its ticker states
+  another.
+- `COUNTS grvt <symbol> ...`: what the codec counted on this connection, as for Hibachi. `answers`
+  (one for each of the four streams) and `past_trades` are expected; `refused_frames`, a gap, a
+  failure or a resubscribe is worth a look.
+
+**A market GRVT sends nothing of.** GRVT may answer for a market that is not trading and send no
+snapshot. Its listed status is printed at the start; then, about every 4 s for as long as md_watch
+runs, the codec's 2 s wait runs out twice: at the first it asks for the streams again
+(`HEALTH ... book.d gap`, and `trades gap` when GRVT had announced past trades, then `COUNTS` with
+`resubscribes`), at the second for a reconnect (`COUNTS` with `reconnects 1`, then `RECONNECT`). The
+codec reports the market halted on each connection too, since no ticker states its status, so
+`STATUS ... halted` is printed as well, but not the first time for a market listed as halted. It is
+the market that is silent, not md_watch that is broken. md_watch watches one GRVT market, but a
+program of yours that subscribes several on one connection has them all reconnect with it.
+
+Once the snapshots have come, a connection silent for 60 s is reported stale and reconnected: GRVT
+documents no keepalive. No proxy is used unless `--socks5` names one. The defaults are
+`--grvt-rest https://market-data.grvt.io`, `--grvt-ws wss://market-data.grvt.io` (production; the
+testnet is `https://market-data.testnet.grvt.io` and `wss://market-data.testnet.grvt.io`) and
+`--grvt-timeout 5000`. Its test drives the wiring against the conformance stub with the hand-built
+frames of `fixtures/grvt/md/`.
 
 ## mainnet_smoke
 

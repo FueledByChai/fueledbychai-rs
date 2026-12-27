@@ -10,25 +10,17 @@
 //! very sign the owner's first run reads as the venue ignoring the subscription's fields.
 //!
 //! What the codec counts (a frame whose `granularity` or `depth` is not the subscription's, an
-//! `ask_bid_price` frame with no sizes) reaches a consumer only through the concrete
-//! [`HibachiMd`] (decision 0129, item 10), while the runtime holds each codec as a
-//! `Box<dyn MdCodec>`. So md_watch hands the runtime [`Counting`], `Hibachi` itself in every call
-//! but `md_codec`, whose socket codec copies its counts into a [`Tally`] md_watch reads after each
-//! call. Hibachi's plan also has a status poll (decision 0130), whose codec md_watch takes as
-//! `Hibachi` builds it: its trading statuses reach md_watch as `MdEvent::Status`.
+//! `ask_bid_price` frame with no sizes) md_watch prints through [`Counting`] (`counting.rs`).
+//! Hibachi's plan also has a status poll (decision 0130), whose codec md_watch takes as `Hibachi`
+//! builds it: its trading statuses reach md_watch as `MdEvent::Status`.
 
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fbc_core::{
-    AccountSummary, AliasTable, AssetKey, ConfigError, ConnKey, DecodeError, DecodeScope, Effect,
-    Effects, EndpointPlan, ExecCodec, ExecEndpoint, FieldSpec, HttpAnswer, HttpFailure, HttpMethod,
-    HttpPlan, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentResolver,
-    InstrumentSpec, InstrumentSpecDraft, Keepalive, Listing, MdCodec, MdSink, MdTransport, MonoNs,
-    RawFrame, Secrets, SessionCalendar, SpecTable, Subscription, SymbolError, TimerTag,
-    TradingStatus, UnderlyingId, VenueCaps, VenueConfig, VenueError, VenueFactory, VenueId, WallNs,
-    dispatch_market_data,
+    AliasTable, ConnKey, Effect, HttpAnswer, HttpMethod, HttpPlan, HttpResponse, HttpTag,
+    InstrumentId, InstrumentResolver, InstrumentSpec, InstrumentSpecDraft, Listing,
+    SessionCalendar, StreamId, TradingStatus, UnderlyingId, VenueCaps, VenueConfig, VenueFactory,
+    VenueId, WallNs, dispatch_market_data,
 };
 use fbc_runtime::http::{Bytes, Method, Request};
 use fbc_runtime::{Connector, RateLimiter};
@@ -39,6 +31,7 @@ use fbc_venue_hibachi::{
 use rust_decimal::Decimal;
 
 use crate::args::HibachiOpts;
+use crate::counting::Counts;
 use crate::watch::now;
 
 /// The Hibachi configuration from the command line: its two origins, the REST read's timeout,
@@ -60,190 +53,24 @@ pub fn config(opts: &HibachiOpts) -> VenueConfig {
     cfg
 }
 
-/// The counts of the current connection's codec, as its last call left them; set back to
-/// none when md_watch prints them at the connection's end ([`Tally::take`]), and by the next
-/// connection's codec.
-#[derive(Clone, Default)]
-pub struct Tally(Arc<Mutex<HibachiMdCounts>>);
+/// `Hibachi`, its socket codec's counts kept in a tally: the status poll's codec (decision 0130)
+/// is taken as `Hibachi` builds it.
+pub type Counting = crate::counting::Counting<HibachiMd>;
 
-impl Tally {
-    fn lock(&self) -> MutexGuard<'_, HibachiMdCounts> {
-        // A poisoned lock still holds a usable count: nothing panics while holding it.
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+impl Counts for HibachiMd {
+    const VENUE: &'static dyn VenueFactory = &Hibachi;
+
+    fn build(stream: StreamId, cfg: &VenueConfig) -> HibachiMd {
+        HibachiMd::new(stream, cfg)
     }
 
-    /// The counts now.
-    pub fn get(&self) -> HibachiMdCounts {
-        *self.lock()
-    }
-
-    /// The counts now, leaving none.
-    pub fn take(&self) -> HibachiMdCounts {
-        std::mem::take(&mut *self.lock())
-    }
-
-    /// Sets the counts: the current codec's, after each of its calls.
-    pub fn set(&self, counts: HibachiMdCounts) {
-        *self.lock() = counts;
+    fn counters(&self) -> Vec<(&'static str, u64)> {
+        named(self.counts())
     }
 }
 
-/// `Hibachi`, its codecs' counts kept in a [`Tally`].
-pub struct Counting {
-    pub tally: Tally,
-}
-
-impl Counting {
-    /// A factory the runtime can hold, which takes a `'static` one: leaked, once per run.
-    pub fn leaked() -> &'static Counting {
-        Box::leak(Box::new(Counting {
-            tally: Tally::default(),
-        }))
-    }
-}
-
-impl VenueFactory for Counting {
-    fn id(&self) -> &'static str {
-        Hibachi.id()
-    }
-
-    fn config_schema(&self) -> &'static [FieldSpec] {
-        Hibachi.config_schema()
-    }
-
-    fn caps(&self, cfg: &VenueConfig) -> Result<VenueCaps, ConfigError> {
-        Hibachi.caps(cfg)
-    }
-
-    fn parse_fbc_common_symbol(&self, s: &str) -> Result<AssetKey, SymbolError> {
-        Hibachi.parse_fbc_common_symbol(s)
-    }
-
-    fn discover(
-        &self,
-        cfg: &VenueConfig,
-    ) -> Result<HttpPlan<Vec<InstrumentSpecDraft>>, VenueError> {
-        Hibachi.discover(cfg)
-    }
-
-    fn plan_md(
-        &self,
-        cfg: &VenueConfig,
-        specs: &SpecTable,
-        subs: &BTreeSet<Subscription>,
-    ) -> Result<Vec<EndpointPlan>, VenueError> {
-        Hibachi.plan_md(cfg, specs, subs)
-    }
-
-    /// `Hibachi`'s codec, as `Hibachi::md_codec` builds it: the status poll's (decision 0130)
-    /// as it is, and the socket's with its counts copied out after every call; a new
-    /// connection's socket codec starts the tally from none.
-    fn md_codec(&self, cfg: &VenueConfig, ep: &EndpointPlan) -> Box<dyn MdCodec> {
-        if let MdTransport::Poll { .. } = ep.transport {
-            return Hibachi.md_codec(cfg, ep);
-        }
-        self.tally.set(HibachiMdCounts::default());
-        Box::new(Counted {
-            inner: HibachiMd::new(ep.stream, cfg),
-            tally: self.tally.clone(),
-        })
-    }
-
-    fn plan_exec(&self, cfg: &VenueConfig) -> Result<Vec<ExecEndpoint>, VenueError> {
-        Hibachi.plan_exec(cfg)
-    }
-
-    fn exec_codec(
-        &self,
-        cfg: &VenueConfig,
-        creds: Secrets,
-    ) -> Option<Result<Box<dyn ExecCodec>, VenueError>> {
-        Hibachi.exec_codec(cfg, creds)
-    }
-
-    fn test_connection(
-        &self,
-        cfg: &VenueConfig,
-        creds: Secrets,
-    ) -> Option<Result<HttpPlan<AccountSummary>, VenueError>> {
-        Hibachi.test_connection(cfg, creds)
-    }
-}
-
-/// A [`HibachiMd`] whose counts are copied into its [`Tally`] after each call.
-struct Counted {
-    inner: HibachiMd,
-    tally: Tally,
-}
-
-impl Counted {
-    fn copied<R>(&mut self, call: impl FnOnce(&mut HibachiMd) -> R) -> R {
-        let r = call(&mut self.inner);
-        self.tally.set(self.inner.counts());
-        r
-    }
-}
-
-impl MdCodec for Counted {
-    fn on_open(&mut self, fx: &mut Effects) {
-        self.copied(|c| c.on_open(fx));
-    }
-
-    fn subscribe(
-        &mut self,
-        add: &[Subscription],
-        remove: &[Subscription],
-        specs: &SpecTable,
-        fx: &mut Effects,
-    ) -> Result<(), VenueError> {
-        self.copied(|c| c.subscribe(add, remove, specs, fx))
-    }
-
-    fn on_frame(
-        &mut self,
-        f: RawFrame<'_>,
-        scope: &DecodeScope<'_>,
-        specs: &SpecTable,
-        sink: &mut dyn MdSink,
-        fx: &mut Effects,
-    ) -> Result<(), DecodeError> {
-        self.copied(|c| c.on_frame(f, scope, specs, sink, fx))
-    }
-
-    fn on_http(
-        &mut self,
-        tag: HttpTag,
-        resp: Result<HttpResponse<'_>, HttpFailure>,
-        scope: &DecodeScope<'_>,
-        specs: &SpecTable,
-        sink: &mut dyn MdSink,
-        fx: &mut Effects,
-    ) -> Result<(), DecodeError> {
-        self.copied(|c| c.on_http(tag, resp, scope, specs, sink, fx))
-    }
-
-    fn on_timer(
-        &mut self,
-        tag: TimerTag,
-        now: MonoNs,
-        wall: WallNs,
-        sink: &mut dyn MdSink,
-        fx: &mut Effects,
-    ) {
-        self.copied(|c| c.on_timer(tag, now, wall, sink, fx));
-    }
-
-    fn keepalive(&self) -> Option<Keepalive> {
-        self.inner.keepalive()
-    }
-
-    fn redact_inbound(&self, input: Inbound<'_>) -> InboundSpans {
-        self.inner.redact_inbound(input)
-    }
-}
-
-/// Each counter that is not zero, by its name in [`HibachiMdCounts`], in its order there.
-pub fn counted(c: &HibachiMdCounts) -> Vec<(&'static str, u64)> {
+/// Every counter of `counts` under its own name, in the codec's order.
+pub fn named(counts: HibachiMdCounts) -> Vec<(&'static str, u64)> {
     // Every field named, so a counter the codec adds fails to compile here until it is printed.
     let HibachiMdCounts {
         null_sides,
@@ -262,8 +89,8 @@ pub fn counted(c: &HibachiMdCounts) -> Vec<(&'static str, u64)> {
         malformed_touches,
         acks,
         unsubscribed_frames,
-    } = *c;
-    [
+    } = counts;
+    vec![
         ("null_sides", null_sides),
         ("malformed_books", malformed_books),
         ("param_mismatches", param_mismatches),
@@ -281,29 +108,6 @@ pub fn counted(c: &HibachiMdCounts) -> Vec<(&'static str, u64)> {
         ("acks", acks),
         ("unsubscribed_frames", unsubscribed_frames),
     ]
-    .into_iter()
-    .filter(|(_, n)| *n > 0)
-    .collect()
-}
-
-/// `<counter> <n> ...`, or `none`.
-pub fn counts_text(c: &HibachiMdCounts) -> String {
-    let named = counted(c);
-    if named.is_empty() {
-        return "none".to_owned();
-    }
-    let parts: Vec<String> = named
-        .iter()
-        .map(|(name, n)| format!("{name} {n}"))
-        .collect();
-    parts.join(" ")
-}
-
-/// Whether `now` counts a counter that `shown` had at zero: a kind of thing the codec had not
-/// counted before on this connection.
-pub fn newly_counted(shown: &HibachiMdCounts, now: &HibachiMdCounts) -> bool {
-    let before: Vec<&str> = counted(shown).into_iter().map(|(name, _)| name).collect();
-    counted(now).iter().any(|(name, _)| !before.contains(name))
 }
 
 /// What the contract's read said of its state: its trading status, and the session calendar

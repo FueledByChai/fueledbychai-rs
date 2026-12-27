@@ -15,6 +15,9 @@ use fbc_live::link;
 #[allow(dead_code)]
 #[path = "../examples/md_watch/monaco.rs"]
 mod monaco;
+#[allow(dead_code)]
+#[path = "../examples/md_watch/read.rs"]
+mod read;
 #[path = "../examples/monaco_testnet/reads.rs"]
 mod reads;
 #[path = "../examples/monaco_testnet/report.rs"]

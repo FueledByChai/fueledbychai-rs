@@ -6,8 +6,8 @@ use rust_decimal::Decimal;
 
 /// The help text `--help` prints.
 pub const USAGE: &str = "\
-md_watch: prints live Paradex, Binance USD-M, Hibachi and Monaco touches and top-of-book
-through fbc-runtime. It never sends an order and never reads a credential.
+md_watch: prints live Paradex, Binance USD-M, Hibachi, Monaco and GRVT touches and
+top-of-book through fbc-runtime. It never sends an order and never reads a credential.
 
 Usage: cargo run -p fbc-examples --example md_watch -- [OPTIONS]
 
@@ -15,6 +15,7 @@ Examples:
   cargo run -p fbc-examples --example md_watch -- --paradex BTC-USD-PERP --binance BTCUSDT
   cargo run -p fbc-examples --example md_watch -- --hibachi ETH/USDT-P --binance ETHUSDT
   cargo run -p fbc-examples --example md_watch -- --monaco BTC/USDC --top 5
+  cargo run -p fbc-examples --example md_watch -- --grvt BTC_USDT_Perp --top 5
 
 Markets (at least one):
   --paradex <MARKET>      Paradex market, e.g. BTC-USD-PERP: its bbo, trades and deltas book
@@ -27,6 +28,10 @@ Markets (at least one):
                           from the public /ws feed, and its trading status; its pair id, tick
                           and step are read first from GET /api/v1/market/pairs on
                           --monaco-rest
+  --grvt <SYMBOL>         GRVT perpetual, e.g. BTC_USDT_Perp: its v1.mini.d touch, trades and
+                          v1.book.d book from the public /ws/full feed, and its trading status;
+                          its tick, step and listed status are read first from
+                          POST /full/v1/all_instruments on --grvt-rest
 
 Options:
   --socks5 <HOST:PORT>    connect through this SOCKS5 proxy, which resolves the venues' names
@@ -80,12 +85,21 @@ Options:
                           testnet: wss://ws-staging.apimonaco.xyz)
   --monaco-timeout <MS>   how long each page of the pair read waits, in milliseconds
                           (default 5000)
+  --grvt-rest <URL>       GRVT market-data REST origin, read first for the market
+                          (default https://market-data.grvt.io;
+                          testnet: https://market-data.testnet.grvt.io)
+  --grvt-ws <URL>         GRVT market-data WebSocket origin; md_watch connects to /ws/full on
+                          it (default wss://market-data.grvt.io;
+                          testnet: wss://market-data.testnet.grvt.io)
+  --grvt-timeout <MS>     how long the market's REST read waits, in milliseconds
+                          (default 5000)
   -h, --help              print this help
 
 A market is spelled as the venue spells it: a Paradex market in ASCII letters, digits and '-',
 as typed (BTC-USD-PERP, kBONK-USD-PERP), a Binance symbol in capitals, digits and '-'
 (BTCUSDT), a Hibachi contract or a Monaco pair in ASCII letters, digits, '/' and '-', as typed
-(ETH/USDT-P, BTC/USDC); a frame for any other spelling would be refused, so md_watch refuses
+(ETH/USDT-P, BTC/USDC), a GRVT perpetual in ASCII letters, digits, '_' and '-', as typed
+(BTC_USDT_Perp); a frame for any other spelling would be refused, so md_watch refuses
 the spelling instead. A price or size off its grid is refused as a decode error, and its frame
 prints nothing. The default Paradex and Binance grids are the finest either venue publishes (8
 decimal places), so every market decodes without looking its grid up; giving the market's own
@@ -93,7 +107,9 @@ tick and step only makes the refusal stricter. A Hibachi contract's grids are it
 Hibachi lists it, and a contract it does not list is refused before anything connects, and so
 is a Monaco symbol the pair read keeps no perpetual under (none listed, or several and none
 live): Monaco names its pairs on the wire by id, read first. A symbol whose one perpetual is
-inactive is read, and its status shows it halted.
+inactive is read, and its status shows it halted. A GRVT symbol that is no perpetual on its order
+book, or is delisted, is refused the same way; one listed but not trading is watched, and its
+listed status is printed at once, since GRVT may send nothing else of it.
 
 Lines:
   TOUCH <venue> <market> <channel> bid <px> x <size> ask <px> x <size> mid <px> spread <bps>bps
@@ -111,18 +127,21 @@ Lines:
                                                maintenance) reads closed here all run, even
                                                once Hibachi reopens it: the STATUS lines show
                                                each change the status poll reads after it
-  COUNTS <venue> <market> <counter> <n> ...    what the Hibachi codec counted on the current
-                                               connection (frames and sides it passed over or
-                                               found wrong, resubscribes, reconnects): a kind
+  COUNTS <venue> <market> <counter> <n> ...    what the Hibachi or the GRVT codec counted on
+                                               the current connection (frames it passed over,
+                                               found wrong or refused, resubscribes,
+                                               reconnects; for GRVT its answers and the past
+                                               trades it left out too): a kind
                                                as it is first counted, then all of them before
-                                               each RECONNECT or CLOSED line of the /ws/market
-                                               connection (none when nothing was counted)
+                                               each RECONNECT or CLOSED line of the market
+                                               data's connection (none when nothing was counted)
   STATUS <venue> <market> <trading|post-only|reduce-only|cancel-only|halted|delisted>
                                                the market's trading status, once each time
                                                it changes: for Monaco, from its market_stats
-                                               and instrument channels; for Hibachi, as the
-                                               status poll
-                                               reports it from its reads every
+                                               and instrument channels; for GRVT, from its
+                                               ticker, after the status its read listed when
+                                               that is not trading; for Hibachi, as the
+                                               status poll reports it from its reads every
                                                --hibachi-status, halted between reads at a
                                                published maintenance window's begin, a
                                                session's end or an advertised close, and
@@ -178,6 +197,16 @@ pub const MONACO_TIMEOUT_MS: u64 = 5_000;
 /// for a reconnect (`monaco.resubscribe_wait`): 2 s, as `--hibachi-retry`'s default.
 pub const MONACO_RESUBSCRIBE_WAIT_MS: u64 = 2_000;
 
+/// GRVT's market-data origins in production, as its market-data API and streams pages give them
+/// beside the testnet's (`fbc-venue-grvt`'s `grvt.data_rest_url` and `grvt.data_ws_url`).
+pub const GRVT_REST: &str = "https://market-data.grvt.io";
+pub const GRVT_WS: &str = "wss://market-data.grvt.io";
+/// How long the market's REST read waits, as the Hibachi contract read does.
+pub const GRVT_TIMEOUT_MS: u64 = 5_000;
+/// How long the codec waits for the snapshot of a stream it asked for (`grvt.resubscribe_wait`):
+/// 2 s, as Monaco's.
+pub const GRVT_RESUBSCRIBE_WAIT_MS: u64 = 2_000;
+
 /// The deepest `--top`: Paradex's book channel carries 15 levels per side.
 pub const MAX_TOP: usize = 15;
 
@@ -226,6 +255,16 @@ pub struct MonacoOpts {
     pub timeout_ms: u64,
 }
 
+/// A GRVT perpetual and how its market data is read: every key `fbc-venue-grvt`'s configuration
+/// requires but the wait for a snapshot, which is md_watch's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrvtOpts {
+    pub symbol: String,
+    pub rest: String,
+    pub ws: String,
+    pub timeout_ms: u64,
+}
+
 /// What to watch and how.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -234,6 +273,7 @@ pub struct Options {
     pub binance: Option<Market>,
     pub hibachi: Option<HibachiOpts>,
     pub monaco: Option<MonacoOpts>,
+    pub grvt: Option<GrvtOpts>,
     pub proxy: ProxyConfig,
     pub seconds: Option<u64>,
     pub top: usize,
@@ -273,6 +313,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let mut monaco_rest = MONACO_REST.to_owned();
     let mut monaco_ws = MONACO_WS.to_owned();
     let mut monaco_timeout_ms = MONACO_TIMEOUT_MS;
+    let mut grvt = None;
+    let mut grvt_rest = GRVT_REST.to_owned();
+    let mut grvt_ws = GRVT_WS.to_owned();
+    let mut grvt_timeout_ms = GRVT_TIMEOUT_MS;
     let finest: Decimal = FINEST.parse().expect("a decimal");
     let mut grids = [finest; 4];
     let mut args = args.into_iter();
@@ -291,6 +335,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--binance" => binance = Some(symbol(&flag, value()?, Spelling::Binance)?),
             "--hibachi" => hibachi = Some(symbol(&flag, value()?, Spelling::Hibachi)?),
             "--monaco" => monaco = Some(symbol(&flag, value()?, Spelling::Monaco)?),
+            "--grvt" => grvt = Some(symbol(&flag, value()?, Spelling::Grvt)?),
             "--paradex-touch" => {
                 paradex_touch = match value()?.as_str() {
                     "bbo" => ParadexTouch::Bbo,
@@ -346,13 +391,17 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--monaco-rest" => monaco_rest = value()?,
             "--monaco-ws" => monaco_ws = value()?,
             "--monaco-timeout" => monaco_timeout_ms = millis(&flag, &value()?)?,
+            "--grvt-rest" => grvt_rest = value()?,
+            "--grvt-ws" => grvt_ws = value()?,
+            "--grvt-timeout" => grvt_timeout_ms = millis(&flag, &value()?)?,
             _ => return Err(format!("unknown argument {flag}; --help lists them")),
         }
     }
-    if paradex.is_none() && binance.is_none() && hibachi.is_none() && monaco.is_none() {
+    let named = [&paradex, &binance, &hibachi, &monaco, &grvt];
+    if named.iter().all(|market| market.is_none()) {
         return Err(
             "name a market: --paradex <MARKET>, --binance <SYMBOL>, --hibachi <SYMBOL>, \
-             --monaco <SYMBOL>, or more than one"
+             --monaco <SYMBOL>, --grvt <SYMBOL>, or more than one"
                 .to_owned(),
         );
     }
@@ -375,12 +424,19 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         ws: monaco_ws,
         timeout_ms: monaco_timeout_ms,
     });
+    let grvt = grvt.map(|symbol| GrvtOpts {
+        symbol,
+        rest: grvt_rest,
+        ws: grvt_ws,
+        timeout_ms: grvt_timeout_ms,
+    });
     Ok(Parsed::Watch(Box::new(Options {
         paradex: market(paradex, grids[0], grids[1]),
         paradex_touch,
         binance: market(binance, grids[2], grids[3]),
         hibachi,
         monaco,
+        grvt,
         proxy,
         seconds,
         top,
@@ -409,6 +465,10 @@ enum Spelling {
     /// symbol it keeps no perpetual under (none listed, or several and none live); one whose one
     /// perpetual is inactive is read, and shows halted.
     Monaco,
+    /// ASCII letters, digits, `_` and `-`, passed through as typed: GRVT names a perpetual
+    /// `<base>_<quote>_Perp` (`BTC_USDT_Perp`), and the market read refuses, before anything
+    /// subscribes, a symbol it lists no perpetual under.
+    Grvt,
 }
 
 /// A market as its venue spells it on the wire, or why it is not.
@@ -429,6 +489,10 @@ fn symbol(flag: &str, value: String, spelling: Spelling) -> Result<String, Strin
         Spelling::Monaco => (
             |b: &u8| b.is_ascii_alphabetic() || *b == b'/',
             "letters, digits, '/' and '-', e.g. BTC/USDC",
+        ),
+        Spelling::Grvt => (
+            |b: &u8| b.is_ascii_alphabetic() || *b == b'_',
+            "letters, digits, '_' and '-', e.g. BTC_USDT_Perp",
         ),
     };
     if value
