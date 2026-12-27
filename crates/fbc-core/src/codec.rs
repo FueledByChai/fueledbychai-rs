@@ -800,10 +800,10 @@ pub trait NonceSource: Send {
 
     /// Reserves `len` nonces as [`reserve`](NonceSource::reserve) does, or refuses, reserving
     /// none, when it cannot give nonces the venue would take (FBC-3bq4, decision 0114): a source
-    /// over a wall clock fallen too far behind its last nonce, or one whose next nonce would pass
-    /// the lease it has persisted (FBC-ak22, decision 0133). The runtime reserves through this
-    /// call and surfaces a refusal as its error, so no nonce outside what the source allows is
-    /// ever sent. By default it never refuses.
+    /// over a wall clock fallen too far behind its last nonce, one whose next nonce would pass
+    /// the lease it has persisted (FBC-ak22, decision 0133), or one whose randomness failed
+    /// (FBC-fxrw). The runtime reserves through this call and surfaces a refusal as its error, so
+    /// no nonce outside what the source allows is ever sent. By default it never refuses.
     fn try_reserve(&mut self, len: u16) -> Result<NonceBlock, NonceRefused> {
         Ok(self.reserve(len))
     }
@@ -833,6 +833,11 @@ pub enum NonceRefused {
     /// far (FBC-ak22, decision 0133): a restart resumes after that ceiling, so a nonce above it
     /// could be issued again. The source refuses rather than wait for the lease's next write.
     PastLease { past: Duration },
+    /// The source of randomness gave no draw (FBC-fxrw). Nothing else is used in its place.
+    RandomnessFailed,
+    /// The source of randomness gave only nonces already issued, however often it was asked: it
+    /// is taken to be broken (FBC-fxrw).
+    RandomnessRepeats,
 }
 
 impl fmt::Display for NonceRefused {
@@ -848,6 +853,10 @@ impl fmt::Display for NonceRefused {
                 f,
                 "the next nonce would lie {past:?} past the nonce lease persisted so far"
             ),
+            NonceRefused::RandomnessFailed => f.write_str("the source of randomness failed"),
+            NonceRefused::RandomnessRepeats => {
+                f.write_str("the source of randomness gave only nonces already issued")
+            }
         }
     }
 }

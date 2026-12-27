@@ -22,6 +22,8 @@ http-body-util.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
+# RandomNonces' draws from the operating system (FBC-fxrw).
+getrandom.workspace = true
 # Never used here: depended on only to compile the log facade's TRACE level out of every build
 # that links this crate (decision 0079). tungstenite logs each frame it writes and reads at
 # TRACE, the auth frame's session token included, and a feature set here is unified into the

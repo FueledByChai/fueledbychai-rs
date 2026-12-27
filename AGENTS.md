@@ -763,6 +763,15 @@ holds two of them for one pull request. The rules after the three roles bind all
     journal's `last_nonce` (refused, `JournalGap`, for records holding a gap), so a restart
     never reissues a nonce sent while its journal record was unwritten, whatever its clock reads
     (FBC-ak22, 0133, `tests/wall_nonces.rs`, `tests/exec_journal.rs`);
+    `RandomNonces` is the production nonce source for a venue whose nonce is a random 32-bit
+    number and not a sequence: each one a draw from the operating system (`OsRandomness`, through
+    getrandom; a test injects its own `Randomness`), with no clock, thread or fallback, a draw
+    already issued drawn again and none issued twice in the source's life, which it remembers whole
+    (about 69 MB of lists at 26 million nonces, 30 days at 10 a second); a failed draw, or sixteen
+    in a row that only repeat, refuses the block with nothing reserved (`RandomnessFailed`,
+    `RandomnessRepeats`); it persists nothing, so repeats after a restart are routine, its module
+    saying why they are read as harmless on GRVT, not yet shown there, and the two things a codec
+    must keep for it (FBC-fxrw, `tests/random_nonces.rs`, `tests/exec_journal.rs`);
     `ShardHost` is the shard host (0100): one loop driving a shard's session runs as its
     `Member`s on one task, sharing one `IngestClock`, that drains every input they have ready
     (wait until the runtime has polled its I/O driver, poll every member, again while a round
