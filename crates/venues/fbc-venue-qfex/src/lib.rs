@@ -81,9 +81,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use fbc_core::{
     AccountKey, AccountSummary, AssetKey, BookId, ConfigError, ConfigScope, EndpointPlan,
-    ExecCodec, ExecEndpoint, FeedSource, FieldSpec, FieldUnit, HttpPlan, InstrumentSpecDraft,
-    MdCodec, MdTransport, Secrets, SpecTable, StreamId, Subscription, SymbolError, TouchSourceId,
-    VenueCaps, VenueConfig, VenueError, VenueFactory, WireUrl,
+    ExecCodec, ExecEndpoint, FeedSource, FieldSpec, FieldUnit, Handshake, HttpPlan,
+    InstrumentSpecDraft, MdCodec, MdTransport, Secrets, SpecTable, StreamId, Subscription,
+    SymbolError, TouchSourceId, VenueCaps, VenueConfig, VenueError, VenueFactory, WireUrl,
 };
 
 use md::channel;
@@ -314,7 +314,7 @@ impl VenueFactory for Qfex {
         Ok(vec![ExecEndpoint {
             stream: exec::TRADE,
             url: auth::opening_url(cfg)?,
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

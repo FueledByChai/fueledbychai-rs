@@ -1,7 +1,8 @@
 //! What the stub's HTTP endpoint answers (decision 0047, augmenting 0025): rules tried in the
 //! order they were added, each a method and a [`PathPattern`] with a fixed [`HttpReply`] or one
 //! a function computes from the [`HttpRequest`]. 0025's fixed replies by path are rules too:
-//! an [`HttpRoutes`] map becomes one exact-path rule per entry, answering any method.
+//! an [`HttpRoutes`] map becomes one exact-path rule per entry, answering any method. A login's
+//! rule ([`HttpRouter::login`], decision 0195) answers with headers too, or never.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -54,6 +55,25 @@ impl HttpRequest {
         found.map(|(_, v)| v.as_str())
     }
 }
+
+/// How the stub takes a login (decision 0195), one before each of a session's openings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StubLogin {
+    /// Answered 200 with an empty body and these headers, by name and value: where a venue gives
+    /// what the opening handshake carries.
+    Answers(Vec<(String, String)>),
+    /// Refused with this status and body, and these headers: a redirect's `Location`, say.
+    Refuses {
+        reply: HttpReply,
+        headers: Vec<(String, String)>,
+    },
+    /// Never answered: the connection is held until the client closes it.
+    Never,
+}
+
+/// What a rule gives a request: a response, its headers beside the stub's own, or `None` to hold
+/// the connection unanswered.
+pub(crate) type Given = Option<(HttpReply, Vec<(String, String)>)>;
 
 /// Why a path template was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,10 +186,12 @@ impl PathPattern {
 }
 
 type ReplyFn = dyn Fn(&HttpRequest) -> HttpReply + Send + Sync;
+type LoginFn = dyn Fn(&HttpRequest) -> StubLogin + Send + Sync;
 
 enum Answer {
     Fixed(HttpReply),
     Computed(Arc<ReplyFn>),
+    Login(Arc<LoginFn>),
 }
 
 struct Rule {
@@ -317,6 +339,17 @@ impl HttpRouter {
         self.rule(Some(method), pattern, Answer::Computed(Arc::new(reply)))
     }
 
+    /// Takes a login, `method` on paths `pattern` matches, as `login` says for each request: a
+    /// fresh value a login, a refusal, or no answer.
+    pub fn login(
+        self,
+        method: Method,
+        pattern: PathPattern,
+        login: impl Fn(&HttpRequest) -> StubLogin + Send + Sync + 'static,
+    ) -> HttpRouter {
+        self.rule(Some(method), pattern, Answer::Login(Arc::new(login)))
+    }
+
     /// This router, handing each request to `take` first: a request it takes is answered when
     /// the answer it gives comes, and any other by the rules.
     pub(crate) fn taking(
@@ -354,8 +387,8 @@ impl HttpRouter {
         self
     }
 
-    /// The reply to `request`, its `params` filled from the rule that matched.
-    pub(crate) fn answer(&self, mut request: HttpRequest) -> HttpReply {
+    /// What `request` is given, its `params` filled from the rule that matched.
+    pub(crate) fn answer(&self, mut request: HttpRequest) -> Given {
         for rule in &self.rules {
             let method = rule.method.as_ref().is_none_or(|m| *m == request.method);
             let Some(params) = method
@@ -365,15 +398,27 @@ impl HttpRouter {
                 continue;
             };
             request.params = params;
-            return match &rule.answer {
+            let reply = match &rule.answer {
                 Answer::Fixed(reply) => reply.clone(),
                 Answer::Computed(reply) => reply(&request),
+                Answer::Login(login) => {
+                    return match login(&request) {
+                        StubLogin::Answers(headers) => Some((empty(200), headers)),
+                        StubLogin::Refuses { reply, headers } => Some((reply, headers)),
+                        StubLogin::Never => None,
+                    };
+                }
             };
+            return Some((reply, Vec::new()));
         }
-        HttpReply {
-            status: 404,
-            body: Vec::new(),
-        }
+        Some((empty(404), Vec::new()))
+    }
+}
+
+fn empty(status: u16) -> HttpReply {
+    HttpReply {
+        status,
+        body: Vec::new(),
     }
 }
 

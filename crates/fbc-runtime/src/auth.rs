@@ -4,13 +4,16 @@
 //!
 //! A venue names them in its [`ExecEndpoint`]s ([`HandshakeHeader`]: a header and the
 //! [`Secrets`] key whose value it carries). As a session is built, before the credentials are
-//! handed to the venue's codec, [`HandshakeHeaders::for_endpoint`] refuses an endpoint whose
+//! handed to the venue's codec, [`HandshakeHeaders::fixed`] refuses an endpoint whose
 //! headers would cross the network in the clear (plain `ws://` off this machine, or through a
 //! SOCKS5 proxy), checks each name and copies
 //! each value into a [`Secret`] of the runtime's own, zeroed when the session drops; the codec
 //! still gets the whole set. Every connection attempt to that endpoint, a reconnect's and one
 //! through a SOCKS5 proxy included, then adds them to its upgrade request
 //! ([`HandshakeHeaders::add_to`]), each value marked sensitive. A market-data socket has none.
+//!
+//! An endpoint may name a login instead, which gives the values before each opening (decision
+//! 0195): [`login`]'s, under the same rules for names, values and cleartext.
 //!
 //! Nothing here shows a value: [`HandshakeHeaders`]' `Debug` names each header with
 //! `<redacted>`, the request's header values `Debug` as `Sensitive`, an error names the header
@@ -20,13 +23,18 @@
 use core::fmt;
 use core::net::IpAddr;
 
-use fbc_core::{ConfigError, ExecEndpoint, HandshakeHeader, Secret, Secrets, VenueError};
+use fbc_core::{ConfigError, ExecEndpoint, HandshakeHeader, Secret, Secrets, StreamId, VenueError};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::http::request::Builder;
 
 use crate::connector::ProxyConfig;
 use crate::exec_session::ExecSessionError;
 use crate::target;
+
+mod login;
+
+pub(crate) use login::{LoginFailed, LoginWith, Opening, Planned};
+pub use login::{LoginFailure, LoginStep};
 
 /// The headers an opening handshake sets itself, or that would frame a body it does not have:
 /// a venue may not name one (decision 0116).
@@ -39,7 +47,8 @@ const OWN: [&str; 5] = [
 ];
 
 /// One endpoint's credential headers, each value a copy the runtime keeps, zeroed on drop. Not
-/// `Clone`: one set per endpoint, borrowed by each connection attempt.
+/// `Clone`: one set per endpoint, borrowed by each connection attempt, or, given by a login, one
+/// per attempt.
 #[derive(Default)]
 pub(crate) struct HandshakeHeaders {
     headers: Vec<(HeaderName, Secret)>,
@@ -51,39 +60,30 @@ impl HandshakeHeaders {
         HandshakeHeaders::default()
     }
 
-    /// The headers `ep` names, their values read from `creds`. Refused when `ep` names any but
-    /// its URL is plain `ws://` to a host not loopback, or through `proxy`
+    /// The headers `named`, those `ep` states as fixed, their values read from `creds`. Refused
+    /// when `ep` names any but its URL is plain `ws://` to a host not loopback, or through `proxy`
     /// ([`ExecSessionError::CleartextHandshake`]), when it names a header no handshake can
     /// carry, or names one twice ([`ExecSessionError::HandshakeHeader`]), when
     /// `creds` lack a key it names ([`ConfigError::Missing`]), or when a value is not one a
     /// header can carry, empty or holding a line break ([`ConfigError::Invalid`]); none of
     /// these carries a value.
-    pub(crate) fn for_endpoint(
+    pub(crate) fn fixed(
         ep: &ExecEndpoint,
+        named: &[HandshakeHeader],
         creds: &Secrets,
         proxy: &ProxyConfig,
     ) -> Result<HandshakeHeaders, ExecSessionError> {
-        if !ep.handshake.is_empty() && !private_wire(ep.url.as_str(), proxy) {
+        if !named.is_empty() && !private_wire(ep.url.as_str(), proxy, "ws", "wss") {
             return Err(ExecSessionError::CleartextHandshake { stream: ep.stream });
         }
-        let mut headers: Vec<(HeaderName, Secret)> = Vec::with_capacity(ep.handshake.len());
-        for &HandshakeHeader { name, secret } in &ep.handshake {
-            let refused = ExecSessionError::HandshakeHeader {
-                stream: ep.stream,
-                name,
-            };
-            let parsed = HeaderName::from_bytes(name.as_bytes()).map_err(|_| refused.clone())?;
-            let own =
-                OWN.contains(&parsed.as_str()) || parsed.as_str().starts_with("sec-websocket-");
-            if own || headers.iter().any(|(n, _)| *n == parsed) {
-                return Err(refused);
-            }
+        let mut headers: Vec<(HeaderName, Secret)> = Vec::with_capacity(named.len());
+        for &HandshakeHeader { name, secret } in named {
+            let parsed = checked_name(ep.stream, name, headers.iter().map(|(n, _)| n))?;
             let value = creds
                 .get(secret)
                 .ok_or(VenueError::Config(ConfigError::Missing(secret)))
                 .map_err(ExecSessionError::Venue)?;
-            // An empty value would send the header bare, as if the venue took no key.
-            if value.expose().is_empty() || HeaderValue::from_str(value.expose()).is_err() {
+            if !sendable(value) {
                 let reason = "empty, or not a value an HTTP header can carry";
                 let invalid = ConfigError::Invalid {
                     key: secret,
@@ -97,9 +97,9 @@ impl HandshakeHeaders {
     }
 
     /// `request` with every header added, each value marked sensitive so the request's `Debug`
-    /// shows none of it. A value [`for_endpoint`](HandshakeHeaders::for_endpoint) accepted
-    /// always parses; were one not to, the builder is handed [`UNSENDABLE`] in its place, so it
-    /// fails with `http`'s invalid-value error, which names nothing.
+    /// shows none of it. A value [`sendable`] accepted always parses; were one not to, the builder
+    /// is handed [`UNSENDABLE`] in its place, so it fails with `http`'s invalid-value error, which
+    /// names nothing.
     pub(crate) fn add_to(&self, mut request: Builder) -> Builder {
         for (name, secret) in &self.headers {
             request = match HeaderValue::from_str(secret.expose()) {
@@ -114,13 +114,36 @@ impl HandshakeHeaders {
     }
 }
 
-/// Whether a handshake to `url` under `proxy` keeps its headers off the network in the clear:
-/// `wss://`, or plain `ws://` only directly to this machine's loopback (`127.0.0.0/8`, `::1`,
-/// `localhost`), a test stub's, as Paradex's factory has it for its order socket (decision
-/// 0116). Through a SOCKS5 proxy a loopback name is the proxy host's, reached over the tunnel,
-/// so plain `ws://` is refused there. A URL that does not parse is no such URL.
-fn private_wire(url: &str, proxy: &ProxyConfig) -> bool {
-    let Ok(to) = target::parse(url).and_then(|uri| target::target(&uri, "ws", "wss")) else {
+/// `name`, a header the endpoint of `stream` names, checked: one an opening handshake can carry and
+/// does not set itself, and none of `before`, those named before it.
+fn checked_name<'a>(
+    stream: StreamId,
+    name: &'static str,
+    mut before: impl Iterator<Item = &'a HeaderName>,
+) -> Result<HeaderName, ExecSessionError> {
+    let refused = ExecSessionError::HandshakeHeader { stream, name };
+    let parsed = HeaderName::from_bytes(name.as_bytes()).map_err(|_| refused.clone())?;
+    let own = OWN.contains(&parsed.as_str()) || parsed.as_str().starts_with("sec-websocket-");
+    if own || before.any(|n| *n == parsed) {
+        return Err(refused);
+    }
+    Ok(parsed)
+}
+
+/// Whether `value` is one a header can carry. An empty one would send the header bare, as if the
+/// venue took no key.
+fn sendable(value: &Secret) -> bool {
+    !value.expose().is_empty() && HeaderValue::from_str(value.expose()).is_ok()
+}
+
+/// Whether what is sent to `url` under `proxy` keeps its credentials off the network in the clear:
+/// under the `tls` scheme (`wss`, or `https` for a login's request), or under the `plain` one only
+/// directly to this machine's loopback (`127.0.0.0/8`, `::1`, `localhost`), a test stub's, as
+/// Paradex's factory has it for its order socket (decisions 0116, 0195 item 4). Through a SOCKS5
+/// proxy a loopback name is the proxy host's, reached over the tunnel, so the plain scheme is
+/// refused there. A URL that does not parse, or of another scheme, is no such URL.
+fn private_wire(url: &str, proxy: &ProxyConfig, plain: &'static str, tls: &'static str) -> bool {
+    let Ok(to) = target::parse(url).and_then(|uri| target::target(&uri, plain, tls)) else {
         return false;
     };
     let loopback = to.host.eq_ignore_ascii_case("localhost")
@@ -144,7 +167,7 @@ impl fmt::Debug for HandshakeHeaders {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fbc_core::{StreamId, WireUrl};
+    use fbc_core::{Handshake, WireUrl};
     use hyper::Request;
 
     const KEY: &str = "toy.key";
@@ -162,11 +185,25 @@ mod tests {
         ExecEndpoint {
             stream: StreamId(3),
             url: WireUrl::plain(url),
-            handshake: names
-                .iter()
-                .map(|&name| HandshakeHeader { name, secret: KEY })
-                .collect(),
+            handshake: Handshake::Fixed(
+                names
+                    .iter()
+                    .map(|&name| HandshakeHeader { name, secret: KEY })
+                    .collect(),
+            ),
         }
+    }
+
+    /// What a session reads for an endpoint of fixed headers.
+    fn fixed(
+        ep: &ExecEndpoint,
+        creds: &Secrets,
+        proxy: &ProxyConfig,
+    ) -> Result<HandshakeHeaders, ExecSessionError> {
+        let Handshake::Fixed(named) = &ep.handshake else {
+            panic!("{ep:?} names a login");
+        };
+        HandshakeHeaders::fixed(ep, named, creds, proxy)
     }
 
     fn creds(value: String) -> Secrets {
@@ -177,9 +214,7 @@ mod tests {
 
     #[test]
     fn the_headers_go_on_the_request_as_they_are_and_marked_sensitive() {
-        let headers =
-            HandshakeHeaders::for_endpoint(&endpoint(&["Authorization"]), &creds(value()), &DIRECT)
-                .unwrap();
+        let headers = fixed(&endpoint(&["Authorization"]), &creds(value()), &DIRECT).unwrap();
         let request = headers.add_to(Request::get("/")).body(()).unwrap();
         let sent = request.headers().get_all("authorization");
         let sent: Vec<&HeaderValue> = sent.iter().collect();
@@ -195,8 +230,7 @@ mod tests {
 
     #[test]
     fn an_endpoint_naming_none_adds_nothing() {
-        let headers =
-            HandshakeHeaders::for_endpoint(&endpoint(&[]), &Secrets::new(), &DIRECT).unwrap();
+        let headers = fixed(&endpoint(&[]), &Secrets::new(), &DIRECT).unwrap();
         let request = headers.add_to(Request::get("/")).body(()).unwrap();
         assert!(request.headers().is_empty());
     }
@@ -213,7 +247,7 @@ mod tests {
             "Content-Length",
             "Transfer-Encoding",
         ] {
-            let err = HandshakeHeaders::for_endpoint(&endpoint(&[name]), &creds(value()), &DIRECT);
+            let err = fixed(&endpoint(&[name]), &creds(value()), &DIRECT);
             let want = ExecSessionError::HandshakeHeader {
                 stream: StreamId(3),
                 name,
@@ -229,7 +263,7 @@ mod tests {
             format!("{}\0", value()),
             String::new(),
         ] {
-            let err = HandshakeHeaders::for_endpoint(&endpoint(&["X-Key"]), &creds(bad), &DIRECT);
+            let err = fixed(&endpoint(&["X-Key"]), &creds(bad), &DIRECT);
             let err = err.err().unwrap();
             assert!(
                 matches!(
@@ -255,11 +289,7 @@ mod tests {
             "ws://localhost.example/",
             "ws://127.0.0.1@toy.invalid/",
         ] {
-            let err = HandshakeHeaders::for_endpoint(
-                &at(url, &["Authorization"]),
-                &creds(value()),
-                &DIRECT,
-            );
+            let err = fixed(&at(url, &["Authorization"]), &creds(value()), &DIRECT);
             let err = err.err();
             let want = ExecSessionError::CleartextHandshake {
                 stream: StreamId(3),
@@ -279,11 +309,7 @@ mod tests {
             "ws://localhost:9/",
             "ws://LOCALHOST/",
         ] {
-            let headers = HandshakeHeaders::for_endpoint(
-                &at(url, &["Authorization"]),
-                &creds(value()),
-                &DIRECT,
-            );
+            let headers = fixed(&at(url, &["Authorization"]), &creds(value()), &DIRECT);
             assert!(headers.is_ok(), "{url}");
         }
         // Through a proxy, a loopback name is the proxy host's: only wss:// keeps it private.
@@ -296,22 +322,17 @@ mod tests {
             ("ws://localhost:9/", false),
             ("wss://toy.invalid/", true),
         ] {
-            let got = HandshakeHeaders::for_endpoint(
-                &at(url, &["Authorization"]),
-                &creds(value()),
-                &socks,
-            );
+            let got = fixed(&at(url, &["Authorization"]), &creds(value()), &socks);
             assert_eq!(got.is_ok(), ok, "{url}");
         }
         // An endpoint naming no header sends no credential, whatever its scheme.
-        let none =
-            HandshakeHeaders::for_endpoint(&at("ws://toy.invalid/", &[]), &Secrets::new(), &DIRECT);
+        let none = fixed(&at("ws://toy.invalid/", &[]), &Secrets::new(), &DIRECT);
         assert!(none.is_ok());
     }
 
     #[test]
     fn an_unsendable_value_fails_the_request_without_naming_it() {
-        // Not reachable through `for_endpoint`, which refuses such a value first.
+        // Not reachable through `fixed`, which refuses such a value first.
         let headers = HandshakeHeaders {
             headers: vec![(
                 HeaderName::from_static("x-key"),

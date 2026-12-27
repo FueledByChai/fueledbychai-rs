@@ -20,9 +20,9 @@ use std::collections::BTreeSet;
 
 use fbc_core::{
     AccountSummary, AssetKey, ConfigError, ConfigScope, EndpointPlan, ExecCodec, ExecEndpoint,
-    Feed, FeedSource, FieldSpec, FieldUnit, HttpPlan, InstrumentKind, InstrumentSpecDraft, MdCodec,
-    MdTransport, Secrets, SpecTable, StreamId, Subscription, SymbolError, VenueCaps, VenueConfig,
-    VenueError, VenueFactory, common_symbol_parts,
+    Feed, FeedSource, FieldSpec, FieldUnit, Handshake, HttpPlan, InstrumentKind,
+    InstrumentSpecDraft, MdCodec, MdTransport, Secrets, SpecTable, StreamId, Subscription,
+    SymbolError, VenueCaps, VenueConfig, VenueError, VenueFactory, common_symbol_parts,
 };
 
 use super::url::{UrlKey, configured};
@@ -244,7 +244,7 @@ impl VenueFactory for ToyFactory {
         Ok(vec![ExecEndpoint {
             stream: EXEC_STREAM,
             url,
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

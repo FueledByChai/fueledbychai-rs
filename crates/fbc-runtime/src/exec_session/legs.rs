@@ -7,6 +7,7 @@
 //! core that took it ([`Core::spilled`]) and executed on that stream's own connection
 //! ([`route`]).
 
+use std::cell::RefCell;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
@@ -22,18 +23,24 @@ use super::{
     Decoding, DrainRun, Drained, ExecHandler, ExecSessionError, Feed, Sink, context, poll_drained,
     read_drained, tell_end, together,
 };
-use crate::auth::HandshakeHeaders;
+use crate::auth::{LoginFailed, Opening};
 use crate::end_cause::{EndCause, read_end};
 use crate::in_process::Link;
 use crate::journal::Journal;
 use crate::liveness::Alive;
 use crate::session_core::{
-    Answered, Core, EpochInputs, Wire, WsError, close, next_frame, sleep_or_never, stream_of,
+    Answered, Attempt, Core, EpochInputs, NotLoggedIn, Wire, WsError, close, next_frame,
+    sleep_or_never, stream_of,
 };
 use crate::ws::Message;
 
-/// What a connection attempt resolves to: the open link, or `None` when it failed.
-type Dialing = Pin<Box<dyn Future<Output = Option<Link>>>>;
+/// What a connection attempt resolves to: the open link, or `Err` when it failed, holding why when
+/// it was its login that did (decision 0195).
+type Dialed = Result<Link, Option<LoginFailed>>;
+
+/// A leg's attempt under way, shared with the run that drives it ([`Legs::let_go_with`]), so it
+/// ends with that run, its login's values and its socket let go, and not only with the session.
+type Dialing = Rc<RefCell<Option<Pin<Box<dyn Future<Output = Dialed>>>>>>;
 
 /// How many ways a leg's wait can wake: its connection (an attempt due, a dial done or a
 /// frame), a timer, an HTTP result.
@@ -44,8 +51,8 @@ enum State {
     /// Waiting for the pacing's next attempt, once the buckets admit it; `None` when no attempt
     /// will come (the pacing allows none, or the session has run).
     Waiting(Option<Instant>),
-    /// An attempt under way, until its deadline.
-    Dialing(Dialing, Option<Instant>),
+    /// An attempt under way, on [`Leg::dialing`], until its deadline.
+    Dialing(Option<Instant>),
     /// Connected in epoch `key`, on [`Leg::ws`].
     Open(ConnKey),
 }
@@ -55,10 +62,12 @@ pub(super) struct Leg {
     pub(super) core: Core,
     stream: StreamId,
     url: String,
-    /// The credential headers every attempt's upgrade carries (decision 0116), shared with the
+    /// Where each attempt's credential headers come from (decisions 0116, 0195), shared with the
     /// attempt under way.
-    headers: Rc<HandshakeHeaders>,
+    opening: Rc<Opening>,
     state: State,
+    /// The attempt under way, while the leg is [`State::Dialing`].
+    dialing: Dialing,
     /// The open connection, while the leg is [`State::Open`].
     ws: Option<Link>,
     /// Which way the leg's next wait polls first, of [`LEG_WAKES`].
@@ -78,8 +87,8 @@ pub(super) struct Leg {
 pub(super) enum LegWake {
     /// The pacing's next attempt fell due.
     Attempt,
-    /// An attempt ended: its link, or `None` when it failed or ran out its deadline.
-    Dialed(Option<Link>),
+    /// An attempt ended: its link, or why there is none ([`Dialed`]).
+    Dialed(Dialed),
     /// A frame read off epoch `key`, the kernel's receive time of its last packet when known,
     /// or the connection's end.
     Frame(
@@ -127,7 +136,7 @@ impl Leg {
         core: Core,
         stream: StreamId,
         url: String,
-        headers: HandshakeHeaders,
+        opening: Opening,
         silence: Duration,
         rotate_after: Option<Duration>,
     ) -> Leg {
@@ -135,8 +144,9 @@ impl Leg {
             core,
             stream,
             url,
-            headers: Rc::new(headers),
+            opening: Rc::new(opening),
             state: State::Waiting(None),
+            dialing: Dialing::default(),
             ws: None,
             turn: 0,
             closed_early: None,
@@ -166,7 +176,12 @@ impl Leg {
         let mut no_http = false;
         let alive = self.alive.as_ref();
         let deadlines = alive.map(|a| (a.silent_at, a.rotate_at));
-        let mut conn = pin!(connection(&mut self.state, &mut self.ws, deadlines));
+        let mut conn = pin!(connection(
+            &mut self.state,
+            &self.dialing,
+            &mut self.ws,
+            deadlines
+        ));
         poll_fn(|cx| {
             for n in 0..LEG_WAKES {
                 let wake = match (first + n) % LEG_WAKES {
@@ -194,10 +209,11 @@ impl Leg {
     }
 
     /// The attempt the pacing allows fell due: started when the buckets admit a connection,
-    /// otherwise held until they would (decision 0030), as [`Core::connect`] does.
-    fn attempt(&mut self) {
+    /// otherwise held until they would (decision 0030), as [`Core::connect`] does. `codec` plans
+    /// its login, when the endpoint names one (decision 0195).
+    fn attempt(&mut self, codec: &dyn ExecCodec) {
         let now = Instant::now();
-        if let Err(refused) = self.core.rates.connect(now) {
+        if let Err(refused) = self.core.charge_opening(now) {
             self.state = State::Waiting(refused.ready_at);
             return;
         }
@@ -205,12 +221,18 @@ impl Leg {
         self.core.counters.attempts += 1;
         let deadline = now.checked_add(self.core.pacer.deadline());
         let (connector, url) = (self.core.connector.clone(), self.url.clone());
-        let headers = Rc::clone(&self.headers);
-        let dial = async move {
-            let ws = connector.websocket_with(&url, &headers).await;
-            ws.ok().map(Link::Socket)
+        let opening = Rc::clone(&self.opening);
+        let attempt = Attempt {
+            login: opening.plan(codec),
+            key: self.core.current(),
+            deadline,
         };
-        self.state = State::Dialing(Box::pin(dial), deadline);
+        let dial = async move {
+            let ws = opening.open(&connector, &url, attempt).await;
+            ws.map(Link::Socket)
+        };
+        *self.dialing.borrow_mut() = Some(Box::pin(dial));
+        self.state = State::Dialing(deadline);
     }
 
     /// Whether the open epoch's rotation has fallen due by now with its window not run out
@@ -229,12 +251,12 @@ impl Leg {
         self.end(feed, key, Then::Rotate)
     }
 
-    /// An attempt that did not open, by its deadline or at all: the next waits on the pacing.
-    fn failed(&mut self) {
-        let now = Instant::now();
-        self.core.counters.failed_attempts += 1;
-        self.core.pacer.failed(now);
-        self.state = State::Waiting(self.core.pacer.next_attempt(now));
+    /// An attempt that did not open ([`Core::not_opened`]): the next waits on the pacing. Why, when
+    /// its login failed.
+    fn failed(&mut self, why: Option<LoginFailed>) -> Option<NotLoggedIn> {
+        let failed = self.core.not_opened(why);
+        self.state = State::Waiting(self.core.pacer.next_attempt(Instant::now()));
+        failed
     }
 
     /// Stamps one message of epoch `key` and decodes it inside the venue's decode scope, as
@@ -325,6 +347,7 @@ impl Leg {
 /// instead ([`take`]), so they starve none (Codex P2 r4734784268 on PR #310).
 async fn connection(
     state: &mut State,
+    dialing: &Dialing,
     ws: &mut Option<Link>,
     deadlines: Option<(Option<Instant>, Option<Instant>)>,
 ) -> LegWake {
@@ -333,15 +356,20 @@ async fn connection(
             sleep_or_never(*at).await;
             LegWake::Attempt
         }
-        State::Dialing(dial, deadline) => {
+        State::Dialing(deadline) => {
             let mut out = pin!(sleep_or_never(*deadline));
-            poll_fn(|cx: &mut Context<'_>| {
-                if let Poll::Ready(link) = dial.as_mut().poll(cx) {
-                    return Poll::Ready(LegWake::Dialed(link));
+            let dialed = poll_fn(|cx: &mut Context<'_>| {
+                if let Some(dial) = dialing.borrow_mut().as_mut()
+                    && let Poll::Ready(dialed) = dial.as_mut().poll(cx)
+                {
+                    return Poll::Ready(dialed);
                 }
-                out.as_mut().poll(cx).map(|()| LegWake::Dialed(None))
+                out.as_mut().poll(cx).map(|()| Err(None))
             })
-            .await
+            .await;
+            // The attempt ends here, whatever its leg does next.
+            dialing.take();
+            LegWake::Dialed(dialed)
         }
         State::Open(key) => {
             let key = *key;
@@ -411,6 +439,23 @@ impl Legs {
     pub(super) fn current_on(&self, stream: StreamId) -> Option<ConnKey> {
         let leg = self.legs.iter().find(|leg| leg.stream == stream)?;
         Some(leg.core.current())
+    }
+
+    /// What ends every leg's attempt under way as it is dropped: held by the run, so a run dropped
+    /// lets them go at once.
+    pub(super) fn let_go_with(&self) -> impl Drop + use<> {
+        struct LetGo(Vec<Dialing>);
+        impl Drop for LetGo {
+            fn drop(&mut self) {
+                self.0.iter().for_each(|dialing| drop(dialing.take()));
+            }
+        }
+        LetGo(
+            self.legs
+                .iter()
+                .map(|leg| Rc::clone(&leg.dialing))
+                .collect(),
+        )
     }
 
     /// Every leg waits for its first attempt, as the pacing allows from now.
@@ -558,14 +603,20 @@ pub(super) async fn take(
     let leg = &mut legs.legs[i];
     let open = match wake {
         LegWake::Attempt => {
-            leg.attempt();
+            leg.attempt(&*feed.codec);
             true
         }
-        LegWake::Dialed(None) => {
-            leg.failed();
+        LegWake::Dialed(Err(why)) => {
+            if let Some(failed) = leg.failed(why) {
+                let key = leg.core.current();
+                feed.handler.on_login_failed(key, &failed.failure);
+                if failed.never_fits {
+                    return Err(ExecSessionError::LoginNeverFits);
+                }
+            }
             true
         }
-        LegWake::Dialed(Some(link)) => {
+        LegWake::Dialed(Ok(link)) => {
             leg.core.pacer.opened();
             let key = leg.core.current();
             leg.core.opened(key);

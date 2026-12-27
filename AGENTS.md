@@ -471,6 +471,11 @@ holds two of them for one pull request. The rules after the three roles bind all
     two, `Unknown` (0181 item 5). No request reaches the venue in a known order with another, so
     a venue whose orders go over HTTP declares `OrderCaps::cancel_before_ack` false and no
     `PlacementNonce` among the references its cancels name, single or batched (0181 item 7).
+    An `ExecEndpoint` states its opening handshake's credential headers as a `Handshake`: `Fixed`,
+    each a header and the `Secrets` key it carries (0116), `Handshake::NONE` for none, or `Login`,
+    the header names alone, their values given by `ExecCodec::login`, a `LoginPlan` (an `HttpPlan`
+    made given the time and no nonce) whose answers the codec reads whatever their status
+    (`HttpPlan::parse_any_status`), to one `Secret` a name or a `LoginRefusal` (0195).
     Every codec names the credentials in what it receives (`redact_inbound`, `InboundSpans`;
     0028) so the journal keeps them only as keyed hashes. Credentials reach `exec_codec` and
     `test_connection` only as `Secrets` (`src/auth.rs`, a review path): no `Clone`, a `Debug`
@@ -677,6 +682,19 @@ holds two of them for one pull request. The rules after the three roles bind all
     length alone, its text read by `VenueClose::raw_reason` (0041), and no cause journaled, so
     decoder replay tells none (FBC-dmlw; `tests/exec_session.rs`, `tests/exec_endpoints.rs`,
     `tests/exec_liveness.rs`);
+    an endpoint whose handshake names a login logs in before each connection attempt's opening, on
+    each of its connections (`src/auth/login.rs`, a review path; 0195): the codec plans it as the
+    attempt starts, its requests are checked (none in the clear off this machine or through a
+    proxy), charged together to the limits they name, each with one connection beside the opening's,
+    and sent in turn on connections never kept, no redirect followed, within the attempt's deadline,
+    and its values go in that opening's handshake alone, zeroed as the attempt ends, a stop, a drain
+    or a dropped run ending it at once; one that fails opens nothing and fails the attempt once
+    under the pacing, counted (`ExecCounters::failed_logins`) and told by step, status and class
+    (`ExecHandler::on_login_failed`, `LoginFailure`, `LoginStep`), one the limits had no room for
+    spending its attempt all the same and holding the next until they admit its opening and login
+    together, counting no refusal meanwhile, and one they never could so admit ending the session
+    (`ExecSessionError::LoginNeverFits`); nothing of it is journaled, so a replay plans and tells
+    none (`tests/exec_login.rs`, the stub's login by path);
     an account-wide cancel-on-disconnect cap requires explicit authority for that account
     before a session plans or opens its endpoints; once armed, a disconnect cancels that
     account's orders across connections, including orders placed after the arm, and each new
@@ -1119,7 +1137,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     responses by path, or answers the order-entry checks give later (a response, or none, the
     connection then held until the client gives it up), each exchange open from its connection's
     accept until the client closes it after reading the response, or until its answer is
-    withheld; the reconnect-storm script and a check
+    withheld, and a login before an opening (0195) taken as its rule says for each request
+    (`HttpRouter::login`, `StubLogin`: answered with headers, refused, or never answered;
+    `tests/computed_replies.rs`); the reconnect-storm script and a check
     of connection attempts against `ReconnectPacing`; the duplicate-ack and
     silence-after-subscription scripts; venue crates take it as a dev-dependency instead of
     writing their own servers;
@@ -1224,6 +1244,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     through the `FillLedger`, each fill it refuses for its time kept in `Link::fill_refusals`
     until `Link::take_fill_refusals` hands it over, in order, one refused after a take held for
     the next and every one kept by a link never taken, FBC-2dr2, `tests/fill_refusals.rs`;
+    each login before an opening that failed kept with its epoch until `Link::take_login_failures`,
+    apart from the notes (0195 item 6, `tests/handler.rs`);
     `Link::markets_filled` and `Link::take_markets_filled`, the markets a fill moved since the last
     take, each once in the order first moved (a fill the ledger admits that the registry routes as
     ours, untracked, in the snapshot, unsettled or the venue's own, 0120; an order update raising
@@ -1295,7 +1317,7 @@ holds two of them for one pull request. The rules after the three roles bind all
     later one applied through `Registry::resync_on_demand` at the held ask's time when its watermark
     is the ask's, otherwise noted as a problem and applied nowhere, 0171 item 10; venue text shown
     through `shown` and `described`, whose limits stay fixed, 0155 item 8), the session handler's
-    seven entry points public methods of it, among them `Link::on_resync`, which records the
+    eight entry points public methods of it, among them `Link::on_resync`, which records the
     session's report of an ask whoever requested it, and `Link::on_epoch_cause`, which keeps why an
     epoch is ending for its `Note::EpochEnd`, whose `why` names the venue error it ended on, else
     that cause, a close frame's reason through `shown`, else, told none as in a replay, one of two

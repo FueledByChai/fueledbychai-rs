@@ -88,12 +88,12 @@ use fbc_core::{
     AccountKey, AccountLease, AccountSummary, AssetKey, CancelReason, ClientOrderId, ConfigError,
     ConnKey, ConnState, CtxCall, DeadManTimer, DecodeError, DecodeScope, Effect, Effects,
     EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent, ExecSink,
-    FieldSpec, HttpFailure, HttpPlan, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId,
-    InstrumentSpecDraft, LimitScope, MdCodec, NamedLeaseError, NonceBlock, NonceScope, NonceSource,
-    NotSentReason, OpKind, PathStamps, RateLimit, RawFrame, RpcId, Secrets, SpecTable, SpeedBump,
-    SpeedBumpScope, StreamId, SubmitHandle, Subscription, SymbolError, TagSet, TimerTag, VenueCaps,
-    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueOrderSnapshot,
-    VenueOrderState, WallNs, WireUrl, encode_cid,
+    FieldSpec, Handshake, HttpFailure, HttpPlan, HttpResponse, HttpTag, Inbound, InboundSpans,
+    InstrumentId, InstrumentSpecDraft, LimitScope, MdCodec, NamedLeaseError, NonceBlock,
+    NonceScope, NonceSource, NotSentReason, OpKind, PathStamps, RateLimit, RawFrame, RpcId,
+    Secrets, SpecTable, SpeedBump, SpeedBumpScope, StreamId, SubmitHandle, Subscription,
+    SymbolError, TagSet, TimerTag, VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory,
+    VenueMeta, VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl, encode_cid,
 };
 use fbc_journal::{
     JournalReader, JournalWriter, Record, RedactionKey, SinkConfig, WriterThread, journal_queue,
@@ -292,7 +292,7 @@ impl VenueFactory for DeadManToy {
         Ok(vec![ExecEndpoint {
             stream: exec_toy::EXEC_STREAM,
             url: WireUrl::plain(cfg.get(URL).unwrap()),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

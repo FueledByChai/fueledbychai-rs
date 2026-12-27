@@ -55,6 +55,14 @@ impl SafetyReserve {
         let units = u64::from(units);
         units - units * u64::from(self.percent) / 100
     }
+
+    /// The units of a bucket of `units` that `normal` traffic, or safety traffic, may use.
+    fn cap(self, units: u32, normal: bool) -> u64 {
+        match normal {
+            true => self.normal_cap(units),
+            false => u64::from(units),
+        }
+    }
 }
 
 /// Why a limiter could not be built, or a session would not take one.
@@ -309,6 +317,43 @@ impl Inner {
         self.last_now = Some(at);
         at
     }
+
+    /// When every one of `needs` fits its bucket as charges expire and no provider's hold stands,
+    /// `now` when they do; `None` when they never will.
+    fn room(&mut self, now: Instant, needs: &[Need], normal: bool) -> Option<Instant> {
+        let mut ready_at = now;
+        for need in needs {
+            let limit = self.limits[need.limit];
+            let cap = self.reserve.cap(limit.units, normal);
+            if need.units > cap {
+                return None;
+            }
+            let key = (need.limit, need.key);
+            if let Some(until) = self.holds.get(&key) {
+                ready_at = ready_at.max(*until);
+            }
+            if let Some(bucket) = self.buckets.get_mut(&key) {
+                bucket.expire(now, limit.per);
+                if bucket.used + need.units > cap {
+                    ready_at = ready_at.max(bucket.ready_at(limit.per, need.units, cap)?);
+                }
+            }
+        }
+        Some(ready_at)
+    }
+}
+
+/// Opening a connection, as normal traffic: not a frame on any connection.
+const OPENING: Request = Request {
+    charge: RateCharge::one(OpKind::Connect, None),
+    via: Via::Http,
+    class: TrafficClass::Normal,
+};
+
+/// Whether a batch keeps out of the reserve of every bucket it charges, not only of those its
+/// normal requests fall in (Codex r4179380153): when any request in it is normal traffic.
+fn is_normal(requests: &[Request]) -> bool {
+    requests.iter().any(|r| r.class == TrafficClass::Normal)
 }
 
 /// Opaque, consumer-assigned identity of one provider user. Every API key and subaccount of
@@ -340,6 +385,7 @@ pub struct RateLimiter {
 }
 
 /// One bucket a batch needs: the limit, the key and the units.
+#[derive(Copy, Clone)]
 struct Need {
     limit: usize,
     key: BucketKey,
@@ -468,13 +514,43 @@ impl RateLimiter {
     /// Charges opening a connection ([`OpKind::Connect`]) at `now`, as normal traffic; no
     /// per-connection limit counts it.
     pub fn connect(&self, now: Instant) -> Result<Charged, Refused> {
-        let request = Request {
-            charge: RateCharge::one(OpKind::Connect, None),
-            // Not a frame on any connection.
-            via: Via::Http,
-            class: TrafficClass::Normal,
-        };
-        self.charge_on(now, None, &[request])
+        self.charge_on(now, None, &[OPENING])
+    }
+
+    /// Whether opening a connection at `now` and then sending each of `rounds`, a login's, on
+    /// epoch `conn` would all be charged, each after what comes before it and under its own cap
+    /// (decision 0195 item 7). Nothing is charged, held or counted refused.
+    pub(crate) fn room_for_login(
+        &self,
+        now: Instant,
+        conn: ConnKey,
+        rounds: &[Vec<Request>],
+    ) -> Result<(), Refused> {
+        let mut inner = self.inner.lock().expect("rate limiter poisoned");
+        let now = inner.at(now);
+        let mut before = needs(&inner.limits, None, &[OPENING]);
+        let mut ready_at = inner.room(now, &before, true);
+        for round in rounds {
+            // What the round needs, with what the attempt charged those buckets before it.
+            let mut whole = needs(&inner.limits, Some(conn), round);
+            for need in &mut whole {
+                let same = |b: &&mut Need| (b.limit, b.key) == (need.limit, need.key);
+                match before.iter_mut().find(same) {
+                    Some(b) => {
+                        need.units += b.units;
+                        b.units = need.units;
+                    }
+                    None => before.push(*need),
+                }
+            }
+            let normal = is_normal(round);
+            let fits = inner.room(now, &whole, normal);
+            ready_at = ready_at.zip(fits).map(|(a, b)| a.max(b));
+        }
+        match ready_at {
+            Some(at) if at <= now => Ok(()),
+            ready_at => Err(Refused { ready_at }),
+        }
     }
 
     /// Charges `request`, made on connection `conn`, at `now` in every bucket that counts it,
@@ -600,9 +676,7 @@ impl RateLimiter {
             ..
         } = &mut *inner;
         let needs = needs(limits, conn, requests);
-        // A batch with any normal request in it keeps out of the reserve of every bucket it
-        // charges, not only of those its normal requests fall in (Codex r4179380153).
-        let normal = requests.iter().any(|r| r.class == TrafficClass::Normal);
+        let normal = is_normal(requests);
         let (mut refused, mut ready_at, mut charged) =
             (Scopes::default(), Some(now), Scopes::default());
         let frame_hold_until = (*frame_hold)
@@ -615,10 +689,7 @@ impl RateLimiter {
         }
         for need in &needs {
             let limit = limits[need.limit];
-            let cap = match normal {
-                true => reserve.normal_cap(limit.units),
-                false => u64::from(limit.units),
-            };
+            let cap = reserve.cap(limit.units, normal);
             let bucket = buckets.entry((need.limit, need.key)).or_default();
             bucket.expire(now, limit.per);
             charged.add(limit.scope);
@@ -868,6 +939,63 @@ mod tests {
         assert_eq!(rates.counts().refused.connection, 0);
         // Alone, the cancels may use the IP's reserve.
         rates.charge(t0, CONN, &[cancel, cancel]).unwrap();
+    }
+
+    #[test]
+    fn a_login_has_room_once_its_opening_and_each_round_would_be_charged_in_turn() {
+        let limits = [
+            limit(LimitScope::Ip, &[OpKind::Connect], 4, 10),
+            limit(LimitScope::Account, &[OpKind::Rest], 4, 10),
+        ];
+        let rates = RateLimiter::new(&limits, SafetyReserve::percent(50).unwrap()).unwrap();
+        let t0 = Instant::now();
+        let connect = |class| req(OpKind::Connect, None, 1, class);
+        let rest = |weight, class| req(OpKind::Rest, None, weight, class);
+        let room = |at, rounds: &[Vec<Request>]| {
+            let room = rates.room_for_login(at, CONN, rounds);
+            room.map_err(|refused| refused.ready_at)
+        };
+        // A charge is stamped no earlier than the clock reads, a moment after `t0`.
+        let ready = |room: Result<(), Option<Instant>>, at| {
+            let ready = room.unwrap_err().unwrap();
+            assert!(ready >= at && ready < at + secs(1), "{ready:?} {at:?}");
+        };
+        // Normal traffic has two of each four: the opening and one login connection, and no more.
+        assert_eq!(room(t0, &[vec![connect(N), rest(2, N)]]), Ok(()));
+        let twice = [vec![connect(N)], vec![connect(N)]];
+        assert_eq!(room(t0, &twice), Err(None));
+        assert_eq!(room(t0, &[vec![rest(3, N)]]), Err(None));
+        // A round that may use the reserve does, what came before it counted in.
+        let safe = vec![connect(S)];
+        assert_eq!(
+            room(t0, &[safe.clone(), safe.clone(), safe.clone()]),
+            Ok(())
+        );
+        let four = [safe.clone(), safe.clone(), safe.clone(), safe.clone()];
+        assert_eq!(room(t0, &four), Err(None));
+        // What is charged already delays it, until both fit: the opening alone would at t0 + 3.
+        rates.connect(t0).unwrap();
+        let plain = [vec![connect(N)]];
+        ready(room(t0 + secs(3), &plain), t0 + secs(10));
+        assert_eq!(room(t0 + secs(3), &[vec![rest(2, N)]]), Ok(()));
+        // The opening keeps out of the reserve, whatever the login's rounds may do.
+        rates.connect(t0).unwrap();
+        ready(
+            room(t0 + secs(3), std::slice::from_ref(&safe)),
+            t0 + secs(10),
+        );
+        assert_eq!(room(t0 + secs(14), &plain), Ok(()));
+        // So does a venue's hold on any bucket a round uses.
+        let t1 = t0 + secs(20);
+        rates.charge(t1, CONN, &[rest(1, N)]).unwrap();
+        rates.provider_rejected(t1, CONN, Some(rest(1, N).charge), Some(secs(30)));
+        let both = [vec![rest(1, N)]];
+        ready(room(t1, &both), t1 + secs(30));
+        // Asking charged nothing and counted nothing.
+        assert_eq!(rates.used(t1, 0, BucketKey::Shared), 0);
+        assert_eq!(rates.used(t1, 1, BucketKey::Shared), 1);
+        let refused = rates.counts().refused;
+        assert_eq!((refused.ip, refused.account), (0, 0));
     }
 
     #[test]

@@ -1,20 +1,20 @@
-//! `fbc_live::link::LinkHandler` hands each of a session handler's six calls to its `Link` and
+//! `fbc_live::link::LinkHandler` hands each of a session handler's calls to its `Link` and
 //! then calls the consumer's wake, once per call, with the link no longer borrowed (decision 0155
-//! item 2; the sixth, an on-demand resync's report, decision 0171 item 10), and why a connection
-//! epoch ended, told right before its end, with no wake of its own (FBC-dmlw). The same calls on
-//! `Link` itself, for a consumer's own handler, note the same.
+//! item 2; an on-demand resync's report, decision 0171 item 10; a failed login, 0195 item 6), and
+//! why a connection epoch ended, told right before its end, with no wake of its own (FBC-dmlw). The
+//! same calls on `Link` itself, for a consumer's own handler, note the same.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use fbc_core::{
-    ConnKey, ConnState, Envelope, ExchTsKind, ExecEvent, MonoNs, NotSentReason, RpcId, Stamp,
-    StreamId, SubmitHandle, WallNs,
+    ConnKey, ConnState, Envelope, ExchTsKind, ExecEvent, LoginRefusal, MonoNs, NotSentReason,
+    RpcId, Stamp, StreamId, SubmitHandle, WallNs,
 };
 use fbc_live::link::{ENDED_UNSAID, Link, LinkHandler, Note, OnDemand};
 use fbc_oms::{FillLedger, LadderConfig, LedgerConfig, Registry};
-use fbc_runtime::{EndCause, ExecHandler, OnDemandResync};
+use fbc_runtime::{EndCause, ExecHandler, LoginFailure, LoginStep, OnDemandResync};
 
 /// A link over a fresh registry under the conformance toy's order caps.
 fn link() -> Link {
@@ -183,4 +183,38 @@ fn the_handler_hands_an_on_demand_resyncs_report_to_the_link_then_wakes_the_cons
     // The link's own entry point records the same.
     own.on_resync(OnDemandResync::Asked { at, wall });
     assert_eq!(own.on_demand(), Some(OnDemand::Asked { at }));
+}
+
+#[test]
+fn the_handler_hands_a_failed_login_to_the_link_then_wakes_the_consumer() {
+    // Decision 0195 item 6: kept apart from the notes, in order, until taken once.
+    let link = Rc::new(RefCell::new(link()));
+    let woken = Rc::new(RefCell::new(0));
+    let mut h = LinkHandler {
+        link: Rc::clone(&link),
+        wake: Box::new({
+            let (link, woken) = (Rc::clone(&link), Rc::clone(&woken));
+            move || {
+                assert!(link.try_borrow_mut().is_ok());
+                *woken.borrow_mut() += 1;
+            }
+        }),
+    };
+    let refused = |status, class| LoginFailure {
+        step: LoginStep::Answer,
+        status: Some(status),
+        class,
+    };
+    let region = refused(451, LoginRefusal::Region);
+    let credential = refused(403, LoginRefusal::Credential);
+    h.on_login_failed(KEY, &region);
+    h.on_login_failed(KEY, &credential);
+    assert_eq!(*woken.borrow(), 2);
+    let mut link = link.borrow_mut();
+    assert!(link.notes().is_empty());
+    assert_eq!(
+        link.take_login_failures(),
+        [(KEY, region), (KEY, credential)]
+    );
+    assert!(link.take_login_failures().is_empty());
 }

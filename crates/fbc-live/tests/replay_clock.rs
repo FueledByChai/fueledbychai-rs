@@ -27,14 +27,14 @@ use fbc_core::{
     AccountKey, AccountLease, AccountSummary, AckModel, AssetKey, BookId, Bps, CancelOnDisconnect,
     Channel, CidMint, ClientIdFormat, ClientOrderId, ConfigError, ConnKey, ConnTopology, Encoding,
     EndpointPlan, Envelope, ExecCaps, ExecCodec, ExecEndpoint, ExecEvent, FeeBook, FeeEntry,
-    FeeKey, FeeRate, FeeSource, FeedSource, FieldSpec, FillCaps, FillSource, FundingCaps, HttpPlan,
-    InstrumentId, InstrumentSpecDraft, Liquidity, Lots, MarketLease, MatchingCaps, MdCaps, MdCodec,
-    MdEvent, MdTransport, MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock, NonceScope,
-    NonceSource, OrderCaps, OrderKind, OrderKindTag, OrderingKey, RawFrame, Readiness, RefKind,
-    Secrets, Side, SnapshotReads, SnapshotSource, SpecTable, Stamp, StpScope, StreamId,
-    SubmitHandle, Subscription, Support, SymbolError, TagSet, Ticks, Tif, TifTag, TradeCaps,
-    VenueCaps, VenueConfig, VenueError, VenueFactory, VenueFeeSign, VenueOrderSnapshot, WallNs,
-    WireUrl,
+    FeeKey, FeeRate, FeeSource, FeedSource, FieldSpec, FillCaps, FillSource, FundingCaps,
+    Handshake, HttpPlan, InstrumentId, InstrumentSpecDraft, Liquidity, Lots, MarketLease,
+    MatchingCaps, MdCaps, MdCodec, MdEvent, MdTransport, MonoNs, Namespace, NamespaceLease,
+    NewOrder, NonceBlock, NonceScope, NonceSource, OrderCaps, OrderKind, OrderKindTag, OrderingKey,
+    RawFrame, Readiness, RefKind, Secrets, Side, SnapshotReads, SnapshotSource, SpecTable, Stamp,
+    StpScope, StreamId, SubmitHandle, Subscription, Support, SymbolError, TagSet, Ticks, Tif,
+    TifTag, TradeCaps, VenueCaps, VenueConfig, VenueError, VenueFactory, VenueFeeSign,
+    VenueOrderSnapshot, WallNs, WireUrl,
 };
 use fbc_journal::{
     ControlEvent, JournalError, JournalReader, JournalWriter, Opaque, Record, RedactionKey,
@@ -240,7 +240,7 @@ impl VenueFactory for Stood {
         Ok(vec![ExecEndpoint {
             stream: STREAM,
             url: WireUrl::plain(cfg.get(URL).unwrap()),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

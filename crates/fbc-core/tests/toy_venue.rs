@@ -43,19 +43,19 @@ use fbc_core::{
     ConfigError, ConnKey, ConnTopology, CtxCall, DecodeError, DecodeScope, Effect, Effects,
     EncodeCtx, EncodeReceipt, Encoding, EndpointPlan, Envelope, ExchNs, ExchTsKind, ExecCaps,
     ExecCodec, ExecEndpoint, ExecEvent, ExecSink, Feed, FeedHealth, FeedSource, FieldSpec,
-    FillCaps, FillEvent, FillIdent, FillOrigin, FillSource, FundingCaps, FundingSpec, HttpFailure,
-    HttpMethod, HttpPlan, HttpRequest, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId,
-    InstrumentKind, InstrumentResolver, InstrumentSpec, InstrumentSpecDraft, ItemRef, Keepalive,
-    KeepaliveKind, LimitScope, Liquidity3, Listing, Lots, Lvl, MatchingCaps, MdCaps, MdCodec,
-    MdEvent, MdSink, MdTransport, Money, MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock,
-    NonceScope, NotSentReason, OpKind, OrderCaps, OrderKind, OrderKindTag, OrderingKey, PathEdge,
-    PathMark, PathRecorder, PathStage, PathStamps, PlaceWire, PlanError, PriceGrid, PxExact,
-    RateCharge, RateLimit, RawFrame, Readiness, ResolveError, RpcCall, RpcId, SeqDomain, Side, Sig,
-    SignedLots, SizeStep, SnapshotReads, SnapshotSource, SpecTable, Stamp, StpScope, StreamId,
-    SubmitHandle, SubmitOutcome, Subscription, Support, SymbolError, TagSet, Ticks, TifTag,
-    TimerTag, TouchSourceCaps, TouchSourceId, TradeCaps, TradingStatus, TrafficClass, UnderlyingId,
-    VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, VenueFeeSign, VenueId,
-    VenueMeta, VenueOrderSnapshot, VenueOrderState, Via, WallNs, WireSlice, WireUrl,
+    FillCaps, FillEvent, FillIdent, FillOrigin, FillSource, FundingCaps, FundingSpec, Handshake,
+    HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse, HttpTag, Inbound, InboundSpans,
+    InstrumentId, InstrumentKind, InstrumentResolver, InstrumentSpec, InstrumentSpecDraft, ItemRef,
+    Keepalive, KeepaliveKind, LimitScope, Liquidity3, Listing, Lots, Lvl, MatchingCaps, MdCaps,
+    MdCodec, MdEvent, MdSink, MdTransport, Money, MonoNs, Namespace, NamespaceLease, NewOrder,
+    NonceBlock, NonceScope, NotSentReason, OpKind, OrderCaps, OrderKind, OrderKindTag, OrderingKey,
+    PathEdge, PathMark, PathRecorder, PathStage, PathStamps, PlaceWire, PlanError, PriceGrid,
+    PxExact, RateCharge, RateLimit, RawFrame, Readiness, ResolveError, RpcCall, RpcId, SeqDomain,
+    Side, Sig, SignedLots, SizeStep, SnapshotReads, SnapshotSource, SpecTable, Stamp, StpScope,
+    StreamId, SubmitHandle, SubmitOutcome, Subscription, Support, SymbolError, TagSet, Ticks,
+    TifTag, TimerTag, TouchSourceCaps, TouchSourceId, TradeCaps, TradingStatus, TrafficClass,
+    UnderlyingId, VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, VenueFeeSign,
+    VenueId, VenueMeta, VenueOrderSnapshot, VenueOrderState, Via, WallNs, WireSlice, WireUrl,
     common_symbol_parts, decode_cid, dispatch, dispatch_market_data, encode_cid,
 };
 use fbc_core::{
@@ -872,7 +872,7 @@ impl VenueFactory for ToyFactory {
         Ok(vec![ExecEndpoint {
             stream: EXEC_STREAM,
             url,
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 
@@ -1518,6 +1518,15 @@ fn encode_takes_time_and_nonces_only_from_the_encode_ctx() {
     assert_eq!(encode(&VenueCommand::FeeQuery, &at).err(), unsupported);
 }
 
+/// A codec whose endpoints name no login need not say so: asked for one, it plans none.
+#[test]
+fn a_codec_that_names_no_login_plans_none() {
+    let planned = exec_codec().login(EXEC_STREAM, &ctx(1_000, &[]));
+    let why = planned.expect_err("a login was planned");
+    assert_eq!(why, PlanError::NoLogin);
+    assert_eq!(why.to_string(), "the codec plans no login for this stream");
+}
+
 #[test]
 fn the_toy_charges_its_encode_resync_keepalive_and_subscribe_traffic() {
     // FBC-hof, decision 0018: every frame the toy asks for, and its ping, carries the charge its
@@ -1790,7 +1799,7 @@ fn the_factory_plans_and_builds_codecs_whose_only_output_is_effects() {
         Ok(vec![ExecEndpoint {
             stream,
             url,
-            handshake: Vec::new()
+            handshake: Handshake::NONE
         }])
     );
     let mut exec = exec_codec();

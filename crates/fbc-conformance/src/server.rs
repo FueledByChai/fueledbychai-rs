@@ -705,7 +705,7 @@ async fn serve_http(
     slot: usize,
     exchange: Exchange,
 ) {
-    let reply = match read_request(&mut stream).await {
+    let given = match read_request(&mut stream).await {
         Some((line, request)) => {
             lock(requests)[slot] = Some(line.clone());
             match routes.take(&request) {
@@ -717,12 +717,22 @@ async fn serve_http(
                 }
             }
         }
-        None => HttpReply {
-            status: 400,
-            body: Vec::new(),
-        },
+        None => {
+            let unread = HttpReply {
+                status: 400,
+                body: Vec::new(),
+            };
+            Some((unread, Vec::new()))
+        }
     };
-    write_reply(&mut stream, &reply).await;
+    match given {
+        Some((reply, headers)) => write_reply(&mut stream, &reply, &headers).await,
+        // A login never answered: nothing is on its way, so the exchange is no longer open.
+        None => {
+            drop(exchange);
+            drain(&mut stream).await;
+        }
+    }
 }
 
 /// Answers a request taken from the rules once its answer comes, and tells `later` when the
@@ -734,7 +744,7 @@ async fn answer_later(mut stream: TcpStream, later: Later, exchange: Exchange) {
     exchange.is(later.what);
     match later.reply.await.ok().flatten() {
         Some(reply) => {
-            write_reply(&mut stream, &reply).await;
+            write_reply(&mut stream, &reply, &[]).await;
             drop(exchange);
         }
         None => {
@@ -746,10 +756,14 @@ async fn answer_later(mut stream: TcpStream, later: Later, exchange: Exchange) {
     let _ = later.closed.send(());
 }
 
-/// Writes `reply` on `stream`, then closes it.
-async fn write_reply(stream: &mut TcpStream, reply: &HttpReply) {
+/// Writes `reply` with `headers` on `stream`, then closes it.
+async fn write_reply(stream: &mut TcpStream, reply: &HttpReply, headers: &[(String, String)]) {
+    let more: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let head = format!(
-        "HTTP/1.1 {} \r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} \r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n",
         reply.status,
         reply.body.len()
     );

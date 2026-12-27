@@ -61,7 +61,7 @@ use fbc_oms::{
 use fbc_runtime::http::{Bytes, Method, Request};
 use fbc_runtime::{
     Connector, EndCause, ExecHandler, ExecOrders, ExecSession, ExecSessionConfig, IngestClock,
-    Journal, RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
+    Journal, LoginFailure, RateLimiter, ReconnectPacing, RpcIds, SafetyReserve, WriteStall,
 };
 use fbc_venue_paradex::ParadexFactory;
 use fbc_venue_paradex::exec::{open_orders_request, order_history_request, positions_request};
@@ -717,6 +717,10 @@ impl ExecHandler for Tap {
 
     fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
         self.inner.on_epoch_cause(key, cause);
+    }
+
+    fn on_login_failed(&mut self, key: ConnKey, failure: &LoginFailure) {
+        self.inner.on_login_failed(key, failure);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {
@@ -4224,4 +4228,46 @@ fn slug(text: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-")
+}
+
+#[cfg(test)]
+mod tests {
+    use fbc_core::{LoginRefusal, WallNs};
+    use fbc_runtime::LoginStep;
+
+    use super::*;
+
+    #[test]
+    fn a_login_that_failed_reaches_the_link_through_the_tap() {
+        let config = LedgerConfig {
+            max_age: Duration::from_secs(600),
+            max_entries: 1,
+        };
+        let ledger = FillLedger::new(config, WallNs(1_000)).unwrap();
+        let caps = fbc_venue_paradex::exec::exec_caps().order;
+        let intent = Duration::from_secs(5);
+        let ladder = LadderConfig::new(intent, Duration::ZERO, 12 * intent, 2).unwrap();
+        let link = Rc::new(RefCell::new(Link::new(
+            Registry::new(),
+            ledger,
+            caps,
+            ladder,
+        )));
+        let mut tap = Tap {
+            inner: LinkHandler {
+                link: Rc::clone(&link),
+                wake: Box::new(|| {}),
+            },
+            tracker: Rc::default(),
+        };
+        let key = ConnKey { conn: 1, epoch: 0 };
+        let failure = LoginFailure {
+            step: LoginStep::Answer,
+            status: Some(403),
+            class: LoginRefusal::Credential,
+        };
+        tap.on_login_failed(key, &failure);
+        let told = link.borrow_mut().take_login_failures();
+        assert_eq!(told, [(key, failure)]);
+    }
 }

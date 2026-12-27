@@ -38,10 +38,10 @@ use exec_toy::{EXEC_STREAM, OWN_NS, ToyExec, ToySigner};
 use fbc_core::{
     AccountSummary, AssetKey, ConfigError, ConnKey, ConnState, CtxCall, DecodeError, DecodeScope,
     Effect, Effects, EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint,
-    ExecEvent, ExecSink, FieldSpec, HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse,
-    HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentSpecDraft, LimitScope, MdCodec,
-    ModeScope, MonoNs, NonceBlock, NonceRefused, NonceSource, NotSentReason, OpKind, PathStamps,
-    RateCharge, RateLimit, RawFrame, RpcId, Secrets, SpecTable, StreamId, SubmitHandle,
+    ExecEvent, ExecSink, FieldSpec, Handshake, HttpFailure, HttpMethod, HttpPlan, HttpRequest,
+    HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentSpecDraft, LimitScope,
+    MdCodec, ModeScope, MonoNs, NonceBlock, NonceRefused, NonceSource, NotSentReason, OpKind,
+    PathStamps, RateCharge, RateLimit, RawFrame, RpcId, Secrets, SpecTable, StreamId, SubmitHandle,
     SubmitOutcome, Subscription, SymbolError, TagSet, TimerTag, TrafficClass, VenueCaps,
     VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, VenueMode, WallNs, WireSlice,
     WireUrl,
@@ -171,12 +171,12 @@ impl VenueFactory for Two {
             ExecEndpoint {
                 stream: EXEC_STREAM,
                 url: url(TRADE),
-                handshake: Vec::new(),
+                handshake: Handshake::NONE,
             },
             ExecEndpoint {
                 stream: second,
                 url: url(ACCOUNT_URL),
-                handshake: Vec::new(),
+                handshake: Handshake::NONE,
             },
         ];
         if cfg.get(SINGLE).is_some() {

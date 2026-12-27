@@ -16,9 +16,9 @@ use fbc_conformance::toy::{
 };
 use fbc_core::{
     ConfigError, ConfigScope, Effect, Effects, EncodeCtx, EndpointPlan, ExecEndpoint, Feed,
-    FieldUnit, HeaderMark, HttpResponse, HttpTag, Inbound, InboundSpans, MdTransport, MonoNs,
-    NonceBlock, RawFrame, Secrets, StreamId, Subscription, VenueConfig, VenueError, VenueFactory,
-    WallNs, WireUrl,
+    FieldUnit, Handshake, HeaderMark, HttpResponse, HttpTag, Inbound, InboundSpans, MdTransport,
+    MonoNs, NonceBlock, RawFrame, Secrets, StreamId, Subscription, VenueConfig, VenueError,
+    VenueFactory, WallNs, WireUrl,
 };
 
 /// A synthetic credential, of no account and no venue.
@@ -106,7 +106,7 @@ fn configured_urls_keep_the_spans_their_configuration_marks() {
     let want = ExecEndpoint {
         stream: EXEC_STREAM,
         url: url("wss://toy.invalid/exec/", ""),
-        handshake: Vec::new(),
+        handshake: Handshake::NONE,
     };
     assert_eq!(exec, [want]);
     hidden(format!("{exec:?}"));

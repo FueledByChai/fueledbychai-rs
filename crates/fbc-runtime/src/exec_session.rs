@@ -542,7 +542,7 @@ mod legs;
 
 use legs::{Leg, LegWake, Legs, Primary};
 
-use crate::auth::HandshakeHeaders;
+use crate::auth::{HandshakeHeaders, LoginFailed, LoginFailure, LoginWith, Opening, Planned};
 use crate::bounds::{InFlight, ReservedBound};
 use crate::connector::Connector;
 use crate::dead_man::{self, DeadManAuthority, DeadManRefusal, DeadManSettings};
@@ -564,8 +564,8 @@ use crate::ratelimit::{RateError, RateLimiter, Refused};
 use crate::resync_deadline::ResyncDeadline;
 use crate::session::SessionError;
 use crate::session_core::{
-    Answered, Charged, Control, Core, CoreConfig, EpochInputs, IngestClock, Pending, TickToWire,
-    WsError, asked, close, next_frame, sleep_or_never, with_response,
+    Answered, Attempt, Charged, Control, Core, CoreConfig, EpochInputs, IngestClock, NotLoggedIn,
+    Pending, TickToWire, WsError, asked, close, next_frame, sleep_or_never, with_response,
 };
 use crate::session_core::{Dial, Wire};
 use crate::stall::WriteStall;
@@ -710,6 +710,19 @@ pub trait ExecHandler {
     /// item 10). A handler that wraps another hands this on. Nothing by default.
     fn on_resync(&mut self, report: OnDemandResync) {
         let _ = report;
+    }
+
+    /// The login before an opening of epoch `key` failed, so the attempt opened nothing (decision
+    /// 0195 item 6): told once per failed login, on each of the session's connections, before the
+    /// pacing's next attempt, which logs in afresh. `failure` says where it stopped, the status
+    /// heard and the class the codec read, never the venue's text. Also counted
+    /// ([`ExecCounters::failed_logins`]). One whose requests the rate limits could never admit
+    /// with its opening is told, then ends the session ([`ExecSessionError::LoginNeverFits`]).
+    /// None is told once the session has stopped or drains, and
+    /// none in decoder replay, since nothing of a login is journaled. A handler that wraps another
+    /// hands this on. Nothing by default.
+    fn on_login_failed(&mut self, key: ConnKey, failure: &LoginFailure) {
+        let _ = (key, failure);
     }
 }
 
@@ -858,6 +871,11 @@ pub enum ExecSessionError {
     /// The frames the codec's `on_open` asks for weigh more together than the venue's buckets
     /// ever admit, so no epoch could open.
     OpenNeverFits,
+    /// An attempt's connection and the requests of its login, up to the round refused, weigh more
+    /// together than the venue's buckets ever admit, so no attempt that logs in could open one
+    /// (decision 0195 item 7). The login that showed it is counted and told first
+    /// ([`ExecHandler::on_login_failed`]).
+    LoginNeverFits,
     /// The venue declares no supported cancel-on-disconnect protection (0058, 0121).
     CancelOnDisconnect(CancelOnDisconnect),
     /// The venue's configured account binding differs from the account this session would use.
@@ -881,18 +899,19 @@ pub enum ExecSessionError {
     /// The frames a dead-man refresh asks for weigh more than the venue's buckets ever admit,
     /// so no epoch could take places.
     RefreshNeverFits,
-    /// The venue named a credential header on the planned endpoint of `stream` that no opening
-    /// handshake can carry: not a header name, one the handshake sets itself (`Host`,
-    /// `Connection`, `Upgrade`, a `Sec-WebSocket-` header, or one that frames a body), or one
-    /// it names twice on that endpoint (decision 0116). A venue defect: nothing is opened.
+    /// The venue named a credential header, fixed or a login's (decision 0195), on the planned
+    /// endpoint of `stream` that no opening handshake can carry: not a header name, one the
+    /// handshake sets itself (`Host`, `Connection`, `Upgrade`, a `Sec-WebSocket-` header, or one
+    /// that frames a body), or one it names twice on that endpoint (decision 0116). A venue
+    /// defect: nothing is opened.
     HandshakeHeader {
         stream: StreamId,
         name: &'static str,
     },
-    /// The planned endpoint of `stream` names a credential header but its URL is plain `ws://`
-    /// to a host other than this machine's loopback (`127.0.0.0/8`, `::1`, `localhost`), or
-    /// plain `ws://` through a SOCKS5 proxy, so the key would cross the network in cleartext
-    /// (decision 0116). Nothing is opened; the URL is not shown.
+    /// The planned endpoint of `stream` names a credential header, a login's included, but its URL
+    /// is plain `ws://` to a host other than this machine's loopback (`127.0.0.0/8`, `::1`,
+    /// `localhost`), or plain `ws://` through a SOCKS5 proxy, so a credential would cross the
+    /// network in cleartext (decisions 0116, 0195 item 4). Nothing is opened; the URL is not shown.
     CleartextHandshake { stream: StreamId },
     /// The session has run: it runs once, and a new one is built to run again.
     Ended,
@@ -929,13 +948,17 @@ impl fmt::Display for ExecSessionError {
             ),
             ExecSessionError::CleartextHandshake { stream } => write!(
                 f,
-                "the planned endpoint on stream {} carries a credential header over plain ws:// \
-                 off this machine; give a wss:// URL",
+                "the planned endpoint on stream {} carries a credential over plain ws:// off this \
+                 machine; give a wss:// URL",
                 stream.0
             ),
             ExecSessionError::Ended => f.write_str("the session has run; it runs once"),
             ExecSessionError::OpenNeverFits => f.write_str(
                 "the frames on_open asks for weigh more together than the buckets ever admit",
+            ),
+            ExecSessionError::LoginNeverFits => f.write_str(
+                "an opening and the login before it weigh more together than the buckets ever \
+                 admit",
             ),
             ExecSessionError::CancelOnDisconnect(cod) => {
                 let declared = match cod {
@@ -1059,6 +1082,9 @@ pub struct ExecCounters {
     pub attempts: u64,
     /// Attempts that did not open, by their deadline or at all.
     pub failed_attempts: u64,
+    /// Those of them whose login failed (decision 0195 item 6), each told to
+    /// [`ExecHandler::on_login_failed`].
+    pub failed_logins: u64,
     /// Frames and HTTP results the codec could not decode.
     pub decode_errors: u64,
     /// Effects refused as codec defects: a frame or reconnect for another stream.
@@ -1140,8 +1166,8 @@ pub struct ExecSession<H: ExecHandler> {
     codec: Box<dyn ExecCodec>,
     stream: StreamId,
     url: String,
-    /// The order connection's credential headers (decision 0116).
-    headers: HandshakeHeaders,
+    /// Where the order connection's credential headers come from (decisions 0116, 0195).
+    opening: Opening,
     /// The in-process stream the session opens in place of `url` (decision 0104).
     in_process: Option<InProcessStream>,
     caps: VenueCaps,
@@ -1259,8 +1285,8 @@ enum Entry {
 /// has one, which opens at once, or the WebSocket at its URL.
 struct ExecDial<'a> {
     url: &'a str,
-    /// The credential headers the upgrade carries (decision 0116).
-    headers: &'a HandshakeHeaders,
+    /// Where the credential headers the upgrade carries come from (decisions 0116, 0195).
+    opening: &'a Opening,
     in_process: Option<&'a InProcessStream>,
     clock: &'a IngestClock,
 }
@@ -1268,12 +1294,18 @@ struct ExecDial<'a> {
 impl Dial for ExecDial<'_> {
     type Wire = Link;
 
-    async fn dial(&mut self, connector: &Connector) -> Option<Link> {
+    async fn dial(
+        &mut self,
+        connector: &Connector,
+        attempt: Attempt,
+    ) -> Result<Link, Option<LoginFailed>> {
         match self.in_process {
-            Some(stream) => Some(Link::open(stream, self.clock)),
+            Some(stream) => Ok(Link::open(stream, self.clock)),
             None => {
-                let ws = connector.websocket_with(self.url, self.headers).await;
-                ws.ok().map(Link::Socket)
+                // Boxed: a login and a TLS opening are large, and held in the run's future they
+                // would grow every session's, one that logs in nowhere included.
+                let open = Box::pin(self.opening.open(connector, self.url, attempt));
+                open.await.map(Link::Socket)
             }
         }
     }
@@ -1369,7 +1401,7 @@ impl<H: ExecHandler> ExecSession<H> {
             codec,
             stream,
             url,
-            headers,
+            opening,
             in_process,
             caps,
             ns,
@@ -1395,7 +1427,7 @@ impl<H: ExecHandler> ExecSession<H> {
             codec,
             stream,
             url,
-            headers,
+            opening,
             in_process,
             caps,
             ns,
@@ -1497,6 +1529,7 @@ impl<H: ExecHandler> ExecSession<H> {
             let c = &leg.core.counters;
             core.attempts += c.attempts;
             core.failed_attempts += c.failed_attempts;
+            core.failed_logins += c.failed_logins;
             core.refused_effects += c.refused_effects;
             core.write_stalls += c.write_stalls;
             core.silences += c.silences;
@@ -1506,6 +1539,7 @@ impl<H: ExecHandler> ExecSession<H> {
         ExecCounters {
             attempts: core.attempts,
             failed_attempts: core.failed_attempts,
+            failed_logins: core.failed_logins,
             decode_errors: self.decode_errors,
             refused_effects: core.refused_effects,
             write_stalls: core.write_stalls,
@@ -1557,6 +1591,9 @@ impl<H: ExecHandler> ExecSession<H> {
             // dropped once polled end at once, not only as the session is next used or dropped
             // (decision 0172 item 2).
             let _end = EndOnDrop(Rc::clone(&self.orders));
+            // Dropped with the run's future too: an attempt under way on another endpoint ends with
+            // it, as the order connection's does, its login's values zeroed (decision 0195 item 5).
+            let _let_go = self.legs.let_go_with();
             // A drain asked before the run connects nothing (decision 0169 item 2): the wait to
             // connect sees the drain before it makes an attempt, and no leg is polled.
             let ran = self.run_epochs().await;
@@ -1606,12 +1643,13 @@ impl<H: ExecHandler> ExecSession<H> {
                 decode_errors: &mut self.decode_errors,
                 fault: &mut self.fault,
                 own: self.stream,
+                opening: &self.opening,
                 pending: None,
                 after_leg: false,
             };
             let mut dial = ExecDial {
                 url: &self.url,
-                headers: &self.headers,
+                opening: &self.opening,
                 in_process: self.in_process.as_ref(),
                 clock: &self.clock,
             };
@@ -3117,7 +3155,7 @@ struct Parts {
     codec: Box<dyn ExecCodec>,
     stream: StreamId,
     url: String,
-    headers: HandshakeHeaders,
+    opening: Opening,
     in_process: Option<InProcessStream>,
     caps: VenueCaps,
     ns: Namespace,
@@ -3207,26 +3245,37 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         return Err(ExecSessionError::SharedStream(streams[at]));
     }
     let siblings = |own: StreamId| streams.iter().copied().filter(|s| *s != own).collect();
-    // Each endpoint's credential headers, read before the credentials go to the codec
-    // (decision 0116); an in-process stream opens no socket, so it has none.
-    let (codec, in_process, mut headers) = match entry {
+    // Where each endpoint's credential headers come from, fixed ones read before the credentials go
+    // to the codec (decisions 0116, 0195); an in-process stream opens no socket, so it has none
+    // and logs in nowhere.
+    let (codec, in_process, openings) = match entry {
         Entry::Socket => {
-            let mut headers = Vec::with_capacity(plan.len());
+            let with = LoginWith {
+                caps: caps.clone(),
+                ns: config.ns,
+                clock: config.clock.clone(),
+                rates: config.limiter.clone(),
+                max_body: config.http_max_body,
+            };
+            let mut openings = Vec::with_capacity(plan.len());
             for ep in &plan {
                 ws::check_url(ep.url.as_str()).map_err(SessionError::Url)?;
                 let proxy = config.connector.proxy();
-                headers.push(HandshakeHeaders::for_endpoint(ep, &config.creds, proxy)?);
+                openings.push(Opening::for_endpoint(ep, &config.creds, proxy, &with)?);
             }
             let codec = venue.exec_codec(cfg, config.creds);
             let codec = codec.ok_or(ExecSessionError::NoOrderEntry)?;
-            (codec.map_err(ExecSessionError::Venue)?, None, headers)
+            (codec.map_err(ExecSessionError::Venue)?, None, openings)
         }
         Entry::InProcess(codec, stream) => (codec, Some(stream), Vec::new()),
     };
-    let mut headers_of = |i: usize| {
-        let slot = headers.get_mut(i);
-        slot.map_or_else(HandshakeHeaders::none, std::mem::take)
+    // Taken in plan order.
+    let mut openings = openings.into_iter();
+    let mut next_opening = || {
+        let none = || Opening::Fixed(HandshakeHeaders::none());
+        openings.next().unwrap_or_else(none)
     };
+    let opening = next_opening();
     let (control, stop, drain) = ExecControl::pair();
     let clock = config.clock.clone();
     // Endpoint `i` is stamped connection `conn + i`, each with epochs, pacing, timers and
@@ -3263,7 +3312,7 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
             core,
             ep.stream,
             url,
-            headers_of(i),
+            next_opening(),
             silence,
             rotate_after,
         ));
@@ -3293,7 +3342,7 @@ fn parts(config: ExecSessionConfig, entry: Entry) -> Result<Parts, ExecSessionEr
         codec,
         stream: endpoint.stream,
         url: endpoint.url.as_str().to_owned(),
-        headers: headers_of(0),
+        opening,
         in_process,
         caps,
         ns: config.ns,
@@ -3706,6 +3755,8 @@ struct Between<'a, H> {
     decode_errors: &'a mut u64,
     fault: &'a mut Option<ExecSessionError>,
     own: StreamId,
+    /// Where the order connection's credential headers come from.
+    opening: &'a Opening,
     /// What woke a leg, waiting for `apply`.
     pending: Option<(usize, LegWake)>,
     /// Whether the last change was a leg's: the next wait yields before it polls the legs
@@ -3818,6 +3869,18 @@ impl<H: ExecHandler> Control for Between<'_, H> {
                 clock: self.clock,
             };
             self.codec.on_rpc_timeout(rpc, &mut sink);
+        }
+    }
+
+    fn login(&self) -> Planned {
+        self.opening.plan(&*self.codec)
+    }
+
+    /// Told, and one that can never fit then ends the session, as this wait finds next.
+    fn login_failed(&mut self, failed: NotLoggedIn) {
+        self.handler.on_login_failed(self.key, &failed.failure);
+        if failed.never_fits {
+            *self.fault = Some(ExecSessionError::LoginNeverFits);
         }
     }
 }
@@ -4293,6 +4356,11 @@ mod tests {
             (
                 ExecSessionError::OpenNeverFits,
                 "the frames on_open asks for weigh more together than the buckets ever admit",
+            ),
+            (
+                ExecSessionError::LoginNeverFits,
+                "an opening and the login before it weigh more together than the buckets ever \
+                 admit",
             ),
             (
                 ExecSessionError::Endpoints(2),

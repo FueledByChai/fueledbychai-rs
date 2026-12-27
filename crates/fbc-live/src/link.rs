@@ -5,9 +5,10 @@
 //! answer names. It depends on fbc-core, fbc-oms and fbc-runtime only, and FBC-umqi moved it
 //! here whole, with its behaviour. The handler's entry points are public methods of [`Link`]
 //! ([`Link::on_exec`], [`Link::on_epoch_cause`], [`Link::on_epoch_end`], [`Link::on_submitted`],
-//! [`Link::on_unprotected`], [`Link::on_decode_error`], [`Link::on_resync`]), for a consumer's
-//! own handler, which hands each on; [`LinkHandler`] hands each call on, then calls the
-//! consumer's wake, but after a cause, which notes nothing and whose end is told next.
+//! [`Link::on_unprotected`], [`Link::on_decode_error`], [`Link::on_resync`],
+//! [`Link::on_login_failed`]), for a consumer's own handler, which hands each on; [`LinkHandler`]
+//! hands each call on, then calls the consumer's wake, but after a cause, which notes nothing and
+//! whose end is told next.
 //!
 //! - **Submitting.** [`Link::submit`] hands an fbc-oms [`Authorization`] to the session's
 //!   [`ExecOrders`] and remembers, under the request id it was given, the order each item of the
@@ -342,8 +343,8 @@ use fbc_oms::{
     TerminalKind,
 };
 use fbc_runtime::{
-    EndCause, ExecHandler, ExecOrders, LadderSubmission, LadderWithdrawal, OnDemandResync,
-    ResyncRefusal, Unsubmitted,
+    EndCause, ExecHandler, ExecOrders, LadderSubmission, LadderWithdrawal, LoginFailure,
+    OnDemandResync, ResyncRefusal, Unsubmitted,
 };
 
 /// Something the session reported, as the glue saw it. A resync's report is the largest note;
@@ -1045,6 +1046,9 @@ pub struct Link {
     /// Each fill the ledger refused for its time, in order, since [`Link::take_fill_refusals`]
     /// last took them.
     fill_refusals: Vec<FillRefusal>,
+    /// Each login before an opening that failed, in order, since [`Link::take_login_failures`]
+    /// last took them (decision 0195 item 6).
+    login_failures: Vec<(ConnKey, LoginFailure)>,
     /// The markets a fill moved since [`Link::take_markets_filled`] last took them, each once, in
     /// the order first moved ([`Link::markets_filled`]).
     markets_filled: Vec<InstrumentId>,
@@ -1126,6 +1130,7 @@ impl Link {
             reg,
             ledger,
             fill_refusals: Vec::new(),
+            login_failures: Vec::new(),
             markets_filled: Vec::new(),
             caps,
             ladder,
@@ -1240,6 +1245,19 @@ impl Link {
     /// link's life.
     pub fn fill_refusals(&self) -> &[FillRefusal] {
         &self.fill_refusals
+    }
+
+    /// Keeps a login before an opening of epoch `key` that failed (decision 0195 item 6), until
+    /// [`Link::take_login_failures`]. It changes nothing in the registry: no epoch opened.
+    pub fn on_login_failed(&mut self, key: ConnKey, failure: &LoginFailure) {
+        self.login_failures.push((key, *failure));
+    }
+
+    /// Takes every login failure kept since the last take out and hands them over, in order, each
+    /// with the epoch its attempt would have opened. Kept apart from [`Link::notes`]; a link never
+    /// taken from keeps every one.
+    pub fn take_login_failures(&mut self) -> Vec<(ConnKey, LoginFailure)> {
+        std::mem::take(&mut self.login_failures)
     }
 
     /// Takes every fill refusal [`Link::fill_refusals`] holds out and hands them over, in order,
@@ -2827,6 +2845,12 @@ impl ExecHandler for LinkHandler {
     /// A frame or HTTP answer the codec could not decode: [`Link::on_decode_error`].
     fn on_decode_error(&mut self, key: ConnKey) {
         self.link.borrow_mut().on_decode_error(key);
+        (self.wake)();
+    }
+
+    /// A login before an opening that failed: [`Link::on_login_failed`] (decision 0195 item 6).
+    fn on_login_failed(&mut self, key: ConnKey, failure: &LoginFailure) {
+        self.link.borrow_mut().on_login_failed(key, failure);
         (self.wake)();
     }
 

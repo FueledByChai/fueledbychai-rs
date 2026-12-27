@@ -19,7 +19,7 @@ use std::time::Duration;
 use common::Vectors;
 use fbc_core::{
     AccountKey, CancelOnDisconnect, Channel, CidMint, ClientOrderId, ConfigError, ConnState,
-    Effect, Effects, EncodeCtx, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, FieldUnit,
+    Effect, Effects, EncodeCtx, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, FieldUnit, Handshake,
     HttpFailure, HttpPlan, HttpResponse, HttpTag, Lots, MonoNs, Namespace, NamespaceLease,
     NewOrder, NonceBlock, NotSentReason, OrderKind, PathStamps, PlanError, PlanStep, RawFrame,
     RpcCall, RpcId, Secret, Secrets, Side, SnapshotSource, Ticks, Tif, VenueCommand, VenueConfig,
@@ -322,7 +322,7 @@ fn plan_exec_gives_one_order_entry_endpoint_from_the_configuration_on_sbe_1_2() 
     let expected = vec![ExecEndpoint {
         stream: EXEC_STREAM,
         url: WireUrl::plain(format!("{WS}?sbeSchemaId=1&sbeSchemaVersion=2")),
-        handshake: Vec::new(),
+        handshake: Handshake::NONE,
     }];
     for mode in ["orders", "read-only"] {
         assert_eq!(ParadexFactory.plan_exec(&cfg(mode)), Ok(expected.clone()));

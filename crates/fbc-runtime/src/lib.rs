@@ -90,7 +90,9 @@
 //! 0053): one [`ExecCodec`](fbc_core::ExecCodec) for the session's life, its `on_open` called on
 //! each new epoch with exactly the nonces it asks for, frames decoded inside the venue's decode
 //! scope, every event stamped and handed to the consumer's [`ExecHandler`] inline, and reconnects
-//! paced by the consumer's [`ReconnectPacing`]. It takes a venue whose cancel-on-disconnect
+//! paced by the consumer's [`ReconnectPacing`]. An endpoint whose handshake a login fills logs in
+//! before each opening, within the attempt (decision 0195), and [`ExecHandler::on_login_failed`]
+//! is told a [`LoginFailure`] when one fails. It takes a venue whose cancel-on-disconnect
 //! is per connection (0058), or an account-wide venue only with explicit account-bound
 //! authority (0121), and arms it and resyncs before it places or amends. Behind a venue's
 //! dead-man timer, for each instrument (decision 0182) or for the account (0196), it takes the
@@ -199,6 +201,7 @@ const _: () = assert!(
      log's release_max_level_trace feature from this build"
 );
 
+pub use auth::{LoginFailure, LoginStep};
 pub use books::{BookHandler, BookKeeper, MdBooks, TradingBookConflict, TradingBooks};
 pub use bounds::{BoundError, InFlight, ReservedBound};
 pub use connector::{Connector, ProxyConfig};

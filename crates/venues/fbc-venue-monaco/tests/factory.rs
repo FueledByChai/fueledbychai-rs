@@ -19,11 +19,11 @@ use std::time::Duration;
 use fbc_core::{
     BookCaps, BookId, Cadence, Channel, ConfigError, ConfigScope, ConnTopology, Continuity, Effect,
     Effects, Encoding, EndpointPlan, ExchTsKind, Feed, FeedSource, FieldUnit, FundingCaps,
-    HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, LimitScope, MatchingCaps, MdCaps,
-    MdTransport, OpKind, QueueModelQuality, RateLimit, RawFrame, Readiness, Secrets, SeqDomain,
-    SpecTable, SpeedBump, SpeedBumpScope, StpScope, StreamId, Subscription, SymbolError, TagSet,
-    TouchSourceCaps, TouchSourceId, TradeCaps, VenueCaps, VenueConfig, VenueError, VenueFactory,
-    WireUrl,
+    Handshake, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, LimitScope,
+    MatchingCaps, MdCaps, MdTransport, OpKind, QueueModelQuality, RateLimit, RawFrame, Readiness,
+    Secrets, SeqDomain, SpecTable, SpeedBump, SpeedBumpScope, StpScope, StreamId, Subscription,
+    SymbolError, TagSet, TouchSourceCaps, TouchSourceId, TradeCaps, VenueCaps, VenueConfig,
+    VenueError, VenueFactory, WireUrl,
 };
 use fbc_venue_monaco::{
     BOOK_DEPTH, KEY_REST_TIMEOUT, KEY_REST_URL, KEY_RESUBSCRIBE_WAIT, KEY_WS_URL, Monaco,
@@ -497,7 +497,7 @@ fn the_mode_turns_order_entry_on_and_nothing_else_does() {
     };
     assert_eq!(plan.stream, exec::ORDER_STREAM);
     assert_eq!(plan.url.as_str(), "wss://ws-staging.apimonaco.xyz/ws");
-    assert!(plan.handshake.is_empty());
+    assert_eq!(plan.handshake, Handshake::NONE);
     assert!(matches!(Monaco.exec_codec(&cfg, creds()), Some(Ok(_))));
     // The session acts for the owner the configuration names, not for a consumer's account, and no
     // connection is tested yet.

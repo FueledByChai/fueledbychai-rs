@@ -31,11 +31,11 @@ use exec_toy::{OWN_NS, RPC_TIMEOUT, TOY_TOKEN, ToyExec, ToySigner};
 use fbc_core::{
     AccountKey, AccountSummary, AssetKey, ConfigError, ConnKey, ConnState, CtxCall, DecodeError,
     DecodeScope, Effect, Effects, EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec,
-    ExecEndpoint, ExecEvent, ExecSink, FieldSpec, HttpFailure, HttpMethod, HttpPlan, HttpRequest,
-    HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentSpecDraft, MdCodec, NonceBlock,
-    NonceSource, NotSentReason, PathStamps, RawFrame, RpcCall, RpcId, Secrets, SpecTable, StreamId,
-    SubmitHandle, SubmitOutcome, Subscription, SymbolError, TimerTag, VenueCaps, VenueCommand,
-    VenueConfig, VenueError, VenueFactory, WireUrl,
+    ExecEndpoint, ExecEvent, ExecSink, FieldSpec, Handshake, HttpFailure, HttpMethod, HttpPlan,
+    HttpRequest, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentSpecDraft, MdCodec,
+    NonceBlock, NonceSource, NotSentReason, PathStamps, RawFrame, RpcCall, RpcId, Secrets,
+    SpecTable, StreamId, SubmitHandle, SubmitOutcome, Subscription, SymbolError, TimerTag,
+    VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, WireUrl,
 };
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
@@ -143,7 +143,7 @@ impl VenueFactory for SubmitToy {
         Ok(vec![ExecEndpoint {
             stream: exec_toy::EXEC_STREAM,
             url: WireUrl::plain(url),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

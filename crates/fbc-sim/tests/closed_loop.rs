@@ -38,13 +38,13 @@ use fbc_core::{
     Channel, CidMatch, CidMint, ClientIdFormat, ClientOrderId, ConfigError, ConnKey, ConnState,
     ConnTopology, EndpointPlan, Envelope, ExecCaps, ExecCodec, ExecEndpoint, ExecEvent, FeeBook,
     FeeEntry, FeeKey, FeeRate, FeeSource, FeedSource, FieldSpec, FillCaps, FillSource, FundingCaps,
-    HttpPlan, InstrumentId, InstrumentSpecDraft, Liquidity, Lots, MarketLease, MatchingCaps,
-    MdCaps, MdCodec, MdEvent, MdTransport, MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock,
-    NonceScope, NonceSource, OrderCaps, OrderKind, OrderKindTag, OrderingKey, RawFrame, Readiness,
-    RefKind, RpcId, Secrets, Side, SnapshotReads, SnapshotSource, SpecTable, Stamp, StpScope,
-    StreamId, SubmitOutcome, Subscription, Support, SymbolError, TagSet, Ticks, Tif, TifTag,
-    TradeCaps, TrafficClass, VenueCaps, VenueConfig, VenueError, VenueFactory, VenueFeeSign,
-    VenueOrderState, WallNs, WireUrl,
+    Handshake, HttpPlan, InstrumentId, InstrumentSpecDraft, Liquidity, Lots, MarketLease,
+    MatchingCaps, MdCaps, MdCodec, MdEvent, MdTransport, MonoNs, Namespace, NamespaceLease,
+    NewOrder, NonceBlock, NonceScope, NonceSource, OrderCaps, OrderKind, OrderKindTag, OrderingKey,
+    RawFrame, Readiness, RefKind, RpcId, Secrets, Side, SnapshotReads, SnapshotSource, SpecTable,
+    Stamp, StpScope, StreamId, SubmitOutcome, Subscription, Support, SymbolError, TagSet, Ticks,
+    Tif, TifTag, TradeCaps, TrafficClass, VenueCaps, VenueConfig, VenueError, VenueFactory,
+    VenueFeeSign, VenueOrderState, WallNs, WireUrl,
 };
 use fbc_journal::{
     ControlEvent, JournalError, JournalReader, JournalWriter, Opaque, Record, RedactionKey,
@@ -255,7 +255,7 @@ impl VenueFactory for Stood {
         Ok(vec![ExecEndpoint {
             stream: STREAM,
             url: WireUrl::plain(cfg.get(URL).unwrap()),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

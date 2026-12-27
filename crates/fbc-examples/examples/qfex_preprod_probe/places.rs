@@ -54,7 +54,7 @@ use fbc_core::{
     WallNs,
 };
 use fbc_oms::{LeaseKeys, Leases, PositionCheck, Registry, ResyncReport};
-use fbc_runtime::{EndCause, ExecControl, ExecHandler};
+use fbc_runtime::{EndCause, ExecControl, ExecHandler, LoginFailure};
 use fbc_venue_qfex::Qfex;
 use serde_json::{Value, json};
 
@@ -1116,6 +1116,10 @@ impl ExecHandler for PlaceHandler {
 
     fn on_epoch_cause(&mut self, key: ConnKey, cause: &EndCause) {
         self.inner.on_epoch_cause(key, cause);
+    }
+
+    fn on_login_failed(&mut self, key: ConnKey, failure: &LoginFailure) {
+        self.inner.on_login_failed(key, failure);
     }
 
     fn on_epoch_end(&mut self, key: ConnKey) {

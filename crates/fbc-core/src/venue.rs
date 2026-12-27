@@ -20,7 +20,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::auth::{HandshakeHeader, Secrets};
+use crate::auth::{Handshake, Secrets};
 use crate::caps::VenueCaps;
 use crate::codec::{
     DecodeError, Effect, Effects, EncodeCtx, EncodeReceipt, ExecCodec, HttpFailure, HttpResponse,
@@ -245,9 +245,11 @@ pub struct ExecEndpoint {
     pub stream: StreamId,
     pub url: WireUrl,
     /// The headers whose values are credentials, which the runtime adds to every opening
-    /// handshake of this connection (decision 0116): empty for a connection that authenticates
-    /// in its frames (Paradex), or takes none.
-    pub handshake: Vec<HandshakeHeader>,
+    /// handshake of this connection (decision 0116), and where their values come from: the
+    /// consumer's credentials, or a login before each opening (decision 0195).
+    /// [`Handshake::NONE`] for a connection that authenticates in its frames (Paradex), or takes
+    /// none.
+    pub handshake: Handshake,
 }
 
 /// What a venue says about the account a set of credentials reaches, for the consumer's Test
@@ -293,6 +295,8 @@ pub enum PlanError {
     /// A later round's request could not be signed (decision 0048); it carries no key
     /// material, as no [`SignError`] does.
     Sign(SignError),
+    /// The codec plans no login for the stream asked about (decision 0195).
+    NoLogin,
 }
 
 impl fmt::Display for PlanError {
@@ -312,6 +316,7 @@ impl fmt::Display for PlanError {
                 write!(f, "answer refused: required field {field} is missing")
             }
             PlanError::Sign(err) => write!(f, "a request could not be signed: {err}"),
+            PlanError::NoLogin => f.write_str("the codec plans no login for this stream"),
         }
     }
 }
@@ -515,6 +520,26 @@ impl<T> HttpPlan<T> {
         answers: &[HttpAnswer<'_>],
         scope: &DecodeScope<'_>,
     ) -> Result<PlanStep<T>, PlanError> {
+        let success = |status| (200..300).contains(&status);
+        self.parse_where(success, answers, scope)
+    }
+
+    /// [`parse`](HttpPlan::parse), each response handed to the parser whatever its status: how a
+    /// login's answers are read, so the codec classes a refusal (decision 0195 item 6).
+    pub fn parse_any_status(
+        self,
+        answers: &[HttpAnswer<'_>],
+        scope: &DecodeScope<'_>,
+    ) -> Result<PlanStep<T>, PlanError> {
+        self.parse_where(|_| true, answers, scope)
+    }
+
+    fn parse_where(
+        self,
+        taken: impl Fn(u16) -> bool,
+        answers: &[HttpAnswer<'_>],
+        scope: &DecodeScope<'_>,
+    ) -> Result<PlanStep<T>, PlanError> {
         if answers.len() != self.requests.len() {
             return Err(PlanError::Answers);
         }
@@ -524,7 +549,7 @@ impl<T> HttpPlan<T> {
                 return Err(PlanError::Answers);
             }
             let resp = answer.map_err(|failure| PlanError::Http { tag: *tag, failure })?;
-            if !(200..300).contains(&resp.status) {
+            if !taken(resp.status) {
                 let status = resp.status;
                 return Err(PlanError::Status { tag: *tag, status });
             }
@@ -697,7 +722,7 @@ mod tests {
         let exec = ExecEndpoint {
             stream: StreamId(1),
             url: spanned.clone(),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         };
         let md = EndpointPlan {
             stream: StreamId(0),
@@ -807,6 +832,34 @@ mod tests {
             let tag = HttpTag(1);
             assert_eq!(refused, Err(PlanError::Status { tag, status }), "{status}");
         }
+    }
+
+    #[test]
+    fn a_login_s_answer_reaches_its_parser_whatever_its_status_and_only_one_per_request() {
+        // Decision 0195 item 6: the codec classes a refusal, so its parser sees one.
+        let login = || {
+            let mut fx = Effects::new();
+            fx.push(get(1));
+            HttpPlan::new(fx, |responses, _| Ok(responses[0].status)).unwrap()
+        };
+        let read = |answers: &[HttpAnswer<'_>]| {
+            crate::scope::dispatch_market_data(&crate::caps::testing::caps(), |scope| {
+                login().parse_any_status(answers, scope)
+            })
+            .map(|step| step.done().unwrap())
+        };
+        for status in [200, 302, 403, 451, 503] {
+            let resp = Ok(HttpResponse {
+                status,
+                headers: &[],
+                body: b"",
+            });
+            assert_eq!(read(&[(HttpTag(1), resp)]), Ok(status));
+        }
+        assert_eq!(read(&[]), Err(PlanError::Answers));
+        let (tag, failure) = (HttpTag(1), HttpFailure::TimedOut);
+        let refused = Err(PlanError::Http { tag, failure });
+        assert_eq!(read(&[(tag, Err(failure))]), refused);
     }
 
     fn ctx(wall: i64, nonces: Vec<u64>) -> EncodeCtx {

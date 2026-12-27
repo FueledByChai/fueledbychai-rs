@@ -4359,6 +4359,20 @@ pub(super) fn handled(max_entries: usize) -> (places::PlaceHandler, Rc<RefCell<l
     (handler, link)
 }
 
+#[test]
+fn a_login_that_failed_reaches_the_link_through_the_place_handler() {
+    let (mut handler, link) = handled(1);
+    let key = ConnKey { conn: 1, epoch: 0 };
+    let failure = fbc_runtime::LoginFailure {
+        step: fbc_runtime::LoginStep::Answer,
+        status: Some(403),
+        class: fbc_core::LoginRefusal::Credential,
+    };
+    fbc_runtime::ExecHandler::on_login_failed(&mut handler, key, &failure);
+    let told = link.borrow_mut().take_login_failures();
+    assert_eq!(told, [(key, failure)]);
+}
+
 /// `fill` as a session hands it, the `n`th input, timed by the matching engine at `exch` when
 /// given.
 pub(super) fn fill_env(

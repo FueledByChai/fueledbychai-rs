@@ -35,10 +35,10 @@ use exec_toy::{EXEC_STREAM, OWN_NS, RPC_TIMEOUT, ToyExec, ToySigner};
 use fbc_core::{
     AccountSummary, AssetKey, ConfigError, ConnKey, CtxCall, DecodeError, DecodeScope, Effect,
     Effects, EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent,
-    ExecSink, FieldSpec, HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse, HttpTag,
-    Inbound, InboundSpans, InstrumentSpecDraft, LimitScope, MdCodec, NonceBlock, NonceSource,
-    NotSentReason, OpKind, PathStamps, RateLimit, RawFrame, RpcId, Secrets, SpecTable, StreamId,
-    SubmitHandle, SubmitOutcome, Subscription, SymbolError, TagSet, TimerTag, VenueCaps,
+    ExecSink, FieldSpec, Handshake, HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse,
+    HttpTag, Inbound, InboundSpans, InstrumentSpecDraft, LimitScope, MdCodec, NonceBlock,
+    NonceSource, NotSentReason, OpKind, PathStamps, RateLimit, RawFrame, RpcId, Secrets, SpecTable,
+    StreamId, SubmitHandle, SubmitOutcome, Subscription, SymbolError, TagSet, TimerTag, VenueCaps,
     VenueCommand, VenueConfig, VenueError, VenueFactory, VenueMeta, WireUrl,
 };
 use fbc_oms::ControlCommand;
@@ -173,7 +173,7 @@ impl VenueFactory for RestToy {
         Ok(vec![ExecEndpoint {
             stream: EXEC_STREAM,
             url: WireUrl::plain(cfg.get(URL).unwrap()),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 
