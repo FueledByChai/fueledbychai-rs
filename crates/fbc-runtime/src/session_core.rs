@@ -50,7 +50,7 @@ use crate::journal::Journal;
 use crate::last_check::LastCheck;
 use crate::nonce::WallClock;
 use crate::pacing::{Pacer, ReconnectPacing};
-use crate::ratelimit::{RateLimiter, Refused, Request};
+use crate::ratelimit::{Prepaid, RateLimiter, Refused, Request};
 use crate::session::SessionError;
 use crate::ws::{Message, WebSocket};
 
@@ -400,6 +400,9 @@ pub(crate) struct Attempt {
     pub(crate) key: ConnKey,
     /// When it is given up; `None` past the end of the clock.
     pub(crate) deadline: Option<Instant>,
+    /// What was charged for its login ahead of its requests ([`Core::charge_opening`]): given
+    /// back as the attempt ends, whatever ends it.
+    pub(crate) prepaid: Prepaid,
 }
 
 /// The WebSocket at a URL.
@@ -748,8 +751,7 @@ impl Core {
     ) -> Result<Option<D::Wire>, SessionError> {
         loop {
             let mut at = self.pacer.next_attempt(Instant::now());
-            let mut waiting = true;
-            while waiting {
+            let prepaid = loop {
                 // The control first: once it has dropped, no attempt starts, even one that fell
                 // due at the same time.
                 let timer = self.next_deadline();
@@ -766,11 +768,10 @@ impl Core {
                 };
                 match idle {
                     // A connection the buckets refuse waits for them (decision 0030).
-                    Idle::Attempt => {
-                        let refused = self.charge_opening(Instant::now()).err();
-                        at = refused.map_or(at, |r| r.ready_at);
-                        waiting = refused.is_some();
-                    }
+                    Idle::Attempt => match self.charge_opening(Instant::now()) {
+                        Ok(prepaid) => break prepaid,
+                        Err(refused) => at = refused.ready_at,
+                    },
                     // Only an ended epoch's timers and requests wait while disconnected: each
                     // comes back into nothing.
                     Idle::Timer => {
@@ -780,7 +781,7 @@ impl Core {
                     Idle::Control(false) => return Ok(None),
                     Idle::Control(true) => ctl.apply().await,
                 }
-            }
+            };
             self.pacer.attempted(Instant::now());
             self.counters.attempts += 1;
             // A connect fails at its deadline, is stopped by the control's drop, keeps the
@@ -791,6 +792,7 @@ impl Core {
                 login: ctl.login(),
                 key: self.current(),
                 deadline,
+                prepaid,
             };
             let opened = {
                 let connector = self.connector.clone();
@@ -851,14 +853,20 @@ impl Core {
     }
 
     /// Charges the opening of an attempt that starts now (decision 0030). After a login the
-    /// buckets refused, only once they have room for the opening and that login together: were
-    /// the opening to take the first room there is, the login could be left without for ever
+    /// buckets refused, only once they have room for the opening and every round of that login up
+    /// to the one refused together, and then all of it in one step, the rounds ahead of their
+    /// requests, for the attempt to carry: were the opening to take the first room there is, or
+    /// another attempt what a later round needs, the login could be left without for ever
     /// (decision 0195 item 7). That wait counts no refusal.
-    pub(crate) fn charge_opening(&mut self, now: Instant) -> Result<(), Refused> {
-        self.room_for_login(now)?;
-        self.rates.connect(now)?;
+    pub(crate) fn charge_opening(&mut self, now: Instant) -> Result<Prepaid, Refused> {
+        if self.login_waits.is_empty() {
+            self.rates.connect(now)?;
+            return Ok(self.rates.nothing_prepaid());
+        }
+        let key = self.current();
+        let prepaid = self.rates.prepay(now, key, &self.login_waits)?;
         self.login_waits.clear();
-        Ok(())
+        Ok(prepaid)
     }
 
     /// Whether the login that waits, if one does, fits now behind its opening.

@@ -213,10 +213,13 @@ impl Leg {
     /// its login, when the endpoint names one (decision 0195).
     fn attempt(&mut self, codec: &dyn ExecCodec) {
         let now = Instant::now();
-        if let Err(refused) = self.core.charge_opening(now) {
-            self.state = State::Waiting(refused.ready_at);
-            return;
-        }
+        let prepaid = match self.core.charge_opening(now) {
+            Ok(prepaid) => prepaid,
+            Err(refused) => {
+                self.state = State::Waiting(refused.ready_at);
+                return;
+            }
+        };
         self.core.pacer.attempted(now);
         self.core.counters.attempts += 1;
         let deadline = now.checked_add(self.core.pacer.deadline());
@@ -226,6 +229,7 @@ impl Leg {
             login: opening.plan(codec),
             key: self.core.current(),
             deadline,
+            prepaid,
         };
         let dial = async move {
             let ws = opening.open(&connector, &url, attempt).await;
@@ -456,6 +460,17 @@ impl Legs {
                 .map(|leg| Rc::clone(&leg.dialing))
                 .collect(),
         )
+    }
+
+    /// Lets every leg's attempt under way go now, as the drain begins: its login's values and its
+    /// socket with it, nothing told or counted (decision 0169 item 2).
+    pub(super) fn let_go(&mut self) {
+        for leg in &mut self.legs {
+            if let State::Dialing(_) = leg.state {
+                leg.dialing.take();
+                leg.state = State::Waiting(None);
+            }
+        }
     }
 
     /// Every leg waits for its first attempt, as the pacing allows from now.

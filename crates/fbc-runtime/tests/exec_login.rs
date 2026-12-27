@@ -33,6 +33,7 @@ mod serving;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -290,7 +291,7 @@ fn effects(requests: impl IntoIterator<Item = Effect>) -> Effects {
 
 impl ExecCodec for DoorCodec {
     fn login(&self, stream: StreamId, ctx: &EncodeCtx) -> Result<LoginPlan, PlanError> {
-        self.planned.fetch_add(1, Ordering::SeqCst);
+        let before = self.planned.fetch_add(1, Ordering::SeqCst);
         let asked = (stream, ctx.mono, ctx.wall);
         self.asked.lock().unwrap().push(asked);
         assert_eq!(ctx.nonces, NonceBlock::EMPTY);
@@ -304,7 +305,13 @@ impl ExecCodec for DoorCodec {
             move |url: &str| login_request(url, &key, LOGIN_TAG, ms(timeout))
         };
         let plan = |requests: Effects| HttpPlan::new(requests, |r, _| Ok(read(&r[0])));
-        match self.cfg.get(SHAPE) {
+        let shape = match self.cfg.get(SHAPE) {
+            // Two rounds at first, then one.
+            Some("fewer") if before == 0 => Some("two_rounds"),
+            Some("fewer") => None,
+            shape => shape,
+        };
+        match shape {
             None => plan(effects([ask(&url)])),
             // A challenge first, whose answer the login's round quotes.
             Some("two_rounds") => {
@@ -365,6 +372,15 @@ impl ExecCodec for DoorCodec {
                 values.retain(|(name, _)| *name != "Cookie");
                 values.push(("X-Other", Secret::new("made-up".to_owned())));
                 Ok(Ok(values))
+            }),
+            // Each value under its header's name in another case.
+            Some("recased") => HttpPlan::new(effects([ask(&url)]), |r, _| {
+                let values = read(&r[0]).unwrap().into_iter();
+                let recased = values.map(|(name, value)| match name {
+                    "Cookie" => ("cookie", value),
+                    _ => ("X-ACCOUNT", value),
+                });
+                Ok(Ok(recased.collect()))
             }),
             Some(more) => {
                 let twice = more == "twice";
@@ -629,6 +645,42 @@ async fn accepted(server: &mut ScriptedWs) -> Peer {
     panic!("nothing opened");
 }
 
+/// The next connection `server` accepts, once the session has read the answer to its upgrade: a
+/// test that then moves the clock leaves no attempt past its deadline.
+async fn opened(server: &mut ScriptedWs, seen: &Seen) -> Peer {
+    let peer = accepted(server).await;
+    has_opened(&peer, seen).await;
+    peer
+}
+
+/// Waits, the clock still, until the session behind `peer` has its stream open: it tells of a
+/// frame it cannot decode.
+async fn has_opened(peer: &Peer, seen: &Seen) {
+    let told = || {
+        let all = seen.0.borrow();
+        let told = all.iter().filter(|h| matches!(h, Heard::DecodeError(_)));
+        told.count()
+    };
+    let before = told();
+    peer.send("item|rpc=99|i=0|res=ok");
+    settle("the stream open", || told() > before).await;
+}
+
+/// The next connection any of `servers` accepts, the clock still, or `None` once `failed`.
+async fn first_of<const N: usize>(
+    mut servers: [&mut ScriptedWs; N],
+    failed: impl Fn() -> bool,
+) -> Option<Peer> {
+    for _ in 0..200_000 {
+        let peer = servers.iter_mut().find_map(|server| server.try_accept());
+        if peer.is_some() || failed() {
+            return peer;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("nothing opened, and nothing failed");
+}
+
 /// What `wait` gives, the clock still, panicking when every task has run a long while without it.
 async fn bounded<T>(what: &str, wait: impl Future<Output = T>) -> T {
     tokio::select! {
@@ -871,6 +923,29 @@ async fn a_login_of_two_rounds_builds_the_second_from_the_first_s_answer() {
             "POST /login?challenge=made-up-challenge"
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_value_named_in_another_case_is_its_header_s() {
+    let (mut server, login) = (ScriptedWs::start().await, stub(answers).await);
+    let cfg = venue_config(&[
+        (TRADE, &server.url()),
+        (LOGIN, &login.http_url("/login")),
+        (SHAPE, "recased"),
+    ]);
+    let seen = Seen::default();
+    let (mut session, control) =
+        ExecSession::new(setup(Door::leak(), cfg, direct()), seen.clone()).unwrap();
+    let script = async {
+        let opened = first_of([&mut server], || !seen.logins().is_empty()).await;
+        let upgrade = bounded("the upgrade", opened.unwrap().upgrade()).await;
+        drop(control);
+        upgrade
+    };
+    let (ran, upgrade) = run(&mut session, script).await;
+    ran.unwrap();
+    assert_eq!(seen.logins(), []);
+    assert_carries(&upgrade, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1305,6 +1380,37 @@ async fn an_opening_has_only_what_its_login_left_of_the_attempt_s_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_second_endpoint_s_attempt_is_let_go_at_its_deadline() {
+    // Its login is answered, and its upgrade never: the socket closes as the deadline passes, not
+    // as the next attempt starts a second later.
+    let (mut server, login) = (ScriptedWs::start().await, stub(answers).await);
+    let (addr, asked, closed) = silent().await;
+    let cfg = venue_config(&[
+        (TRADE, &server.url()),
+        (ACCOUNT_URL, &format!("ws://{addr}/ws")),
+        (LOGIN, &login.http_url("/login")),
+        (WHO, "account"),
+    ]);
+    let seen = Seen::default();
+    let (mut session, control) =
+        ExecSession::new(setup(Door::leak(), cfg, direct()), seen.clone()).unwrap();
+    let script = async {
+        let kept = opened(&mut server, &seen).await;
+        settle("the upgrade", || asked.load(Ordering::SeqCst) == 1).await;
+        advance(DEADLINE - ms(1)).await;
+        churn().await;
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        advance(ms(1)).await;
+        settle("its socket closed", || closed.load(Ordering::SeqCst) == 1).await;
+        drop(control);
+        kept
+    };
+    let (ran, _kept) = run(&mut session, script).await;
+    ran.unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_login_takes_one_step_of_the_backoff_and_one_attempt_of_the_budget() {
     for who in ["trade", "account"] {
         let mut server = ScriptedWs::start().await;
@@ -1446,6 +1552,125 @@ fn end(how: &str, control: ExecControl) -> Option<ExecControl> {
         control.drain_then_stop(DrainBound::new(s(1)).unwrap());
         control
     })
+}
+
+/// Asks a session to drain as it hears its first undecodable frame, and at its [`BY`]th holds the
+/// session where it is until the peer of another connection sees it closed. The session runs on
+/// this one thread, so only what it had closed by then can be seen, however late the kernel tells.
+#[derive(Clone, Default)]
+struct Draining(Rc<RefCell<DrainWatch>>);
+
+/// The few frames a drain may hand on before another endpoint's attempt is gone.
+const BY: usize = 50;
+
+#[derive(Default)]
+struct DrainWatch {
+    control: Option<ExecControl>,
+    /// The venue's end of the other connection.
+    peer: Option<std::net::TcpStream>,
+    /// The frames heard, and whether the peer saw its connection closed at the [`BY`]th.
+    heard: usize,
+    closed: bool,
+    /// What was told of a login.
+    logins: usize,
+}
+
+impl ExecHandler for Draining {
+    fn on_exec(&mut self, _: Envelope<ExecEvent>) {}
+
+    fn on_decode_error(&mut self, _: ConnKey) {
+        let mut watch = self.0.borrow_mut();
+        watch.heard += 1;
+        if watch.heard == 1 {
+            let control = watch.control.as_ref().unwrap();
+            control.drain_then_stop(DrainBound::new(s(60)).unwrap());
+        }
+        if watch.heard == BY {
+            let peer = watch.peer.as_mut().unwrap();
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(s(10))).unwrap();
+            let read = peer.read(&mut [0u8; 64]);
+            let gone = |e: &std::io::Error| e.kind() == ErrorKind::ConnectionReset;
+            watch.closed = read.map_or_else(|e| gone(&e), |n| n == 0);
+        }
+    }
+
+    fn on_login_failed(&mut self, _: ConnKey, _: &LoginFailure) {
+        self.0.borrow_mut().logins += 1;
+    }
+}
+
+/// Lets every task run until `listener`, which never blocks, has a connection whose request has
+/// come whole: that connection.
+async fn asked_of(listener: &std::net::TcpListener) -> std::net::TcpStream {
+    let (mut stream, mut request) = (None, Vec::new());
+    for _ in 0..200_000 {
+        if stream.is_none()
+            && let Ok((accepted, _)) = listener.accept()
+        {
+            accepted.set_nonblocking(true).unwrap();
+            stream = Some(accepted);
+        }
+        let mut chunk = [0u8; 4096];
+        if let Some(Ok(n)) = stream.as_mut().map(|stream| stream.read(&mut chunk)) {
+            request.extend_from_slice(&chunk[..n]);
+        }
+        let text = String::from_utf8_lossy(&request);
+        // An upgrade has no body, and a login's ends its JSON.
+        if text.starts_with("GET") && text.ends_with("\r\n\r\n") || text.ends_with('}') {
+            return stream.unwrap();
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("nothing asked");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_lets_another_endpoint_s_login_go_as_it_begins() {
+    const FRAMES: usize = 400;
+    // The second endpoint waits for its login's answer, or for its upgrade behind it.
+    for waits_for in ["login", "upgrade"] {
+        let (mut server, login) = (ScriptedWs::start().await, stub(answers).await);
+        let silent = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let addr = silent.local_addr().unwrap();
+        let (account_url, login_url) = match waits_for {
+            "login" => (
+                "ws://127.0.0.1:9/ws".to_owned(),
+                format!("http://{addr}/login"),
+            ),
+            _ => (format!("ws://{addr}/ws"), login.http_url("/login")),
+        };
+        let cfg = venue_config(&[
+            (TRADE, &server.url()),
+            (ACCOUNT_URL, &account_url),
+            (LOGIN, &login_url),
+            (WHO, "account"),
+        ]);
+        let watch = Draining::default();
+        let config = setup(Door::leak(), cfg, direct());
+        let (mut session, control) = ExecSession::new(config, watch.clone()).unwrap();
+        watch.0.borrow_mut().control = Some(control);
+        let thaw = freeze();
+        let script = async {
+            let peer = accepted(&mut server).await;
+            watch.0.borrow_mut().peer = Some(asked_of(&silent).await);
+            // Written at once, so the drain finds them waiting behind the first.
+            peer.send_all((0..FRAMES).map(|_| "item|rpc=99|i=0|res=ok".to_owned()));
+            peer
+        };
+        let (ran, _peer) = tokio::join!(session.run(), script);
+        drop(thaw);
+        ran.unwrap();
+        let watch = watch.0.borrow();
+        assert_eq!(watch.heard, FRAMES, "{waits_for}");
+        assert!(watch.closed, "{waits_for}: open after {BY} frames");
+        // Nothing of it is told or counted.
+        let counters = session.counters();
+        assert_eq!(watch.logins, 0, "{waits_for}");
+        assert_eq!((counters.failed_attempts, counters.failed_logins), (0, 0));
+        assert_eq!(counters.attempts, 2, "{waits_for}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1683,6 +1908,197 @@ async fn two_endpoints_that_log_in_on_one_limit_open_one_after_the_other() {
     assert_eq!(seen.logins().len(), 2);
 }
 
+/// The two connections are one session's endpoints, then the order connections of two sessions
+/// that share one limiter.
+#[tokio::test(start_paused = true)]
+async fn two_logins_of_two_rounds_on_one_limit_open_one_after_the_other() {
+    for sessions in [1, 2] {
+        let (mut server, mut other) = (ScriptedWs::start().await, ScriptedWs::start().await);
+        let mut login = Posts::start().await;
+        let login_url = format!("http://{}/login", login.addr);
+        let values = |trade: &str, account: Option<&str>| {
+            let mut values = vec![
+                (TRADE, trade),
+                (LOGIN, &login_url),
+                (SHAPE, "two_rounds"),
+                // Room for one opening and its login's two rounds, and one connection over.
+                (LIMIT, "connect:4"),
+            ];
+            values.extend(account.map(|url| (ACCOUNT_URL, url)));
+            venue_config(&values)
+        };
+        let seen = Seen::default();
+        let (server_url, other_url) = (server.url(), other.url());
+        let mut built = Vec::new();
+        let mut limiter = None;
+        for n in 0..sessions {
+            let cfg = match (sessions, n) {
+                (1, _) => values(&server_url, Some(&other_url)),
+                (_, 0) => values(&server_url, None),
+                _ => values(&other_url, None),
+            };
+            let mut config = setup(Door::leak(), cfg, direct());
+            config.conn = CONN + 10 * n;
+            config.limiter = limiter.get_or_insert(config.limiter).clone();
+            built.push(ExecSession::new(config, seen.clone()).unwrap());
+        }
+        let limiter = limiter.unwrap();
+        let (mut running, controls): (Vec<_>, Vec<_>) = built.into_iter().unzip();
+        const CHALLENGE: &str = "POST /login/challenge";
+        let script = async {
+            // Both openings and both first rounds fill the minute, whichever comes first, so
+            // neither second round has room.
+            let first = bounded("a challenge", login.post()).await;
+            let second = bounded("the other's challenge", login.post()).await;
+            for post in [first, second] {
+                assert_eq!(post.line, CHALLENGE);
+                post.answer("made-up");
+            }
+            settle("both refused", || seen.logins().len() == 2).await;
+            advance(s(59)).await;
+            churn().await;
+            assert!(login.quiet());
+            advance(s(1)).await;
+            let mut peers = Vec::new();
+            for n in 0..2 {
+                let what = format!("{sessions} sessions, opening {n}");
+                let challenge = bounded(&what, login.post()).await;
+                assert_eq!(challenge.line, CHALLENGE, "{what}");
+                // The room for its second round is spoken for while its first is unanswered: the
+                // other one waits, and so does any other opening.
+                churn().await;
+                assert!(login.quiet(), "{what}: the other logs in beside it");
+                assert_eq!(limiter.used(Instant::now(), 0, BucketKey::Shared), 3);
+                challenge.answer("made-up");
+                let round = bounded(&what, login.post()).await;
+                assert_eq!(round.line, "POST /login?challenge=made-up", "{what}");
+                round.answer_as("200 OK", &given(n), "");
+                let failed = || seen.logins().len() > 2;
+                let opened = first_of([&mut server, &mut other], failed).await;
+                let mut peer = opened.expect(&what);
+                assert_carries(&peer.upgrade().await, n);
+                has_opened(&peer, &seen).await;
+                peers.push(peer);
+                assert_eq!(limiter.used(Instant::now(), 0, BucketKey::Shared), 3);
+                if n == 0 {
+                    advance(s(59)).await;
+                    churn().await;
+                    assert!(login.quiet(), "{what}");
+                    advance(s(1)).await;
+                }
+            }
+            churn().await;
+            assert!(login.quiet());
+            drop(controls);
+            peers
+        };
+        let thaw = freeze();
+        let runs = futures_util::future::join_all(running.iter_mut().map(|s| s.run()));
+        let (ran, _peers) = tokio::join!(runs, script);
+        drop(thaw);
+        ran.into_iter().for_each(|ran| ran.unwrap());
+        // One failed login each, and nothing refused since.
+        assert_eq!(seen.logins().len(), 2, "{sessions}");
+        assert_eq!(limiter.counts().refused.ip, 2, "{sessions}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_that_ends_gives_back_what_its_login_did_not_use() {
+    for who in ["trade", "account"] {
+        for how in ["done", "failed", "deadline", "stop", "drain", "dropped"] {
+            let what = format!("{who} {how}");
+            let (mut server, mut other) = (ScriptedWs::start().await, ScriptedWs::start().await);
+            let mut login = Posts::start().await;
+            let shape = if how == "done" { "fewer" } else { "two_rounds" };
+            // The order connection's own opening takes one more.
+            let limit = if who == "trade" {
+                "connect:4"
+            } else {
+                "connect:5"
+            };
+            let mut values = vec![
+                (TRADE, server.url()),
+                (LOGIN, format!("http://{}/login", login.addr)),
+                (TIMEOUT_MS, "60000".to_owned()),
+                (WHO, who.to_owned()),
+                (SHAPE, shape.to_owned()),
+                (LIMIT, limit.to_owned()),
+            ];
+            if who == "account" {
+                values.push((ACCOUNT_URL, other.url()));
+            }
+            let values: Vec<_> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let seen = Seen::default();
+            let config = setup(Door::leak(), venue_config(&values), direct());
+            let limiter = config.limiter.clone();
+            let (mut session, control) = ExecSession::new(config, seen.clone()).unwrap();
+            let used = || limiter.used(Instant::now(), 0, BucketKey::Shared);
+            // Two connections of another's leave the first login no room for its second round.
+            limiter.connect(Instant::now()).unwrap();
+            limiter.connect(Instant::now()).unwrap();
+            let thaw = freeze();
+            let script = async {
+                let mut kept = match who {
+                    "trade" => Vec::new(),
+                    _ => vec![opened(&mut server, &seen).await],
+                };
+                bounded(&what, login.post()).await.answer("made-up");
+                settle(&what, || seen.logins().len() == 1).await;
+                advance(s(60)).await;
+                // The opening and the round sent, and the round still to come, charged ahead.
+                let post = bounded(&what, login.post()).await;
+                assert_eq!(used(), 3, "{what}");
+                let mut control = Some(control);
+                match how {
+                    "done" => {
+                        post.answer_as("200 OK", &given(0), "");
+                        let behind = if who == "trade" {
+                            &mut server
+                        } else {
+                            &mut other
+                        };
+                        kept.push(accepted(behind).await);
+                        // Once the session has read the answer to its upgrade.
+                        settle(&what, || used() == 2).await;
+                    }
+                    "failed" => {
+                        drop(post);
+                        settle(&what, || seen.logins().len() == 2).await;
+                    }
+                    "deadline" => {
+                        advance(DEADLINE).await;
+                        settle(&what, || used() == 2).await;
+                        drop(post);
+                    }
+                    "dropped" => return (control, kept, used()),
+                    _ => control = end(how, control.take().unwrap()),
+                }
+                let left = used();
+                drop(control.take_if(|_| how != "drain"));
+                (control, kept, left)
+            };
+            let (control, kept, left) = if how == "dropped" {
+                tokio::select! {
+                    biased;
+                    ran = session.run() => panic!("{what}: {ran:?}"),
+                    done = script => done,
+                }
+            } else {
+                let (ran, done) = tokio::join!(session.run(), script);
+                ran.unwrap();
+                done
+            };
+            // At once where the session goes on, and by the run's end where that is what ends it.
+            if ["done", "failed", "deadline"].contains(&how) {
+                assert_eq!(left, 2, "{what}");
+            }
+            assert_eq!(used(), 2, "{what}");
+            drop((thaw, control, kept));
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_opening_and_a_login_that_never_fit_together_end_the_session() {
     for (limit, shape, sent) in [
@@ -1829,10 +2245,16 @@ async fn a_name_or_a_socket_url_0116_refuses_is_refused_as_the_session_is_built(
     let clear = ExecSessionError::CleartextHandshake {
         stream: EXEC_STREAM,
     };
-    for (named, url, expected) in [
-        ("reserved", "ws://127.0.0.1:9/ws", bad("Host")),
-        ("twice", "ws://127.0.0.1:9/ws", bad("cookie")),
-        ("", "ws://trade.invalid:9/ws", clear),
+    let socks = Connector::new(ProxyConfig::Socks5 {
+        host: "127.0.0.1".to_owned(),
+        port: 9,
+    });
+    for (named, url, connector, expected) in [
+        ("reserved", "ws://127.0.0.1:9/ws", direct(), bad("Host")),
+        ("twice", "ws://127.0.0.1:9/ws", direct(), bad("cookie")),
+        ("", "ws://trade.invalid:9/ws", direct(), clear.clone()),
+        // This machine's own loopback, which a proxy would reach over the network.
+        ("", "ws://127.0.0.1:9/ws", socks, clear),
     ] {
         let venue = Door::leak();
         let cfg = venue_config(&[
@@ -1840,7 +2262,7 @@ async fn a_name_or_a_socket_url_0116_refuses_is_refused_as_the_session_is_built(
             (LOGIN, "http://127.0.0.1:9/login"),
             (NAMED, named),
         ]);
-        let built = ExecSession::new(setup(venue, cfg, direct()), Seen::default());
+        let built = ExecSession::new(setup(venue, cfg, connector), Seen::default());
         assert_eq!(built.err().unwrap(), expected);
         assert_eq!(venue.planned.load(Ordering::SeqCst), 0);
     }
