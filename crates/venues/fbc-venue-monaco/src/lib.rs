@@ -57,7 +57,7 @@ use std::collections::BTreeSet;
 
 use fbc_core::{
     AccountSummary, AssetKey, BookId, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint,
-    FieldSpec, HttpPlan, InstrumentSpecDraft, MdCodec, Secrets, SpecTable, Subscription,
+    FieldSpec, Handshake, HttpPlan, InstrumentSpecDraft, MdCodec, Secrets, SpecTable, Subscription,
     SymbolError, TouchSourceId, VenueCaps, VenueConfig, VenueError, VenueFactory, WireUrl,
 };
 
@@ -146,7 +146,7 @@ impl VenueFactory for Monaco {
         Ok(vec![ExecEndpoint {
             stream: exec::ORDER_STREAM,
             url: WireUrl::plain(format!("{origin}{}", md::WS_PATH)),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

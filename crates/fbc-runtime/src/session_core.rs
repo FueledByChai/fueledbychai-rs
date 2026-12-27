@@ -37,6 +37,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
+use crate::auth::{LoginFailed, LoginFailure, Planned};
 use crate::connector::Connector;
 use crate::drain_bound::DrainBound;
 use crate::end_cause::{EndCause, VenueClose, ws_cause};
@@ -380,10 +381,25 @@ impl Wire for WebSocket {
 
 /// How a session opens its connection, as [`Core::connect`] asks it to: the WebSocket at a URL
 /// through the consumer's connector, or an order-entry session's in-process stream (decision
-/// 0104). `None` when the attempt failed.
+/// 0104). `Err` when the attempt failed, holding why when it was its login that did (decision
+/// 0195).
 pub(crate) trait Dial {
     type Wire: Wire;
-    async fn dial(&mut self, connector: &Connector) -> Option<Self::Wire>;
+    async fn dial(
+        &mut self,
+        connector: &Connector,
+        attempt: Attempt,
+    ) -> Result<Self::Wire, Option<LoginFailed>>;
+}
+
+/// One connection attempt, as what opens it is handed it.
+pub(crate) struct Attempt {
+    /// The login the codec planned for it, when its endpoint names one (decision 0195).
+    pub(crate) login: Planned,
+    /// The epoch it would open.
+    pub(crate) key: ConnKey,
+    /// When it is given up; `None` past the end of the clock.
+    pub(crate) deadline: Option<Instant>,
 }
 
 /// The WebSocket at a URL.
@@ -392,8 +408,12 @@ pub(crate) struct WsDial<'a>(pub(crate) &'a str);
 impl Dial for WsDial<'_> {
     type Wire = WebSocket;
 
-    async fn dial(&mut self, connector: &Connector) -> Option<WebSocket> {
-        connector.websocket(self.0).await.ok()
+    async fn dial(
+        &mut self,
+        connector: &Connector,
+        _: Attempt,
+    ) -> Result<WebSocket, Option<LoginFailed>> {
+        connector.websocket(self.0).await.map_err(|_| None)
     }
 }
 
@@ -440,6 +460,24 @@ pub(crate) trait Control {
     async fn changed(&mut self) -> bool;
     /// Takes the control's latest state in.
     async fn apply(&mut self);
+    /// The login the codec plans for the attempt starting now (decision 0195). None, by default:
+    /// no market-data endpoint names one.
+    fn login(&self) -> Planned {
+        None
+    }
+    /// The attempt's login failed, and the attempt with it. Nothing, by default.
+    fn login_failed(&mut self, failed: NotLoggedIn) {
+        let _ = failed;
+    }
+}
+
+/// A login that failed, and its attempt with it, as the session is told.
+pub(crate) struct NotLoggedIn {
+    /// What the handler is told.
+    pub(crate) failure: LoginFailure,
+    /// Whether the rate limits never admit an opening and this login together, which ends the
+    /// session (decision 0195 item 7).
+    pub(crate) never_fits: bool,
 }
 
 /// What a session counted in its core.
@@ -449,6 +487,8 @@ pub(crate) struct Counters {
     pub(crate) attempts: u64,
     /// Attempts that did not open, by their deadline or at all.
     pub(crate) failed_attempts: u64,
+    /// Those of them whose login failed (decision 0195 item 6).
+    pub(crate) failed_logins: u64,
     /// Effects refused as codec defects.
     pub(crate) refused_effects: u64,
     /// Keepalives due; one the buckets refused was not sent.
@@ -469,6 +509,9 @@ pub(crate) struct Core {
     pub(crate) connector: Connector,
     pub(crate) clock: IngestClock,
     pub(crate) pacer: Pacer,
+    /// What each round of the last attempt's login asks of the rate limits, up to the one they
+    /// refused: the next attempt waits until they fit behind its opening. Empty otherwise.
+    login_waits: Vec<Vec<Request>>,
     /// The consumer's write-stall window.
     write_stall: Duration,
     pub(crate) epochs: Epochs,
@@ -559,6 +602,7 @@ impl Core {
             connector: config.connector,
             clock: config.clock,
             pacer: Pacer::new(config.pacing),
+            login_waits: Vec::new(),
             write_stall: config.write_stall,
             epochs: Epochs::new(config.conn),
             stop: config.stop,
@@ -723,7 +767,7 @@ impl Core {
                 match idle {
                     // A connection the buckets refuse waits for them (decision 0030).
                     Idle::Attempt => {
-                        let refused = self.rates.connect(Instant::now()).err();
+                        let refused = self.charge_opening(Instant::now()).err();
                         at = refused.map_or(at, |r| r.ready_at);
                         waiting = refused.is_some();
                     }
@@ -743,9 +787,14 @@ impl Core {
             // control's state current and fires an ended epoch's timers as they fall due. The
             // control first: a drop wins over a handshake that completed at the same time.
             let deadline = Instant::now().checked_add(self.pacer.deadline());
+            let attempt = Attempt {
+                login: ctl.login(),
+                key: self.current(),
+                deadline,
+            };
             let opened = {
                 let connector = self.connector.clone();
-                let connect = dial.dial(&connector);
+                let connect = dial.dial(&connector, attempt);
                 tokio::pin!(connect);
                 loop {
                     let timer = self.next_deadline();
@@ -758,7 +807,7 @@ impl Core {
                             ctl.apply().await;
                         }
                         opened = &mut connect => break opened,
-                        _ = sleep_or_never(deadline) => break None,
+                        _ = sleep_or_never(deadline) => break Err(None),
                         _ = sleep_or_never(timer) => {
                             let _ = self.take_timer()?;
                         }
@@ -770,16 +819,55 @@ impl Core {
                 }
             };
             match opened {
-                Some(ws) => {
+                Ok(ws) => {
                     self.pacer.opened();
                     return Ok(Some(ws));
                 }
-                None => {
-                    self.counters.failed_attempts += 1;
-                    self.pacer.failed(Instant::now());
+                Err(why) => {
+                    if let Some(failed) = self.not_opened(why) {
+                        ctl.login_failed(failed);
+                    }
                 }
             }
         }
+    }
+
+    /// An attempt that did not open, by its deadline or at all, counted once and the pacing told;
+    /// `why` when its login failed, counted too and given back for the session. One the buckets
+    /// refused holds the next attempt ([`Self::charge_opening`]).
+    pub(crate) fn not_opened(&mut self, why: Option<LoginFailed>) -> Option<NotLoggedIn> {
+        let now = Instant::now();
+        self.counters.failed_attempts += 1;
+        self.pacer.failed(now);
+        let LoginFailed { failure, no_room } = why?;
+        self.counters.failed_logins += 1;
+        self.login_waits = no_room.unwrap_or_default();
+        let room = self.room_for_login(now);
+        let never_fits = room.is_err_and(|refused| refused.ready_at.is_none());
+        Some(NotLoggedIn {
+            failure,
+            never_fits,
+        })
+    }
+
+    /// Charges the opening of an attempt that starts now (decision 0030). After a login the
+    /// buckets refused, only once they have room for the opening and that login together: were
+    /// the opening to take the first room there is, the login could be left without for ever
+    /// (decision 0195 item 7). That wait counts no refusal.
+    pub(crate) fn charge_opening(&mut self, now: Instant) -> Result<(), Refused> {
+        self.room_for_login(now)?;
+        self.rates.connect(now)?;
+        self.login_waits.clear();
+        Ok(())
+    }
+
+    /// Whether the login that waits, if one does, fits now behind its opening.
+    fn room_for_login(&self, now: Instant) -> Result<(), Refused> {
+        if self.login_waits.is_empty() {
+            return Ok(());
+        }
+        let key = self.current();
+        self.rates.room_for_login(now, key, &self.login_waits)
     }
 
     /// Sends `keepalive` on the epoch's socket, charged its own rate charge as Safety traffic
@@ -1584,7 +1672,7 @@ pub(crate) fn is_http(effect: &Effect) -> bool {
 /// What the HTTP effect `effect` is charged: the request and, unless it goes over a kept one, the
 /// connection it opens, which a limit on new connections counts too (Codex r4179474175), both or
 /// neither. `None` for any other effect.
-fn http_of(effect: &Effect) -> Option<[Request; 2]> {
+pub(crate) fn http_of(effect: &Effect) -> Option<[Request; 2]> {
     let request = Request::of(effect).filter(|_| is_http(effect))?;
     let connect = Request {
         charge: RateCharge::one(OpKind::Connect, None),

@@ -37,7 +37,7 @@ pub mod time;
 pub mod units;
 pub mod venue;
 
-pub use auth::{HandshakeHeader, Secret, Secrets};
+pub use auth::{Handshake, HandshakeHeader, LoginPlan, LoginRefusal, Secret, Secrets};
 pub use calendar::{
     CalendarParts, ClosedWindow, DstRule, LocalTime, Month, SessionCalendar, Transition,
     UtcOffsetRule, WeekOfMonth, WeekTime, Weekday, WeeklyClosure,

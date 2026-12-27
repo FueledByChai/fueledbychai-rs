@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use fbc_core::{
     AccountKey, AccountLease, AccountSummary, AssetKey, ConfigError, EndpointPlan, ExecCodec,
-    ExecEndpoint, FieldSpec, HttpPlan, InstrumentSpecDraft, Lots, MarketLease, MdCodec, MonoNs,
-    NonceBlock, NonceSource, OrderCaps, Secrets, SignedLots, SnapshotSource, SpecTable,
+    ExecEndpoint, FieldSpec, Handshake, HttpPlan, InstrumentSpecDraft, Lots, MarketLease, MdCodec,
+    MonoNs, NonceBlock, NonceSource, OrderCaps, Secrets, SignedLots, SnapshotSource, SpecTable,
     Subscription, SymbolError, VenueCaps, VenueConfig, VenueError, VenueFactory, WallNs,
 };
 use fbc_journal::NonceSourceId;
@@ -124,7 +124,7 @@ impl VenueFactory for UnprobedVenue {
         Ok(vec![ExecEndpoint {
             stream: TRADE,
             url: auth::opening_url(cfg)?,
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

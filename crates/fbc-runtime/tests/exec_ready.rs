@@ -45,11 +45,11 @@ use fbc_core::{
     AccountKey, AccountSummary, AckLevel, AssetKey, CancelOnDisconnect, ConfigError, ConnKey,
     ConnState, CtxCall, DeadManScope, DecodeError, DecodeScope, Effect, Effects, EncodeCtx,
     EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent, ExecSink, FieldSpec,
-    HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse, HttpTag, Inbound, InboundSpans,
-    InstrumentSpecDraft, MdCodec, NonceBlock, NonceSource, NotSentReason, OpKind, OrderRef,
-    PathStamps, QueryOrder, RateCharge, RawFrame, RejectKind, RpcId, Secrets, SpecTable, StreamId,
-    SubmitHandle, SubmitOutcome, Subscription, SymbolError, TimerTag, TrafficClass, VenueCaps,
-    VenueCommand, VenueConfig, VenueError, VenueFactory, WireSlice, WireUrl,
+    Handshake, HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse, HttpTag, Inbound,
+    InboundSpans, InstrumentSpecDraft, MdCodec, NonceBlock, NonceSource, NotSentReason, OpKind,
+    OrderRef, PathStamps, QueryOrder, RateCharge, RawFrame, RejectKind, RpcId, Secrets, SpecTable,
+    StreamId, SubmitHandle, SubmitOutcome, Subscription, SymbolError, TimerTag, TrafficClass,
+    VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory, WireSlice, WireUrl,
 };
 use fbc_oms::ControlCommand;
 use fbc_runtime::{
@@ -228,7 +228,7 @@ impl VenueFactory for ReadyToy {
         Ok(vec![ExecEndpoint {
             stream: exec_toy::EXEC_STREAM,
             url: WireUrl::plain(cfg.get(URL).unwrap()),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

@@ -15,11 +15,11 @@ use std::time::Duration;
 use fbc_core::{
     AccountKey, AccountLease, AccountSummary, AckLevel, AmendQty, AssetKey, CancelOnDisconnect,
     Channel, CidMatch, CidMint, ClientOrderId, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint,
-    FieldSpec, HttpPlan, InstrumentSpecDraft, ItemRef, Lots, MarketLease, MdCodec, MonoNs,
-    NamespaceLease, NewOrder, NonceBlock, NonceSource, OrderCaps, OrderKind, RateLimit, Secrets,
-    Side, SignedLots, SpecTable, SubmitOutcome, Subscription, Support, SymbolError, Ticks, Tif,
-    VenueCaps, VenueConfig, VenueError, VenueFactory, VenueOrderSnapshot, VenueOrderState, WallNs,
-    WireUrl,
+    FieldSpec, Handshake, HttpPlan, InstrumentSpecDraft, ItemRef, Lots, MarketLease, MdCodec,
+    MonoNs, NamespaceLease, NewOrder, NonceBlock, NonceSource, OrderCaps, OrderKind, RateLimit,
+    Secrets, Side, SignedLots, SpecTable, SubmitOutcome, Subscription, Support, SymbolError, Ticks,
+    Tif, VenueCaps, VenueConfig, VenueError, VenueFactory, VenueOrderSnapshot, VenueOrderState,
+    WallNs, WireUrl,
 };
 use fbc_oms::{
     Authorization, CancelChoice, CancelEverything, LadderConfig, LeaseKeys, Leases,
@@ -173,7 +173,7 @@ impl VenueFactory for Held {
         Ok(vec![ExecEndpoint {
             stream: exec_toy::EXEC_STREAM,
             url: WireUrl::plain(cfg.get(URL).unwrap()),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

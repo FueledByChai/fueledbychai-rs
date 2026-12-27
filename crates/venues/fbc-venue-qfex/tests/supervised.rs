@@ -38,8 +38,8 @@ use std::time::Duration;
 
 use fbc_conformance::suite::{self, Setup, Subject, Verdict};
 use fbc_core::{
-    AccountKey, AckModel, CancelOnDisconnect, ConfigError, ExecCaps, OrderCaps, Readiness,
-    SnapshotSource, Support, VenueCaps, VenueConfig, VenueError, VenueFactory,
+    AccountKey, AckModel, CancelOnDisconnect, ConfigError, ExecCaps, Handshake, OrderCaps,
+    Readiness, SnapshotSource, Support, VenueCaps, VenueConfig, VenueError, VenueFactory,
 };
 use fbc_venue_qfex::account_reads::{self, BuildError, PageAsk};
 use fbc_venue_qfex::auth::{self, TradeAuth};
@@ -365,7 +365,7 @@ fn production_supervised_plans_one_trade_socket_on_the_production_origins_or_a_l
         let at = url.find(PUBLIC).unwrap() as u32;
         let span = at..at + PUBLIC.len() as u32;
         assert_eq!(endpoint.url.redactions(), std::slice::from_ref(&span));
-        assert!(endpoint.handshake.is_empty());
+        assert_eq!(endpoint.handshake, Handshake::NONE);
         // The REST origin the codec's resync reads positions from is the guarded one.
         let ExecMode::Supervised(read) = probe::exec_mode(&cfg).unwrap() else {
             panic!("not production_supervised");

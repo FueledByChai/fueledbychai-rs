@@ -24,6 +24,8 @@ use std::collections::BTreeMap;
 
 use zeroize::Zeroizing;
 
+use crate::venue::HttpPlan;
+
 /// One credential value: a private key, an API key or secret, a password. Its `Debug` and
 /// `Display` show nothing of it, it cannot be cloned, and it is zeroed when dropped.
 pub struct Secret(Zeroizing<String>);
@@ -134,6 +136,54 @@ pub struct HandshakeHeader {
     pub secret: &'static str,
 }
 
+/// Where the credential headers of an order-entry connection's opening handshake come from
+/// (decision 0195 item 1). Names alone, so its `Debug` shows nothing secret.
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+pub enum Handshake {
+    /// Values from the credentials the consumer handed over, the same on every connection
+    /// (decision 0116); none for a connection that authenticates in its frames, or takes no
+    /// credential ([`Handshake::NONE`]).
+    Fixed(Vec<HandshakeHeader>),
+    /// Values a login gives, one for each header named here: the runtime runs the codec's login
+    /// ([`ExecCodec::login`](crate::ExecCodec::login)) before each opening and puts what it
+    /// returned in that opening's handshake alone.
+    Login(Vec<&'static str>),
+}
+
+impl Handshake {
+    /// No credential header.
+    pub const NONE: Handshake = Handshake::Fixed(Vec::new());
+}
+
+/// A login, as an order-entry codec plans it ([`ExecCodec::login`](crate::ExecCodec::login),
+/// decision 0195 item 2): its result is one value for each header its endpoint names, or why the
+/// venue refused. No round of it may ask for a nonce. The runtime reads each round's answers
+/// whatever their status ([`HttpPlan::parse_any_status`]), so the parser sees a refusal and
+/// classes it.
+pub type LoginPlan = HttpPlan<Result<Vec<(&'static str, Secret)>, LoginRefusal>>;
+
+/// The class of a refused login (decision 0195 item 6), which the codec reads from the answer's
+/// status and body. It keeps none of the venue's text.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum LoginRefusal {
+    /// The venue serves no one where the request came from.
+    Region,
+    /// The venue does not take the credential.
+    Credential,
+    /// Anything else.
+    Other,
+}
+
+impl fmt::Display for LoginRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            LoginRefusal::Region => "refused by region",
+            LoginRefusal::Credential => "credential refused",
+            LoginRefusal::Other => "other",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +255,21 @@ mod tests {
             r#"Secrets { keys: ["toy.account", "toy.key"] }"#
         );
         assert_eq!(secrets.to_string(), "<2 credentials redacted>");
+    }
+
+    #[test]
+    fn a_handshake_and_a_refusal_show_names_and_classes_only() {
+        assert_eq!(Handshake::NONE, Handshake::Fixed(vec![]));
+        let login = Handshake::Login(vec!["Cookie"]);
+        assert_ne!(login, Handshake::NONE);
+        assert_eq!(format!("{login:?}"), r#"Login(["Cookie"])"#);
+        let classes = [
+            (LoginRefusal::Region, "refused by region"),
+            (LoginRefusal::Credential, "credential refused"),
+            (LoginRefusal::Other, "other"),
+        ];
+        for (class, shown) in classes {
+            assert_eq!(class.to_string(), shown);
+        }
     }
 }

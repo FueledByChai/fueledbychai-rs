@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use arrayvec::ArrayVec;
 use compact_str::CompactString;
 
+use crate::auth::LoginPlan;
 use crate::caps::{RateCharge, Via};
 use crate::command::{NotSentReason, OrderKind, SubmitOutcome, Tif, VenueCommand};
 use crate::event::{BookId, ExecEvent, MdEvent, RpcId, StreamId, TouchSourceId, VenueMeta};
@@ -37,7 +38,7 @@ use crate::scope::DecodeScope;
 use crate::stamps::PathStamps;
 use crate::time::{MonoNs, WallNs};
 use crate::units::{Channel, Lots, Side, Ticks};
-use crate::venue::VenueError;
+use crate::venue::{PlanError, VenueError};
 
 /// A frame as it came off a stream. Its `Debug` shows the kind and length only, since a venue
 /// can echo a credential back in a frame.
@@ -1204,6 +1205,16 @@ pub trait ExecCodec: Send {
     /// codec's state may have moved on since the request (decision 0078; Reviewer B RB-2pr-2
     /// on PR #115).
     fn redact_inbound(&self, input: Inbound<'_>) -> InboundSpans;
+    /// The login before an opening of `stream`, whose endpoint names one
+    /// ([`Handshake::Login`](crate::Handshake::Login)), planned from `ctx`, which holds the time
+    /// and no nonce (decision 0195). The runtime asks for one before each connection attempt,
+    /// sends it within that attempt, and puts what it returns in that opening's handshake alone;
+    /// the codec is handed none of it. Nothing of it is journaled, so it changes nothing in the
+    /// codec. An endpoint that names no login is never asked about: [`PlanError::NoLogin`].
+    fn login(&self, stream: StreamId, ctx: &EncodeCtx) -> Result<LoginPlan, PlanError> {
+        let _ = (stream, ctx);
+        Err(PlanError::NoLogin)
+    }
 }
 
 /// The most bytes a [`Sig`] holds: room for the longest wire form a planned venue sends,

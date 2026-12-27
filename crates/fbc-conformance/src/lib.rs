@@ -13,8 +13,9 @@
 //!   frame it reads with what a [`Responder`] computes from it (a reply echoing its request id,
 //!   a batch's outcome per item), and an [`HttpRouter`] answers by method and [`PathPattern`]
 //!   (a prefix, or a template with variable segments), fixed or computed from the
-//!   [`HttpRequest`]. Venue crates take this crate as a
-//!   dev-dependency instead of writing servers of their own (design §6 step 12).
+//!   [`HttpRequest`]. A login before an opening (decision 0195) is taken as [`StubLogin`] says:
+//!   answered with headers, refused, or never answered ([`HttpRouter::login`]). Venue crates take
+//!   this crate as a dev-dependency instead of writing servers of their own (design §6 step 12).
 //! - Scripts are typed Rust values; a text format is deferred (decision 0025).
 //! - Serving scripts (FBC-0lng, decision 0150), the second kind of [`WsScript`]: from
 //!   [`WsScript::serving`], the stub answers each data frame of every connection, several open
@@ -97,7 +98,9 @@ pub mod suite;
 pub mod toy;
 
 pub use pacing::{PacingBreach, check_pacing};
-pub use routes::{HttpReply, HttpRequest, HttpRouter, HttpRoutes, PathPattern, PatternError};
+pub use routes::{
+    HttpReply, HttpRequest, HttpRouter, HttpRoutes, PathPattern, PatternError, StubLogin,
+};
 pub use script::{
     Frame, Responded, Responder, STORM_RECONNECTS, Step, WsScript, duplicate_acks, reconnect_storm,
     silence_after_ack,

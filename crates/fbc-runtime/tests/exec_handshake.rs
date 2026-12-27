@@ -31,9 +31,9 @@ use common::{Answer, ScriptedWs, Socks5Stub, Upgrade};
 use exec_toy::{EXEC_STREAM, OWN_NS, ToyExec, ToySigner};
 use fbc_core::{
     AccountSummary, AssetKey, ConfigError, EndpointPlan, ExecCodec, ExecEndpoint, FieldSpec,
-    HandshakeHeader, HttpPlan, InstrumentSpecDraft, MdCodec, MdTransport, NonceBlock, NonceSource,
-    Secret, Secrets, SpecTable, StreamId, Subscription, SymbolError, VenueCaps, VenueConfig,
-    VenueError, VenueFactory, WireUrl,
+    Handshake, HandshakeHeader, HttpPlan, InstrumentSpecDraft, MdCodec, MdTransport, NonceBlock,
+    NonceSource, Secret, Secrets, SpecTable, StreamId, Subscription, SymbolError, VenueCaps,
+    VenueConfig, VenueError, VenueFactory, WireUrl,
 };
 use fbc_journal::{JournalWriter, RedactionKey, SinkConfig, journal_queue};
 use fbc_runtime::{
@@ -144,12 +144,12 @@ impl VenueFactory for Authed {
             ExecEndpoint {
                 stream: EXEC_STREAM,
                 url: url(TRADE),
-                handshake: handshake.clone(),
+                handshake: Handshake::Fixed(handshake.clone()),
             },
             ExecEndpoint {
                 stream: ACCOUNT,
                 url: url(ACCOUNT_URL),
-                handshake,
+                handshake: Handshake::Fixed(handshake),
             },
         ])
     }

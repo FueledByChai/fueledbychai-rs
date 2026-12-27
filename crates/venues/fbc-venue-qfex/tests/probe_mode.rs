@@ -51,14 +51,14 @@ use fbc_core::{
     AccountKey, AckLevel, AckModel, AssetSym, CancelOnDisconnect, CancelOrder, CancelScope,
     Channel, CidMint, ClientOrderId, ConfigError, ConnKey, ConnState, DeadManTimer, DecodeError,
     Effect, Effects, EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, Feature,
-    FundingSpec, Inbound, InstrumentId, InstrumentKind, InstrumentSpec, Lots, MonoNs, Namespace,
-    NamespaceLease, NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind, OrderKindTag, OrderRef,
-    OrderShapes, OrderingKey, PathStamps, PriceGrid, QueryOrder, RateCharge, RawFrame, Readiness,
-    RefKind, Reject, RejectKind, RpcCall, RpcId, Secret, Secrets, Side, SignError, SizeStep,
-    SnapshotReads, SnapshotSource, SpecTable, Stamp, SubmitOutcome, Support, TagSet, Ticks, Tif,
-    TifTag, TradingStatus, TrafficClass, UnderlyingId, VenueCaps, VenueCommand, VenueConfig,
-    VenueError, VenueFactory, VenueId, VenueMeta, VenueOrderId, Via, WallNs, check_redactions,
-    dispatch, dispatch_market_data,
+    FundingSpec, Handshake, Inbound, InstrumentId, InstrumentKind, InstrumentSpec, Lots, MonoNs,
+    Namespace, NamespaceLease, NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind,
+    OrderKindTag, OrderRef, OrderShapes, OrderingKey, PathStamps, PriceGrid, QueryOrder,
+    RateCharge, RawFrame, Readiness, RefKind, Reject, RejectKind, RpcCall, RpcId, Secret, Secrets,
+    Side, SignError, SizeStep, SnapshotReads, SnapshotSource, SpecTable, Stamp, SubmitOutcome,
+    Support, TagSet, Ticks, Tif, TifTag, TradingStatus, TrafficClass, UnderlyingId, VenueCaps,
+    VenueCommand, VenueConfig, VenueError, VenueFactory, VenueId, VenueMeta, VenueOrderId, Via,
+    WallNs, check_redactions, dispatch, dispatch_market_data,
 };
 use fbc_journal::{JournalReader, JournalWriter, Record, RedactionKey};
 use fbc_venue_qfex::auth::{self, TradeAuth};
@@ -1439,7 +1439,7 @@ fn under_the_mode_the_factory_declares_item_6s_exec_caps_and_one_order_entry_end
                 .ends_with(&format!("/?api_key={PUBLIC}"))
         );
         assert_eq!(endpoint.url.redactions().len(), 1);
-        assert!(endpoint.handshake.is_empty());
+        assert_eq!(endpoint.handshake, Handshake::NONE);
     }
 
     // Each value cites its page: every field of the probe's OrderCaps and FillCaps is

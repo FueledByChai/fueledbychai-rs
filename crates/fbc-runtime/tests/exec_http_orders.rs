@@ -90,12 +90,12 @@ use fbc_core::{
     AccountSummary, AckLevel, AssetKey, CancelOnDisconnect, CancelReason, Channel, CidMatch,
     ClientOrderId, ConfigError, ConnKey, CtxCall, DecodeError, DecodeScope, Effect, Effects,
     EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint, ExecEvent, ExecSink,
-    FieldSpec, HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse, HttpTag, Inbound,
-    InboundSpans, InstrumentSpecDraft, LimitScope, Lots, MdCodec, MonoNs, NewOrder, NotSentReason,
-    OpKind, OrderKind, OrderUpdate, PathStamps, RateLimit, RawFrame, RejectKind, RpcId, Secrets,
-    Side, SpecTable, StreamId, SubmitHandle, SubmitOutcome, Subscription, SymbolError, TagSet,
-    Ticks, Tif, TimerTag, VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory,
-    VenueMeta, VenueOrderState, WallNs, WireSlice, WireUrl, encode_cid,
+    FieldSpec, Handshake, HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse, HttpTag,
+    Inbound, InboundSpans, InstrumentSpecDraft, LimitScope, Lots, MdCodec, MonoNs, NewOrder,
+    NotSentReason, OpKind, OrderKind, OrderUpdate, PathStamps, RateLimit, RawFrame, RejectKind,
+    RpcId, Secrets, Side, SpecTable, StreamId, SubmitHandle, SubmitOutcome, Subscription,
+    SymbolError, TagSet, Ticks, Tif, TimerTag, VenueCaps, VenueCommand, VenueConfig, VenueError,
+    VenueFactory, VenueMeta, VenueOrderState, WallNs, WireSlice, WireUrl, encode_cid,
 };
 use fbc_journal::{
     JournalReader, JournalWriter, Record, RedactionKey, SinkConfig, WriterThread, journal_queue,
@@ -283,7 +283,7 @@ impl VenueFactory for HttpToy {
         Ok(vec![ExecEndpoint {
             stream: EXEC_STREAM,
             url: WireUrl::plain(cfg.get(URL).unwrap()),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

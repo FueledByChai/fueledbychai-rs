@@ -6,7 +6,7 @@
 
 use fbc_conformance::{
     Frame, HttpReply, HttpRequest, HttpRouter, PathPattern, PatternError, Responder, ScriptError,
-    Step, StubServer, WsScript,
+    Step, StubLogin, StubServer, WsScript,
 };
 use fbc_runtime::http::{Bytes, Method, Request, Response, StatusCode};
 use fbc_runtime::ws::Message;
@@ -388,6 +388,57 @@ async fn a_chunked_request_or_an_unknown_method_token_is_refused() {
         "{answer}"
     );
     assert_eq!(server.http_requests(), ["POST /x"]);
+}
+
+/// The stub takes a login (decision 0195) as its rule says for each request: answered with the
+/// headers a venue gives, refused with a status, a body and headers of its own, or held
+/// unanswered until the client gives up, one login's answer no other's.
+#[tokio::test(start_paused = true)]
+async fn a_login_is_answered_with_headers_refused_or_never_answered() {
+    let login = |req: &HttpRequest| match req.query.as_deref() {
+        Some("never") => StubLogin::Never,
+        Some("refused") => StubLogin::Refuses {
+            reply: HttpReply {
+                status: 307,
+                body: b"elsewhere".to_vec(),
+            },
+            headers: vec![("Location".into(), "/other".into())],
+        },
+        who => StubLogin::Answers(vec![
+            ("Set-Cookie".into(), format!("session={}", who.unwrap())),
+            ("X-Account".into(), "made-up".into()),
+        ]),
+    };
+    let router = HttpRouter::new().login(Method::POST, PathPattern::exact("/login"), login);
+    let server = StubServer::start(WsScript::new(vec![]), router)
+        .await
+        .unwrap();
+    for who in ["one", "two"] {
+        let answered = call(&server, Method::POST, &format!("/login?{who}"), &[], b"").await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        assert_eq!(answered.headers()["set-cookie"], format!("session={who}"));
+        assert_eq!(answered.headers()["x-account"], "made-up");
+        assert!(answered.body().is_empty());
+    }
+    let refused = call(&server, Method::POST, "/login?refused", &[], b"").await;
+    assert_eq!(refused.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(refused.headers()["location"], "/other");
+    assert_eq!(refused.body().as_ref(), b"elsewhere");
+    // Once the stub has read the request, a minute brings nothing. Paused time jumps while the
+    // kernel still holds a request, so this yields until the record shows it.
+    let mut never = std::pin::pin!(call(&server, Method::POST, "/login?never", &[], b""));
+    let read = async {
+        while server.http_requests().last().unwrap() != "POST /login?never" {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        answered = &mut never => panic!("{answered:?}"),
+        () = read => {}
+    }
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(60), never).await;
+    assert!(waited.is_err());
+    assert_eq!(server.http_requests().len(), 4);
 }
 
 #[test]

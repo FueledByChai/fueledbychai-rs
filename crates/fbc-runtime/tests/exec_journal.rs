@@ -41,11 +41,11 @@ use common::{Peer, ScriptedHttp, ScriptedWs};
 use fbc_core::{
     AccountKey, AccountSummary, AssetKey, ConfigError, ConnKey, ConnState, CtxCall, DecodeError,
     DecodeScope, Effect, Effects, EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec,
-    ExecEndpoint, ExecEvent, ExecSink, FieldSpec, HttpFailure, HttpPlan, HttpResponse, HttpTag,
-    Inbound, InboundSpans, InstrumentSpecDraft, MdCodec, NonceBlock, NonceSource, NotSentReason,
-    OpKind, PathStamps, RateCharge, RawFrame, RpcCall, RpcId, Secrets, SpecTable, StreamId,
-    SubmitOutcome, Subscription, SymbolError, TimerTag, TrafficClass, VenueCaps, VenueCommand,
-    VenueConfig, VenueError, VenueFactory, WallNs, WireSlice, WireUrl,
+    ExecEndpoint, ExecEvent, ExecSink, FieldSpec, Handshake, HttpFailure, HttpPlan, HttpResponse,
+    HttpTag, Inbound, InboundSpans, InstrumentSpecDraft, MdCodec, NonceBlock, NonceSource,
+    NotSentReason, OpKind, PathStamps, RateCharge, RawFrame, RpcCall, RpcId, Secrets, SpecTable,
+    StreamId, SubmitOutcome, Subscription, SymbolError, TimerTag, TrafficClass, VenueCaps,
+    VenueCommand, VenueConfig, VenueError, VenueFactory, WallNs, WireSlice, WireUrl,
 };
 use fbc_journal::{
     BLANK, ControlEvent, Entry, HeaderRec, JournalReader, JournalSink, JournalWriter,
@@ -369,7 +369,7 @@ impl VenueFactory for Venue {
         Ok(vec![ExecEndpoint {
             stream: exec_toy::EXEC_STREAM,
             url: WireUrl::plain(cfg.get(URL).unwrap()),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 

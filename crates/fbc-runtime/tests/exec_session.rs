@@ -31,12 +31,12 @@ use exec_toy::{EXEC_STREAM, OWN_NS, TOY_TOKEN, ToyExec, ToySigner};
 use fbc_core::{
     AccountSummary, AssetKey, ConfigError, ConnKey, ConnState, CtxCall, DecodeError, DecodeScope,
     Effect, Effects, EncodeCtx, EncodeReceipt, EndpointPlan, Envelope, ExecCodec, ExecEndpoint,
-    ExecEvent, ExecSink, FieldSpec, HttpFailure, HttpMethod, HttpPlan, HttpRequest, HttpResponse,
-    HttpTag, Inbound, InboundSpans, InstrumentSpecDraft, LimitScope, MdCodec, MdTransport,
-    ModeScope, MonoNs, NonceBlock, NonceSource, NotSentReason, OpKind, PathStamps, RateCharge,
-    RateLimit, RawFrame, RpcId, Secrets, SpecTable, StreamId, Subscription, SymbolError, TagSet,
-    TimerTag, TrafficClass, VenueCaps, VenueCommand, VenueConfig, VenueError, VenueFactory,
-    VenueMode, Via, WallNs, WireSlice, WireUrl,
+    ExecEvent, ExecSink, FieldSpec, Handshake, HttpFailure, HttpMethod, HttpPlan, HttpRequest,
+    HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentSpecDraft, LimitScope, MdCodec,
+    MdTransport, ModeScope, MonoNs, NonceBlock, NonceSource, NotSentReason, OpKind, PathStamps,
+    RateCharge, RateLimit, RawFrame, RpcId, Secrets, SpecTable, StreamId, Subscription,
+    SymbolError, TagSet, TimerTag, TrafficClass, VenueCaps, VenueCommand, VenueConfig, VenueError,
+    VenueFactory, VenueMode, Via, WallNs, WireSlice, WireUrl,
 };
 use fbc_runtime::{
     BucketKey, Cause, Connector, EndCause, ExecControl, ExecCounters, ExecHandler, ExecSession,
@@ -193,7 +193,7 @@ impl VenueFactory for ExecToy {
         let endpoint = |i: u16| ExecEndpoint {
             stream: StreamId(EXEC_STREAM.0 + i),
             url: WireUrl::plain(url),
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         };
         Ok((0..n).map(endpoint).collect())
     }

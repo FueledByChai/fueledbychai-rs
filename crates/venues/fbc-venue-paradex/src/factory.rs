@@ -23,10 +23,10 @@ use fbc_core::{AccountSummary, Secrets};
 use fbc_core::{
     AssetKey, BookCaps, Cadence, Channel, ConfigError, ConfigScope, ConnTopology, Continuity,
     Encoding, EndpointPlan, ExchTsKind, ExecCaps, ExecCodec, ExecEndpoint, Feed, FeedSource,
-    FieldSpec, FieldUnit, FundingCaps, HttpPlan, InstrumentSpecDraft, LimitScope, MatchingCaps,
-    MdCaps, MdCodec, MdTransport, OpKind, QueueModelQuality, RateLimit, Readiness, SeqDomain,
-    SpecTable, StpScope, StreamId, Subscription, SymbolError, TagSet, TouchSourceCaps, TradeCaps,
-    VenueCaps, VenueConfig, VenueError, VenueFactory, WireUrl,
+    FieldSpec, FieldUnit, FundingCaps, Handshake, HttpPlan, InstrumentSpecDraft, LimitScope,
+    MatchingCaps, MdCaps, MdCodec, MdTransport, OpKind, QueueModelQuality, RateLimit, Readiness,
+    SeqDomain, SpecTable, StpScope, StreamId, Subscription, SymbolError, TagSet, TouchSourceCaps,
+    TradeCaps, VenueCaps, VenueConfig, VenueError, VenueFactory, WireUrl,
 };
 
 use crate::exec::{self, ParadexExec, ReadOnlyExec};
@@ -301,7 +301,7 @@ impl VenueFactory for ParadexFactory {
         Ok(vec![ExecEndpoint {
             stream: EXEC_STREAM,
             url,
-            handshake: Vec::new(),
+            handshake: Handshake::NONE,
         }])
     }
 
