@@ -290,13 +290,18 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
 
     use fbc_core::{HttpFailure, HttpMethod, WireSlice, WireUrl};
+    use futures_util::FutureExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::connector::{Connector, ProxyConfig};
+    use crate::driver_turn::driver_turn;
     use crate::http::{Over, StatusCode};
     use crate::last_check::LastCheck;
     use crate::session_core::IngestClock;
@@ -415,27 +420,60 @@ mod tests {
         }
     }
 
-    /// Until the runtime has told its sockets of every byte sent over the loopback before this
-    /// call: a datagram sent behind them has come.
-    async fn delivered() {
-        let own = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        own.connect(own.local_addr().unwrap()).await.unwrap();
-        own.send(&[1]).await.unwrap();
-        assert_eq!(own.recv(&mut [0; 1]).await.unwrap(), 1);
+    /// The waker a kept connection's own socket wakes once something has come on it: bytes, or the
+    /// server's close. Only then is it certain that whoever reads the connection finds it; nothing
+    /// another socket shows says so.
+    #[derive(Default)]
+    struct Told(Notify);
+
+    impl Wake for Told {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
     }
 
-    /// Closes the server's end, and waits until the client's could have read that.
-    async fn closes(stream: TcpStream, conn: &Conn) {
+    impl Told {
+        /// Woken by what comes on `conn` from here on. It reads `conn` once, before anything has
+        /// come, which leaves this waker with the socket.
+        async fn by(conn: &mut Conn) -> Arc<Told> {
+            let told = Arc::new(Told::default());
+            let waker = Waker::from(Arc::clone(&told));
+            tokio::task::unconstrained(std::future::poll_fn(|_| {
+                run(&mut conn.driver, &mut Context::from_waker(&waker));
+                Poll::Ready(())
+            }))
+            .await;
+            assert!(conn.driver.is_some(), "still open");
+            told.only_the_socket().await;
+            told
+        }
+
+        /// Forgets each wake so far, and lets the runtime make those it owes a poll the task's
+        /// budget cut short, so the next is the socket's.
+        async fn only_the_socket(&self) {
+            assert!(driver_turn().await);
+            let _ = self.0.notified().now_or_never();
+        }
+
+        /// Until the socket has something to read.
+        async fn has_come(&self) {
+            soon(self.0.notified()).await;
+        }
+    }
+
+    /// Closes the server's end, and waits until the client's could read that.
+    async fn closes(stream: TcpStream, conn: &mut Conn) {
+        let told = Told::by(conn).await;
         drop(stream);
-        delivered().await;
+        told.has_come().await;
         assert!(conn.driver.is_some(), "nobody has looked yet");
     }
 
     #[tokio::test]
     async fn a_connection_closed_after_it_was_taken_leaves_the_request_to_a_new_one_once() {
         let rig = Rig::new(true).await;
-        let (conn, stream) = rig.taken().await;
-        closes(stream, &conn).await;
+        let (mut conn, stream) = rig.taken().await;
+        closes(stream, &mut conn).await;
         let (sent, _stream) = tokio::join!(rig.send(Some(conn), || Ok(())), rig.answers());
         assert_eq!((sent, rig.admitted.get()), (Ok(200), 1));
         assert!(rig.nobody_else().await);
@@ -448,8 +486,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_connection_the_buckets_refuse_leaves_the_request_not_sent() {
         let rig = Rig::new(false).await;
-        let (conn, stream) = rig.taken().await;
-        closes(stream, &conn).await;
+        let (mut conn, stream) = rig.taken().await;
+        closes(stream, &mut conn).await;
         let sent = rig.send(Some(conn), || Ok(())).await;
         assert_eq!((sent, rig.admitted.get()), (Err(HttpFailure::NotSent), 1));
         assert!(rig.nobody_else().await);
@@ -480,8 +518,8 @@ mod tests {
     #[tokio::test]
     async fn the_last_check_is_asked_again_on_the_connection_that_replaces_a_closed_one() {
         let rig = Rig::new(true).await;
-        let (conn, stream) = rig.taken().await;
-        closes(stream, &conn).await;
+        let (mut conn, stream) = rig.taken().await;
+        closes(stream, &mut conn).await;
         let asked = Rc::new(Cell::new(0));
         let check = {
             let asked = Rc::clone(&asked);
@@ -501,14 +539,15 @@ mod tests {
     async fn a_connection_the_server_closed_or_spoke_on_unasked_is_not_taken() {
         for speaks in [false, true] {
             let rig = Rig::new(true).await;
-            let (conn, mut stream) = rig.taken().await;
+            let (mut conn, mut stream) = rig.taken().await;
+            let told = Told::by(&mut conn).await;
             rig.keeper.untake(conn);
             if speaks {
                 stream.write_all(b"stray").await.unwrap();
             } else {
                 stream.shutdown().await.unwrap();
             }
-            delivered().await;
+            told.has_come().await;
             assert!(rig.keeper.take(&rig.request()).is_none(), "{speaks}");
         }
     }
@@ -546,7 +585,9 @@ mod tests {
             let mut held_back = 0;
             for left in 0..8 {
                 let rig = Rig::new(true).await;
-                let (conn, mut stream) = rig.taken().await;
+                let (mut conn, mut stream) = rig.taken().await;
+                let told = Told::by(&mut conn).await;
+                let waker = Waker::from(Arc::clone(&told));
                 let first = conn.first.clone();
                 let stale = Rc::new(Cell::new(false));
                 let read = Rc::clone(&stale);
@@ -556,13 +597,17 @@ mod tests {
                 for _ in left..BUDGET {
                     tokio::task::consume_budget().await;
                 }
-                let once = std::future::poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx))).await;
+                // Polled with the socket's waker, which a read in this poll leaves there again.
+                let mut cx = Context::from_waker(&waker);
+                let once = std::future::poll_fn(|_| Poll::Ready(sending.as_mut().poll(&mut cx)));
+                let once = once.await;
                 assert!(once.is_pending());
                 if !first.due() {
                     // Enough was left to write it at once.
                     continue;
                 }
                 held_back += 1;
+                told.only_the_socket().await;
                 match between {
                     Between::Closes => stream.shutdown().await.unwrap(),
                     Between::Answers => {
@@ -571,10 +616,10 @@ mod tests {
                     }
                     Between::Stale => stale.set(true),
                 }
-                delivered().await;
                 let sent = if between == Between::Stale {
                     sending.await
                 } else {
+                    told.has_come().await;
                     tokio::join!(sending, rig.answers()).0
                 };
                 let want = match between {
