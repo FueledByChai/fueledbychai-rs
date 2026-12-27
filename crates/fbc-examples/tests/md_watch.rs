@@ -24,10 +24,16 @@
 
 #[path = "../examples/md_watch/args.rs"]
 mod args;
+#[path = "../examples/md_watch/counting.rs"]
+mod counting;
+#[path = "../examples/md_watch/grvt.rs"]
+mod grvt;
 #[path = "../examples/md_watch/hibachi.rs"]
 mod hibachi;
 #[path = "../examples/md_watch/monaco.rs"]
 mod monaco;
+#[path = "../examples/md_watch/read.rs"]
+mod read;
 #[path = "../examples/md_watch/watch.rs"]
 mod watch;
 
@@ -352,6 +358,7 @@ fn the_command_line_is_parsed_with_defaults_and_refused_with_a_reason() {
         binance: None,
         hibachi: None,
         monaco: None,
+        grvt: None,
         proxy: ProxyConfig::Direct,
         seconds: Some(30),
         top: 0,
@@ -1870,7 +1877,7 @@ fn md_watchs_counting_factory_is_hibachis_own_with_the_codecs_counts_copied_out(
         )
     });
     decoded.unwrap();
-    assert_eq!(factory.tally.get().acks, 1);
+    assert_eq!(counting::text(&factory.tally.get()), "acks 1");
     // The codec asks for no HTTP request, so it refuses an answer to one, counting nothing.
     let answer = fbc_core::HttpResponse {
         status: 200,
@@ -1896,7 +1903,7 @@ fn md_watchs_counting_factory_is_hibachis_own_with_the_codecs_counts_copied_out(
     };
     assert!(codec.subscribe(&[sub], &[], &specs, &mut fx).is_err());
     assert!(fx.take().is_empty());
-    assert_eq!(factory.tally.get().acks, 1);
+    assert_eq!(counting::text(&factory.tally.get()), "acks 1");
     // FBC-1632 (decision 0130): the status poll, which Hibachi plans alone for no subscription,
     // gets Hibachi's own codec, not a counted socket codec: building it and opening it, which
     // asks for its first read, leave the socket's tally as it was.
@@ -1911,10 +1918,9 @@ fn md_watchs_counting_factory_is_hibachis_own_with_the_codecs_counts_copied_out(
     let mut status = factory.md_codec(&cfg, poll);
     status.on_open(&mut fx);
     assert!(!fx.take().is_empty(), "the status poll asked for no read");
-    assert_eq!(factory.tally.get().acks, 1);
+    assert_eq!(counting::text(&factory.tally.get()), "acks 1");
     let _next = factory.md_codec(&cfg, &ep);
-    assert_eq!(factory.tally.get(), Default::default());
-    assert_eq!(hibachi::counts_text(&factory.tally.take()), "none");
+    assert_eq!(counting::text(&factory.tally.get()), "none");
 
     // What the codec counts on its timer reaches the tally at that call, with no frame after
     // it: ETH/USDT-P's orderbook subscribed, at `--hibachi-granularity 0.10` written as 0.1, and
@@ -1948,7 +1954,7 @@ fn md_watchs_counting_factory_is_hibachis_own_with_the_codecs_counts_copied_out(
     let mut kept = Kept(Vec::new());
     codec.on_timer(*tag, fbc_core::MonoNs(0), WallNs(0), &mut kept, &mut fx);
     assert_eq!(kept.0.len(), 1, "{:?}", kept.0);
-    assert_eq!(factory.tally.get().resubscribes, 1);
+    assert_eq!(counting::text(&factory.tally.get()), "resubscribes 1");
 }
 
 /// ETH/USDT-P's spec as md_watch reads it from the hand-built `GET /market/exchange-info`
@@ -2419,7 +2425,7 @@ fn the_monaco_command_line_takes_documented_defaults_and_refuses_with_a_reason()
         (
             &["--monaco-rest", "https://apimonaco.xyz"],
             "name a market: --paradex <MARKET>, --binance <SYMBOL>, --hibachi <SYMBOL>, \
-             --monaco <SYMBOL>, or more than one",
+             --monaco <SYMBOL>, --grvt <SYMBOL>, or more than one",
         ),
     ] {
         assert_eq!(args::parse(strings(argv)), Err(said.to_owned()), "{argv:?}");
@@ -2569,5 +2575,596 @@ async fn md_watch_sends_the_pair_read_as_the_plans_public_get_charged_to_the_lim
     assert!(
         err.starts_with("GET /api/v1/market/pairs: ") && err.contains("totalPages"),
         "{err}"
+    );
+}
+
+// FBC-127k: GRVT.
+
+/// Waits for `stub`'s script to have run to its end, bounded so a regression fails instead of
+/// hanging.
+async fn script_ended(stub: &StubServer) {
+    let ended = tokio::time::timeout(Duration::from_secs(10), stub.finished()).await;
+    ended.expect("the stub's script did not end").unwrap();
+}
+
+/// The hand-built GRVT frame `fixtures/grvt/md/<name>.json`, to be edited into a variant.
+fn grvt_json(name: &str) -> serde_json::Value {
+    let path = fixture_path(&format!("grvt/md/{name}.json"));
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The stub's `POST /full/v1/all_instruments`: the hand-built answer of `fixtures/grvt/rest/`
+/// (BTC_USDT_Perp at tick 0.2 and step 0.002, DOGE_USDT_Perp listed reduce-only), to the one body
+/// discovery sends and no other.
+fn grvt_instruments() -> HttpRouter {
+    let body = fs::read(fixture_path("grvt/rest/all_instruments.json")).unwrap();
+    let path = PathPattern::exact("/full/v1/all_instruments");
+    HttpRouter::new().route_fn(Method::POST, path, move |req| {
+        let asked = req.body == br#"{"kinds":["PERPETUAL"]}"#
+            && req.header("Content-Type") == Some("application/json");
+        let (status, body) = if asked {
+            (200, body.clone())
+        } else {
+            (400, Vec::new())
+        };
+        HttpReply { status, body }
+    })
+}
+
+/// md_watch's command line for `--grvt <symbol>` against `stub`, with `more` after it.
+fn grvt_args(stub: &StubServer, symbol: &str, more: &[&str]) -> Box<Options> {
+    let (rest, ws) = (stub.http_url(""), stub.ws_url(""));
+    let mut argv = vec!["--grvt", symbol, "--grvt-rest", &rest, "--grvt-ws", &ws];
+    argv.extend(more);
+    match args::parse(strings(&argv)).unwrap() {
+        Parsed::Watch(opts) => opts,
+        Parsed::Help => panic!("not a watch"),
+    }
+}
+
+/// Each request of connection `conn` answered as GRVT does, the answer ahead of the stream's
+/// frames, which `frames` gives by the stream's name: the fixture `subscribed` made to answer it,
+/// its first change to be numbered as the fixtures number it.
+fn grvt_connection(
+    conn: usize,
+    frames: impl Fn(&str) -> Vec<serde_json::Value> + Send + Sync + 'static,
+) -> Vec<Step> {
+    let with = Responder::new(move |frame| {
+        let Frame::Text(asked) = frame else {
+            return Err("not text".to_owned());
+        };
+        let asked: serde_json::Value = serde_json::from_str(asked).map_err(|e| e.to_string())?;
+        let stream = asked["params"]["stream"].as_str().unwrap_or("");
+        let first: u64 = match stream {
+            "v1.book.d" => 101,
+            "v1.mini.d" => 301,
+            "v1.trade" => 501,
+            "v1.ticker.d" => 701,
+            other => return Err(format!("{other}: not a stream md_watch asks for")),
+        };
+        let mut answer = grvt_json("subscribed");
+        answer["id"] = asked["id"].clone();
+        let result = &mut answer["result"];
+        result["stream"] = stream.into();
+        result["subs"] = asked["params"]["selectors"].clone();
+        result["first_sequence_number"] = serde_json::json!([first.to_string()]);
+        result["latest_sequence_number"] = serde_json::json!([(first - 1).to_string()]);
+        let sent = std::iter::once(answer).chain(frames(stream));
+        Ok(sent.map(|v| Frame::text(v.to_string())).collect())
+    });
+    let mut steps = vec![Step::Accept];
+    steps.extend((0..4).map(|_| Step::Respond {
+        conn,
+        with: with.clone(),
+    }));
+    steps
+}
+
+/// BTC_USDT_Perp's frames on `stream`, by their fixtures' names.
+fn btc_frames(names: &[&str]) -> Vec<serde_json::Value> {
+    names.iter().map(|name| grvt_json(name)).collect()
+}
+
+/// `lines` without the `COUNTS` lines that name a kind as it is first counted, which come
+/// whenever md_watch next flushes: the ones kept are those right before a connection's end.
+fn without_running_counts(lines: Vec<String>) -> Vec<String> {
+    let ends = |line: Option<&String>| {
+        line.is_some_and(|l| l.starts_with("CLOSED ") || l.starts_with("RECONNECT "))
+    };
+    let kept = |i: usize| !lines[i].starts_with("COUNTS ") || ends(lines.get(i + 1));
+    let kept: Vec<usize> = (0..lines.len()).filter(|i| kept(*i)).collect();
+    kept.into_iter().map(|i| lines[i].clone()).collect()
+}
+
+/// FBC-127k's done line: `--grvt BTC_USDT_Perp` reads the market from the stub's
+/// `POST /full/v1/all_instruments`, then asks on `/ws/full` for its book, touch and trades and the
+/// ticker its status comes from, and prints the hand-built frames: the book's snapshot as its touch
+/// and top three levels, and the change after it; the venue's touch as the snapshot and each change
+/// of one of its sides leave it, and nothing for the frame that changes neither; the live trades on
+/// the order book, not the one agreed off it; and the status each time it changes. The past trades
+/// GRVT sends first are never printed: not on the first connection, and not after the stub closes
+/// it and md_watch reconnects, though one is then the live trade printed before. What the codec
+/// counted, the past trades among it, is printed at each connection's end, each from none.
+#[tokio::test]
+async fn md_watch_prints_grvts_touch_trades_book_and_status_and_never_a_past_trade() {
+    let mut steps = grvt_connection(0, |stream| {
+        btc_frames(match stream {
+            "v1.book.d" => &["book_snapshot", "book_101"],
+            "v1.mini.d" => &["mini_snapshot", "mini_301", "mini_302", "mini_303"],
+            "v1.trade" => &[
+                "trade_past",
+                "trade_past_2",
+                "trade_501",
+                "trade_502",
+                "trade_503_rfq",
+                "trade_504",
+            ],
+            _ => &[
+                "ticker_snapshot",
+                "ticker_701",
+                "ticker_702",
+                "ticker_703_reduce_only",
+            ],
+        })
+    });
+    steps.push(Step::Barrier { conn: 0 });
+    steps.push(Step::Close { conn: 0 });
+    steps.extend(grvt_connection(1, |stream| match stream {
+        "v1.trade" => {
+            // The live trade printed before, sent again as a past one.
+            let mut again = grvt_json("trade_504");
+            again["sequence_number"] = "0".into();
+            again["prev_sequence_number"] = "0".into();
+            vec![grvt_json("trade_past"), again]
+        }
+        "v1.book.d" => btc_frames(&["book_snapshot_2"]),
+        "v1.mini.d" => btc_frames(&["mini_snapshot"]),
+        _ => btc_frames(&["ticker_snapshot"]),
+    }));
+    let stub = StubServer::start(WsScript::new(steps), grvt_instruments())
+        .await
+        .unwrap();
+    let opts = grvt_args(&stub, "BTC_USDT_Perp", &["--top", "3"]);
+    let ended = "RECONNECT grvt conn 256 epoch 0 ended";
+    let trading = "STATUS grvt BTC_USDT_Perp trading";
+    let lines = watch_until(&opts, false, |t| {
+        t.split_once(ended)
+            .is_some_and(|(_, after)| after.contains(trading))
+    })
+    .await;
+    script_ended(&stub).await;
+    let touch = "TOUCH grvt BTC_USDT_Perp mini.d";
+    let book = "BOOK grvt BTC_USDT_Perp book.d";
+    let trade = "TRADE grvt BTC_USDT_Perp";
+    assert_eq!(
+        without_running_counts(lines),
+        [
+            "md_watch: grvt BTC_USDT_Perp (mini.d, trades, book.d book, status); market data \
+             only, no order is ever sent",
+            &format!("{book} bid 64250.4 x 0.5 ask 64250.8 x 0.4 mid 64250.6 spread 0.06bps"),
+            "  1 bid 64250.4 x 0.5 | ask 64250.8 x 0.4",
+            "  2 bid 64250.2 x 1.25 | ask 64251 x 0.9",
+            "  3 bid 64249.8 x 0.3 | ask 64252.4 x 2",
+            &format!("{book} bid 64250.4 x 0.7 ask 64250.8 x 0.4 mid 64250.6 spread 0.06bps"),
+            "  1 bid 64250.4 x 0.7 | ask 64250.8 x 0.4",
+            "  2 bid 64250.2 x 1.25 | ask 64251.6 x 1",
+            "  3 bid 64249.8 x 0.3 | ask 64252.4 x 2",
+            &format!("{touch} bid 64250.4 x 0.5 ask 64250.8 x 0.4 mid 64250.6 spread 0.06bps"),
+            &format!("{touch} bid 64250.4 x 0.7 ask 64250.8 x 0.4 mid 64250.6 spread 0.06bps"),
+            &format!("{touch} bid 64250.4 x 0.7 ask 64251 x 0.9 mid 64250.7 spread 0.09bps"),
+            &format!("{trade} buy 0.004 @ 64250.8"),
+            &format!("{trade} buy 0.006 @ 64251"),
+            &format!("{trade} sell 0.002 @ 64250.4"),
+            trading,
+            "STATUS grvt BTC_USDT_Perp reduce-only",
+            "COUNTS grvt BTC_USDT_Perp answers 4 past_trades 2 off_book_trades 1",
+            ended,
+            &format!("{book} bid 64250 x 0.2 ask 64253 x 1.5 mid 64251.5 spread 0.47bps"),
+            "  1 bid 64250 x 0.2 | ask 64253 x 1.5",
+            "  2 bid 64249 x 1 | ask -",
+            &format!("{touch} bid 64250.4 x 0.5 ask 64250.8 x 0.4 mid 64250.6 spread 0.06bps"),
+            trading,
+            "COUNTS grvt BTC_USDT_Perp answers 4 past_trades 2",
+            "CLOSED grvt conn 256 epoch 1 ended",
+        ]
+    );
+    // One read of the market, then two connections, each asking for the four streams alone.
+    assert_eq!(stub.http_requests(), ["POST /full/v1/all_instruments"]);
+    let conns = stub.connections();
+    assert_eq!(conns.len(), 2);
+    for conn in conns {
+        let asked: Vec<String> = conn
+            .received
+            .iter()
+            .map(|frame| {
+                let Frame::Text(text) = frame else {
+                    panic!("{frame:?}")
+                };
+                let v: serde_json::Value = serde_json::from_str(text).unwrap();
+                let selector = v["params"]["selectors"][0].as_str().unwrap();
+                format!("{} {} {selector}", v["method"], v["params"]["stream"])
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                r#""subscribe" "v1.book.d" BTC_USDT_Perp@50"#,
+                r#""subscribe" "v1.mini.d" BTC_USDT_Perp@0"#,
+                r#""subscribe" "v1.trade" BTC_USDT_Perp@50"#,
+                r#""subscribe" "v1.ticker.d" BTC_USDT_Perp@100"#,
+            ]
+        );
+    }
+}
+
+/// A hand-built BTC_USDT_Perp frame made DOGE_USDT_Perp's, stating `status`.
+fn doge(mut frame: serde_json::Value, status: &str) -> serde_json::Value {
+    let selector = frame["selector"].as_str().unwrap();
+    frame["selector"] = selector.replace("BTC", "DOGE").into();
+    frame["feed"]["instrument"] = "DOGE_USDT_Perp".into();
+    frame["feed"]["status"] = status.into();
+    frame
+}
+
+/// A perpetual GRVT lists but not as trading is watched, not refused, and its listed status is
+/// printed right after md_watch's first line, before anything is heard. The ticker stating the same
+/// one prints nothing more, and one stating another prints it. A frame the codec refuses (a book
+/// naming no price) prints nothing, and is counted.
+#[tokio::test]
+async fn md_watch_shows_a_grvt_markets_listed_status_until_its_ticker_states_another() {
+    let steps = grvt_connection(0, move |stream| match stream {
+        "v1.ticker.d" => vec![
+            doge(grvt_json("ticker_snapshot"), "REDUCE_ONLY"),
+            doge(grvt_json("ticker_701"), "HALTED"),
+        ],
+        "v1.book.d" => {
+            let mut refused = doge(grvt_json("book_snapshot"), "");
+            refused["feed"]["bids"][0]["price"] = serde_json::Value::Null;
+            vec![refused]
+        }
+        _ => Vec::new(),
+    });
+    let stub = StubServer::start(WsScript::new(steps), grvt_instruments())
+        .await
+        .unwrap();
+    let opts = grvt_args(&stub, "DOGE_USDT_Perp", &[]);
+    let halted = "STATUS grvt DOGE_USDT_Perp halted";
+    let lines = watch_until(&opts, false, |t| t.contains(halted)).await;
+    script_ended(&stub).await;
+    assert_eq!(
+        without_running_counts(lines)[1..],
+        [
+            "STATUS grvt DOGE_USDT_Perp reduce-only",
+            halted,
+            "COUNTS grvt DOGE_USDT_Perp answers 4 refused_frames 1",
+            "CLOSED grvt conn 256 epoch 0 ended",
+        ]
+    );
+}
+
+/// The listed status keeps back the ticker's first status alone: once the ticker has stated
+/// another, its return to the listed one is a change, and is printed.
+#[tokio::test]
+async fn a_grvt_markets_return_to_its_listed_status_is_printed() {
+    let steps = grvt_connection(0, |stream| match stream {
+        "v1.ticker.d" => vec![
+            doge(grvt_json("ticker_snapshot"), "HALTED"),
+            doge(grvt_json("ticker_701"), "REDUCE_ONLY"),
+        ],
+        _ => Vec::new(),
+    });
+    let stub = StubServer::start(WsScript::new(steps), grvt_instruments())
+        .await
+        .unwrap();
+    let opts = grvt_args(&stub, "DOGE_USDT_Perp", &[]);
+    let listed = "STATUS grvt DOGE_USDT_Perp reduce-only";
+    let halted = "STATUS grvt DOGE_USDT_Perp halted";
+    let lines = watch_until(&opts, false, |t| t.matches(listed).count() == 2).await;
+    let statuses: Vec<&String> = lines.iter().filter(|l| l.starts_with("STATUS ")).collect();
+    assert_eq!(statuses, [listed, halted, listed]);
+}
+
+/// A venue that takes the market read and never answers it is given up on once `--grvt-timeout`
+/// has passed, saying so.
+#[tokio::test]
+async fn md_watch_gives_up_on_a_grvt_read_never_answered() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rest = format!("http://{}", silent.local_addr().unwrap());
+    let argv = [
+        "--grvt",
+        "BTC_USDT_Perp",
+        "--grvt-rest",
+        &rest,
+        "--grvt-timeout",
+        "50",
+    ];
+    let Ok(Parsed::Watch(opts)) = args::parse(strings(&argv)) else {
+        panic!("not a watch")
+    };
+    let out: watch::Out = Rc::new(RefCell::new(Vec::<u8>::new()));
+    let run = watch::run(&opts, out, false, std::future::pending());
+    let ran = tokio::time::timeout(Duration::from_secs(10), run).await;
+    assert_eq!(
+        ran.expect("the read was not given up on"),
+        Err("grvt: POST /full/v1/all_instruments: no answer within 50 ms".to_owned())
+    );
+}
+
+/// Each counter md_watch prints is the codec's own field under that field's name, for GRVT and
+/// Hibachi alike: the names and values a counts struct's `Debug` gives, in its order.
+#[test]
+fn every_codec_count_is_printed_under_its_own_name() {
+    /// `Name { a: 1, b: 2 }` as `a 1 b 2`.
+    fn fields(debug: &str) -> String {
+        let (_, inside) = debug.split_once(" { ").unwrap();
+        let inside = inside.strip_suffix(" }").unwrap();
+        inside.replace(": ", " ").replace(", ", " ")
+    }
+    let of_grvt = fbc_venue_grvt::GrvtMdCounts {
+        answers: 1,
+        refusals: 2,
+        failures: 3,
+        unknown_frames: 4,
+        unheld_frames: 5,
+        old_snapshots: 6,
+        repeats: 7,
+        book_gaps: 8,
+        crossed_books: 9,
+        touch_gaps: 10,
+        trade_gaps: 11,
+        ticker_gaps: 12,
+        malformed_tickers: 13,
+        resubscribes: 14,
+        reconnects: 15,
+        partial_touches: 16,
+        crossed_touches: 17,
+        past_trades: 18,
+        off_book_trades: 19,
+        unreadable_values: 20,
+        funding_too_fine: 21,
+        volume_too_fine: 22,
+        unknown_statuses: 23,
+    };
+    let printed = counting::text(&grvt::named(of_grvt));
+    assert_eq!(printed, fields(&format!("{of_grvt:?}")));
+    let of_hibachi = fbc_venue_hibachi::HibachiMdCounts {
+        null_sides: 1,
+        malformed_books: 2,
+        param_mismatches: 3,
+        off_granularity: 4,
+        empty_snapshots: 5,
+        bounds_failures: 6,
+        thin_sides: 7,
+        locked_books: 8,
+        updates_without_book: 9,
+        resubscribes: 10,
+        reconnects: 11,
+        unsized_touches: 12,
+        crossed_touches: 13,
+        malformed_touches: 14,
+        acks: 15,
+        unsubscribed_frames: 16,
+    };
+    let printed = counting::text(&hibachi::named(of_hibachi));
+    assert_eq!(printed, fields(&format!("{of_hibachi:?}")));
+}
+
+/// The market read refuses by its name a symbol GRVT lists no perpetual under: one it does not
+/// list, one it lists as delisted, one off the order book, one that is no perpetual, and a listed
+/// one in another case or cut short. It refuses an answer with an error status, saying why.
+/// md_watch then prints and connects nothing.
+#[tokio::test]
+async fn md_watch_refuses_a_grvt_market_it_cannot_read() {
+    let stub = StubServer::start(WsScript::new(Vec::new()), grvt_instruments())
+        .await
+        .unwrap();
+    let buf = Rc::new(RefCell::new(Vec::<u8>::new()));
+    let refused = async |opts: &Options| {
+        let run = watch::run(opts, buf.clone(), false, std::future::pending());
+        let ran = tokio::time::timeout(Duration::from_secs(10), run).await;
+        ran.expect("the read was not refused").unwrap_err()
+    };
+    for symbol in [
+        "NOPE_USDT_Perp",
+        "LUNA_USDT_Perp",
+        "SOL_USDT_Perp",
+        "BTC_USDT_Fut_20Oct23",
+        "btc_usdt_perp",
+        "BTC_USDT_Per",
+    ] {
+        let err = refused(&grvt_args(&stub, symbol, &[])).await;
+        let said = format!("grvt: {symbol}: not a perpetual GRVT lists on its order book");
+        assert_eq!(err, said);
+    }
+    assert_eq!(stub.http_requests().len(), 6);
+    // A configuration fbc-venue-grvt refuses is refused before anything is read.
+    let opts = grvt_args(
+        &stub,
+        "BTC_USDT_Perp",
+        &["--grvt-ws", "https://ws.example.test"],
+    );
+    let err = refused(&opts).await;
+    assert!(
+        err.starts_with("grvt: ") && err.contains("grvt.data_ws_url"),
+        "{err}"
+    );
+    assert_eq!(stub.http_requests().len(), 6);
+    let failing = HttpReply {
+        status: 503,
+        body: b"{}".to_vec(),
+    };
+    let path = PathPattern::exact("/full/v1/all_instruments");
+    let routes = HttpRouter::new().route(Method::POST, path, failing);
+    let failing = StubServer::start(WsScript::new(Vec::new()), routes)
+        .await
+        .unwrap();
+    let err = refused(&grvt_args(&failing, "BTC_USDT_Perp", &[])).await;
+    assert!(
+        err.starts_with("grvt: POST /full/v1/all_instruments: ") && err.contains("503"),
+        "{err}"
+    );
+    assert!(buf.borrow().is_empty(), "md_watch printed before the read");
+    assert!(stub.connections().is_empty());
+    assert!(failing.connections().is_empty());
+}
+
+/// `--grvt` takes GRVT's production origins and a 5 s read by default, each overridable, connects
+/// directly when no proxy is named, and refuses a symbol it cannot spell on the wire and a timeout
+/// that is no positive whole number. The usage text and the README show the command.
+#[test]
+fn the_grvt_command_line_takes_documented_defaults_and_refuses_with_a_reason() {
+    use fbc_core::VenueFactory;
+    let Ok(Parsed::Watch(opts)) = args::parse(strings(&["--grvt", "BTC_USDT_Perp"])) else {
+        panic!("not a watch")
+    };
+    assert_eq!(opts.proxy, ProxyConfig::Direct);
+    assert_eq!(
+        opts.grvt,
+        Some(args::GrvtOpts {
+            symbol: "BTC_USDT_Perp".to_owned(),
+            rest: "https://market-data.grvt.io".to_owned(),
+            ws: "wss://market-data.grvt.io".to_owned(),
+            timeout_ms: 5_000,
+        })
+    );
+    // Every key fbc-venue-grvt requires is stated, and its factory takes them.
+    let cfg = grvt::config(opts.grvt.as_ref().unwrap());
+    assert!(fbc_venue_grvt::Grvt.caps(&cfg).unwrap().exec.is_none());
+    assert_eq!(
+        cfg.get(fbc_venue_grvt::KEY_RESUBSCRIBE_WAIT),
+        Some("2000ms")
+    );
+    let Ok(Parsed::Watch(opts)) = args::parse(strings(&[
+        "--grvt",
+        "ETH_USDT_Perp",
+        "--grvt-rest",
+        "https://market-data.testnet.grvt.io",
+        "--grvt-ws",
+        "wss://market-data.testnet.grvt.io",
+        "--grvt-timeout",
+        "750",
+    ])) else {
+        panic!("not a watch")
+    };
+    let g = opts.grvt.unwrap();
+    assert_eq!(
+        (g.rest.as_str(), g.ws.as_str(), g.timeout_ms),
+        (
+            "https://market-data.testnet.grvt.io",
+            "wss://market-data.testnet.grvt.io",
+            750
+        )
+    );
+    let cfg = grvt::config(&g);
+    assert_eq!(cfg.get(fbc_venue_grvt::KEY_REST_TIMEOUT), Some("750ms"));
+    for (argv, said) in [
+        (
+            &["--grvt", "BTC/USDT"][..],
+            "--grvt BTC/USDT: not a market as the venue spells it (letters, digits, '_' and '-', \
+             e.g. BTC_USDT_Perp)",
+        ),
+        (
+            &["--grvt", "BTC_USDT_Perp", "--grvt-timeout", "0"],
+            "--grvt-timeout 0: not a positive whole number of milliseconds",
+        ),
+        (&["--grvt"], "--grvt needs a value"),
+    ] {
+        assert_eq!(args::parse(strings(argv)), Err(said.to_owned()), "{argv:?}");
+    }
+    for flag in [
+        "--grvt <SYMBOL>",
+        "--grvt-rest <URL>",
+        "--grvt-ws <URL>",
+        "--grvt-timeout <MS>",
+    ] {
+        assert!(USAGE.contains(flag), "--help does not document {flag}");
+    }
+    let command = "cargo run -p fbc-examples --example md_watch -- --grvt BTC_USDT_Perp --top 5";
+    let readme = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md");
+    assert!(USAGE.contains(command), "--help does not show {command}");
+    assert!(fs::read_to_string(readme).unwrap().contains(command));
+}
+
+/// md_watch's GRVT read makes only the public POST discovery asks for, its header sent in clear:
+/// a request with another method, a redacted header or another body is refused, charged nothing and
+/// sent nowhere. The one it makes is charged to the limiter before it is sent.
+#[tokio::test]
+async fn md_watch_sends_the_grvt_read_as_discoverys_public_post_charged_to_the_limiter() {
+    use fbc_core::{Effect, Header, HttpMethod, HttpRequest, VenueFactory, WireSlice};
+    use fbc_runtime::{BucketKey, Connector, RateLimiter, SafetyReserve};
+    let stub = StubServer::start(WsScript::new(Vec::new()), grvt_instruments())
+        .await
+        .unwrap();
+    let opts = grvt_args(&stub, "BTC_USDT_Perp", &[]).grvt.unwrap();
+    let cfg = grvt::config(&opts);
+    let factory = grvt::Counting::leaked();
+    let limits = factory.caps(&cfg).unwrap().limits;
+    let limiter = RateLimiter::new(&limits, SafetyReserve::percent(0).unwrap()).unwrap();
+    let used = || limiter.used(tokio::time::Instant::now(), 0, BucketKey::Shared);
+    let connector = Connector::new(ProxyConfig::Direct);
+    let post = factory.discover(&cfg).unwrap().requests().to_vec();
+
+    let get: fn(&mut HttpRequest) = |req| req.method = HttpMethod::Get;
+    let secret: fn(&mut HttpRequest) = |req| {
+        req.headers.push(Header {
+            name: "authorization",
+            value: "made-up".to_owned(),
+            redact: true,
+        })
+    };
+    let body: fn(&mut HttpRequest) = |req| req.body = WireSlice::plain(b"{}".to_vec());
+    for (what, change) in [
+        ("a GET", get),
+        ("a redacted header", secret),
+        ("a body", body),
+    ] {
+        let mut altered = post.clone();
+        let Effect::Http { req, .. } = &mut altered[0] else {
+            panic!("not HTTP: {altered:?}")
+        };
+        change(req);
+        let err = grvt::fetch(&altered, &connector, &limiter)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "POST /full/v1/all_instruments: the plan asks for a request md_watch does not make",
+            "{what}"
+        );
+    }
+    assert_eq!(used(), 0);
+    assert!(stub.http_requests().is_empty());
+    let answers = grvt::fetch(&post, &connector, &limiter).await.unwrap();
+    assert_eq!((answers.len(), answers[0].1), (1, 200));
+    assert_eq!(used(), 1);
+}
+
+/// `--socks5` carries GRVT's market read and its WebSocket alike: the relay is asked to CONNECT to
+/// the stub's HTTP port, then to its WebSocket port, and to nothing else.
+#[tokio::test]
+async fn md_watch_sends_the_grvt_read_and_its_websocket_through_the_socks5_proxy() {
+    let steps = grvt_connection(0, |stream| match stream {
+        "v1.ticker.d" => btc_frames(&["ticker_snapshot"]),
+        _ => Vec::new(),
+    });
+    let stub = StubServer::start(WsScript::new(steps), grvt_instruments())
+        .await
+        .unwrap();
+    let (proxy, targets) = socks5_relay().await;
+    let proxy = format!("127.0.0.1:{proxy}");
+    let opts = grvt_args(&stub, "BTC_USDT_Perp", &["--socks5", &proxy]);
+    watch_until(&opts, false, |t| {
+        t.contains("STATUS grvt BTC_USDT_Perp trading")
+    })
+    .await;
+    script_ended(&stub).await;
+    let (http, ws) = (stub.http_url(""), stub.ws_url(""));
+    assert_eq!(
+        *targets.lock().unwrap(),
+        [
+            http.strip_prefix("http://").unwrap(),
+            ws.strip_prefix("ws://").unwrap()
+        ]
     );
 }

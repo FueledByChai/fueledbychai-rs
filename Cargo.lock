@@ -596,6 +596,7 @@ dependencies = [
  "fbc-oms",
  "fbc-runtime",
  "fbc-venue-binance-usdm",
+ "fbc-venue-grvt",
  "fbc-venue-hibachi",
  "fbc-venue-monaco",
  "fbc-venue-paradex",

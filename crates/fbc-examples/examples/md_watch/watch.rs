@@ -1,7 +1,7 @@
 //! md_watch's wiring: one fbc-runtime `MdVenue` per venue asked for, each with the venue's
-//! factory, a configuration and spec table built from the command line (Hibachi's and Monaco's
-//! specs read from the venue first, `hibachi.rs` and `monaco.rs`), and explicit reconnect
-//! pacing, liveness and write-stall settings; a handler per venue that keeps the books
+//! factory, a configuration and spec table built from the command line (Hibachi's, Monaco's and
+//! GRVT's specs read from the venue first, `hibachi.rs`, `monaco.rs` and `grvt.rs`), and explicit
+//! reconnect pacing, liveness and write-stall settings; a handler per venue that keeps the books
 //! (`MdBooks`, one fbc-book book per channel) and prints a line per update. No order is built or
 //! sent, and no credential is read: every venue's market data here is public.
 
@@ -27,7 +27,8 @@ use fbc_venue_binance_usdm::{
     KEY_SNAPSHOT_LIMIT, KEY_SNAPSHOT_RETRY, KEY_SNAPSHOT_TIMEOUT, KEY_WS_BASE_URL,
     TOUCH_BOOK_TICKER,
 };
-use fbc_venue_hibachi::{BOOK_ORDERBOOK, HibachiMdCounts, TOUCH_ASK_BID_PRICE};
+use fbc_venue_grvt::{BOOK_DELTA, TOUCH_MINI};
+use fbc_venue_hibachi::{BOOK_ORDERBOOK, TOUCH_ASK_BID_PRICE};
 use fbc_venue_monaco::{BOOK_DEPTH, Monaco, TOUCH_BBO};
 use fbc_venue_paradex::ParadexFactory;
 use fbc_venue_paradex::factory::MD_URL;
@@ -35,9 +36,10 @@ use fbc_venue_paradex::md::{BBO, BBO_INTERACTIVE, DELTAS};
 use rust_decimal::Decimal;
 use tokio::sync::Notify;
 
-use crate::args::{HibachiOpts, Market, MonacoOpts, Options, ParadexTouch};
-use crate::hibachi::{self, Listed, Tally};
-use crate::monaco;
+use crate::args::{GrvtOpts, HibachiOpts, Market, MonacoOpts, Options, ParadexTouch};
+use crate::counting::{self, Counters, Tally};
+use crate::hibachi::{self, Listed};
+use crate::{grvt, monaco};
 
 /// Where the lines go: standard output when run, a buffer under test.
 pub type Out = Rc<RefCell<dyn Write>>;
@@ -76,19 +78,21 @@ impl Sink {
     }
 }
 
-/// The Paradex market's, the Binance symbol's, the Hibachi contract's and the Monaco pair's
-/// instrument ids; each venue has its own spec table, and the ids differ so a line can never be
-/// printed under the wrong one.
+/// The Paradex market's, the Binance symbol's, the Hibachi contract's, the Monaco pair's and the
+/// GRVT market's instrument ids; each venue has its own spec table, and the ids differ so a line
+/// can never be printed under the wrong one.
 pub const PARADEX_INST: InstrumentId = InstrumentId::new(1);
 pub const BINANCE_INST: InstrumentId = InstrumentId::new(2);
 pub const HIBACHI_INST: InstrumentId = InstrumentId::new(3);
 pub const MONACO_INST: InstrumentId = InstrumentId::new(4);
+pub const GRVT_INST: InstrumentId = InstrumentId::new(5);
 
 /// Each venue's connection numbers, disjoint on the one ingest clock.
 const PARADEX_CONNS: Range<u16> = 0..64;
 const BINANCE_CONNS: Range<u16> = 64..128;
 const HIBACHI_CONNS: Range<u16> = 128..192;
 const MONACO_CONNS: Range<u16> = 192..256;
+const GRVT_CONNS: Range<u16> = 256..320;
 
 /// Reconnects back off from 250 ms to 30 s, at most 10 attempts a minute, each abandoned if it
 /// has not opened in 10 s.
@@ -237,24 +241,42 @@ struct Labels {
     step: Decimal,
 }
 
-/// What md_watch prints of a Hibachi contract beside its events: its state, from the contract's
-/// read and its session calendar, and what its codec counted.
-struct HibachiShown {
+/// A Hibachi contract's state, from the contract's read and its session calendar.
+struct MarketShown {
     listed: Listed,
     /// The state last printed, `None` before the first `MARKET` line.
     state: Option<String>,
+}
+
+/// What a venue's codec counted, for a venue whose counts md_watch prints.
+struct CountsShown {
     tally: Tally,
     /// The counts last printed on this connection.
-    counts: HibachiMdCounts,
-    /// The connection number of the `/ws/market` socket, whose codec the tally counts: the
-    /// status poll's connection (decision 0130) counts nothing, so its end prints no `COUNTS`.
+    shown: Counters,
+    /// The connection number of the socket whose codec the tally counts: Hibachi's status poll
+    /// (decision 0130) has a connection of its own that counts nothing, so its end prints no
+    /// `COUNTS`.
     socket: u16,
+}
+
+impl CountsShown {
+    fn new(tally: Tally, socket: u16) -> CountsShown {
+        CountsShown {
+            tally,
+            shown: Counters::new(),
+            socket,
+        }
+    }
 }
 
 /// The handler of one venue: keeps its books and prints a line per update.
 pub struct Watcher {
     labels: Labels,
-    hibachi: Option<HibachiShown>,
+    market: Option<MarketShown>,
+    counts: Option<CountsShown>,
+    /// The status the market's read listed when that is not trading, shown when md_watch starts,
+    /// until the feed first states one.
+    listed: Option<TradingStatus>,
     top: usize,
     stamps: bool,
     books: MdBooks,
@@ -281,7 +303,9 @@ impl Watcher {
         let trading = TradingBooks::new([(labels.inst, labels.book)]).expect("one book");
         Watcher {
             labels,
-            hibachi: None,
+            market: None,
+            counts: None,
+            listed: None,
             top: opts.top,
             stamps,
             books: MdBooks::new(trading),
@@ -372,9 +396,10 @@ impl Watcher {
         Some(text)
     }
 
-    /// Prints the book as the last frame left it, when that changed what is shown; then, for a
-    /// Hibachi contract, its state when that changed, and its codec's counts when the codec
-    /// counted a kind of thing it had not counted before on this connection.
+    /// Prints the book as the last frame left it, when that changed what is shown; then a
+    /// Hibachi contract's state when that changed, and the codec's counts, for a venue whose
+    /// counts are printed, when the codec counted a kind of thing it had not counted before on
+    /// this connection.
     pub fn flush(&mut self) {
         self.flush_at(now());
     }
@@ -384,31 +409,37 @@ impl Watcher {
     fn flush_at(&mut self, at: WallNs) {
         self.flush_book();
         self.show_market(at);
-        let Some(h) = &self.hibachi else {
+        let Some(c) = &mut self.counts else {
             return;
         };
-        let counts = h.tally.get();
-        if hibachi::newly_counted(&h.counts, &counts) {
-            self.line(at, "COUNTS", &hibachi::counts_text(&counts));
-            if let Some(h) = &mut self.hibachi {
-                h.counts = counts;
-            }
+        let counts = c.tally.get();
+        if counting::newly_counted(&c.shown, &counts) {
+            let text = counting::text(&counts);
+            c.shown = counts;
+            self.line(at, "COUNTS", &text);
         }
     }
 
     /// A Hibachi contract's `MARKET` line at `at`, when its state then is not the one last
     /// printed.
     pub fn show_market(&mut self, at: WallNs) {
-        let Some(h) = &self.hibachi else {
+        let Some(m) = &mut self.market else {
             return;
         };
-        let state = h.listed.state(at);
-        if h.state.as_ref() == Some(&state) {
+        let state = m.listed.state(at);
+        if m.state.as_ref() == Some(&state) {
             return;
         }
+        m.state = Some(state.clone());
         self.line(at, "MARKET", &state);
-        if let Some(h) = &mut self.hibachi {
-            h.state = Some(state);
+    }
+
+    /// The status the market's read listed, when that is anything but trading: a market that is
+    /// not open may send little or nothing, so it is said before the feed is heard. The feed's own
+    /// first status is then printed only if it is another.
+    fn show_listed(&mut self, at: WallNs) {
+        if let Some(status) = self.listed {
+            self.line(at, "STATUS", status_text(status));
         }
     }
 
@@ -485,15 +516,9 @@ impl Watcher {
             | MdEvent::SideClear { .. } => self.pending = Some((seq, at)),
             // A trading status (decision 0130) is a line of its own, never a book's.
             MdEvent::Status { status, .. } => {
-                let status = match status {
-                    TradingStatus::Trading => "trading",
-                    TradingStatus::PostOnly => "post-only",
-                    TradingStatus::ReduceOnly => "reduce-only",
-                    TradingStatus::CancelOnly => "cancel-only",
-                    TradingStatus::Halted => "halted",
-                    TradingStatus::Delisted => "delisted",
-                };
-                self.line(at, "STATUS", status);
+                if self.listed.take() != Some(status) {
+                    self.line(at, "STATUS", status_text(status));
+                }
             }
             MdEvent::Mark { .. }
             | MdEvent::Index { .. }
@@ -507,12 +532,12 @@ impl Watcher {
         self.books.end_epoch(key);
         self.shown = None;
         // What the socket's codec counted, in full; the next connection's starts from none.
-        if let Some(h) = &mut self.hibachi
-            && key.conn == h.socket
+        if let Some(c) = &mut self.counts
+            && key.conn == c.socket
         {
-            let counts = h.tally.take();
-            h.counts = HibachiMdCounts::default();
-            self.line(now(), "COUNTS", &hibachi::counts_text(&counts));
+            let counts = c.tally.take();
+            c.shown = Counters::new();
+            self.line(now(), "COUNTS", &counting::text(&counts));
         }
         let kind = if self.stopping.get() {
             "CLOSED"
@@ -525,6 +550,18 @@ impl Watcher {
             l.venue, key.conn, key.epoch
         );
         self.print(now(), &line);
+    }
+}
+
+/// A trading status as a `STATUS` line says it.
+fn status_text(status: TradingStatus) -> &'static str {
+    match status {
+        TradingStatus::Trading => "trading",
+        TradingStatus::PostOnly => "post-only",
+        TradingStatus::ReduceOnly => "reduce-only",
+        TradingStatus::CancelOnly => "cancel-only",
+        TradingStatus::Halted => "halted",
+        TradingStatus::Delisted => "delisted",
     }
 }
 
@@ -582,8 +619,13 @@ struct Plan {
     /// declares one limit, on REST requests, so its status poll's reads (decision 0130), one each
     /// `--hibachi-status`, are counted beside the contract read.
     limiter: Option<RateLimiter>,
-    /// A Hibachi contract's state, its codec's counts and its socket's connection number.
-    hibachi: Option<(Listed, Tally, u16)>,
+    /// A Hibachi contract's state.
+    market: Option<Listed>,
+    /// The tally of a codec whose counts are printed, and its socket's connection number.
+    counts: Option<(Tally, u16)>,
+    /// The status the market's read listed when that is not trading, for a venue whose feed may
+    /// then be silent (GRVT).
+    listed: Option<TradingStatus>,
 }
 
 struct Shard<'a> {
@@ -627,13 +669,12 @@ impl Shard<'_> {
             self.stopping.clone(),
             self.out.clone(),
         );
-        watcher.hibachi = plan.hibachi.map(|(listed, tally, socket)| HibachiShown {
+        watcher.market = plan.market.map(|listed| MarketShown {
             listed,
             state: None,
-            tally,
-            counts: HibachiMdCounts::default(),
-            socket,
         });
+        watcher.counts = plan.counts.map(|(t, socket)| CountsShown::new(t, socket));
+        watcher.listed = plan.listed;
         let watcher = Rc::new(RefCell::new(watcher));
         let (venue, control) =
             MdVenue::new(config, Shared(watcher.clone())).map_err(|e| fail(&e))?;
@@ -662,7 +703,9 @@ impl Shard<'_> {
             conns: PARADEX_CONNS,
             silence: PARADEX_SILENCE,
             limiter: None,
-            hibachi: None,
+            market: None,
+            counts: None,
+            listed: None,
             labels: Labels {
                 venue: "paradex",
                 symbol: market.symbol.clone(),
@@ -697,7 +740,9 @@ impl Shard<'_> {
             conns: BINANCE_CONNS,
             silence: BINANCE_SILENCE,
             limiter: None,
-            hibachi: None,
+            market: None,
+            counts: None,
+            listed: None,
             labels: Labels {
                 venue: "binance",
                 symbol: market.symbol.clone(),
@@ -764,7 +809,9 @@ impl Shard<'_> {
             conns: HIBACHI_CONNS,
             silence: hibachi::SILENCE,
             limiter: Some(limiter),
-            hibachi: Some((listed, factory.tally.clone(), socket)),
+            market: Some(listed),
+            counts: Some((factory.tally.clone(), socket)),
+            listed: None,
             labels: Labels {
                 venue: "hibachi",
                 symbol: opts.symbol.clone(),
@@ -821,7 +868,9 @@ impl Shard<'_> {
             conns: MONACO_CONNS,
             silence: monaco::SILENCE,
             limiter: Some(limiter),
-            hibachi: None,
+            market: None,
+            counts: None,
+            listed: None,
             labels: Labels {
                 venue: "monaco",
                 symbol: opts.symbol.clone(),
@@ -830,6 +879,63 @@ impl Shard<'_> {
                 touches: vec![(TOUCH_BBO, "bbo")],
                 book: BOOK_DEPTH,
                 book_name: "depth",
+                tick,
+                step,
+            },
+        })
+    }
+
+    /// GRVT's perpetual, read from the venue first (`grvt::read_market`): its `v1.mini.d` touch,
+    /// its trades and its `v1.book.d` book, decoded on its own tick and step, and its trading
+    /// status, which the codec reports from the ticker it subscribes beside them (decision 0130).
+    async fn grvt(&self, opts: &GrvtOpts) -> Result<(Wired, MdVenueControl), String> {
+        let plan = self.grvt_plan(opts).await?;
+        self.wire(plan)
+    }
+
+    /// What [`grvt`](Shard::grvt) wires: the market read through the run's connector and charged
+    /// to GRVT's declared rate limits, on the limiter the plan then hands the sessions.
+    async fn grvt_plan(&self, opts: &GrvtOpts) -> Result<Plan, String> {
+        let factory = grvt::Counting::leaked();
+        let cfg = grvt::config(opts);
+        let fail = |e: &dyn std::fmt::Display| format!("grvt: {e}");
+        let caps = factory.caps(&cfg).map_err(|e| fail(&e))?;
+        let limiter = RateLimiter::new(&caps.limits, reserve()).map_err(|e| fail(&e))?;
+        let venue = (factory as &dyn VenueFactory, &cfg, &caps);
+        let read = grvt::read_market(venue, opts, GRVT_INST, &self.connector, &limiter);
+        let spec = read.await.map_err(|e| fail(&e))?;
+        let (tick, step) = (spec.price_grid.finest(), spec.size_step.get());
+        let listed = spec.status;
+        let mut specs = SpecTable::new();
+        specs.insert(spec);
+        let sub = |feed| Subscription {
+            inst: GRVT_INST,
+            feed,
+        };
+        Ok(Plan {
+            factory,
+            cfg,
+            specs,
+            subs: vec![
+                sub(Feed::Touch(TOUCH_MINI)),
+                sub(Feed::Trades),
+                sub(Feed::Book(BOOK_DELTA)),
+            ],
+            conns: GRVT_CONNS,
+            silence: grvt::SILENCE,
+            limiter: Some(limiter),
+            market: None,
+            // One market is one connection, the range's first.
+            counts: Some((factory.tally.clone(), GRVT_CONNS.start)),
+            listed: (listed != TradingStatus::Trading).then_some(listed),
+            labels: Labels {
+                venue: "grvt",
+                symbol: opts.symbol.clone(),
+                about: "mini.d, trades, book.d book, status".to_owned(),
+                inst: GRVT_INST,
+                touches: vec![(TOUCH_MINI, "mini.d")],
+                book: BOOK_DELTA,
+                book_name: "book.d",
                 tick,
                 step,
             },
@@ -893,13 +999,18 @@ pub async fn run(
         Some(m) => Some(shard.monaco(m).await?),
         None => None,
     };
+    let grvt = match &opts.grvt {
+        Some(g) => Some(shard.grvt(g).await?),
+        None => None,
+    };
     let (mut paradex, mut binance, mut hibachi) = (wire(paradex), wire(binance), wire(hibachi));
-    let mut monaco = wire(monaco);
+    let (mut monaco, mut grvt) = (wire(monaco), wire(grvt));
     let watchers: Vec<_> = paradex
         .iter()
         .chain(&binance)
         .chain(&hibachi)
         .chain(&monaco)
+        .chain(&grvt)
         .map(|w| w.watcher.clone())
         .collect();
     let watching: Vec<String> = watchers
@@ -914,7 +1025,9 @@ pub async fn run(
         watching.join(", ")
     ));
     for watcher in &watchers {
-        watcher.borrow_mut().show_market(now());
+        let mut watcher = watcher.borrow_mut();
+        watcher.show_market(now());
+        watcher.show_listed(now());
     }
     let stopping = shard.stopping.clone();
     let closed = out.closed.clone();
@@ -933,6 +1046,7 @@ pub async fn run(
             drive(binance.as_mut()),
             drive(hibachi.as_mut()),
             drive(monaco.as_mut()),
+            drive(grvt.as_mut()),
             stopper
         )
         .map(|_| ())
@@ -978,6 +1092,7 @@ mod tests {
             binance: None,
             hibachi: None,
             monaco: None,
+            grvt: None,
             proxy: fbc_runtime::ProxyConfig::Direct,
             seconds: None,
             top: 2,
@@ -1102,24 +1217,16 @@ mod tests {
         let buf = Rc::new(RefCell::new(Vec::<u8>::new()));
         let mut w = watcher(buf.clone());
         let tally = Tally::default();
-        w.hibachi = Some(HibachiShown {
+        w.market = Some(MarketShown {
             listed: Listed {
                 status: TradingStatus::Trading,
                 sessions: None,
             },
             state: None,
-            tally: tally.clone(),
-            counts: HibachiMdCounts::default(),
-            socket: 0,
         });
-        let one = HibachiMdCounts {
-            unsized_touches: 1,
-            ..HibachiMdCounts::default()
-        };
-        let two = HibachiMdCounts {
-            unsized_touches: 2,
-            ..HibachiMdCounts::default()
-        };
+        w.counts = Some(CountsShown::new(tally.clone(), 0));
+        let one = [("unsized_touches", 1)];
+        let two = [("unsized_touches", 2)];
         // The first connection: counted once, printed; counted again, the same kind, printed
         // only in full at the connection's end, which leaves its tally at none.
         tally.set(one);
@@ -1127,9 +1234,9 @@ mod tests {
         tally.set(two);
         w.flush_at(WallNs(1));
         w.on_end(ConnKey { conn: 0, epoch: 0 });
-        assert_eq!(tally.get(), HibachiMdCounts::default());
+        assert_eq!(tally.get(), []);
         // The second connection's codec starts from none, and counts the same kind.
-        tally.set(HibachiMdCounts::default());
+        tally.set([("unsized_touches", 0)]);
         w.flush_at(WallNs(2));
         tally.set(one);
         w.flush_at(WallNs(3));
@@ -1161,15 +1268,12 @@ mod tests {
             windows: vec![closed],
             weekly: Vec::new(),
         });
-        w.hibachi = Some(HibachiShown {
+        w.market = Some(MarketShown {
             listed: Listed {
                 status: TradingStatus::Trading,
                 sessions,
             },
             state: None,
-            tally: Tally::default(),
-            counts: HibachiMdCounts::default(),
-            socket: 0,
         });
         for at in [0, 999, 1_000, 1_999, 2_000, 5_000] {
             w.flush_at(WallNs(at));
@@ -1338,5 +1442,43 @@ mod tests {
         );
         assert!(lines[1].ends_with("STATUS toy TOY-PERP halted"), "{text}");
         assert!(lines[2].ends_with("STATUS toy TOY-PERP trading"), "{text}");
+    }
+
+    /// GRVT's sessions are given the limiter the market read was charged to, so the read counts
+    /// beside what they send.
+    #[tokio::test]
+    async fn a_grvt_markets_read_is_charged_to_the_limiter_its_sessions_are_given() {
+        use fbc_conformance::{HttpReply, HttpRoutes, StubServer, WsScript};
+        use fbc_runtime::{BucketKey, ProxyConfig};
+
+        let answer = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/grvt/rest/all_instruments.json"
+        );
+        let body = std::fs::read(answer).unwrap();
+        let reply = HttpReply { status: 200, body };
+        let routes = HttpRoutes::from([("/full/v1/all_instruments".to_owned(), reply)]);
+        let stub = StubServer::start(WsScript::new(Vec::new()), routes)
+            .await
+            .unwrap();
+        let market = GrvtOpts {
+            symbol: "BTC_USDT_Perp".to_owned(),
+            rest: stub.http_url(""),
+            ws: stub.ws_url(""),
+            timeout_ms: 5_000,
+        };
+        let opts = options();
+        let shard = Shard {
+            opts: &opts,
+            clock: IngestClock::new(),
+            connector: Connector::new(ProxyConfig::Direct),
+            stamps: false,
+            stopping: Rc::new(Cell::new(false)),
+            out: sink(Rc::new(RefCell::new(Vec::<u8>::new()))),
+        };
+        let plan = shard.grvt_plan(&market).await.unwrap();
+        let limiter = plan.limiter.expect("the read's limiter, for the sessions");
+        let now = tokio::time::Instant::now();
+        assert_eq!(limiter.used(now, 0, BucketKey::Shared), 1);
     }
 }

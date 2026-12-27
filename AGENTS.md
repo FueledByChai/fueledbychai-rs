@@ -1484,14 +1484,18 @@ holds two of them for one pull request. The rules after the three roles bind all
     `crates/venues/` yet wires concrete venues without a normal dependency on one; each sample is
     an example target whose wiring a test in `tests/` includes by path and runs against the
     conformance stub. So far `examples/md_watch/`: a Paradex market's bbo, trades and `deltas`
-    book, a Binance USD-M symbol's `bookTicker` and diff-depth book, and a Hibachi contract's
+    book, a Binance USD-M symbol's `bookTicker` and diff-depth book, a Hibachi contract's
     `ask_bid_price` touch, trades and `orderbook` book (FBC-9o7e: the contract read first
     through the venue's discovery, its open or closed state, each trading status its status poll
     reports (FBC-1632) and its socket codec's counts printed, `examples/md_watch/hibachi.rs`),
-    and a Monaco perpetual's `bbo` touch, trades, `depth` book and trading status (FBC-e25h: the
+    a Monaco perpetual's `bbo` touch, trades, `depth` book and trading status (FBC-e25h: the
     pair read first through the venue's paged discovery, its `User-Agent` sent in clear,
-    `examples/md_watch/monaco.rs`) through `MdVenue`, one `MdBooks` per venue, a line per
-    update; no order, no credential (`tests/md_watch.rs`); and
+    `examples/md_watch/monaco.rs`), and a GRVT perpetual's `v1.mini.d` touch, live trades,
+    `v1.book.d` book, trading status and its codec's counts (FBC-127k: the market read first
+    through the venue's discovery, its listed status printed at the start when it is not trading,
+    `examples/md_watch/grvt.rs`) through `MdVenue`, one `MdBooks` per venue, a line per
+    update; `read.rs` holds the read Monaco and GRVT share and `counting.rs` the counts Hibachi and
+    GRVT share; no order, no credential (`tests/md_watch.rs`); and
     `examples/testnet_trade/` (FBC-x69b): Paradex TESTNET only (the URLs, exactly the testnet's
     or a loopback stub's at `/v1`, and the chain id checked before anything connects), an
     fbc-oms registry declared an owner-assisted testnet run (decision 0067) behind one
@@ -2661,8 +2665,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     numbered one past the one held or not naming it, one ahead of its snapshot or one that would
     cross the book, or a malformed frame of a ticker held, counted and no decode error, since a call
     returning an error pushes nothing, 0014) gapping that stream's feeds alone, the stream ended at
-    once and, once that is answered, asked for again, read no further until its new snapshot (trades until the new answer),
-    and, found broken again before that, asked for nothing more until its wait ends; every stream
+    once and, once that is answered, asked for again, read no further until its new snapshot (trades
+    until the new answer), and, found broken again before that, asked for nothing more until its wait
+    ends; every stream
     asked for given `grvt.resubscribe_wait` to send its snapshot, the first as well as a rebuilt one
     (trades the first of the past ones the answer's `num_snapshots` announces, or a live one, the
     answer alone when it announces none), one answered without it gapped and asked for again the

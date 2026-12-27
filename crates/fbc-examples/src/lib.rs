@@ -5,10 +5,11 @@
 //! kit's stub server on 127.0.0.1:
 //!
 //! - `md_watch` (`examples/md_watch/`): subscribes to a Paradex market (bbo, trades and the
-//!   `deltas` book) and a Binance USD-M symbol (`bookTicker` and the diff-depth book) through
-//!   fbc-runtime, keeps one fbc-book book per channel, and prints a line per update. It never
-//!   sends an order and never reads a credential. `cargo run -p fbc-examples --example md_watch
-//!   -- --help` lists its arguments.
+//!   `deltas` book), a Binance USD-M symbol (`bookTicker` and the diff-depth book), a Hibachi
+//!   contract, a Monaco perpetual and a GRVT perpetual (each its touch, trades, book and trading
+//!   status) through fbc-runtime, keeps one fbc-book book per channel, and prints a line per
+//!   update. It never sends an order and never reads a credential.
+//!   `cargo run -p fbc-examples --example md_watch -- --help` lists its arguments.
 //! - `testnet_trade` (`examples/testnet_trade/`): Paradex TESTNET only. Logs in, arms
 //!   cancel-on-disconnect, resyncs, seeds the market by hand as a declared owner-assisted testnet
 //!   run (decision 0067), places one post-only order of the size given on its command line
