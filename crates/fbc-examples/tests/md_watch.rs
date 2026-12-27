@@ -3009,6 +3009,46 @@ async fn md_watch_refuses_a_grvt_market_it_cannot_read() {
     assert!(failing.connections().is_empty());
 }
 
+/// Each trading status is printed under its own word, the words the usage text lists, in its order.
+#[test]
+fn each_trading_status_is_printed_under_the_word_the_usage_text_lists() {
+    use fbc_core::TradingStatus::{CancelOnly, Delisted, Halted, PostOnly, ReduceOnly, Trading};
+    let every = [Trading, PostOnly, ReduceOnly, CancelOnly, Halted, Delisted];
+    let words = every.map(watch::status_text);
+    let expected = [
+        "trading",
+        "post-only",
+        "reduce-only",
+        "cancel-only",
+        "halted",
+        "delisted",
+    ];
+    assert_eq!(words, expected);
+    let listed = format!("STATUS <venue> <market> <{}>", words.join("|"));
+    assert!(USAGE.contains(&listed), "--help does not list {listed}");
+}
+
+/// The README's account of a silent GRVT connection and of a market GRVT sends nothing of gives the
+/// silence window and the limit on connections md_watch runs with, the pause that limit brings
+/// included.
+#[test]
+fn the_readme_gives_grvts_silence_window_and_the_limit_on_connections() {
+    let readme = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md");
+    let readme = fs::read_to_string(readme).unwrap();
+    let readme = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(watch::ATTEMPTS, 10);
+    assert_eq!(watch::ATTEMPTS_WINDOW, Duration::from_secs(60));
+    let silent = grvt::SILENCE.as_secs();
+    for said in [
+        format!("a connection silent for {silent} s is reported stale and reconnected: GRVT"),
+        "with at most ten connections a minute: after ten, some 43 s in, nothing is printed for \
+         about 18 s"
+            .to_owned(),
+    ] {
+        assert!(readme.contains(&said), "the README does not say {said}");
+    }
+}
+
 /// `--grvt` takes GRVT's production origins and a 5 s read by default, each overridable, connects
 /// directly when no proxy is named, and refuses a symbol it cannot spell on the wire and a timeout
 /// that is no positive whole number. The usage text and the README show the command.

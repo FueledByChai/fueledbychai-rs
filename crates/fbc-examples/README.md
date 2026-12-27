@@ -212,14 +212,16 @@ stream its trading status comes from, and prints:
   failure or a resubscribe is worth a look.
 
 **A market GRVT sends nothing of.** GRVT may answer for a market that is not trading and send no
-snapshot. Its listed status is printed at the start; then, about every 4 s for as long as md_watch
-runs, the codec's 2 s wait runs out twice: at the first it asks for the streams again
-(`HEALTH ... book.d gap`, and `trades gap` when GRVT had announced past trades, then `COUNTS` with
-`resubscribes`), at the second for a reconnect (`COUNTS` with `reconnects 1`, then `RECONNECT`). The
-codec reports the market halted on each connection too, since no ticker states its status, so
-`STATUS ... halted` is printed as well, but not the first time for a market listed as halted. It is
-the market that is silent, not md_watch that is broken. md_watch watches one GRVT market, but a
-program of yours that subscribes several on one connection has them all reconnect with it.
+snapshot. Its listed status is printed at the start; then, about every 4 s, the codec's 2 s wait
+runs out twice: at the first it asks for the streams again (`HEALTH ... book.d gap`, and
+`trades gap` when GRVT had announced past trades, then `COUNTS` with `resubscribes`), at the
+second for a reconnect (`COUNTS` with `reconnects 1`, then `RECONNECT`). The codec reports the market halted on
+each connection too, since no ticker states its status, so `STATUS ... halted` is printed as well,
+but not the first time for a market listed as halted. This goes on for as long as md_watch runs, but
+with at most ten connections a minute: after ten, some 43 s in, nothing is printed for about 18 s,
+and then it starts again. It is the market that is silent, not md_watch that is broken. md_watch
+watches one GRVT market, but a program of yours that subscribes several on one connection has them
+all reconnect with it.
 
 Once the snapshots have come, a connection silent for 60 s is reported stale and reconnected: GRVT
 documents no keepalive. No proxy is used unless `--socks5` names one. The defaults are

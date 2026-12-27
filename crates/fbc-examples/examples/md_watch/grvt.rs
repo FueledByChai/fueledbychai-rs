@@ -162,5 +162,6 @@ pub async fn fetch(
 /// It decides only once every stream's snapshot has come. A market GRVT answers for and then sends
 /// nothing of never gets that far: the codec waits `grvt.resubscribe_wait` (2 s here) for the
 /// snapshots, asks for the streams again, waits as long once more and asks for a reconnect, so the
-/// connection is replaced about every 4 s.
+/// connection is replaced about every 4 s, but at most ten times a minute (`watch::ATTEMPTS`):
+/// after ten there is a pause of about 18 s.
 pub const SILENCE: Duration = Duration::from_secs(60);
