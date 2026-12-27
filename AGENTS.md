@@ -2634,8 +2634,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     request a stream (`src/md/line.rs`), charged, each market with any subscription holding its
     ticker for its status; a frame read only once its subscription is answered; a loss (a change not
     numbered one past the one held or not naming it, one ahead of its snapshot or one that would
-    cross the book) gapping that stream's feeds alone, the stream ended at once and, once that is
-    answered, asked for again, read no further until its new snapshot (trades until the new answer),
+    cross the book, or a malformed frame of a ticker held, counted and no decode error, since a call
+    returning an error pushes nothing, 0014) gapping that stream's feeds alone, the stream ended at
+    once and, once that is answered, asked for again, read no further until its new snapshot (trades until the new answer),
     and, found broken again before that, asked for nothing more until its wait ends; every stream
     asked for given `grvt.resubscribe_wait` to send its snapshot, the first as well as a rebuilt one
     (trades the first of the past ones the answer's `num_snapshots` announces, or a live one, the
@@ -2646,7 +2647,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     partial frames (`src/md/mini.rs`, `src/md/ticker.rs`), a value never received never reported, a
     touch pushed only when each side is empty or has a price and a size and the two do not cross;
     past trades, numbered 0, never pushed, and one off the order book passed over; the trading
-    status once per change, one GRVT does not list, or a ticker refused or failed, halted, and the
+    status once per change, one GRVT does not list, a ticker refused, failed or still without its
+    snapshot when its wait ends, or a ticker snapshot stating no status, halted, and the
     status of a ticker frame that shows a loss reported only when more restrictive than the one in
     force; the open interest rounded down to whole size steps, since GRVT states it finer; funding
     exactly in 1e-12 from `funding_rate`, a percentage an interval by GRVT's REST funding page and a

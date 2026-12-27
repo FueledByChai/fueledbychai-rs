@@ -40,14 +40,17 @@
 //! `grvt.resubscribe_wait` ([`crate::KEY_RESUBSCRIBE_WAIT`]) bounds, on a timer, how long every
 //! stream asked for has to send its snapshot, the first time as well as after a loss. One answered
 //! whose first snapshot has not come by then is gapped and asked for again, as after a loss. One
-//! not answered, or asked for again and still without its snapshot, makes the codec ask the runtime
-//! for a reconnect, once an epoch. A first loss is rebuilt at once; one found broken again before
-//! its new snapshot is gapped and asked for nothing more until that wait ends, so a snapshot that
-//! cannot be read brings no flood of requests. The reconnect it then ends in is the connection's,
-//! so every other market on it is gapped and asked for again too. Nothing is timed after the
-//! snapshot, so a quiet market is left alone. Trades have no snapshot: their answer says in
-//! `num_snapshots` how many past trades are to come. The first of them ends the wait, or a live
-//! one, or the answer itself when it says none.
+//! not answered, or asked for again and still without its snapshot, makes the codec ask the
+//! runtime for a reconnect, once an epoch. A first loss is rebuilt at once; one found broken again
+//! before its new snapshot is gapped and asked for nothing more until that wait ends, so a
+//! snapshot that cannot be read brings no flood of requests. The reconnect it then ends in is the
+//! connection's, so every other market on it is gapped and asked for again too. Nothing is timed
+//! after the snapshot, so a quiet market is left alone. A known limit: a stream that breaks right
+//! after each good snapshot is asked for again at once each time, bounded only by the runtime's
+//! subscription limit, which it shares with the other markets. Another: when GRVT silently stops
+//! sending a ticker after a good snapshot, nothing ends the status it last stated. Trades have no
+//! snapshot: their answer says in `num_snapshots` how many past trades are to come. The first of
+//! them ends the wait, or a live one, or the answer itself when it says none.
 //!
 //! # What is decoded
 //!
@@ -69,16 +72,27 @@
 //! - Funding ([`ticker`] settles its unit): the rate per interval, exactly, in units of 1e-12. A
 //!   rate finer than that is left out and counted, never rounded. The interval and the next time
 //!   are reported once received, and a next time not after the frame's own time is not: it is past.
-//!   The sign is passed through as stated: no page says who pays when it is positive.
+//!   The sign is passed through as stated: no page says who pays when it is positive. A known
+//!   limit: only a string is read as a rate, as [STREAMS]'s table lists it and as it was seen
+//!   (2026-12-26). One sent as a JSON number, as that page's example shows, is counted unreadable
+//!   and no funding is reported.
 //! - The trading status: [`MdEvent::Status`] each time it changes, one GRVT does not list read as
 //!   halted. The ticker frame that shows a loss has its own status reported when that is more
 //!   restrictive than the one in force, and lifts none; otherwise the status stays until the
 //!   snapshot that follows states it, as each was seen to (2026-12-26: `ACTIVE`, and `DELISTED` for
-//!   a market no longer listed). A market whose ticker GRVT refuses or fails is reported halted,
-//!   since its status cannot be read, until a later ticker frame states one.
+//!   a market no longer listed), or the wait for that snapshot ends. A market is reported halted,
+//!   since its status cannot be read, when GRVT refuses or fails its ticker, when a ticker's wait
+//!   ends without its snapshot, the first of a connection included, and when a ticker snapshot
+//!   states no status; it stays so until a later ticker frame states one.
 //!
 //! A frame is read whole before anything is pushed or kept. One not as documented is refused
-//! ([`DecodeError`]) and changes nothing, so the next change finds the loss. An event's time is its
+//! ([`DecodeError`]) and changes nothing, so the next change finds the loss. The ticker alone is
+//! not left to its next change, which may be long in coming while the status is out of date: a
+//! frame of one held that is not as documented is a loss itself, counted
+//! ([`GrvtMdCounts::malformed_tickers`]) and no decode error, since a call that returns one may
+//! push nothing (decision 0014). None of its values is taken, and its status only as one that
+//! shows a loss is, unless it names another market. A malformed book, touch or trade frame stays a
+//! decode error, since the next frame of its stream shows that loss. An event's time is its
 //! `event_time`, "stamped by our core cluster" [API], which does not say at what step.
 //!
 //! # Refusals
@@ -96,9 +110,14 @@
 //! and an error naming no request of the codec's, are decode errors.
 //!
 //! A member not read is passed over (decision 0186), one beside a frame's or an answer's own named
-//! once, and a frame of a kind the codec does not read is counted. [API] documents no keepalive, so
-//! the codec sends none. What it counts is on [`GrvtMd::counts`], and its copy of each book on
-//! [`GrvtMd::book_copy`].
+//! once. A frame of a kind the codec does not read, one of a stream it never subscribes among them,
+//! is a decode error when anything in it, at any depth, may name an order, a fill, a position or a
+//! request, and is counted and passed over otherwise. [API] shows a refusal with no `error` and no
+//! id, `{"code":3001,"message":...,"status":400}`: it says a request failed and not which, so it is
+//! such an error, and the wait of the stream it was for recovers it.
+//!
+//! [API] documents no keepalive, so the codec sends none. What it counts is on [`GrvtMd::counts`],
+//! and its copy of each book on [`GrvtMd::book_copy`].
 
 mod book;
 mod json;
@@ -111,7 +130,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fbc_core::{
-    ConfigError, DecodeError, DecodeScope, Effect, Effects, EndpointPlan, ExchTsKind, Feed,
+    ConfigError, DecodeError, DecodeScope, Effect, Effects, EndpointPlan, ExchNs, ExchTsKind, Feed,
     FeedHealth, HttpFailure, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId,
     InstrumentSpec, Keepalive, Lvl, MdCodec, MdEvent, MdSink, MdTransport, MonoNs, OpKind,
     RateCharge, RawFrame, SpecTable, StreamId, Subscription, TimerTag, TradingStatus, TrafficClass,
@@ -133,6 +152,15 @@ use crate::{BOOK_DELTA, TOUCH_MINI};
 /// The path of the market-data connection on the configured origin: the variant whose frames carry
 /// full field names [API].
 const WS_PATH: &str = "/ws/full";
+
+/// The members of a stream's frame [STREAMS].
+const FRAME: [&str; 5] = [
+    "stream",
+    "selector",
+    "sequence_number",
+    "feed",
+    "prev_sequence_number",
+];
 
 /// The endpoints `subs` take: each a connection carrying whole markets, in instrument order, until
 /// the next market would take it past [`MAX_STREAMS`] streams or [`MAX_SUBSCRIPTIONS`]
@@ -208,6 +236,11 @@ pub struct GrvtMdCounts {
     pub trade_gaps: u64,
     /// Losses found in the ticker's sequence, each gapping the feeds it carries.
     pub ticker_gaps: u64,
+    /// Frames of a ticker held that are not as documented, each taken as a loss: its feeds gapped
+    /// and the ticker asked for again. They are not among the runtime's `decode_errors`: a call
+    /// that returns an error may push nothing (decision 0014), and a gap is pushed, so none is
+    /// returned.
+    pub malformed_tickers: u64,
     /// Streams the codec ended and asked for again on its own.
     pub resubscribes: u64,
     /// Reconnects it asked for: a stream sent no answer, or once asked for again no snapshot or a
@@ -246,8 +279,7 @@ struct Market {
     values: Values,
     /// The ticker's feeds pushed since they were subscribed.
     told: BTreeSet<Feed>,
-    /// The trading status in force: the last read, or halted since GRVT refused or failed the
-    /// ticker.
+    /// The trading status in force: the last read, or halted since it could not be.
     status: Option<TradingStatus>,
 }
 
@@ -409,6 +441,55 @@ struct Frame<'a> {
     feed: &'a Obj,
     step: Step,
     meta: VenueMeta,
+}
+
+/// What every frame of a stream states.
+struct Head<'a> {
+    feed: &'a Obj,
+    seq: u64,
+    /// The sequence of the one before it, 0 for a snapshot, which follows nothing.
+    prev: u64,
+    at: ExchNs,
+}
+
+/// Reads what `frame`, one of the market GRVT names `symbol`, states of itself.
+fn head<'a>(frame: &'a Obj, symbol: &str) -> Result<Head<'a>, DecodeError> {
+    let feed = json::object(frame, "feed")?;
+    if json::text(feed, "instrument")? != symbol {
+        return Err(malformed("instrument"));
+    }
+    let seq = json::count(frame.get("sequence_number"), "sequence_number")?;
+    let prev = match seq {
+        0 => 0,
+        _ => json::count(frame.get("prev_sequence_number"), "prev_sequence_number")?,
+    };
+    let at = json::event_time(feed)?;
+    Ok(Head {
+        feed,
+        seq,
+        prev,
+        at,
+    })
+}
+
+/// Whether `feed` says it is of a market other than `symbol`.
+fn names_another(feed: &Obj, symbol: &str) -> bool {
+    let named = feed.get("instrument").and_then(Value::as_str);
+    named.is_some_and(|named| named != symbol)
+}
+
+/// Takes the status `feed`, of a ticker frame that shows a loss, states, when it is more
+/// restrictive than the one in force: it may be the older of the two, so it lifts none. Whether it
+/// was taken.
+fn tighten(market: &mut Market, feed: &Obj, counts: &mut GrvtMdCounts) -> bool {
+    let in_force = market.status.unwrap_or(TradingStatus::Trading);
+    let stated = ticker::status(feed);
+    let Some((status, listed)) = stated.filter(|(s, _)| ticker::stricter(*s, in_force)) else {
+        return false;
+    };
+    counts.unknown_statuses += u64::from(!listed);
+    market.status = Some(status);
+    true
 }
 
 /// What a frame did to its stream.
@@ -573,16 +654,33 @@ impl GrvtMd {
         if let Some(line) = market.lines.get_mut(&kind) {
             line.failed();
             if line.wanted {
-                if kind == Kind::Ticker {
-                    market.status = Some(TradingStatus::Halted);
-                }
                 self.gap(inst, kind, VenueMeta::NONE, sink);
+                self.unheard(inst, kind, sink);
             }
         }
-        if let Some(market) = self.markets.get(&inst) {
+        self.settle(inst);
+    }
+
+    /// Reports `inst` halted when `kind`, the stream that was to send its snapshot and did not, is
+    /// the ticker: its status cannot be read until a ticker frame states one.
+    fn unheard(&mut self, inst: InstrumentId, kind: Kind, sink: &mut dyn MdSink) {
+        if kind == Kind::Ticker
+            && let Some(market) = self.markets.get_mut(&inst)
+        {
+            market.status = Some(TradingStatus::Halted);
             report(inst, market, VenueMeta::NONE, &mut self.reported, sink);
         }
-        self.settle(inst);
+    }
+
+    /// A frame of a kind not read here: refused where it may say of an order, a fill, a position or
+    /// a request, and passed over otherwise (decision 0186 item 4).
+    fn on_other(&mut self, frame: &Obj) -> Result<(), DecodeError> {
+        if json::names_state(frame) {
+            return Err(malformed("a frame of a kind not read"));
+        }
+        self.counts.unknown_frames += 1;
+        note_others("a frame of a kind not read", frame, &FRAME);
+        Ok(())
     }
 
     /// A frame of a stream.
@@ -593,16 +691,8 @@ impl GrvtMd {
         sink: &mut dyn MdSink,
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
-        const READ: [&str; 5] = [
-            "stream",
-            "selector",
-            "sequence_number",
-            "feed",
-            "prev_sequence_number",
-        ];
         let Some(kind) = Kind::named(json::text(frame, "stream")?) else {
-            self.counts.unknown_frames += 1;
-            return Ok(());
+            return self.on_other(frame);
         };
         let symbol = instrument(json::text(frame, "selector")?, kind);
         let inst = symbol.and_then(|s| self.by_symbol.get(s)).copied();
@@ -616,17 +706,28 @@ impl GrvtMd {
             return Ok(());
         };
         let spec = specs.get(inst).ok_or(DecodeError::UnknownInstrument)?;
-        let feed = json::object(frame, "feed")?;
-        if json::text(feed, "instrument")? != market.symbol {
-            return Err(malformed("instrument"));
-        }
-        let seq = json::count(frame.get("sequence_number"), "sequence_number")?;
-        // A snapshot follows nothing.
-        let prev = match seq {
-            0 => 0,
-            _ => json::count(frame.get("prev_sequence_number"), "prev_sequence_number")?,
+        let Head {
+            feed,
+            seq,
+            prev,
+            at,
+        } = match head(frame, &market.symbol) {
+            Ok(head) => head,
+            // It may have stated a status, and a quiet ticker sends no change that shows the loss.
+            Err(_) if kind == Kind::Ticker => {
+                self.counts.malformed_tickers += 1;
+                let none = VenueMeta::NONE;
+                if let Some(feed) = frame.get("feed").and_then(Value::as_object)
+                    && !names_another(feed, &market.symbol)
+                    && tighten(market, feed, &mut self.counts)
+                {
+                    report(inst, market, none, &mut self.reported, sink);
+                }
+                self.rebuild(inst, kind, none, sink, fx);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
-        let at = json::event_time(feed)?;
         let step = line.step(kind, seq, prev, at);
         let frame_of = Frame {
             inst,
@@ -664,13 +765,7 @@ impl GrvtMd {
                     Kind::Trade => counts.trade_gaps += 1,
                     Kind::Ticker => {
                         counts.ticker_gaps += 1;
-                        // It may be older than the status in force, so it can only tighten it.
-                        let in_force = market.status.unwrap_or(TradingStatus::Trading);
-                        if let Some((status, listed)) = ticker::status(feed)
-                            && ticker::stricter(status, in_force)
-                        {
-                            counts.unknown_statuses += u64::from(!listed);
-                            market.status = Some(status);
+                        if tighten(market, feed, counts) {
                             report(inst, market, frame_of.meta, &mut self.reported, sink);
                         }
                     }
@@ -689,7 +784,7 @@ impl GrvtMd {
                 }
             },
         };
-        note_others("a market-data frame", frame, &READ);
+        note_others("a market-data frame", frame, &FRAME);
         match done {
             Done::Taken => {
                 if let Some(line) = market.lines.get_mut(&kind) {
@@ -878,7 +973,8 @@ fn on_trade(
 }
 
 /// A `v1.ticker.d` snapshot, or the change that follows the last: the status read, and each value
-/// of the feeds `wanted` pushed when stated here or not pushed since it was subscribed.
+/// of the feeds `wanted` pushed when stated here or not pushed since it was subscribed. A snapshot
+/// that states no status leaves none known, so the market is halted.
 fn on_ticker(
     market: &mut Market,
     f: &Frame<'_>,
@@ -890,6 +986,8 @@ fn on_ticker(
     if let Some((status, listed)) = ticker::status(feed) {
         counts.unknown_statuses += u64::from(!listed);
         market.status = Some(status);
+    } else if f.step == Step::Snapshot {
+        market.status = Some(TradingStatus::Halted);
     }
     if f.step == Step::Snapshot {
         market.forget(Kind::Ticker);
@@ -1072,9 +1170,7 @@ impl MdCodec for GrvtMd {
         } else if frame.contains_key("result") || frame.contains_key("error") {
             self.on_answer(&frame, sink, fx)
         } else {
-            self.counts.unknown_frames += 1;
-            note_others("a frame of a kind not read", &frame, &[]);
-            Ok(())
+            self.on_other(&frame)
         }
     }
 
@@ -1095,6 +1191,7 @@ impl MdCodec for GrvtMd {
     /// request failed, is asked for again.
     /// One not answered, whose request the runtime's rate limiter may have dropped for want of
     /// room, or one already asked for again, has the runtime asked for a reconnect, once an epoch.
+    /// Either way a market whose ticker it was is halted, its status not read in time.
     /// A wait whose stream sent its snapshot, or was let go, does nothing.
     fn on_timer(
         &mut self,
@@ -1121,6 +1218,7 @@ impl MdCodec for GrvtMd {
                 reason: "a GRVT stream sent no answer or snapshot within its wait",
             });
         }
+        self.unheard(inst, kind, sink);
     }
 
     /// None: GRVT's pages document none.

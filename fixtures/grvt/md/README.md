@@ -66,7 +66,9 @@ examples leave it out). Prices are on the grid of `fixtures/grvt/rest/`: BTC's t
 carries (Watch); STREAMS speaks of it but lists no such field. FUNDING gives its own rate in
 percentage points, and the stream's current rate and that call's last settled ones were on one
 scale, 0.01 for both among them (Watch). STREAMS and MD TICKER disagree: both say centibeeps. No
-page says who pays when an ordinary perpetual's rate is positive.
+page says who pays when an ordinary perpetual's rate is positive. The rate was a string in every
+frame seen (Watch), as STREAMS's table lists it, while STREAMS's example shows a JSON number. A
+known limit: the codec counts a number as unreadable and reports no funding from it.
 
 `open_interest` has nine decimals, finer than BTC's step of 0.002 (Watch; STREAMS says "base asset
 decimal units").

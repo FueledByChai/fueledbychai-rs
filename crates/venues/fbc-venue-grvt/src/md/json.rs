@@ -86,6 +86,34 @@ pub(crate) fn lots(
     whole_steps(qty, spec.size_step.get()).ok_or(malformed(what))
 }
 
+/// Whether a frame names an order, a trade, a position, a request or an error, at any depth and in
+/// any case: by a member's name, an `id` or a `code` among them, since GRVT names a request by its
+/// `id` and a refusal by its `code`, or by the `stream` or the `method` it says it is of.
+pub(crate) fn names_state(m: &Obj) -> bool {
+    fn within(v: &Value) -> bool {
+        match v {
+            Value::Object(m) => names_state(m),
+            Value::Array(items) => items.iter().any(within),
+            _ => false,
+        }
+    }
+    fn state(name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        [
+            "order", "trade", "position", "fill", "request", "error", "reject", "code",
+        ]
+        .iter()
+        .any(|state| name.contains(state))
+    }
+    m.iter().any(|(name, v)| {
+        let kind = matches!(name.as_str(), "stream" | "method");
+        state(name)
+            || name.eq_ignore_ascii_case("id")
+            || (kind && v.as_str().is_some_and(state))
+            || within(v)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

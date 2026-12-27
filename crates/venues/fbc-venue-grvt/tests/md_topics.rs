@@ -118,6 +118,16 @@ fn a_partial_mini_frame_changes_only_what_it_states() {
 }
 
 #[test]
+fn a_second_mini_snapshot_starts_the_touch_from_empty() {
+    let mut d = Driver::open(&[touch_sub(BTC)]);
+    d.feed("mini_snapshot");
+    // What it leaves out is not taken from the one before.
+    let partial = edited("mini_snapshot", &[("best_bid_size", Value::Null)]);
+    assert_eq!(d.feed_json(&partial), [gap(BTC, TOUCH)]);
+    assert_eq!(d.counts().partial_touches, 1);
+}
+
+#[test]
 fn a_side_never_received_or_half_known_is_never_a_touch() {
     let sides = [
         "best_bid_price",
@@ -444,7 +454,8 @@ fn a_ticker_or_touch_whose_snapshot_never_comes_is_asked_for_again() {
     // No touch is in force to gap; a consumer never had one.
     assert_eq!(d.fire(timers[0].0), []);
     assert_eq!(d.sent_and_timers().0, [unsubscribe(MINI, BTC_NAME, 3)]);
-    assert_eq!(d.fire(timers[1].0), [gap(BTC, Feed::Mark)]);
+    let halted = status(TradingStatus::Halted);
+    assert_eq!(d.fire(timers[1].0), [gap(BTC, Feed::Mark), halted]);
     assert_eq!(d.sent_and_timers().0, [unsubscribe(TICKER, BTC_NAME, 4)]);
 }
 
@@ -476,6 +487,15 @@ fn a_partial_ticker_frame_clears_no_value() {
 }
 
 #[test]
+fn a_second_ticker_snapshot_forgets_the_values_of_the_first() {
+    let mut d = Driver::open(&[sub(BTC, Feed::Stats)]);
+    d.feed("ticker_snapshot");
+    // A volume needs both sides, and the one left out is not taken from the snapshot before.
+    let partial = edited("ticker_snapshot", &[("sell_volume_24h_q", Value::Null)]);
+    assert_eq!(d.feed_json(&partial), [stats(None, Some("1500.500"))]);
+}
+
+#[test]
 fn a_value_never_received_is_never_reported() {
     let mut d = Driver::open(&ticker_subs());
     let snapshot = edited(
@@ -487,8 +507,10 @@ fn a_value_never_received_is_never_reported() {
             ("status", Value::Null),
         ],
     );
-    // Half a volume is none; the open interest stands alone.
-    assert_eq!(d.feed_json(&snapshot), [stats(None, Some("1500.5"))]);
+    // Half a volume is none; the open interest stands alone. A status left out is not known.
+    let halted = status(TradingStatus::Halted);
+    let pushed = d.feed_json(&snapshot);
+    assert_eq!(pushed, [stats(None, Some("1500.5")), halted]);
     // A price of zero is none.
     let zero = edited("ticker_701", &[("mark_price", json!("0.0"))]);
     assert_eq!(d.feed_json(&zero), []);
@@ -799,6 +821,290 @@ fn every_subscribed_market_reports_its_status_once_each_time_it_changes() {
     assert_eq!(d.counts().unknown_statuses, 3);
 }
 
+/// The reconnects asked for since the last take, and nothing else.
+fn reconnects(d: &mut Driver) -> usize {
+    let fx = d.take_fx();
+    let only = fx.iter().all(|e| matches!(e, Effect::Reconnect { .. }));
+    assert!(only, "{fx:?}");
+    fx.len()
+}
+
+#[test]
+fn a_first_ticker_wait_ended_without_its_snapshot_halts_the_market() {
+    let halted = || status(TradingStatus::Halted);
+    // Answered, and silent since: asked for again, then a reconnect. Told once.
+    let mut d = Driver::new(&[book_sub(BTC)]);
+    let (sent, timers) = d.sent_and_timers();
+    d.feed_text(&answer(&sent[0], 101));
+    d.feed("book_snapshot");
+    d.feed_text(&answer(&sent[1], 701));
+    assert_eq!(d.fire(timers[1].0), [halted()]);
+    let again = d.renewed(701);
+    assert_eq!(d.fire(again), []);
+    assert_eq!(reconnects(&mut d), 1);
+    assert!(d.valid(BTC));
+    // Until a frame states one.
+    assert_eq!(d.feed("ticker_snapshot"), [status(TradingStatus::Trading)]);
+
+    // Never answered: a reconnect at once.
+    let mut d = Driver::new(&[book_sub(BTC)]);
+    let (_, timers) = d.sent_and_timers();
+    assert_eq!(d.fire(timers[1].0), [halted()]);
+    assert_eq!(reconnects(&mut d), 1);
+
+    // Never answered, on a connection another stream already asked to have replaced.
+    let mut d = Driver::new(&[book_sub(BTC)]);
+    let (_, timers) = d.sent_and_timers();
+    assert_eq!(d.fire(timers[0].0), []);
+    assert_eq!(reconnects(&mut d), 1);
+    assert_eq!(d.fire(timers[1].0), [halted()]);
+    assert_eq!(reconnects(&mut d), 0);
+}
+
+#[test]
+fn a_status_is_kept_after_a_lost_ticker_frame_only_until_the_wait_ends() {
+    for (stated, told) in [
+        ("ACTIVE", vec![status(TradingStatus::Halted)]),
+        // Halted already: told once.
+        ("HALTED", vec![]),
+    ] {
+        let mut d = Driver::open(&[book_sub(BTC)]);
+        d.feed("book_snapshot");
+        d.feed_json(&edited("ticker_snapshot", &[("status", json!(stated))]));
+        assert_eq!(d.feed("ticker_705"), []);
+        let wait = d.renewed(706);
+        assert_eq!(d.fire(wait), told, "{stated}");
+        assert_eq!(reconnects(&mut d), 1);
+        assert_eq!(d.feed("ticker_snapshot"), [status(TradingStatus::Trading)]);
+        assert_eq!(d.fire(wait), []);
+    }
+}
+
+#[test]
+fn a_market_let_go_is_told_nothing_when_its_tickers_wait_ends() {
+    // On a first wait, answered or not, and on one after a loss.
+    for answered in [false, true] {
+        let mut d = Driver::new(&[book_sub(BTC)]);
+        let (sent, timers) = d.sent_and_timers();
+        if answered {
+            d.feed_text(&answer(&sent[1], 701));
+        }
+        d.subscribe(&[], &[book_sub(BTC)]);
+        d.take_fx();
+        assert_eq!(d.fire(timers[1].0), [], "{answered}");
+        assert!(d.take_fx().is_empty());
+    }
+    let mut d = Driver::open(&[book_sub(BTC)]);
+    d.feed("ticker_snapshot");
+    d.feed("ticker_705");
+    let wait = d.renewed(706);
+    d.subscribe(&[], &[book_sub(BTC)]);
+    let ended = d.sent();
+    assert_eq!(d.fire(wait), []);
+    assert!(d.take_fx().is_empty());
+    for asked in &ended {
+        d.feed_text(&answer(asked, 0));
+    }
+    // Taken back, its old status is good for no longer than the new wait.
+    d.subscribe(&[book_sub(BTC)], &[]);
+    let (_, timers) = d.sent_and_timers();
+    assert_eq!(d.fire(timers[1].0), [status(TradingStatus::Halted)]);
+}
+
+#[test]
+fn a_wait_of_another_stream_leaves_the_status() {
+    let mut d = Driver::new(&[book_sub(BTC)]);
+    let (sent, timers) = d.sent_and_timers();
+    d.feed_text(&answer(&sent[0], 101));
+    d.feed_text(&answer(&sent[1], 701));
+    assert_eq!(d.feed("ticker_snapshot"), [status(TradingStatus::Trading)]);
+    assert_eq!(d.fire(timers[0].0), [gap(BTC, Feed::Book(BOOK_DELTA))]);
+}
+
+#[test]
+fn a_ticker_snapshot_that_states_no_status_halts_the_market() {
+    let silent = edited("ticker_snapshot", &[("status", Value::Null)]);
+    let (halted, trading) = (
+        [status(TradingStatus::Halted)],
+        [status(TradingStatus::Trading)],
+    );
+    // The first of a connection, one sent again changing nothing.
+    let mut d = Driver::open(&[book_sub(BTC)]);
+    assert_eq!(d.feed_json(&silent), halted);
+    assert_eq!(d.feed_json(&silent), []);
+    // A change that states none leaves it, and one that states one ends it.
+    assert_eq!(d.feed("ticker_701"), []);
+    let mut stated = numbered("ticker_703_reduce_only", 702);
+    stated["feed"]["status"] = json!("ACTIVE");
+    assert_eq!(d.feed_json(&stated), trading);
+    // The one after a loss: the status from before it is not kept.
+    d.feed("ticker_705");
+    let wait = d.renewed(706);
+    assert_eq!(d.feed_json(&silent), halted);
+    assert_eq!(d.fire(wait), []);
+    assert!(d.take_fx().is_empty());
+    assert_eq!(d.feed("ticker_snapshot"), trading);
+    // None of them stated a status that GRVT does not list.
+    assert_eq!(d.counts().unknown_statuses, 0);
+}
+
+/// Ticker frames of BTC's stream, each malformed in one way, all stating `status`.
+fn malformed_tickers(status: &str) -> Vec<Value> {
+    let change = || {
+        let mut change = numbered("ticker_703_reduce_only", 701);
+        change["feed"]["status"] = json!(status);
+        change
+    };
+    let edits: [fn(&mut Value); 6] = [
+        |f| f["feed"]["event_time"] = json!(""),
+        |f| f["sequence_number"] = json!("x"),
+        |f| f["prev_sequence_number"] = Value::Null,
+        |f| f["feed"]["instrument"] = Value::Null,
+        // Last, the two whose status is not to be taken.
+        |f| f["feed"]["instrument"] = json!(ETH_NAME),
+        |f| f["feed"] = json!([f["feed"]]),
+    ];
+    let malformed = edits.into_iter().map(|edit| {
+        let mut frame = change();
+        edit(&mut frame);
+        frame
+    });
+    malformed.collect()
+}
+
+#[test]
+fn a_malformed_ticker_change_is_a_loss_and_silence_after_it_halts_the_market() {
+    for bad in malformed_tickers("ACTIVE") {
+        let mut d = Driver::open(&[book_sub(BTC), sub(BTC, Feed::Mark), book_sub(ETH)]);
+        d.feed("book_snapshot");
+        d.feed("ticker_snapshot");
+        d.feed("ticker_snapshot_eth");
+        // Its feeds alone, none of its values, and no status until the wait ends.
+        assert_eq!(d.feed_json(&bad), [gap(BTC, Feed::Mark)], "{bad}");
+        let (malformed, asked) = (d.counts().malformed_tickers, d.counts().resubscribes);
+        assert_eq!((malformed, asked, d.counts().ticker_gaps), (1, 1, 0));
+        assert!(d.valid(BTC));
+        let wait = d.renewed(702);
+        assert_eq!(d.fire(wait), [status(TradingStatus::Halted)]);
+        assert_eq!(reconnects(&mut d), 1);
+    }
+}
+
+#[test]
+fn a_snapshot_after_a_malformed_ticker_change_states_the_status_again() {
+    for (stated, told) in [
+        ("ACTIVE", None),
+        ("REDUCE_ONLY", Some(TradingStatus::ReduceOnly)),
+    ] {
+        let mut d = Driver::open(&[book_sub(BTC)]);
+        d.feed("ticker_snapshot");
+        assert_eq!(d.feed_json(&malformed_tickers("ACTIVE")[0]), []);
+        let wait = d.renewed(702);
+        let healed = edited("ticker_snapshot", &[("status", json!(stated))]);
+        let expected: Vec<_> = told.map(status).into_iter().collect();
+        assert_eq!(d.feed_json(&healed), expected, "{stated}");
+        assert_eq!(d.fire(wait), []);
+        assert!(d.take_fx().is_empty());
+    }
+}
+
+#[test]
+fn a_malformed_ticker_frame_tells_a_more_restrictive_status_of_its_own_market_alone() {
+    let malformed = malformed_tickers("HALTED").len();
+    for (stated, told) in [
+        ("HALTED", Some(TradingStatus::Halted)),
+        ("ADDED_LATER", Some(TradingStatus::Halted)),
+        ("REDUCE_ONLY", None),
+        ("ACTIVE", None),
+    ] {
+        for (i, bad) in malformed_tickers(stated).iter().enumerate() {
+            let mut d = Driver::open(&[book_sub(BTC), sub(BTC, Feed::Mark), book_sub(ETH)]);
+            d.feed("ticker_snapshot");
+            d.feed_json(&numbered("ticker_703_reduce_only", 701));
+            // Another market's status, and one there is none to read of, are not taken.
+            let told = told.filter(|_| i < malformed - 2);
+            let mut expected: Vec<_> = told.map(status).into_iter().collect();
+            expected.push(gap(BTC, Feed::Mark));
+            assert_eq!(d.feed_json(bad), expected, "{bad}");
+            let unlisted = u64::from(told.is_some() && stated == "ADDED_LATER");
+            assert_eq!(d.counts().unknown_statuses, unlisted);
+        }
+    }
+}
+
+#[test]
+fn malformed_ticker_frames_bring_one_request_and_no_flood() {
+    let mut bad = json("ticker_snapshot");
+    bad["feed"]["event_time"] = json!("");
+    let mut d = Driver::open(&[book_sub(BTC)]);
+    // Its first snapshot: ended and asked for again at once, and nothing more read meanwhile.
+    for _ in 0..20 {
+        assert_eq!(d.feed_json(&bad), []);
+    }
+    assert_eq!(d.counts().malformed_tickers, 1);
+    let wait = d.renewed(702);
+    // The same again: nothing is asked until the wait ends.
+    for _ in 0..20 {
+        assert_eq!(d.feed_json(&bad), []);
+    }
+    assert!(d.take_fx().is_empty());
+    let counts = d.counts();
+    assert_eq!((counts.malformed_tickers, counts.resubscribes), (2, 1));
+    assert_eq!(d.fire(wait), [status(TradingStatus::Halted)]);
+    assert_eq!(reconnects(&mut d), 1);
+}
+
+#[test]
+fn a_malformed_ticker_frame_of_no_ticker_held_changes_nothing() {
+    let mut d = Driver::open(&[book_sub(BTC)]);
+    d.feed("ticker_snapshot");
+    let bad = || malformed_tickers("HALTED").swap_remove(0);
+    // No selector to tell the market by: a decode error.
+    let mut unnamed = bad();
+    unnamed["selector"] = Value::Null;
+    let selector = Err(DecodeError::Malformed("selector"));
+    assert_eq!(d.try_text(&unnamed.to_string()), selector);
+    // A market not subscribed.
+    let mut other = bad();
+    other["selector"] = json!("ETH_USDT_Perp@100");
+    assert_eq!(d.feed_json(&other), []);
+    assert_eq!(d.counts().unheld_frames, 1);
+    // One let go, its end not answered yet.
+    d.subscribe(&[], &[book_sub(BTC)]);
+    d.take_fx();
+    assert_eq!(d.feed_json(&bad()), []);
+    assert_eq!(d.counts().malformed_tickers, 0);
+    assert!(d.take_fx().is_empty());
+}
+
+#[test]
+fn a_malformed_touch_or_trade_frame_is_a_decode_error_and_the_next_shows_the_loss() {
+    for (sub, first, bad, next, feed) in [
+        (
+            touch_sub(BTC),
+            "mini_snapshot",
+            "mini_301",
+            "mini_302",
+            TOUCH,
+        ),
+        (
+            sub(BTC, Feed::Trades),
+            "trade_501",
+            "trade_502",
+            "trade_504",
+            Feed::Trades,
+        ),
+    ] {
+        let mut d = Driver::open(&[sub]);
+        d.feed(first);
+        let bad = edited(bad, &[("event_time", json!(""))]);
+        let refused = Err(DecodeError::Malformed("event_time"));
+        assert_eq!(d.try_text(&bad.to_string()), refused);
+        assert!(d.take_fx().is_empty());
+        assert_eq!(d.feed(next), [gap(BTC, feed)]);
+    }
+}
+
 // Refusals.
 
 #[test]
@@ -1052,10 +1358,13 @@ fn a_member_or_a_kind_not_read_is_passed_over() {
         assert_eq!(d.feed_json(&frame).len(), pushed, "{name}");
     }
     // A stream the codec never asked for, and a frame that is none of its kinds.
-    let mut other = json("book_snapshot");
+    let mut other = json("mini_snapshot");
     other["stream"] = json!("v1.candle");
     assert_eq!(d.feed_json(&other), []);
-    assert_eq!(d.feed_json(&json!({"notice": "x"})), []);
+    // What a value says names nothing.
+    let harmless =
+        json!({"notice": "the order book opens", "detail": [{"until": 1}], "status": "ACTIVE"});
+    assert_eq!(d.feed_json(&harmless), []);
     assert_eq!(d.counts().unknown_frames, 2);
     // A market not subscribed, and another rate of one that is.
     assert_eq!(d.feed("ticker_snapshot_eth"), []);
@@ -1069,4 +1378,66 @@ fn a_member_or_a_kind_not_read_is_passed_over() {
     for bad in ["", "[]", "7"] {
         assert!(d.try_text(bad).is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn a_frame_of_a_kind_not_read_that_may_name_state_or_a_request_is_a_decode_error() {
+    let unread = Err(DecodeError::Malformed("a frame of a kind not read"));
+    let mut d = Driver::open(&[book_sub(BTC)]);
+    // A request refused as GRVT's overview shows it, with no `error` and no id of the request's.
+    let refused = json!({"code": 3001, "message": "Stream handler not found", "status": 400});
+    assert_eq!(d.try_text(&refused.to_string()), unread);
+    for name in [
+        "order",
+        "order_id",
+        "client_order_id",
+        "fills",
+        "trade_id",
+        "positions",
+        "request_id",
+        "requestId",
+        "last_error",
+        "reject_reason",
+        "error_code",
+        "id",
+        "ORDER_ID",
+    ] {
+        // Beside the others, within an object, and within an array's.
+        let top = json!({"notice": "x", name: "1"});
+        let nested = json!({"notice": {"detail": {name: "1"}}});
+        let listed = json!({"notice": [7, [{name: "1"}]]});
+        for frame in [&top, &nested, &listed] {
+            assert_eq!(d.try_text(&frame.to_string()), unread, "{frame}");
+            // The same on a stream the codec does not read.
+            let mut stream = json("mini_snapshot");
+            stream["stream"] = json!("v1.later");
+            stream["feed"]["added"] = frame.clone();
+            assert_eq!(d.try_text(&stream.to_string()), unread, "{stream}");
+        }
+    }
+    // A stream or a method may name one where no member does.
+    for named in ["v1.order", "v1.fill", "v1.position", "v1.Trade.later"] {
+        let mut stream = json("mini_snapshot");
+        stream["stream"] = json!(named);
+        assert_eq!(d.try_text(&stream.to_string()), unread, "{named}");
+        let method = json!({"jsonrpc": "2.0", "method": named, "params": {}});
+        assert_eq!(d.try_text(&method.to_string()), unread, "{named}");
+    }
+    assert_eq!(d.counts().unknown_frames, 0);
+    // Beside what a frame that is read holds, such a member is passed over.
+    let mut read = edited("book_snapshot", &[("order_id", json!("1"))]);
+    read["request_id"] = json!("1");
+    d.feed_json(&read);
+    assert!(d.valid(BTC));
+}
+
+#[test]
+fn a_refusal_that_names_no_request_is_left_to_the_streams_wait() {
+    let mut d = Driver::new(&[book_sub(BTC)]);
+    let (_, timers) = d.sent_and_timers();
+    let refused = json!({"code": 3001, "message": "Stream handler not found", "status": 400});
+    assert!(d.try_text(&refused.to_string()).is_err());
+    assert_eq!(d.counts().refusals, 0);
+    d.fire(timers[0].0);
+    assert_eq!(reconnects(&mut d), 1);
 }
