@@ -94,14 +94,19 @@ const HIBACHI_CONNS: Range<u16> = 128..192;
 const MONACO_CONNS: Range<u16> = 192..256;
 const GRVT_CONNS: Range<u16> = 256..320;
 
-/// Reconnects back off from 250 ms to 30 s, at most 10 attempts a minute, each abandoned if it
-/// has not opened in 10 s.
+/// The most connection attempts a stream makes in [`ATTEMPTS_WINDOW`]: after them it waits, and
+/// prints nothing meanwhile.
+pub const ATTEMPTS: u32 = 10;
+pub const ATTEMPTS_WINDOW: Duration = Duration::from_secs(60);
+
+/// Reconnects back off from 250 ms to 30 s, at most [`ATTEMPTS`] in [`ATTEMPTS_WINDOW`], each
+/// abandoned if it has not opened in 10 s.
 fn pacing() -> ReconnectPacing {
     ReconnectPacing::new(
         Duration::from_millis(250),
         Duration::from_secs(30),
-        10,
-        Duration::from_secs(60),
+        ATTEMPTS,
+        ATTEMPTS_WINDOW,
         Duration::from_secs(10),
     )
     .expect("valid pacing")
@@ -554,7 +559,7 @@ impl Watcher {
 }
 
 /// A trading status as a `STATUS` line says it.
-fn status_text(status: TradingStatus) -> &'static str {
+pub fn status_text(status: TradingStatus) -> &'static str {
     match status {
         TradingStatus::Trading => "trading",
         TradingStatus::PostOnly => "post-only",
