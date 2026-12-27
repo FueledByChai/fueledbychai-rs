@@ -1,0 +1,14 @@
+Synthetic REST answers (decision 0009). Nothing in this directory was received from GRVT or
+belongs to an account.
+
+- The file is hand-built in the shape GRVT publishes for POST /full/v1/all_instruments (its market
+  data API page's ApiGetAllInstrumentsResponse and InstrumentDisplay); README.md cites the source
+  of each field.
+- Every instrument_hash is made up and patterned: 0xfbc0 and a two-digit hexadecimal row number.
+- The ticks, sizes, order values, decimals, position limits, funding terms, statuses and venues
+  are made-up inputs, chosen for what each row pins. None states what GRVT lists: where a
+  row carries a real market's name, each of its numbers differs from that market's in GRVT's
+  public answer of 2026-12-26.
+- No file holds an account id, a wallet address, a key or any other key-shaped value.
+
+This marker covers fixtures/grvt/rest/ only. Recorded GRVT answers never go here.
