@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use fbc_book::{BookError, Books, L2Book};
 use fbc_core::{
     AccountKey, AckModel, Aggressor, AmendCaps, AmendQty, AssetSym, BookId, BookSide,
-    CancelOnDisconnect, CancelReason, Channel, ClientIdFormat, ClientOrderId, ConnKey, Envelope,
-    FeeBook, FeeKey, Feed, FeedHealth, FillSource, InstrumentId, Liquidity, Lots, MdEvent, MonoNs,
-    NotAmendable, Side, SpecTable, StpScope, TerminalHint, Ticks, TifTag, VenueFeeSign,
-    VenueOrderId, WallNs, encode_cid,
+    CancelOnDisconnect, CancelReason, Channel, ClientIdFormat, ClientOrderId, ConnKey,
+    DeadManTimer, Envelope, FeeBook, FeeKey, Feed, FeedHealth, FillSource, InstrumentId, Liquidity,
+    Lots, MdEvent, MonoNs, NotAmendable, Side, SpecTable, StpScope, TerminalHint, Ticks, TifTag,
+    VenueFeeSign, VenueOrderId, WallNs, encode_cid,
 };
 
 use crate::config::{SimConfig, SimLatency};
@@ -352,11 +352,13 @@ impl Item {
 ///   it for the length the refresh names and each later one restarts it so; unrefreshed for that
 ///   long it lapses, after every command that arrived by then and before anything stamped after
 ///   it, and the venue cancels every order SimVenue holds on that instrument (`Venue`), and none
-///   on another. A close alone cancels nothing there. A protection command the venue does not
+///   on another. Where the venue keeps one timer for the whole account (decision 0196), a refresh
+///   sets that one, and its lapse cancels every order SimVenue holds, on every instrument. A
+///   close alone cancels nothing on either. A protection command the venue does not
 ///   take (an arm or a disarm on a dead-man venue among them), or a refresh on a venue with no
-///   dead-man timer or for a length outside its range, is refused (`no_protection`). Injected
-///   public orders are outside this simulated account and never end on its protection;
-///   same-account placements from another connection enter through
+///   dead-man timer, of a timer of the other scope or for a length outside its range, is refused
+///   (`no_protection`). Injected public orders are outside this simulated account and never end on
+///   its protection; same-account placements from another connection enter through
 ///   [`SimEngine::on_other_order_frame`].
 #[derive(Clone, Debug)]
 pub struct SimEngine {
@@ -391,7 +393,7 @@ pub struct SimEngine {
     settles: BTreeMap<(MonoNs, u64), Settle>,
     /// How many second phases were scheduled.
     settled: u64,
-    /// What the stood-in venue cancels when the simulated stream closes, or when an instrument's
+    /// What the stood-in venue cancels when the simulated stream closes, or when a
     /// dead-man timer lapses.
     cancel_on_disconnect: CancelOnDisconnect,
     /// Whether the simulated stream is open.
@@ -400,8 +402,9 @@ pub struct SimEngine {
     protected: bool,
     /// The command currently acting came from another connection of this account.
     placing_other: bool,
-    /// When each instrument's dead-man timer lapses, while it runs (decision 0182).
-    dead_man: BTreeMap<InstrumentId, At>,
+    /// When each dead-man timer, an instrument's or the account's, lapses, while it runs
+    /// (decisions 0182 and 0196).
+    dead_man: BTreeMap<DeadManTimer, At>,
     /// Public size a level lost to trades printed at it, and to injected orders withdrawn from
     /// it, since it last changed, by (instrument, bid side, price).
     traded: BTreeMap<(InstrumentId, bool, Ticks), Lots>,
@@ -586,20 +589,20 @@ impl SimEngine {
                     self.settle(s, At { mono, wall });
                     self.placing_other = false;
                 }
-            } else if let Some((inst, due)) = lapsing {
-                self.lapse(inst, due);
+            } else if let Some((timer, due)) = lapsing {
+                self.lapse(timer, due);
             }
         }
     }
 
-    /// The dead-man timer that lapses first, and when: the instrument's, the lowest first at one
+    /// The dead-man timer that lapses first, and when: the lowest instrument's first at one
     /// instant.
-    fn lapsing(&self) -> Option<(InstrumentId, At)> {
+    fn lapsing(&self) -> Option<(DeadManTimer, At)> {
         let first = self
             .dead_man
             .iter()
-            .min_by_key(|(inst, due)| (due.mono, **inst));
-        first.map(|(inst, due)| (*inst, *due))
+            .min_by_key(|(timer, due)| (due.mono, **timer));
+        first.map(|(timer, due)| (*timer, *due))
     }
 
     /// The earliest instant at which [`advance`](SimEngine::advance) would act: a command
@@ -783,7 +786,7 @@ impl SimEngine {
             Command::Query(q) => self.query(q, at),
             Command::Resync { sent, req } => self.resync(sent.wall, req, at),
             Command::Protect(head, on) => self.protect(head.rpc, on, at),
-            Command::Refresh(head, inst, ttl) => self.refresh(head.rpc, inst, ttl, at),
+            Command::Refresh(head, timer, ttl) => self.refresh(head.rpc, timer, ttl, at),
         }
     }
 
@@ -822,14 +825,16 @@ impl SimEngine {
         self.answer(at, reply);
     }
 
-    /// Starts or restarts `inst`'s dead-man timer for `ttl`, as request `rpc` (decision 0182
-    /// item 1): refused on a venue with no dead-man timer or for a length outside its range.
-    fn refresh(&mut self, rpc: u64, inst: InstrumentId, ttl: Duration, at: At) {
+    /// Starts or restarts the dead-man timer `timer` for `ttl`, as request `rpc` (decision 0182
+    /// item 1): refused on a venue with no such timer or for a length outside its range.
+    fn refresh(&mut self, rpc: u64, timer: DeadManTimer, ttl: Duration, at: At) {
         let reply = match self.cancel_on_disconnect {
-            CancelOnDisconnect::DeadMan { min_ttl, max_ttl }
-                if (min_ttl..=max_ttl).contains(&ttl) =>
-            {
-                self.dead_man.insert(inst, due(at, ttl));
+            CancelOnDisconnect::DeadMan {
+                scope,
+                min_ttl,
+                max_ttl,
+            } if timer.scope() == scope && (min_ttl..=max_ttl).contains(&ttl) => {
+                self.dead_man.insert(timer, due(at, ttl));
                 Reply::Done { rpc }
             }
             _ => Reply::Rejected {
@@ -840,12 +845,12 @@ impl SimEngine {
         self.answer(at, reply);
     }
 
-    /// `inst`'s dead-man timer lapsed at `at`: the venue cancels every order SimVenue holds on
-    /// that instrument, and none on another.
-    fn lapse(&mut self, inst: InstrumentId, at: At) {
-        self.dead_man.remove(&inst);
+    /// The dead-man timer `timer` lapsed at `at`: the venue cancels every order SimVenue holds on
+    /// its instrument, and none on another, or, where it is the account's, every order it holds.
+    fn lapse(&mut self, timer: DeadManTimer, at: At) {
+        self.dead_man.remove(&timer);
         let state = SimState::Canceled(CancelReason::Venue);
-        self.end_all(at, state, |order| order.inst == inst);
+        self.end_all(at, state, |order| timer.covers(order.inst));
     }
 
     /// Ends, as `state`, every resting order SimVenue placed that `covered` takes, and every

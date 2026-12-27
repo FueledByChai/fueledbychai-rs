@@ -1281,6 +1281,7 @@ impl Run {
             account_wide_cod_authority: None,
             dead_man: None,
             dead_man_authority: None,
+            dead_man_lease: None,
             rpc_ids: self.rpc_ids.clone(),
             ns: fbc_core::Namespace::new(self.t().namespace),
             specs: self.specs.clone(),

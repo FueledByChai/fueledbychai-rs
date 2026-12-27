@@ -12,13 +12,13 @@ use fbc_conformance::toy::{
 };
 use fbc_core::{
     AccountKey, AmendOrder, AmendRef, AmendWire, CancelOrder, CancelRef, CancelScope, CancelWire,
-    Channel, CidMint, ClientOrderId, CtxCall, DecodeError, Effect, Effects, EncodeCtx,
-    EncodeReceipt, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpMethod, HttpRequest, HttpTag,
-    Inbound, InboundSpans, InstrumentId, Lots, MonoNs, NamespaceLease, NewOrder, NonceBlock,
-    NotSentReason, OpKind, OrderCaps, OrderKind, OrderRef, OrderSigner, PathEdge, PathMark,
-    PathRecorder, PathStage, PathStamps, PlaceWire, QueryOrder, RateCharge, RawFrame, RefKind,
-    RpcCall, RpcId, Side, Sig, SignError, StreamId, SubmitOutcome, TagSet, Ticks, TifTag, TimerTag,
-    TrafficClass, VenueCommand, VenueMeta, VenueOrderId, Via, WallNs, WireSlice, WireUrl,
+    Channel, CidMint, ClientOrderId, CtxCall, DeadManTimer, DecodeError, Effect, Effects,
+    EncodeCtx, EncodeReceipt, ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpMethod, HttpRequest,
+    HttpTag, Inbound, InboundSpans, InstrumentId, Lots, MonoNs, NamespaceLease, NewOrder,
+    NonceBlock, NotSentReason, OpKind, OrderCaps, OrderKind, OrderRef, OrderSigner, PathEdge,
+    PathMark, PathRecorder, PathStage, PathStamps, PlaceWire, QueryOrder, RateCharge, RawFrame,
+    RefKind, RpcCall, RpcId, Side, Sig, SignError, StreamId, SubmitOutcome, TagSet, Ticks, TifTag,
+    TimerTag, TrafficClass, VenueCommand, VenueMeta, VenueOrderId, Via, WallNs, WireSlice, WireUrl,
     encode_cid,
 };
 
@@ -384,7 +384,7 @@ fn every_command_kind_encodes_through_the_toy_with_a_fixed_encode_ctx() {
     for undeclared in [
         VenueCommand::CancelAll(CancelScope::Account),
         VenueCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         },
     ] {
@@ -894,7 +894,8 @@ fn outside_encode_the_toy_signs_nothing_refuses_an_unknown_kind_and_times_a_requ
 
 /// A refresh of `inst`'s dead-man timer for `ttl`.
 fn refresh(inst: InstrumentId, ttl: std::time::Duration) -> VenueCommand {
-    VenueCommand::RefreshDeadMan { inst, ttl }
+    let timer = DeadManTimer::Instrument(inst);
+    VenueCommand::RefreshDeadMan { timer, ttl }
 }
 
 /// The toy's dead-man form writes each refresh as one safety frame carrying its request and
@@ -922,7 +923,11 @@ fn the_dead_man_form_refreshes_each_market_takes_no_arm_and_writes_the_rest_as_t
         let encoded = encode_on(&mut codec, &cmd, &ctx());
         assert!(encoded.result.is_ok(), "{cmd:?}: {:?}", encoded.result);
         assert_eq!(encoded.text(), golden);
-        let VenueCommand::RefreshDeadMan { inst, .. } = cmd else {
+        let VenueCommand::RefreshDeadMan {
+            timer: DeadManTimer::Instrument(inst),
+            ..
+        } = cmd
+        else {
             unreachable!()
         };
         let [
@@ -977,6 +982,14 @@ fn the_dead_man_form_refreshes_each_market_takes_no_arm_and_writes_the_rest_as_t
             NotSentReason::Unencodable,
         ),
         (refresh(unlisted, min), NotSentReason::Unencodable),
+        // It has no timer for the whole account (decision 0196).
+        (
+            VenueCommand::RefreshDeadMan {
+                timer: DeadManTimer::Account,
+                ttl: min,
+            },
+            NotSentReason::Unsupported,
+        ),
         (
             VenueCommand::ArmCancelOnDisconnect(true),
             NotSentReason::Unsupported,
@@ -998,6 +1011,63 @@ fn the_dead_man_form_refreshes_each_market_takes_no_arm_and_writes_the_rest_as_t
         let encoded = encode_on(&mut ToyExec::dead_man(Box::new(ToySigner)), &cmd, &ctx());
         assert!(encoded.result.is_ok(), "{cmd:?}: {:?}", encoded.result);
         assert_eq!(encoded.text(), golden, "{cmd:?}");
+    }
+}
+
+/// The toy's account-wide dead-man form (decision 0196) writes a refresh of the account's timer
+/// as one safety frame naming the account, charged one control unit on no instrument, at each
+/// end of the declared range; it refuses a length outside it, or no whole number of
+/// milliseconds, `Unencodable`, and an instrument's refresh, whatever its length, an arm and a
+/// disarm `Unsupported`; every other command it writes byte for byte as the toy does.
+#[test]
+fn the_account_wide_dead_man_form_refreshes_the_account_alone() {
+    let (min, max) = (toy::DEAD_MAN_MIN_TTL, toy::DEAD_MAN_MAX_TTL);
+    let encoded = |cmd: &VenueCommand| {
+        let mut codec = ToyExec::account_dead_man(Box::new(ToySigner));
+        encode_on(&mut codec, cmd, &ctx())
+    };
+    let account = |ttl| VenueCommand::RefreshDeadMan {
+        timer: DeadManTimer::Account,
+        ttl,
+    };
+    for (ttl, golden) in [
+        (min, "deadman|rpc=11|scope=account|ttl=5000"),
+        (max, "deadman|rpc=11|scope=account|ttl=900000"),
+    ] {
+        let sent = encoded(&account(ttl));
+        assert!(sent.result.is_ok(), "{:?}", sent.result);
+        assert_eq!(sent.text(), golden);
+        let [Effect::Send { class, charge, .. }] = sent.fx.as_slice() else {
+            panic!("{:?}", sent.fx);
+        };
+        assert_eq!(*class, TrafficClass::Safety);
+        assert_eq!(*charge, RateCharge::one(OpKind::Control, None));
+    }
+    let short = std::time::Duration::from_nanos(1);
+    for (cmd, why) in [
+        (account(min - short), NotSentReason::Unencodable),
+        (account(max + short), NotSentReason::Unencodable),
+        (account(min + short), NotSentReason::Unencodable),
+        (refresh(INST_A, min), NotSentReason::Unsupported),
+        (refresh(INST_A, min - short), NotSentReason::Unsupported),
+        (
+            VenueCommand::ArmCancelOnDisconnect(true),
+            NotSentReason::Unsupported,
+        ),
+        (
+            VenueCommand::ArmCancelOnDisconnect(false),
+            NotSentReason::Unsupported,
+        ),
+    ] {
+        let refused = encoded(&cmd);
+        assert_eq!(refused.result, Err(why), "{cmd:?}");
+        assert!(refused.fx.is_empty(), "{cmd:?}");
+    }
+    for (cmd, golden) in sent() {
+        if matches!(cmd, VenueCommand::ArmCancelOnDisconnect(_)) {
+            continue;
+        }
+        assert_eq!(encoded(&cmd).text(), golden, "{cmd:?}");
     }
 }
 

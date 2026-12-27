@@ -40,12 +40,13 @@ pub enum EndCause {
     /// The connection was let go before the venue's order-entry lifetime (decision 0160).
     Rotation,
     /// What the epoch owes before it places failed: its cancel-on-disconnect arm (decision 0058)
-    /// or, behind a dead-man timer, which takes no arm, a market's first refresh on it (decision
+    /// or, behind a dead-man timer, which takes no arm, a timer's first refresh on it (decision
     /// 0182 item 4), rejected, unanswered by its deadline, or not sent, the codec or the rate
     /// limits refusing it.
     ArmFailed,
-    /// The protection a market's dead-man timer was given on the epoch ended: no refresh of it
-    /// was accepted in time (decision 0182 item 9). The venue cancels that market's orders.
+    /// The protection a dead-man timer was given on the epoch ended: no refresh of it was accepted
+    /// in time (decision 0182 item 9). The venue cancels its market's orders, or, where the timer
+    /// is the account's, all of them (decision 0196).
     DeadManLapsed,
     /// A resync did not end within the consumer's deadline: the epoch's own, or with `on_demand`
     /// one the consumer asked for (decision 0171 item 6).
@@ -86,7 +87,7 @@ impl fmt::Display for EndCause {
             EndCause::ArmFailed => {
                 "the cancel-on-disconnect arm or a first dead-man refresh failed"
             }
-            EndCause::DeadManLapsed => "a market's dead-man protection ended",
+            EndCause::DeadManLapsed => "a dead-man timer's protection ended",
             EndCause::ResyncDeadline { on_demand: false } => {
                 "its resync did not end within the deadline"
             }
@@ -226,7 +227,7 @@ mod tests {
                 "nothing was heard within the silence window",
                 "the session let it go before the venue's connection lifetime",
                 "the cancel-on-disconnect arm or a first dead-man refresh failed",
-                "a market's dead-man protection ended",
+                "a dead-man timer's protection ended",
                 "its resync did not end within the deadline",
                 "an on-demand resync did not end within the deadline",
                 "the rate limits had no room for its first frames",

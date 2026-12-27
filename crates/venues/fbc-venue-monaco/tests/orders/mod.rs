@@ -126,7 +126,7 @@ pub fn each_command() -> [VenueCommand; 4] {
 
 pub fn dead_man(inst: InstrumentId, ms: u64) -> VenueCommand {
     VenueCommand::RefreshDeadMan {
-        inst,
+        timer: fbc_core::DeadManTimer::Instrument(inst),
         ttl: std::time::Duration::from_millis(ms),
     }
 }

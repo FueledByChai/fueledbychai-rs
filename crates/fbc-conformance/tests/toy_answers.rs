@@ -14,12 +14,13 @@ use fbc_conformance::toy::{
 };
 use fbc_core::{
     AccountKey, AckLevel, CancelOrder, CancelReason, Channel, CidMatch, CidMint, ClientOrderId,
-    ConnState, DecodeError, Effect, Effects, EncodeCtx, ExchNs, ExchTsKind, ExecCodec, ExecEvent,
-    ExecSink, HttpFailure, HttpResponse, HttpTag, IdError, Inbound, InboundSpans, ItemRef, Lots,
-    MonoNs, NamespaceLease, NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind, OrderRef,
-    PathStamps, PxExact, QueryOrder, RateCharge, RawFrame, Reject, RejectKind, RpcCall, RpcId,
-    Side, SignedLots, SubmitOutcome, Ticks, TifTag, TrafficClass, VenueCommand, VenueMeta,
-    VenueOrderId, VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl, encode_cid,
+    ConnState, DeadManTimer, DecodeError, Effect, Effects, EncodeCtx, ExchNs, ExchTsKind,
+    ExecCodec, ExecEvent, ExecSink, HttpFailure, HttpResponse, HttpTag, IdError, Inbound,
+    InboundSpans, ItemRef, Lots, MonoNs, NamespaceLease, NewOrder, NonceBlock, NotSentReason,
+    OpKind, OrderKind, OrderRef, PathStamps, PxExact, QueryOrder, RateCharge, RawFrame, Reject,
+    RejectKind, RpcCall, RpcId, Side, SignedLots, SubmitOutcome, Ticks, TifTag, TrafficClass,
+    VenueCommand, VenueMeta, VenueOrderId, VenueOrderSnapshot, VenueOrderState, WallNs, WireUrl,
+    encode_cid,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -497,12 +498,24 @@ fn a_dead_man_refresh_is_answered_by_its_one_item_or_is_unknown_at_its_deadline(
         codec: ToyExec::dead_man(Box::new(ToySigner)),
     };
     let ttl = toy::DEAD_MAN_MIN_TTL;
-    s.send(VenueCommand::RefreshDeadMan { inst: INST_A, ttl }, 43);
+    s.send(
+        VenueCommand::RefreshDeadMan {
+            timer: DeadManTimer::Instrument(INST_A),
+            ttl,
+        },
+        43,
+    );
     s.pushes(
         "item|rpc=43|i=0|res=ok",
         vec![none(outcome(43, item(0, None, None), accepted()))],
     );
-    s.send(VenueCommand::RefreshDeadMan { inst: INST_B, ttl }, 44);
+    s.send(
+        VenueCommand::RefreshDeadMan {
+            timer: DeadManTimer::Instrument(INST_B),
+            ttl,
+        },
+        44,
+    );
     s.pushes(
         "item|rpc=44|i=0|res=rej|code=1005",
         vec![none(outcome(
@@ -511,7 +524,13 @@ fn a_dead_man_refresh_is_answered_by_its_one_item_or_is_unknown_at_its_deadline(
             rejected("1005", RejectKind::Margin, ""),
         ))],
     );
-    s.send(VenueCommand::RefreshDeadMan { inst: INST_A, ttl }, 45);
+    s.send(
+        VenueCommand::RefreshDeadMan {
+            timer: DeadManTimer::Instrument(INST_A),
+            ttl,
+        },
+        45,
+    );
     let unknown = [none(outcome(45, None, SubmitOutcome::Unknown))];
     assert_eq!(s.timeout(45), unknown);
     s.refuses("item|rpc=45|i=0|res=ok", "rpc");
@@ -1163,7 +1182,10 @@ fn a_posted_request_that_failed_reports_what_its_failure_says() {
         placement_nonce: None,
     });
     let ttl = toy::DEAD_MAN_MIN_TTL;
-    let refresh = VenueCommand::RefreshDeadMan { inst: INST_A, ttl };
+    let refresh = VenueCommand::RefreshDeadMan {
+        timer: DeadManTimer::Instrument(INST_A),
+        ttl,
+    };
     for (failure, want) in [
         (HttpFailure::NotSent, SubmitOutcome::NotSent(Disconnected)),
         (

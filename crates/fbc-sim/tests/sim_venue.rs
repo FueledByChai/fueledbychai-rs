@@ -59,19 +59,19 @@ use fbc_core::{
     AccountKey, AckLevel, AckModel, Aggressor, AmendAck, AmendCaps, AmendOrder, AmendQty, AssetSym,
     Batch, BookId, BookSide, Bps, CancelBatch, CancelOnDisconnect, CancelOrder, CancelReason,
     CancelScope, Channel, CidMatch, CidMint, ClientIdFormat, ClientOrderId, ConnKey, ConnTopology,
-    CtxCall, DecodeError, Effect, Effects, EncodeCtx, Encoding, Envelope, ExchNs, ExchTsKind,
-    ExecCaps, ExecCodec, ExecEvent, ExecSink, Feature, FeeBook, FeeEntry, FeeKey, FeeRate,
-    FeeSource, Feed, FeedHealth, FeedSource, FillCaps, FillIdent, FillSource, FundingCaps,
-    FundingSpec, HttpFailure, HttpTag, Inbound, InboundSpans, InstrumentId, InstrumentKind,
-    InstrumentSpec, ItemRef, Liquidity, Liquidity3, Lots, MatchingCaps, MdCaps, MdEvent, MonoNs,
-    Namespace, NamespaceLease, NewOrder, NonceBlock, NonceScope, NotAmendable, NotSentReason,
-    OpKind, OrderCaps, OrderKind, OrderKindTag, OrderRef, OrderUpdate, OrderingKey, PathStamps,
-    PriceGrid, QueryOrder, RateCharge, RawFrame, Readiness, RefKind, RejectKind, RpcCall, RpcId,
-    Side, SignedLots, SizeStep, SnapshotReads, SnapshotSource, SpecTable, SpeedBump,
-    SpeedBumpScope, Stamp, StpScope, StreamId, SubmitOutcome, Support, TagSet, TerminalHint, Ticks,
-    Tif, TifTag, TimerTag, TradeCaps, TradingStatus, TrafficClass, UnderlyingId, VenueCaps,
-    VenueCommand, VenueFeeSign, VenueId, VenueMeta, VenueOrderId, VenueOrderState, WallNs,
-    dispatch,
+    CtxCall, DeadManScope, DeadManTimer, DecodeError, Effect, Effects, EncodeCtx, Encoding,
+    Envelope, ExchNs, ExchTsKind, ExecCaps, ExecCodec, ExecEvent, ExecSink, Feature, FeeBook,
+    FeeEntry, FeeKey, FeeRate, FeeSource, Feed, FeedHealth, FeedSource, FillCaps, FillIdent,
+    FillSource, FundingCaps, FundingSpec, HttpFailure, HttpTag, Inbound, InboundSpans,
+    InstrumentId, InstrumentKind, InstrumentSpec, ItemRef, Liquidity, Liquidity3, Lots,
+    MatchingCaps, MdCaps, MdEvent, MonoNs, Namespace, NamespaceLease, NewOrder, NonceBlock,
+    NonceScope, NotAmendable, NotSentReason, OpKind, OrderCaps, OrderKind, OrderKindTag, OrderRef,
+    OrderUpdate, OrderingKey, PathStamps, PriceGrid, QueryOrder, RateCharge, RawFrame, Readiness,
+    RefKind, RejectKind, RpcCall, RpcId, Side, SignedLots, SizeStep, SnapshotReads, SnapshotSource,
+    SpecTable, SpeedBump, SpeedBumpScope, Stamp, StpScope, StreamId, SubmitOutcome, Support,
+    TagSet, TerminalHint, Ticks, Tif, TifTag, TimerTag, TradeCaps, TradingStatus, TrafficClass,
+    UnderlyingId, VenueCaps, VenueCommand, VenueFeeSign, VenueId, VenueMeta, VenueOrderId,
+    VenueOrderState, WallNs, dispatch,
 };
 use fbc_sim::{
     Answer, Bracket, InjectedOrder, OrderKey, QueueConfig, QueueError, RiskRefusal, SimCodec,
@@ -2461,7 +2461,7 @@ fn dead_man() -> Venue {
 /// A refresh of `inst`'s dead-man timer for `ttl` nanoseconds (decision 0182 item 1).
 fn refresh_for(inst: InstrumentId, ttl: u64) -> VenueCommand {
     VenueCommand::RefreshDeadMan {
-        inst,
+        timer: DeadManTimer::Instrument(inst),
         ttl: Duration::from_nanos(ttl),
     }
 }
@@ -2494,6 +2494,7 @@ fn account_wide_cod() -> CancelOnDisconnect {
 /// takes no arm (decision 0182 items 1 and 2).
 fn dead_man_cod() -> CancelOnDisconnect {
     CancelOnDisconnect::DeadMan {
+        scope: DeadManScope::Instrument,
         min_ttl: Duration::from_nanos(MIN_TTL),
         max_ttl: Duration::from_nanos(TTL),
     }
@@ -2929,8 +2930,30 @@ const OTHER: InstrumentId = InstrumentId::new(3);
 /// A dead-man venue trading [`INST`] and [`OTHER`], each on a book of its own: [`INST`]'s 199 by
 /// 201 and [`OTHER`]'s 99 by 101.
 fn dead_man_on_two() -> Venue {
+    on_two(dead_man_cod())
+}
+
+/// The account-wide timer a dead-man venue of [`dead_man_cod`]'s lengths keeps (decision 0196).
+fn account_dead_man_cod() -> CancelOnDisconnect {
+    CancelOnDisconnect::DeadMan {
+        scope: DeadManScope::Account,
+        min_ttl: Duration::from_nanos(MIN_TTL),
+        max_ttl: Duration::from_nanos(TTL),
+    }
+}
+
+/// A refresh of the account's timer for `ttl` nanoseconds.
+fn refresh_account(ttl: u64) -> VenueCommand {
+    VenueCommand::RefreshDeadMan {
+        timer: DeadManTimer::Account,
+        ttl: Duration::from_nanos(ttl),
+    }
+}
+
+/// A venue protecting by `cod` that trades [`INST`] and [`OTHER`], as [`dead_man_on_two`] says.
+fn on_two(cod: CancelOnDisconnect) -> Venue {
     let mut config = config(Bracket::Optimistic, VenueFeeSign::PositiveIsCost, fees());
-    config.exec.order.cancel_on_disconnect = dead_man_cod();
+    config.exec.order.cancel_on_disconnect = cod;
     config.specs.insert(spec(OTHER, "OTHER-PERP"));
     config.books.insert(OTHER, BOOK);
     let mut v = Venue::with(config);
@@ -2997,6 +3020,112 @@ fn a_dead_man_timer_lapsing_cancels_its_own_markets_orders_and_leaves_another_ma
     assert_eq!(ended, [other], "{got:?}");
     // Each timer lapsed once: nothing more is due.
     assert_eq!(v.engine.next_due(), None);
+}
+
+#[test]
+fn an_account_wide_dead_man_timer_lapsing_cancels_every_order_of_the_account() {
+    // FBC-a9ll's done line, decision 0196: one timer for the account, restarted whole by each
+    // refresh, which cancels nothing while refreshed in time and, at its lapse, every order of
+    // the account on every instrument, those placed after its last refresh included.
+    let mut v = on_two(account_dead_man_cod());
+    let mine = v.rest(limit_on(INST, Side::Buy, 199), 1, T0);
+    let other = v.rest(limit_on(OTHER, Side::Sell, 101), 2, T0 + MS);
+    // Started on arrival at T0 + 15 ms for the whole TTL, then restarted 50 ms later, shorter.
+    v.protect(refresh_account(TTL), 3, T0 + 10 * MS);
+    let short = 2 * MIN_TTL;
+    v.protect(refresh_account(TTL), 4, T0 + 60 * MS);
+    v.protect(refresh_account(short), 5, T0 + 80 * MS);
+    let late = v.rest(limit_on(OTHER, Side::Buy, 99), 6, T0 + 86 * MS);
+    let lapse = T0 + 85 * MS + short;
+    assert_eq!(v.engine.next_due(), Some(MonoNs(lapse)));
+    v.close(lapse - 2 * MS);
+    v.tick(lapse - MS);
+    assert!(v.events().is_empty());
+    for vid in [&mine, &other, &late] {
+        assert!(v.engine.queue_position(vid).is_some());
+    }
+    v.tick(lapse + MS);
+    v.open(lapse + 2 * MS);
+    v.tick(lapse + 10 * MS);
+    let got = v.events();
+    let ended: Vec<_> = venue_canceled(&got).into_iter().map(|(v, _)| v).collect();
+    let all = [mine.clone(), other.clone(), late.clone()];
+    assert_eq!(ended, all, "{got:?}");
+    for vid in [&mine, &other, &late] {
+        assert!(v.engine.queue_position(vid).is_none());
+    }
+    // It lapsed once, and a trade through every price fills none of them.
+    assert_eq!(v.engine.next_due(), None);
+    v.trade(lapse + 11 * MS, Aggressor::Seller, 190, 20);
+    assert!(v.events().is_empty());
+}
+
+#[test]
+fn a_dead_man_venue_takes_a_refresh_of_its_own_scope_alone() {
+    // Decision 0196 item 2: the codec refuses the timer its venue lacks, `Unsupported` whatever
+    // the length, nothing written; a frame naming it anyway is refused `no_protection` and starts
+    // nothing. A refresh of the account's timer is charged on no instrument, and one for a length
+    // outside the range is `Unencodable`.
+    let account = |mono: u64| format!("refresh|rpc=9|mono={mono}|wall=0|account=1|ttl={TTL}");
+    let market = |mono: u64| {
+        let inst = INST.get();
+        format!("refresh|rpc=9|mono={mono}|wall=0|inst={inst}|ttl={TTL}")
+    };
+    for (cod, own, other, frame) in [
+        (
+            dead_man_cod(),
+            refresh(),
+            refresh_account as fn(u64) -> VenueCommand,
+            account(T0 + 10 * MS),
+        ),
+        (
+            account_dead_man_cod(),
+            refresh_account(TTL),
+            (|ttl| refresh_for(INST, ttl)) as fn(u64) -> VenueCommand,
+            market(T0 + 10 * MS),
+        ),
+    ] {
+        let mut v = on_two(cod);
+        let vid = v.rest(limit_on(INST, Side::Buy, 199), 1, T0);
+        for ttl in [TTL, TTL + 1] {
+            let sent = v.encode(&other(ttl), 2, T0);
+            assert_eq!(sent.err(), Some(NotSentReason::Unsupported), "{cod:?}");
+        }
+        let fx = v.encode(&own, 3, T0).unwrap();
+        let [Effect::Send { charge, .. }] = fx.as_slice() else {
+            panic!("{fx:?}")
+        };
+        let inst = match own {
+            VenueCommand::RefreshDeadMan {
+                timer: DeadManTimer::Instrument(inst),
+                ..
+            } => Some(inst),
+            _ => None,
+        };
+        assert_eq!(*charge, RateCharge::one(OpKind::Control, inst));
+        // A frame saying the timer is not the account's names none, and is refused whole.
+        let none = account(T0 + 10 * MS).replace("account=1", "account=0");
+        let read = v.engine.on_order_frame(none.as_bytes());
+        assert_eq!(read, Err(SimError::Malformed("account")));
+        v.engine.on_order_frame(frame.as_bytes()).unwrap();
+        v.tick(T0 + 15 * MS);
+        let got = v.events();
+        let [(_, ev)] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        let Some((9, SubmitOutcome::Rejected(r))) = outcome_of(ev) else {
+            panic!("{got:?}")
+        };
+        assert_eq!(r.venue_code.as_deref(), Some("no_protection"));
+        assert_eq!(v.engine.next_due(), None);
+        v.tick(T0 + 15 * MS + 2 * TTL);
+        assert!(v.engine.queue_position(&vid).is_some());
+    }
+    let mut v = on_two(account_dead_man_cod());
+    for ttl in [MIN_TTL - 1, TTL + 1] {
+        let sent = v.encode(&refresh_account(ttl), 2, T0);
+        assert_eq!(sent.err(), Some(NotSentReason::Unencodable), "{ttl}");
+    }
 }
 
 #[test]
@@ -3112,11 +3241,12 @@ fn a_refresh_for_a_length_its_frame_cannot_state_is_unencodable() {
     // longest timer of its own takes the longest the frame states, and one nanosecond more is
     // refused, nothing written, rather than sent as a shorter one.
     let mut v = protected(CancelOnDisconnect::DeadMan {
+        scope: DeadManScope::Instrument,
         min_ttl: Duration::from_nanos(MIN_TTL),
         max_ttl: Duration::MAX,
     });
     let longest = VenueCommand::RefreshDeadMan {
-        inst: INST,
+        timer: DeadManTimer::Instrument(INST),
         ttl: Duration::from_nanos(u64::MAX),
     };
     let fx = v.encode(&longest, 1, T0).unwrap();
@@ -3127,7 +3257,7 @@ fn a_refresh_for_a_length_its_frame_cannot_state_is_unencodable() {
     assert!(sent.ends_with(&format!("ttl={}", u64::MAX)), "{sent}");
     for over in [Duration::from_nanos(1), Duration::from_secs(1)] {
         let longer = VenueCommand::RefreshDeadMan {
-            inst: INST,
+            timer: DeadManTimer::Instrument(INST),
             ttl: Duration::from_nanos(u64::MAX) + over,
         };
         let sent = v.encode(&longer, 2, T0);

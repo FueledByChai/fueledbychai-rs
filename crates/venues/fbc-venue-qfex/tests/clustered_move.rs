@@ -272,6 +272,7 @@ fn exec_config(cfg: &VenueConfig, clock: &IngestClock) -> ExecSessionConfig {
         account_wide_cod_authority: Some(AccountWideCodAuthority::new(ACCT)),
         dead_man: None,
         dead_man_authority: None,
+        dead_man_lease: None,
         rpc_ids: RpcIds::default(),
         ns: probe_harness::NS,
         specs: specs(),

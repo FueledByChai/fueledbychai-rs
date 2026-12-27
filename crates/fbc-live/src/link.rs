@@ -130,7 +130,9 @@
 //!   order-entry connection, which is what every venue here plans.
 //! - **Unprotected orders** ([`ExecHandler::on_unprotected`], decision 0080): the orders of
 //!   ours a connection's resync showed resting from an earlier connection or run, which its
-//!   cancel-on-disconnect may not cover, are cancelled at once: a Safety cancel per order, built
+//!   cancel-on-disconnect may not cover, or which each refresh of a dead-man timer for the whole
+//!   account keeps resting with no session working them (decision 0196 item 6), are cancelled at
+//!   once: a Safety cancel per order, built
 //!   by the registry's [`Registry::cancel_many`] through each order's cancel permit, authorized
 //!   and submitted through the session's [`ExecOrders`] ([`Link::attach`]), and the request
 //!   remembered for the order ([`Link::safety_cancel_of`]). One the registry holds ended or
@@ -2903,6 +2905,7 @@ mod tests {
             account_wide_cod_authority: None,
             dead_man: None,
             dead_man_authority: None,
+            dead_man_lease: None,
             rpc_ids: RpcIds::default(),
             ns: OWN_NS,
             specs: fbc_conformance::toy::specs(),
@@ -3067,7 +3070,7 @@ mod tests {
             VenueCommand::CancelAll(CancelScope::Instrument(inst)),
             VenueCommand::ArmCancelOnDisconnect(true),
             VenueCommand::RefreshDeadMan {
-                inst: fbc_core::InstrumentId::new(1),
+                timer: fbc_core::DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
                 ttl: std::time::Duration::from_secs(30),
             },
             VenueCommand::Query(query.clone()),
@@ -3101,7 +3104,7 @@ mod tests {
             ),
             (
                 VenueCommand::RefreshDeadMan {
-                    inst: fbc_core::InstrumentId::new(1),
+                    timer: fbc_core::DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
                     ttl: std::time::Duration::from_secs(30),
                 },
                 "dead-man refresh",

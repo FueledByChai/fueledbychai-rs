@@ -317,6 +317,7 @@ async fn holds_on_server_pings(mode: &str) {
         account_wide_cod_authority: Some(AccountWideCodAuthority::new(ACCT)),
         dead_man: None,
         dead_man_authority: None,
+        dead_man_lease: None,
         rpc_ids: RpcIds::default(),
         ns: Namespace::new(7),
         specs: SpecTable::new(),

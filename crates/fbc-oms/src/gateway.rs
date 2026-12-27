@@ -16,7 +16,7 @@
 use core::time::Duration;
 
 use fbc_core::{
-    AccountKey, EncodeCtx, InstrumentId, PathStamps, QueryOrder, SubmitHandle, VenueCommand,
+    AccountKey, DeadManTimer, EncodeCtx, PathStamps, QueryOrder, SubmitHandle, VenueCommand,
 };
 
 use crate::Authorization;
@@ -31,13 +31,13 @@ pub enum ControlCommand {
     Query(QueryOrder),
     /// Ask for the account's fee rates.
     FeeQuery,
-    /// Start or restart the venue's dead-man timer on `inst` for `ttl`
+    /// Start or restart the venue's dead-man timer `timer` for `ttl`
     /// ([`VenueCommand::RefreshDeadMan`]). An order-entry session refreshes the timers it is
     /// given authority for from its own turn, and reports one a consumer submits
     /// `NotSent(Unsupported)` (decision 0182 item 7); a gateway of another kind may take it.
     RefreshDeadMan {
-        /// The instrument whose timer it sets.
-        inst: InstrumentId,
+        /// The timer it sets: an instrument's, or the account's.
+        timer: DeadManTimer,
         /// The timer's length.
         ttl: Duration,
     },
@@ -51,8 +51,8 @@ impl ControlCommand {
         match self {
             ControlCommand::Query(query) => VenueCommand::Query(query),
             ControlCommand::FeeQuery => VenueCommand::FeeQuery,
-            ControlCommand::RefreshDeadMan { inst, ttl } => {
-                VenueCommand::RefreshDeadMan { inst, ttl }
+            ControlCommand::RefreshDeadMan { timer, ttl } => {
+                VenueCommand::RefreshDeadMan { timer, ttl }
             }
             ControlCommand::ArmCancelOnDisconnect => VenueCommand::ArmCancelOnDisconnect(true),
         }
@@ -104,7 +104,7 @@ pub trait ManagedGateway: OrderGateway + Send {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fbc_core::OrderRef;
+    use fbc_core::{InstrumentId, OrderRef};
 
     use crate::common;
 
@@ -123,11 +123,11 @@ mod tests {
             (ControlCommand::FeeQuery, VenueCommand::FeeQuery),
             (
                 ControlCommand::RefreshDeadMan {
-                    inst: InstrumentId::new(3),
+                    timer: DeadManTimer::Instrument(InstrumentId::new(3)),
                     ttl: Duration::from_secs(30),
                 },
                 VenueCommand::RefreshDeadMan {
-                    inst: InstrumentId::new(3),
+                    timer: DeadManTimer::Instrument(InstrumentId::new(3)),
                     ttl: Duration::from_secs(30),
                 },
             ),

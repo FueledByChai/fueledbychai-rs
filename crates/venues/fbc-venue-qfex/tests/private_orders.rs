@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use fbc_core::{
     AccountKey, AliasTable, AmendOrder, AssetSym, CancelOrder, CancelScope, Channel, CidMint,
-    ClientOrderId, ConnKey, ConnState, Effect, Effects, EncodeCtx, EncodeReceipt, ExecCodec,
-    ExecEvent, ExecSink, FundingSpec, HttpResponse, InstrumentId, InstrumentKind,
+    ClientOrderId, ConnKey, ConnState, DeadManTimer, Effect, Effects, EncodeCtx, EncodeReceipt,
+    ExecCodec, ExecEvent, ExecSink, FundingSpec, HttpResponse, InstrumentId, InstrumentKind,
     InstrumentResolver, InstrumentSpec, LimitScope, Listing, Lots, MonoNs, Namespace,
     NamespaceLease, NewOrder, NonceBlock, NotSentReason, OpKind, OrderKind, OrderKindTag, OrderRef,
     OrderShapes, PathStamps, PriceGrid, QueryOrder, RateCharge, RawFrame, Readiness, RpcCall,
@@ -836,7 +836,7 @@ fn refusals() -> Vec<(VenueCommand, NotSentReason)> {
         (VenueCommand::ArmCancelOnDisconnect(false), Unsupported),
         (
             VenueCommand::RefreshDeadMan {
-                inst: fbc_core::InstrumentId::new(1),
+                timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
                 ttl: std::time::Duration::from_secs(30),
             },
             Unsupported,

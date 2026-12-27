@@ -24,11 +24,13 @@
 //! the host delivers its request or its answer; a venue answered in frames steps at once, as
 //! before. A venue whose protection is a dead-man timer (decision 0182) runs with the setup's
 //! settings ([`Replier::dead_man`]) and the consumer's authority for the setup's first
-//! instrument. An epoch the session ends [`EndCause::ArmFailed`] (its first refresh refused,
-//! unanswered or not sent) or [`EndCause::DeadManLapsed`] fails the check, on any connection
-//! epoch; a later refresh refused or unanswered fails nothing while one accepted after it keeps
-//! the protection from running out. A first refresh the stub withheld before the epoch took
-//! places fails the check too, at once rather than at its deadline.
+//! instrument, or for the account, its session trading that instrument, where the venue's one
+//! timer covers it (decision 0196), under an account lease in a directory of the suite's own. An
+//! epoch the session ends [`EndCause::ArmFailed`] (its first refresh refused, unanswered or not
+//! sent) or [`EndCause::DeadManLapsed`] fails the check, on any connection epoch; a later refresh
+//! refused or unanswered fails nothing while one accepted after it keeps the protection from
+//! running out. A first refresh the stub withheld before the epoch took places fails the check
+//! too, at once rather than at its deadline.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -40,9 +42,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use fbc_core::{
-    AccountKey, AccountLease, CancelOnDisconnect, ClientOrderId, ConnKey, Envelope, ExecEvent,
-    ItemRef, LimitScope, Lots, MarketLease, MonoNs, NewOrder, NonceBlock, NonceSource, OpKind,
-    OrderCaps, OrderKind, OrderKindTag, RateLimit, RpcId, Side, SignedLots, SnapshotSource,
+    AccountKey, AccountLease, CancelOnDisconnect, ClientOrderId, ConnKey, DeadManScope, Envelope,
+    ExecEvent, ItemRef, LimitScope, Lots, MarketLease, MonoNs, NewOrder, NonceBlock, NonceSource,
+    OpKind, OrderCaps, OrderKind, OrderKindTag, RateLimit, RpcId, Side, SignedLots, SnapshotSource,
     SubmitHandle, SubmitOutcome, Ticks, VenueCaps, VenueFactory, VenueOrderId, WallNs, encode_cid,
 };
 use fbc_oms::{
@@ -240,6 +242,17 @@ impl<'s> Live<'s> {
             };
             let places = Places::new(in_flight.clone(), stub);
             let heard = Heard::new(given.clone(), places.clone());
+            // Declared before the session, so its lease is given up before the directory goes.
+            let dir = LeaseDir::new("session");
+            let (venue, trades) = (self.venue.id(), [self.h.inst]);
+            let whole = matches!(
+                self.order.cancel_on_disconnect,
+                CancelOnDisconnect::DeadMan {
+                    scope: DeadManScope::Account,
+                    ..
+                }
+            );
+            let lease = whole.then(|| dir.account(venue));
             let config = ExecSessionConfig {
                 venue: self.venue,
                 cfg,
@@ -251,9 +264,14 @@ impl<'s> Live<'s> {
                 )
                 .then(|| AccountWideCodAuthority::new(ACCT)),
                 // The setup's settings, behind a dead-man timer, and the authority for the
-                // market the checks trade (decision 0182 items 3 and 12).
+                // market the checks trade (decision 0182 items 3 and 12), or for the account,
+                // with its lease (decision 0196 items 4 and 5).
                 dead_man,
-                dead_man_authority: dead_man.map(|_| DeadManAuthority::new(ACCT, [self.h.inst])),
+                dead_man_authority: dead_man.map(|_| match lease {
+                    Some(_) => DeadManAuthority::for_account(ACCT, venue, &dir.name, trades),
+                    None => DeadManAuthority::new(ACCT, trades),
+                }),
+                dead_man_lease: lease,
                 rpc_ids: RpcIds::default(),
                 ns: NAMESPACE,
                 specs: self.h.specs().clone(),
@@ -1198,12 +1216,33 @@ pub(crate) struct Oms {
     _dir: LeaseDir,
 }
 
-/// A directory of the suite's own, removed when dropped.
-struct LeaseDir(PathBuf);
+/// A directory of the suite's own for leases, removed when dropped.
+struct LeaseDir {
+    path: PathBuf,
+    /// Its name, no other's, which names the account its leases are on.
+    name: String,
+}
+
+impl LeaseDir {
+    fn new(what: &str) -> LeaseDir {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let k = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("fbc-conformance-{what}-{}-{k}", std::process::id());
+        let path = std::env::temp_dir().join(&name);
+        fs::create_dir_all(&path).expect("a directory of the suite's own");
+        LeaseDir { path, name }
+    }
+
+    /// The lease on its account on `venue`.
+    fn account(&self, venue: &str) -> AccountLease {
+        let lease = AccountLease::acquire(&self.path, venue, &self.name);
+        lease.expect("an account lease in a directory of the suite's own")
+    }
+}
 
 impl Drop for LeaseDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -1211,18 +1250,14 @@ impl Oms {
     /// The registry for `venue`'s account, armed on the harness's instrument, with room for
     /// `orders` orders.
     fn new(h: &Harness<'_>, venue: &str, order: &OrderCaps, orders: usize) -> Result<Oms, Failure> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let k = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("fbc-conformance-oms-{}-{k}", std::process::id());
-        let dir = LeaseDir(std::env::temp_dir().join(&name));
-        fs::create_dir_all(&dir.0).expect("a directory of the suite's own");
+        let dir = LeaseDir::new("oms");
         let Some(shape) = Shape::plain(order) else {
             let what = "declares no order of a kind, time in force and channel it allows";
             return Err(h.fail("OrderCaps", what));
         };
         let spec = h.specs().get(h.inst).expect("the harness's instrument");
         let symbol = spec.venue_symbol.clone();
-        let keys = LeaseKeys::new(venue, &name, order).with_market(h.inst, symbol.clone());
+        let keys = LeaseKeys::new(venue, &dir.name, order).with_market(h.inst, symbol.clone());
         let room = i64::try_from(orders).expect("a count of orders");
         let cap = h.qty.get().saturating_mul(room);
         let cap = Some(Lots::new(cap).expect("a count"));
@@ -1262,11 +1297,10 @@ impl Oms {
         };
         let resynced = reg.resync(&ladder, &ours, &snap, key);
         resynced.expect("a flat resync is taken");
-        let market = MarketLease::acquire(&dir.0, venue, &name, &symbol);
+        let market = MarketLease::acquire(&dir.path, venue, &dir.name, &symbol);
         let market = market.expect("a market lease in a directory of the suite's own");
-        let acct = AccountLease::acquire(&dir.0, venue, &name);
-        let acct = acct.expect("an account lease in a directory of the suite's own");
-        let started = reg.start(h.inst, Leases::market(market).with_account(acct));
+        let leases = Leases::market(market).with_account(dir.account(venue));
+        let started = reg.start(h.inst, leases);
         let refused = |e| h.fail("fbc-oms", format!("refused the owner's Start: {e:?}"));
         started.map_err(refused)?;
         let cids = h

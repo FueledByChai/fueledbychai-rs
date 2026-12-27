@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use fbc_core::{
     AckLevel, AmendOrder, AssetSym, CancelOnDisconnect, CancelOrder, CancelScope, Channel,
-    ChosenRef, CidMatch, ConnState, CtxCall, DecodeError, DecodeScope, Effect, Effects, EncodeCtx,
-    EncodeReceipt, ExchNs, ExchTsKind, ExecCaps, ExecCodec, ExecEvent, ExecSink, Feature, FillCaps,
-    FillEvent, FillIdent, FillOrigin, HttpFailure, HttpResponse, HttpTag, Inbound, InboundSpans,
-    InstrumentId, ItemRef, Liquidity, Liquidity3, MatchingCaps, Money, NotSentReason, OpKind,
-    OrderCaps, OrderKindTag, OrderRef, OrderUpdate, OrderingKey, PathStamps, QueryAnswer,
-    RateCharge, RawFrame, Reject, RpcCall, RpcId, SignedLots, SpecTable, StreamId, SubmitOutcome,
-    Support, TerminalReject, TifTag, TimerTag, TrafficClass, VenueCommand, VenueMeta,
-    VenueOrderSnapshot, VenueOrderState, WallNs, WireSlice, encode_cid,
+    ChosenRef, CidMatch, ConnState, CtxCall, DeadManTimer, DecodeError, DecodeScope, Effect,
+    Effects, EncodeCtx, EncodeReceipt, ExchNs, ExchTsKind, ExecCaps, ExecCodec, ExecEvent,
+    ExecSink, Feature, FillCaps, FillEvent, FillIdent, FillOrigin, HttpFailure, HttpResponse,
+    HttpTag, Inbound, InboundSpans, InstrumentId, ItemRef, Liquidity, Liquidity3, MatchingCaps,
+    Money, NotSentReason, OpKind, OrderCaps, OrderKindTag, OrderRef, OrderUpdate, OrderingKey,
+    PathStamps, QueryAnswer, RateCharge, RawFrame, Reject, RpcCall, RpcId, SignedLots, SpecTable,
+    StreamId, SubmitOutcome, Support, TerminalReject, TifTag, TimerTag, TrafficClass, VenueCommand,
+    VenueMeta, VenueOrderSnapshot, VenueOrderState, WallNs, WireSlice, encode_cid,
 };
 
 use crate::config::SimConfig;
@@ -61,10 +61,12 @@ use crate::wire::{
 /// codec writes the arm, `ArmCancelOnDisconnect(true)`, for a venue whose `cancel_on_disconnect`
 /// is `PerConnection` or `AccountWide`, and the disarm, `ArmCancelOnDisconnect(false)`, only
 /// where that protection offers one (decision 0141), each a control frame naming no instrument;
-/// for a `DeadMan` one it writes `RefreshDeadMan` instead, a control frame naming its instrument
-/// and length, a length outside the venue's range, or longer than the frame can state, refused
-/// `Unencodable` (decision 0182 items 1 and 2). Each is answered as one outcome for the whole
-/// request; it refuses them (`Unsupported`), nothing written, for any other.
+/// for a `DeadMan` one it writes `RefreshDeadMan` instead, a control frame naming its timer (an
+/// instrument, or the account where the venue's one timer covers it: decision 0196) and length, a
+/// timer of the other scope refused `Unsupported`, and a length outside the venue's range, or
+/// longer than the frame can state, `Unencodable` (decision 0182 items 1 and 2). Each is answered
+/// as one outcome for the whole request; it refuses them (`Unsupported`), nothing written, for any
+/// other.
 ///
 /// Each event is ordered as the stood-in venue's [`OrderingKey`] says (decision 0050): by the
 /// engine's sequence number, by the instant the venue acted as its timestamp or block time, or
@@ -320,19 +322,31 @@ impl SimCodec {
             {
                 (Command::Protect(head, *on), OpKind::Control, None, 1)
             }
-            // One instrument's timer, for a length within the venue's range (decision 0182
-            // item 1) that the frame can state, a `u64` of nanoseconds: never a shorter one.
-            VenueCommand::RefreshDeadMan { inst, ttl } => {
-                let CancelOnDisconnect::DeadMan { min_ttl, max_ttl } = self.cancel_on_disconnect
+            // A timer of the venue's scope, for a length within its range (decisions 0182 item 1
+            // and 0196 item 2) that the frame can state, a `u64` of nanoseconds: never a shorter
+            // one.
+            VenueCommand::RefreshDeadMan { timer, ttl } => {
+                let CancelOnDisconnect::DeadMan {
+                    scope,
+                    min_ttl,
+                    max_ttl,
+                } = self.cancel_on_disconnect
                 else {
                     return Err(Unsupported);
                 };
+                if timer.scope() != scope {
+                    return Err(Unsupported);
+                }
                 let stated = u64::try_from(ttl.as_nanos()).is_ok();
                 if !stated || !(min_ttl..=max_ttl).contains(ttl) {
                     return Err(NotSentReason::Unencodable);
                 }
-                let refresh = Command::Refresh(head, *inst, *ttl);
-                (refresh, OpKind::Control, Some(*inst), 1)
+                let inst = match timer {
+                    DeadManTimer::Instrument(inst) => Some(*inst),
+                    DeadManTimer::Account => None,
+                };
+                let refresh = Command::Refresh(head, *timer, *ttl);
+                (refresh, OpKind::Control, inst, 1)
             }
             _ => return Err(Unsupported),
         })

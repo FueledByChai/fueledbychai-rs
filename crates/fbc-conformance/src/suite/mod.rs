@@ -153,9 +153,11 @@
 //! still unmet at the watchdog fails the check naming what the session holds and what the stub
 //! has on its way. A venue whose protection is a dead-man timer (decision 0182) states the
 //! consumer's settings for it ([`Replier::dead_man`]), which each check hands the session with
-//! an authority for the first instrument. One that states none fails each check saying so, and
-//! so does one answering nothing over HTTP, a limit of this kit, which answers refreshes over
-//! HTTP alone. An epoch the session ends `ArmFailed` (its first refresh refused, unanswered or
+//! an authority for the first instrument, or, where its one timer covers the account (decision
+//! 0196), for the account, with a lease the suite takes in a directory of its own. One that states
+//! none fails each check saying so, and so does one answering nothing over HTTP, a limit of this
+//! kit, which answers refreshes over HTTP alone. An epoch the session ends `ArmFailed` (its first
+//! refresh refused, unanswered or
 //! not sent) or `DeadManLapsed`, on any connection epoch, fails the check naming that epoch; a
 //! later refresh refused or unanswered fails nothing while one accepted after it keeps the
 //! protection from running out. A first refresh the stub withheld before its epoch took places

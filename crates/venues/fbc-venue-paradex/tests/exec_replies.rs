@@ -21,10 +21,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use fbc_core::{
-    AccountKey, AckLevel, CancelOrder, CancelScope, Channel, CidMint, ClientOrderId, DecodeError,
-    ExecEvent, ExecSink, ItemRef, Lots, Namespace, NamespaceLease, NewOrder, OrderKind, OrderRef,
-    Reject, RejectKind, RpcId, Side, SubmitOutcome, TerminalHint, TerminalReject, Ticks, Tif,
-    VenueCommand, VenueMeta, VenueOrderId, WallNs, dispatch,
+    AccountKey, AckLevel, CancelOrder, CancelScope, Channel, CidMint, ClientOrderId, DeadManTimer,
+    DecodeError, ExecEvent, ExecSink, ItemRef, Lots, Namespace, NamespaceLease, NewOrder,
+    OrderKind, OrderRef, Reject, RejectKind, RpcId, Side, SubmitOutcome, TerminalHint,
+    TerminalReject, Ticks, Tif, VenueCommand, VenueMeta, VenueOrderId, WallNs, dispatch,
 };
 use fbc_venue_paradex::exec::{ParadexReplies, REJECT_CODES, ReplyRead};
 use fbc_venue_paradex::factory::caps;
@@ -818,7 +818,7 @@ fn a_command_the_encoder_refuses_is_never_held() {
         ]),
         VenueCommand::Query(query),
         VenueCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         },
         VenueCommand::FeeQuery,

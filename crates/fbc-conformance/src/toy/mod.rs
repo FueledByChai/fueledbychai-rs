@@ -51,12 +51,13 @@ use core::time::Duration;
 use fbc_core::{
     AckModel, AmendAck, AmendCaps, AmendQty, AssetSym, Batch, BookCaps, BookId, Cadence,
     CancelBatch, CancelOnDisconnect, Channel, Charset, ClientIdFormat, ConnTopology, Continuity,
-    DecodeScope, Encoding, ExecCaps, Feature, Feed, FeedSource, FillCaps, FillSource, FundingCaps,
-    FundingSpec, HttpTag, InstrumentId, InstrumentKind, InstrumentSpec, LimitScope, Lots,
-    MatchingCaps, MdCaps, Namespace, NonceScope, OpKind, OrderCaps, OrderKindTag, OrderingKey,
-    PriceGrid, QueueModelQuality, RateLimit, Readiness, RefKind, RpcId, SizeStep, SnapshotReads,
-    SnapshotSource, SpecTable, StpScope, StreamId, Support, TagSet, TifTag, TimerTag, TradeCaps,
-    TradingStatus, UnderlyingId, VenueCaps, VenueFeeSign, VenueId, WallNs, dispatch,
+    DeadManScope, DecodeScope, Encoding, ExecCaps, Feature, Feed, FeedSource, FillCaps, FillSource,
+    FundingCaps, FundingSpec, HttpTag, InstrumentId, InstrumentKind, InstrumentSpec, LimitScope,
+    Lots, MatchingCaps, MdCaps, Namespace, NonceScope, OpKind, OrderCaps, OrderKindTag,
+    OrderingKey, PriceGrid, QueueModelQuality, RateLimit, Readiness, RefKind, RpcId, SizeStep,
+    SnapshotReads, SnapshotSource, SpecTable, StpScope, StreamId, Support, TagSet, TifTag,
+    TimerTag, TradeCaps, TradingStatus, UnderlyingId, VenueCaps, VenueFeeSign, VenueId, WallNs,
+    dispatch,
 };
 use rust_decimal::Decimal;
 
@@ -180,7 +181,7 @@ pub const DEAD_MAN_MIN_TTL: Duration = Duration::from_secs(5);
 pub const DEAD_MAN_MAX_TTL: Duration = Duration::from_secs(900);
 
 /// What the toy declares in its dead-man form, for tests of a session behind a venue's dead-man
-/// timer (decision 0182): [`caps`] with a timer for each instrument of
+/// timers (decision 0182): [`caps`] with a timer for each instrument of
 /// [`DEAD_MAN_MIN_TTL`] to [`DEAD_MAN_MAX_TTL`] in place of its protection per connection. A
 /// codec built for it ([`ToyExec::dead_man`]) writes each `RefreshDeadMan` as
 /// `deadman|rpc=<n>|sym=<symbol>|ttl=<ms>`, answered as any request is, and refuses an arm or a
@@ -189,6 +190,25 @@ pub fn dead_man_caps() -> VenueCaps {
     let mut caps = caps();
     if let Some(exec) = caps.exec.as_mut() {
         exec.order.cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+            scope: DeadManScope::Instrument,
+            min_ttl: DEAD_MAN_MIN_TTL,
+            max_ttl: DEAD_MAN_MAX_TTL,
+        };
+    }
+    caps
+}
+
+/// What the toy declares in its account-wide dead-man form (decision 0196): [`dead_man_caps`]
+/// with one timer for the whole account in place of each instrument's, of the same lengths, and
+/// nonces that need only differ, since a session refuses such a timer on a venue whose nonces are
+/// per account (item 4). A codec built for it ([`ToyExec::account_dead_man`]) writes each
+/// `RefreshDeadMan` as `deadman|rpc=<n>|scope=account|ttl=<ms>`; nothing else it writes differs.
+pub fn account_dead_man_caps() -> VenueCaps {
+    let mut caps = dead_man_caps();
+    if let Some(exec) = caps.exec.as_mut() {
+        exec.order.nonce_scope = NonceScope::Random;
+        exec.order.cancel_on_disconnect = CancelOnDisconnect::DeadMan {
+            scope: DeadManScope::Account,
             min_ttl: DEAD_MAN_MIN_TTL,
             max_ttl: DEAD_MAN_MAX_TTL,
         };
@@ -197,7 +217,8 @@ pub fn dead_man_caps() -> VenueCaps {
 }
 
 /// What the toy declares of its orders in its HTTP form ([`ToyExec::orders_over_http`]), `order`
-/// being what the form it is combined with declares ([`caps`], [`dead_man_caps`]). No request
+/// being what the form it is combined with declares ([`caps`], [`dead_man_caps`],
+/// [`account_dead_man_caps`]). No request
 /// reaches the venue in a known order with another (decision 0181 item 7), so no cancel is to go
 /// before its order's acknowledgement: it declares no [`OrderCaps::cancel_before_ack`], and no
 /// cancel of it, single or in a batch, names an order by its placement nonce, a reference no

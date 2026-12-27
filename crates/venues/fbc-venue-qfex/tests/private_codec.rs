@@ -25,11 +25,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fbc_core::{
-    ConnKey, ConnState, CtxCall, DecodeError, Effect, Effects, EncodeCtx, ExecCodec, ExecEvent,
-    ExecSink, HttpFailure, HttpResponse, HttpTag, Inbound, LimitScope, MonoNs, Namespace,
-    NonceBlock, NotSentReason, OpKind, PathStamps, RateCharge, RawFrame, Readiness, RpcId, Secret,
-    Secrets, SpecTable, Stamp, StreamId, SubmitOutcome, TimerTag, TrafficClass, VenueCaps,
-    VenueCommand, VenueConfig, VenueFactory, VenueMeta, Via, WallNs, check_redactions, dispatch,
+    ConnKey, ConnState, CtxCall, DeadManTimer, DecodeError, Effect, Effects, EncodeCtx, ExecCodec,
+    ExecEvent, ExecSink, HttpFailure, HttpResponse, HttpTag, Inbound, LimitScope, MonoNs,
+    Namespace, NonceBlock, NotSentReason, OpKind, PathStamps, RateCharge, RawFrame, Readiness,
+    RpcId, Secret, Secrets, SpecTable, Stamp, StreamId, SubmitOutcome, TimerTag, TrafficClass,
+    VenueCaps, VenueCommand, VenueConfig, VenueFactory, VenueMeta, Via, WallNs, check_redactions,
+    dispatch,
 };
 use fbc_journal::{JournalReader, JournalWriter, Record, RedactionKey};
 use fbc_runtime::{RateLimiter, RateUserKey, Request, SafetyReserve};
@@ -1505,7 +1506,7 @@ fn no_session_command_is_encoded_and_the_factory_still_offers_no_order_entry() {
         VenueCommand::ArmCancelOnDisconnect(true),
         VenueCommand::ArmCancelOnDisconnect(false),
         VenueCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         },
         VenueCommand::FeeQuery,

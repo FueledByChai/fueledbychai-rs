@@ -1345,7 +1345,7 @@ mod tests {
             (
                 b.clone(),
                 ControlCommand::RefreshDeadMan {
-                    inst: fbc_core::InstrumentId::new(1),
+                    timer: fbc_core::DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
                     ttl: std::time::Duration::from_secs(30),
                 },
             ),
@@ -1360,7 +1360,7 @@ mod tests {
         assert_eq!((ran, host.passes(), host.unsubmitted()), (Ok(()), 1, 1));
         let rpc = RpcId(1);
         let refresh = VenueCommand::RefreshDeadMan {
-            inst: fbc_core::InstrumentId::new(1),
+            timer: fbc_core::DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
             ttl: std::time::Duration::from_secs(30),
         };
         let control = format!("Control({refresh:?})");
@@ -1690,7 +1690,9 @@ mod tests {
                     ladder.push_control(
                         &self.0,
                         ControlCommand::RefreshDeadMan {
-                            inst: fbc_core::InstrumentId::new(1),
+                            timer: fbc_core::DeadManTimer::Instrument(fbc_core::InstrumentId::new(
+                                1,
+                            )),
                             ttl: std::time::Duration::from_secs(30),
                         },
                     );
@@ -1729,7 +1731,7 @@ mod tests {
             (
                 orders.clone(),
                 ControlCommand::RefreshDeadMan {
-                    inst: fbc_core::InstrumentId::new(1),
+                    timer: fbc_core::DeadManTimer::Instrument(fbc_core::InstrumentId::new(1)),
                     ttl: std::time::Duration::from_secs(30),
                 },
             ),
