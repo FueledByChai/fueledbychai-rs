@@ -1,0 +1,16 @@
+[package]
+name = "fbc-venue-grvt"
+description = "GRVT venue adapter: instrument discovery from its all-instruments call; market data and order entry are not enabled yet."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+fbc-core = { path = "../../fbc-core" }
+# Names a member GRVT adds, once (decision 0186).
+log.workspace = true
+rust_decimal.workspace = true
+serde_json.workspace = true

@@ -398,7 +398,8 @@ holds two of them for one pull request. The rules after the three roles bind all
   from `Secrets` by `src/auth`), `crates/venues/fbc-venue-monaco` with its factory, discovery and
   public `/ws` codec (0180), its signer and delegated agent's sign-in (`src/sign`, `src/auth`,
   0184) and its order entry, on Monaco's testnet, or at the smallest size on its production under
-  `production_probe` (`src/exec`, 0190, 0193), `crates/fbc-live` with its link, its
+  `production_probe` (`src/exec`, 0190, 0193), `crates/venues/fbc-venue-grvt` with its
+  discovery-only factory (0194), `crates/fbc-live` with its link, its
   classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
   check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
   `src/reconcile.rs`, the samples' glue moved there, 0155) and its Exit path (`src/exit.rs`,
@@ -2597,7 +2598,35 @@ holds two of them for one pull request. The rules after the three roles bind all
     margin rule of 0190 through the kit's `two_phase_ack` among them) to
     `fixtures/monaco/private/`, and in `tests/no_leak.rs`; the named suite passes but
     `amend_ack`, `mixed_batch` and `legacy_symbols`, which its caps leave nothing to check, its live
-    checks over the stub's HTTP orders behind the dead-man timer).
+    checks over the stub's HTTP orders behind the dead-man timer), and
+    `crates/venues/fbc-venue-grvt` (discovery only so far, FBC-tw23, decision 0194: `exec: None`
+    and `Readiness::Record` caps in `src/caps.rs` citing GRVT's pages, every feed `None` or empty,
+    JSON, nanosecond timestamps, one shared connection of at most 150 subscriptions, read as per
+    connection though GRVT does not say, and no lifetime stated; the 25 ms hold on an order that is
+    not post-only declared as `SpeedBumpScope::AllButCancels`, which overstates it until FBC-xmll;
+    self-trade prevention within a sub-account (`StpScope::Account`); 500 REST requests a minute an
+    IP; its two keys in `src/config.rs`, `grvt.data_rest_url` (`https://`, or `http://` to a
+    loopback host only, then `host[:port]` and nothing more) and `grvt.rest_timeout` (whole
+    milliseconds, zero refused), each required with no default and no host in its source; `plan_md`
+    planning nothing for an empty set and refusing every feed, and a codec in `src/md.rs` that
+    decodes nothing, until FBC-asng; the Java library's ticker rule, `X/USDT` alone; and discovery
+    in `src/discover.rs` from one `POST /full/v1/all_instruments`, unpaged and asked with no
+    `is_active` filter, since GRVT does not say which statuses it keeps: a row whose `kind` is not
+    `PERPETUAL`, whose `venues` do not name `ORDERBOOK` or whose `status` is `DELISTED` left out,
+    read no further; every other one listed with its status, so that a position or an order on it
+    can still be exited or cancelled (`ACTIVE` trading, `REDUCE_ONLY` reduce-only, `MAINTENANCE`
+    and `CLOSED` cancel-only, `HALTED` and `PENDING` halted, a cautious reading; a status absent,
+    `null` or not one GRVT lists halted too, said in one WARN an answer); of each listed row,
+    whatever its status, `<base>_<quote>_Perp` the venue symbol, `instrument_hash` the native id
+    and `base_decimals` and `quote_decimals` the `SigningParams::AssetDecimals` (0125), `tick_size`
+    the exact price grid, `min_size` both the size step, which no field states, and the smallest
+    order, `min_notional` the smallest order value, `max_position_size` where stated the position
+    limit in whole steps, rounded down, zero included, the resting-order cap the lowest tier's 20,
+    and funding `Unknown`, since no page gives its cap's unit; any other field read that is missing
+    or malformed, or a zero tick, size or order value, refusing the answer by its name, as do two
+    listed rows with one name or one hash; a member beside `result` passed over and named once
+    (`src/unread.rs`, 0186); held to the hand-built `fixtures/grvt/rest/` in `tests/discover.rs`,
+    what it logs in `tests/warnings.rs`, and its factory in `tests/factory.rs`).
   - Dependency direction (design §3): `fbc-core`, `fbc-book`, `fbc-oms`, `fbc-journal` and
     `fbc-sim` never depend on a venue crate; a venue crate depends on `fbc-core` and protocol
     crates only. Nothing here depends on the private consumer. `scripts/check-deps.sh` holds
@@ -2656,6 +2685,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   (`requests/`, written by `oracle.py` with Python's standard library alone) and hand-built answers
   to them (`replies/`) in the shapes of its OpenAPI document and errors page, its README citing each
   and saying how the oracle was run.
+  `fixtures/grvt/rest/` (marked `SYNTHETIC`) holds a hand-built answer of
+  `POST /full/v1/all_instruments` in the shape GRVT's market data API page gives, every value made
+  up, its README citing each field's page and saying what each row pins.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
   balance, a stop order and the `get_order_response` that answers an order query, which no
