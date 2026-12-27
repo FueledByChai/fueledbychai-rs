@@ -1732,9 +1732,11 @@ impl<H: ExecHandler> ExecSession<H> {
         dropped.or_else(|| self.legs.reconnect_dropped(own))
     }
 
-    /// The drain begins, once (decision 0169 items 3 to 5): its bound runs from now; the
-    /// commands waiting are taken over and each reported not sent, `NotSent(Disconnected)`, with
-    /// nothing reserved or written, but the shard host's kept one, left for the host to withdraw;
+    /// The drain begins, once (decision 0169 items 3 to 5): another endpoint's attempt under way,
+    /// its login or its upgrade, is let go at once, neither told nor counted; its bound runs from
+    /// now; the commands waiting are taken over and each reported not sent,
+    /// `NotSent(Disconnected)`, with nothing reserved or written, but the shard host's kept one,
+    /// left for the host to withdraw;
     /// from then on the session takes no command and places nothing ([`Shared::stop_taking`]).
     /// Another endpoint's stream whose reconnect an input taken before the session read the call
     /// asked for, not executed since, is read no more, as one a drained input asks to reconnect
@@ -1745,6 +1747,7 @@ impl<H: ExecHandler> ExecSession<H> {
         if self.drain_run.is_some() {
             return;
         }
+        self.legs.let_go();
         let bound = *self.drain.borrow();
         let after = bound.map_or(Duration::MAX, |bound| bound.after());
         let mut run = DrainRun {

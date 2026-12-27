@@ -688,11 +688,15 @@ holds two of them for one pull request. The rules after the three roles bind all
     proxy), charged together to the limits they name, each with one connection beside the opening's,
     and sent in turn on connections never kept, no redirect followed, within the attempt's deadline,
     and its values go in that opening's handshake alone, zeroed as the attempt ends, a stop, a drain
-    or a dropped run ending it at once; one that fails opens nothing and fails the attempt once
-    under the pacing, counted (`ExecCounters::failed_logins`) and told by step, status and class
+    as it begins, before it hands anything on, or a dropped run ending it at once; one that fails
+    opens nothing and fails the attempt once under the pacing, counted
+    (`ExecCounters::failed_logins`) and told by step, status and class
     (`ExecHandler::on_login_failed`, `LoginFailure`, `LoginStep`), one the limits had no room for
     spending its attempt all the same and holding the next until they admit its opening and login
-    together, counting no refusal meanwhile, and one they never could so admit ending the session
+    together, counting no refusal meanwhile, that attempt then charged its opening and every known
+    round in one step (`RateLimiter::prepay`), so no other login takes a later round's room, each
+    round's part given back as the round is charged as it is sent and the rest as the attempt ends,
+    whatever ends it, and one they never could so admit ending the session
     (`ExecSessionError::LoginNeverFits`); nothing of it is journaled, so a replay plans and tells
     none (`tests/exec_login.rs`, the stub's login by path);
     an account-wide cancel-on-disconnect cap requires explicit authority for that account

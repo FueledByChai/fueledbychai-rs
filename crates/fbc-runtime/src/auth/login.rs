@@ -10,7 +10,9 @@
 //!
 //! Each request is charged to the rate limits as what the codec names and, since it opens a
 //! connection of its own, as one connection more, beside the opening's. A round they have no room
-//! for spends its attempt under the pacing, as any failed login does.
+//! for spends its attempt under the pacing, as any failed login does; the next is charged that
+//! login's rounds with its opening, each given back as the round is charged as it is sent
+//! ([`Prepaid`](crate::ratelimit::Prepaid)).
 
 use core::fmt;
 use std::borrow::Cow;
@@ -44,7 +46,8 @@ pub enum LoginStep {
     Cleartext,
     /// The rate limits had no room for a round's requests, each charged with the connection it
     /// opens, so none of it was sent. The attempt is spent all the same, and the next waits until
-    /// the limits admit its opening and every round up to that one together. When they never will,
+    /// the limits admit its opening and every round up to that one together, which it is then
+    /// charged at once, so no other attempt takes a later round's room. When they never will,
     /// the session ends ([`ExecSessionError::LoginNeverFits`]).
     RateBudget,
     /// A request got no whole response, for this reason. The attempt's deadline passing during it
@@ -229,7 +232,7 @@ impl Login {
         let mut plan = planned.map_err(|_| failed(LoginStep::Plan, None))?;
         loop {
             let responses = self
-                .round(connector, &plan, &attempt, &mut status, &mut asked)
+                .round(connector, &plan, &mut attempt, &mut status, &mut asked)
                 .await?;
             let next = match self.read(plan, &responses) {
                 Ok(PlanStep::Done(Ok(values))) => {
@@ -297,7 +300,7 @@ impl Login {
         &self,
         connector: &Connector,
         plan: &LoginPlan,
-        attempt: &Attempt,
+        attempt: &mut Attempt,
         status: &mut Option<u16>,
         asked: &mut Vec<Vec<Request>>,
     ) -> Result<Vec<Response<Bytes>>, LoginFailed> {
@@ -322,7 +325,8 @@ impl Login {
             requests.push((ready, *timeout, charged[0]));
         }
         let rates = &self.with.rates;
-        let charged = rates.charge(Instant::now(), attempt.key, &charge);
+        let now = Instant::now();
+        let charged = attempt.prepaid.charge(now, attempt.key, &charge);
         asked.push(charge);
         if charged.is_err() {
             let mut why = failed(LoginStep::RateBudget, *status);

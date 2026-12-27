@@ -341,6 +341,101 @@ impl Inner {
         }
         Some(ready_at)
     }
+
+    /// [`RateLimiter::room_for_login`], at `now`.
+    fn room_for_login(
+        &mut self,
+        now: Instant,
+        conn: ConnKey,
+        rounds: &[Vec<Request>],
+    ) -> Result<(), Refused> {
+        let mut before = needs(&self.limits, None, &[OPENING]);
+        let mut ready_at = self.room(now, &before, true);
+        for round in rounds {
+            // What the round needs, with what the attempt charged those buckets before it.
+            let mut whole = needs(&self.limits, Some(conn), round);
+            for need in &mut whole {
+                let same = |b: &&mut Need| (b.limit, b.key) == (need.limit, need.key);
+                match before.iter_mut().find(same) {
+                    Some(b) => {
+                        need.units += b.units;
+                        b.units = need.units;
+                    }
+                    None => before.push(*need),
+                }
+            }
+            let normal = is_normal(round);
+            let fits = self.room(now, &whole, normal);
+            ready_at = ready_at.zip(fits).map(|(a, b)| a.max(b));
+        }
+        match ready_at {
+            Some(at) if at <= now => Ok(()),
+            ready_at => Err(Refused { ready_at }),
+        }
+    }
+
+    /// Takes the charges `ahead`, made at `at`, back out of their buckets, those whose window has
+    /// not ended by `now`: the units taken from each bucket. Charges of one instant and weight in
+    /// one bucket are alike and end together, so any of them is the one.
+    fn give_back(&mut self, now: Instant, at: Instant, ahead: &[Need]) -> Vec<Need> {
+        let mut back: Vec<Need> = Vec::new();
+        for charge in ahead {
+            let Some(bucket) = self.buckets.get_mut(&(charge.limit, charge.key)) else {
+                continue;
+            };
+            bucket.expire(now, self.limits[charge.limit].per);
+            let mut log = bucket.log.iter();
+            let stands = log.position(|&(t, w)| t == at && u64::from(w) == charge.units);
+            if let Some(i) = stands {
+                bucket.log.remove(i);
+                bucket.used -= charge.units;
+                back.push(*charge);
+            }
+        }
+        back
+    }
+}
+
+/// What a login still to be sent was charged ahead of its requests ([`RateLimiter::prepay`]), a
+/// round at a time: each round's is given back as the round is charged as it is sent, and the
+/// rest as this is dropped, whatever ended the attempt that carries it. What has expired by then
+/// gives back nothing.
+#[derive(Debug)]
+pub(crate) struct Prepaid {
+    rates: RateLimiter,
+    at: Instant,
+    /// Each charge of each round, one entry a request and bucket, the next round's first.
+    rounds: VecDeque<Vec<Need>>,
+}
+
+impl Prepaid {
+    /// Charges a login's next round, `requests`, made on epoch `conn`, at `now`, what was prepaid
+    /// for it given back in the same step. The round is judged as any other
+    /// ([`RateLimiter::charge`]), but where it asks a bucket for no more than it gave back there
+    /// it is not refused for want of room, since it leaves the bucket no fuller than it was.
+    pub(crate) fn charge(
+        &mut self,
+        now: Instant,
+        conn: ConnKey,
+        requests: &[Request],
+    ) -> Result<Charged, Refused> {
+        let ahead = self.rounds.pop_front().unwrap_or_default();
+        self.rates
+            .charge_on(now, Some(conn), requests, (self.at, &ahead))
+    }
+}
+
+impl Drop for Prepaid {
+    fn drop(&mut self) {
+        let left: Vec<Need> = self.rounds.drain(..).flatten().collect();
+        // A limiter another thread left poisoned as it panicked charges nothing more.
+        if !left.is_empty()
+            && let Ok(mut inner) = self.rates.inner.lock()
+        {
+            let now = inner.at(self.at);
+            inner.give_back(now, self.at, &left);
+        }
+    }
 }
 
 /// Opening a connection, as normal traffic: not a frame on any connection.
@@ -385,7 +480,7 @@ pub struct RateLimiter {
 }
 
 /// One bucket a batch needs: the limit, the key and the units.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 struct Need {
     limit: usize,
     key: BucketKey,
@@ -508,13 +603,13 @@ impl RateLimiter {
         conn: ConnKey,
         requests: &[Request],
     ) -> Result<Charged, Refused> {
-        self.charge_on(now, Some(conn), requests)
+        self.charge_on(now, Some(conn), requests, (now, &[]))
     }
 
     /// Charges opening a connection ([`OpKind::Connect`]) at `now`, as normal traffic; no
     /// per-connection limit counts it.
     pub fn connect(&self, now: Instant) -> Result<Charged, Refused> {
-        self.charge_on(now, None, &[OPENING])
+        self.charge_on(now, None, &[OPENING], (now, &[]))
     }
 
     /// Whether opening a connection at `now` and then sending each of `rounds`, a login's, on
@@ -528,28 +623,55 @@ impl RateLimiter {
     ) -> Result<(), Refused> {
         let mut inner = self.inner.lock().expect("rate limiter poisoned");
         let now = inner.at(now);
-        let mut before = needs(&inner.limits, None, &[OPENING]);
-        let mut ready_at = inner.room(now, &before, true);
-        for round in rounds {
-            // What the round needs, with what the attempt charged those buckets before it.
-            let mut whole = needs(&inner.limits, Some(conn), round);
-            for need in &mut whole {
-                let same = |b: &&mut Need| (b.limit, b.key) == (need.limit, need.key);
-                match before.iter_mut().find(same) {
-                    Some(b) => {
-                        need.units += b.units;
-                        b.units = need.units;
-                    }
-                    None => before.push(*need),
-                }
-            }
-            let normal = is_normal(round);
-            let fits = inner.room(now, &whole, normal);
-            ready_at = ready_at.zip(fits).map(|(a, b)| a.max(b));
-        }
-        match ready_at {
-            Some(at) if at <= now => Ok(()),
-            ready_at => Err(Refused { ready_at }),
+        inner.room_for_login(now, conn, rounds)
+    }
+
+    /// Charges opening a connection at `now` and, ahead of their requests, each of `rounds`, a
+    /// login's, on epoch `conn`, in one step: all of it once it has room as
+    /// [`Self::room_for_login`] judges it, otherwise nothing, with nothing counted refused.
+    /// Other traffic finds the rounds' room taken from then on, until they are sent or what is
+    /// given drops; the opening's charge is never given back.
+    pub(crate) fn prepay(
+        &self,
+        now: Instant,
+        conn: ConnKey,
+        rounds: &[Vec<Request>],
+    ) -> Result<Prepaid, Refused> {
+        let mut inner = self.inner.lock().expect("rate limiter poisoned");
+        let now = inner.at(now);
+        inner.room_for_login(now, conn, rounds)?;
+        let Inner {
+            limits, buckets, ..
+        } = &mut *inner;
+        let mut charge = |conn, request: &Request| -> Vec<Need> {
+            let weight = request.charge.weight.get();
+            let units = u64::from(weight);
+            let charged = matches(limits, conn, request).map(|(limit, key)| {
+                let bucket = buckets.entry((limit, key)).or_default();
+                bucket.log.push_back((now, weight));
+                bucket.used += units;
+                Need { limit, key, units }
+            });
+            charged.collect()
+        };
+        charge(None, &OPENING);
+        let ahead = rounds.iter().map(|round| {
+            let charges = round.iter().flat_map(|request| charge(Some(conn), request));
+            charges.collect()
+        });
+        Ok(Prepaid {
+            at: now,
+            rounds: ahead.collect(),
+            rates: self.clone(),
+        })
+    }
+
+    /// Nothing charged ahead, for an attempt whose login waited for no room.
+    pub(crate) fn nothing_prepaid(&self) -> Prepaid {
+        Prepaid {
+            rates: self.clone(),
+            at: Instant::now(),
+            rounds: VecDeque::new(),
         }
     }
 
@@ -658,14 +780,18 @@ impl RateLimiter {
             .retain(|(_, key), _| *key != BucketKey::Connection(conn));
     }
 
+    /// Charges `requests`, in the step that first gives back `ahead`, the charges made for them
+    /// at that instant before they were sent ([`Prepaid::charge`]); none otherwise.
     fn charge_on(
         &self,
         now: Instant,
         conn: Option<ConnKey>,
         requests: &[Request],
+        (at, ahead): (Instant, &[Need]),
     ) -> Result<Charged, Refused> {
         let mut inner = self.inner.lock().expect("rate limiter poisoned");
         let now = inner.at(now);
+        let back = inner.give_back(now, at, ahead);
         let Inner {
             limits,
             reserve,
@@ -699,7 +825,11 @@ impl RateLimiter {
                 refused.add(limit.scope);
                 ready_at = ready_at.map(|at| at.max(*until));
             }
-            if bucket.used + need.units > cap {
+            let given = back
+                .iter()
+                .filter(|b| (b.limit, b.key) == (need.limit, need.key));
+            let given: u64 = given.map(|b| b.units).sum();
+            if need.units > given && bucket.used + need.units > cap {
                 refused.add(limit.scope);
                 let at = bucket.ready_at(limit.per, need.units, cap);
                 ready_at = ready_at.zip(at).map(|(a, b)| a.max(b));
@@ -996,6 +1126,120 @@ mod tests {
         assert_eq!(rates.used(t1, 1, BucketKey::Shared), 1);
         let refused = rates.counts().refused;
         assert_eq!((refused.ip, refused.account), (0, 0));
+    }
+
+    /// A limiter of `units` connections and of `units` frames a connection, each in 10 s, and what
+    /// is charged of either at an instant.
+    fn prepaying(units: u32, reserve: u8) -> (RateLimiter, impl Fn(Instant) -> [u64; 2]) {
+        let limits = [
+            limit(LimitScope::Ip, &[OpKind::Connect], units, 10),
+            limit(LimitScope::Connection, &[OpKind::Control], units, 10),
+        ];
+        let reserve = SafetyReserve::percent(reserve).unwrap();
+        let rates = RateLimiter::new(&limits, reserve).unwrap();
+        let of = rates.clone();
+        let used = move |at| {
+            let conn = of.used(at, 1, BucketKey::Connection(CONN));
+            [of.used(at, 0, BucketKey::Shared), conn]
+        };
+        (rates, used)
+    }
+
+    #[test]
+    fn a_login_prepaid_holds_its_rounds_room_and_each_is_charged_when_it_is_sent() {
+        let (rates, used) = prepaying(4, 0);
+        let round = vec![req(OpKind::Connect, None, 1, N)];
+        let rounds = [round.clone(), round.clone()];
+        // Past what the clock reads, so every charge is stamped as the test says.
+        let t0 = Instant::now() + secs(100);
+        let mut prepaid = rates.prepay(t0, CONN, &rounds).unwrap();
+        assert_eq!(used(t0), [3, 0]);
+        // Other traffic finds that room taken until its window ends, and takes what is left.
+        rates.connect(t0 + secs(1)).unwrap();
+        let refused = rates.connect(t0 + secs(2)).unwrap_err();
+        assert_eq!(refused.ready_at, Some(t0 + secs(10)));
+        // With no room for all of it nothing is charged, and nothing counted refused.
+        let none = rates.prepay(t0 + secs(2), CONN, &rounds).unwrap_err();
+        assert_eq!(none.ready_at, Some(t0 + secs(10)));
+        assert_eq!((used(t0 + secs(2)), rates.counts().refused.ip), ([4, 0], 1));
+        // The first round, sent at 4 s, is charged then, in place of what was prepaid for it.
+        prepaid.charge(t0 + secs(4), CONN, &round).unwrap();
+        assert_eq!(used(t0 + secs(4)), [4, 0]);
+        // At 12 s the rest has expired, what the second round prepaid with it, so the round gives
+        // nothing back and is charged as any other.
+        assert_eq!(used(t0 + secs(12)), [1, 0]);
+        prepaid.charge(t0 + secs(12), CONN, &round).unwrap();
+        assert_eq!(used(t0 + secs(12)), [2, 0]);
+        // A round nothing was prepaid for is too.
+        prepaid.charge(t0 + secs(12), CONN, &round).unwrap();
+        drop(prepaid);
+        assert_eq!(used(t0 + secs(12)), [3, 0]);
+    }
+
+    #[test]
+    fn what_a_login_did_not_send_is_given_back_once_and_only_while_it_stands() {
+        let (rates, used) = prepaying(9, 0);
+        let round = |weight| {
+            vec![
+                req(OpKind::Connect, None, weight, N),
+                req(OpKind::Control, None, 1, N),
+            ]
+        };
+        let rounds = [round(1), round(2), round(2)];
+        let t0 = Instant::now() + secs(100);
+        let mut prepaid = rates.prepay(t0, CONN, &rounds).unwrap();
+        assert_eq!(used(t0), [6, 3]);
+        // Another connection of the same instant, alike in all but whose it is, stays.
+        rates.connect(t0).unwrap();
+        prepaid.charge(t0, CONN, &rounds[0]).unwrap();
+        assert_eq!(used(t0), [7, 3]);
+        // The opening, the round sent and the other's stand; the two rounds unsent do not.
+        drop(prepaid);
+        assert_eq!(used(t0), [3, 1]);
+        // Each by its own weight: what stands is gone whole once the window ends.
+        let t0 = t0 + secs(11);
+        assert_eq!(used(t0), [0, 0]);
+        // Expired, or gone with their connection's buckets, they give back nothing of another's.
+        let prepaid = rates.prepay(t0, CONN, &rounds[..1]).unwrap();
+        rates.closed(CONN);
+        let later = t0 + secs(11);
+        rates.charge(later, CONN, &rounds[0]).unwrap();
+        drop(prepaid);
+        assert_eq!(used(later), [1, 1]);
+    }
+
+    #[test]
+    fn a_prepaid_round_is_refused_only_for_more_than_it_prepaid_or_a_venue_s_hold() {
+        // Normal traffic has two of four, which the opening and a round fill; the other two are
+        // the reserve's, a later round of safety traffic's or another's.
+        let (rates, used) = prepaying(4, 50);
+        let round = |weight, class| vec![req(OpKind::Connect, None, weight, class)];
+        let rounds = [round(1, N), round(1, S)];
+        let t0 = Instant::now() + secs(100);
+        let mut prepaid = rates.prepay(t0, CONN, &rounds).unwrap();
+        rates.charge(t0, CONN, &round(1, S)).unwrap();
+        prepaid.charge(t0 + secs(1), CONN, &rounds[0]).unwrap();
+        prepaid.charge(t0 + secs(1), CONN, &rounds[1]).unwrap();
+        assert_eq!(used(t0 + secs(1)), [4, 0]);
+        // One that asks for more than it prepaid is judged whole, as any other.
+        let t1 = t0 + secs(20);
+        let mut prepaid = rates.prepay(t1, CONN, &rounds[..1]).unwrap();
+        let refused = prepaid.charge(t1 + secs(1), CONN, &round(2, N));
+        assert_eq!(refused.unwrap_err().ready_at, Some(t1 + secs(10)));
+        assert_eq!((used(t1 + secs(1)), rates.counts().refused.ip), ([1, 0], 1));
+        // A venue's hold refuses the round, whatever it prepaid.
+        let t2 = t0 + secs(40);
+        let mut prepaid = rates.prepay(t2, CONN, &rounds[..1]).unwrap();
+        rates.provider_rejected(t2, CONN, Some(rounds[0][0].charge), Some(secs(30)));
+        let refused = prepaid.charge(t2, CONN, &rounds[0]).unwrap_err();
+        assert_eq!(refused.ready_at, Some(t2 + secs(30)));
+        // One whose part has expired, though nothing has looked since, gave back nothing: normal
+        // traffic's two are taken by the reserve's, and it waits as any other.
+        let t3 = t0 + secs(80);
+        let mut prepaid = rates.prepay(t3, CONN, &rounds[..1]).unwrap();
+        rates.charge(t3 + secs(5), CONN, &round(2, S)).unwrap();
+        let refused = prepaid.charge(t3 + secs(11), CONN, &rounds[0]).unwrap_err();
+        assert_eq!(refused.ready_at, Some(t3 + secs(15)));
     }
 
     #[test]
