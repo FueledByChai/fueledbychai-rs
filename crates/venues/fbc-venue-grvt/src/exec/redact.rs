@@ -5,7 +5,8 @@
 //! - every account id: the sub-account's, and a main account's, as a `builder` is;
 //! - every wallet address, whatever member holds it, a `signer` first;
 //! - every signature, and every cookie;
-//! - an error's message, where it may name any of these.
+//! - an error's message, where it may name any of these;
+//! - of a member's own name, the account's id and any address in it.
 //!
 //! What a decoder replay needs stays: every value the codec reads ([`KEPT`]). Nothing it decodes depends
 //! on a blanked byte, but for where a page starts ([`PAGE`]).
@@ -84,18 +85,32 @@ const SELECTORS: [&str; 3] = ["selector", "subs", "unsubs"];
 /// The parts of `frame` to redact, for the account of `orders`.
 pub(super) fn spans(frame: &str, orders: &GrvtOrders) -> InboundSpans {
     let mut named: Vec<Range<u32>> = Vec::new();
-    // The member a value stands under; an item of an array stands under the array's.
+    // The member a value stands under; an item of an array stands under the array's. Beneath it, the one
+    // each object or array around it stands under, in force again once what is inside that ends.
     let mut member = "";
+    let mut around = Vec::new();
     let mut at = 0;
     while let Some(token) = token(frame, at) {
         at = token.end;
         let text = &frame[token.text.clone()];
-        if token.name {
-            member = text;
-            continue;
-        }
+        let parts = match token.kind {
+            Kind::Opens => {
+                around.push(member);
+                continue;
+            }
+            Kind::Closes => {
+                member = around.pop().unwrap_or("");
+                continue;
+            }
+            // No name read here holds an account or an address, so none is changed by this.
+            Kind::Name => {
+                member = text;
+                orders.told_in(text)
+            }
+            Kind::Value => hidden(member, text, orders),
+        };
         let start = token.text.start;
-        for part in hidden(member, text, orders) {
+        for part in parts {
             named.push(place(start + part.start)..place(start + part.end));
         }
     }
@@ -136,20 +151,36 @@ fn hidden(member: &str, text: &str, orders: &GrvtOrders) -> Vec<Range<usize>> {
     }
 }
 
-/// A string, or a number or a word outside one.
+/// A string, a number or a word outside one, or where an object or an array begins or ends.
 struct Token {
     /// Where its text is, without the quotes.
     text: Range<usize>,
     end: usize,
-    /// Whether it is a member's name.
-    name: bool,
+    kind: Kind,
+}
+
+enum Kind {
+    Name,
+    Value,
+    Opens,
+    Closes,
 }
 
 /// The first token of `frame` from `at` on. A string cut short ends with the frame.
 fn token(frame: &str, at: usize) -> Option<Token> {
     let bytes = frame.as_bytes();
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.');
-    let start = at + bytes[at..].iter().position(|b| *b == b'"' || plain(*b))?;
+    let begins = |b: u8| plain(b) || matches!(b, b'"' | b'{' | b'}' | b'[' | b']');
+    let start = at + bytes[at..].iter().position(|b| begins(*b))?;
+    if let Some(kind) = match bytes[start] {
+        b'{' | b'[' => Some(Kind::Opens),
+        b'}' | b']' => Some(Kind::Closes),
+        _ => None,
+    } {
+        let end = start + 1;
+        let text = start..end;
+        return Some(Token { text, end, kind });
+    }
     let find = |from: usize, of: &dyn Fn(u8) -> bool| {
         let found = bytes[from..].iter().position(|b| of(*b));
         found.map_or(bytes.len(), |n| from + n)
@@ -159,7 +190,7 @@ fn token(frame: &str, at: usize) -> Option<Token> {
         return Some(Token {
             text: start..end,
             end,
-            name: false,
+            kind: Kind::Value,
         });
     }
     let mut close = start + 1;
@@ -175,6 +206,9 @@ fn token(frame: &str, at: usize) -> Option<Token> {
     Some(Token {
         text: start + 1..close,
         end,
-        name: bytes.get(after) == Some(&b':'),
+        kind: match bytes.get(after) {
+            Some(b':') => Kind::Name,
+            _ => Kind::Value,
+        },
     })
 }

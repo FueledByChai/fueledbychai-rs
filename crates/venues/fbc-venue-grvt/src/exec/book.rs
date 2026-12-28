@@ -17,6 +17,9 @@ use super::reply::Row;
 
 /// The most ticks between two tries at an order the reads settle nothing of.
 const LONGEST_GAP: u64 = 64;
+/// The most ticks between two searches of the histories for an order GRVT finds no more: about three
+/// hours. Each reads them from when the order was placed, which may be hundreds of pages.
+const LONGEST_SEARCH: u64 = 1_024;
 const PROVISIONAL: SubmitOutcome = SubmitOutcome::Accepted {
     ack: AckLevel::Provisional,
 };
@@ -57,6 +60,10 @@ pub(super) struct Rec {
     /// The tick it is due a read at, and how long after that the next.
     next: u64,
     gap: u64,
+    /// While it is in doubt, though GRVT gave it an id, and a read by that id found nothing: the tick
+    /// the histories are to be searched for it at, from when it was placed, and how long after that the
+    /// next.
+    search: Option<(u64, u64)>,
 }
 
 impl Rec {
@@ -72,6 +79,11 @@ impl Rec {
     /// A time no trade of it is before, when one is known.
     pub fn began(&self) -> Option<ExchNs> {
         self.placed.map(|(_, sent)| ExchNs(sent.0)).or(self.created)
+    }
+
+    /// Whether the histories are to be searched for it at `tick`.
+    fn is_sought(&self, tick: u64) -> bool {
+        self.search.is_some_and(|(at, _)| tick >= at)
     }
 
     /// The tick since which it has been due.
@@ -199,6 +211,7 @@ impl Book {
             doubt: false,
             next: 0,
             gap: 1,
+            search: None,
         });
     }
 
@@ -263,6 +276,36 @@ impl Book {
         if let Some(rec) = self.find_mut(cid, vid) {
             rec.next = tick + rec.gap;
             rec.gap = (rec.gap * 2).min(LONGEST_GAP);
+        }
+    }
+
+    /// GRVT finds nothing under `vid`, its own id of an order followed, which says nothing of how that
+    /// ended: only its history can still tell. It is searched at the next look, back to when the order was
+    /// placed, since the end may be from before every other read of it.
+    pub fn found_nothing(&mut self, vid: &VenueOrderId) {
+        let tick = self.tick;
+        if let Some(rec) = self.find_mut(None, Some(vid)) {
+            rec.search.get_or_insert((tick, 1));
+        }
+    }
+
+    /// Whether the histories are to be searched for `rec` now.
+    pub fn sought(&self, rec: &Rec) -> bool {
+        rec.is_sought(self.tick)
+    }
+
+    /// Both histories were read whole, `reach` being the earliest an order can have been placed at for
+    /// them to go back far enough. Each order they were to be searched for and that they did not end is
+    /// searched for again only after twice as long as before.
+    pub fn searched(&mut self, reach: ExchNs) {
+        let tick = self.tick;
+        for rec in self.recs.iter_mut().filter(|rec| rec.is_sought(tick)) {
+            if rec.began().is_none_or(|at| at >= reach)
+                && let Some((at, gap)) = &mut rec.search
+            {
+                *at = tick + *gap;
+                *gap = (*gap * 2).min(LONGEST_SEARCH);
+            }
         }
     }
 
@@ -444,6 +487,9 @@ impl Book {
             rec.stated = rec.stated.max(filled.get());
             rec.ended |= !open;
             rec.doubt &= !settles;
+            if !rec.doubt {
+                rec.search = None;
+            }
             if let Some((rpc, _)) = rec.placed.filter(|_| !rec.answered)
                 && let Some(verdict) = verdict(state, vid, None)
             {
@@ -464,6 +510,7 @@ impl Book {
                 doubt: !settles,
                 next: 0,
                 gap: 1,
+                search: None,
             });
         }
         if let Some(vid) = vid.filter(|_| !open) {

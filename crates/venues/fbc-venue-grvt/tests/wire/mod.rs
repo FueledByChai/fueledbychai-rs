@@ -176,6 +176,10 @@ pub struct Account {
     pub ahead: i64,
     /// The rows of one page; all of them when zero.
     pub page: usize,
+    /// `v1/order` finds only an order that is open.
+    pub finds_open_only: bool,
+    /// The order history is filtered by when each order was received, not by when it last changed.
+    pub by_creation: bool,
 }
 
 impl Account {
@@ -195,7 +199,12 @@ impl Account {
                     (!vid.is_null() && o["order_id"] == *vid)
                         || (!cid.is_null() && o["metadata"]["client_order_id"] == *cid)
                 };
-                match self.open.iter().chain(&self.orders).find(named) {
+                let ended = if self.finds_open_only {
+                    &[]
+                } else {
+                    &self.orders[..]
+                };
+                match self.open.iter().chain(ended).find(named) {
                     Some(order) => result(order.clone()),
                     None => error(1004),
                 }
@@ -220,9 +229,11 @@ impl Account {
             .parse()
             .unwrap();
         let time = |row: &Value| {
-            let at = row
-                .get("event_time")
-                .unwrap_or(&row["state"]["update_time"]);
+            let of_order = match self.by_creation {
+                true => &row["metadata"]["create_time"],
+                false => &row["state"]["update_time"],
+            };
+            let at = row.get("event_time").unwrap_or(of_order);
             at.as_str().unwrap().parse::<i64>().unwrap()
         };
         let rows: Vec<_> = rows.iter().filter(|row| time(row) >= start).collect();
