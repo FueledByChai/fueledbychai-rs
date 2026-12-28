@@ -1074,6 +1074,9 @@ fn an_undocumented_or_unreadable_answer_is_unknown_for_every_command() {
         failure(json!(2064.5), ""),
         failure(json!(-2064), ""),
         failure(Value::Null, ""),
+        // A documented refusal beside a result that is no order.
+        envelope(json!({"result": [], "error": {"code": 2010, "message": ""}})),
+        envelope(json!({"result": [], "error": {"code": 1003, "message": ""}})),
     ];
     // Said to be both done and refused.
     let done = ["create_open", "cancel", "dead_man", "order_open"];
@@ -1340,6 +1343,8 @@ fn a_late_refusal_of_a_place_ends_its_order_and_nothing_else_does() {
     };
     let mut odd = failure(2010, "");
     odd["result"] = json!([]);
+    let mut unsaid = row("REJECTED", "BELOW_MARGIN", "0.0");
+    unsaid["error"] = json!("x");
     let mut unread = failure(2010, "");
     unread["error"] = "2010".into();
     let mut of_another = reply("create_rejected");
@@ -1362,6 +1367,8 @@ fn a_late_refusal_of_a_place_ends_its_order_and_nothing_else_does() {
             torn(row("CANCELLED", "BELOW_MARGIN", "0.0")),
             vec![first, named],
         ),
+        // A refusal, beside an error that says nothing.
+        (unsaid, vec![first, second]),
         // A result, and no order to be read in it.
         (odd, vec![first, named]),
         (unread, vec![first, second]),

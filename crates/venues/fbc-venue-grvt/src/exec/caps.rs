@@ -128,8 +128,8 @@ pub fn caps() -> ExecCaps {
             realized_funding: false,
             // `fee`: "negative if maker rebate applied" [STREAMS].
             fee_sign: VenueFeeSign::PositiveIsCost,
-            // It is in the "quote asset", which no field names [STREAMS].
-            fee_asset_reported: false,
+            // `fee_currency`: "The currency of the fee paid on the trade" [STREAMS].
+            fee_asset_reported: true,
             // `trade_id`: "globally unique" [STREAMS].
             fill_id: true,
             // A subscription may send past ones first, as many as `num_snapshots` says [STREAMS];

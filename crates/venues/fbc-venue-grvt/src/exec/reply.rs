@@ -895,14 +895,16 @@ fn holds_account(message: &str) -> bool {
 }
 
 /// The object that holds `key`: `result`, or the `result` within it. The page gives the first; an
-/// answer recorded in a comment of GRVT's own SDK (`grvt_ccxt_ws.py`) has the second.
+/// answer recorded in a comment of GRVT's own SDK (`grvt_ccxt_ws.py`) has the second, whose other
+/// members are named as the envelope's are (decision 0186).
 fn holding<'a>(result: &'a Obj, key: &'static str) -> Option<&'a Obj> {
     if result.contains_key(key) {
         return Some(result);
     }
-    object(result, "result")
-        .ok()
-        .filter(|m| m.contains_key(key))
+    let within = object(result, "result").ok();
+    let within = within.filter(|m| m.contains_key(key))?;
+    note_others("the result around a result", result, &["result"]);
+    Some(within)
 }
 
 /// Whether `result` acknowledges the request: `ack` is `true`, or `"true"` as the page's examples
