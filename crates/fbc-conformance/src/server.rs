@@ -267,6 +267,13 @@ impl StubServer {
         *self.played.borrow()
     }
 
+    /// How many connections the WebSocket endpoint accepted, and how many data frames it has read
+    /// over all of them: what [`StubServer::connections`] would count, without copying a frame.
+    pub(crate) fn received(&self) -> (usize, usize) {
+        let conns = lock(&self.conns);
+        (conns.len(), conns.iter().map(|c| c.received.len()).sum())
+    }
+
     /// Every way the script failed so far, in the order reported, without waiting: a step
     /// script's one failure once it failed, and each answer a serving script failed.
     pub fn failures(&self) -> Vec<ScriptError> {
@@ -284,6 +291,15 @@ impl StubServer {
         ConnectionsView {
             conns: self.conns.clone(),
         }
+    }
+
+    /// Whether a connection's upgrade or close is on its way between the stub and the client: one
+    /// open that is not upgraded yet, or one of the first `closed`, which the stub has closed or
+    /// is closing, still open: it ends once the client has answered the close.
+    pub(crate) fn changing(&self, closed: usize) -> bool {
+        let conns = lock(&self.conns);
+        let mut conns = conns.iter().enumerate();
+        conns.any(|(i, c)| c.open && (!c.upgraded || i < closed))
     }
 
     /// The upgraded connections still open.

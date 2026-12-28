@@ -14,8 +14,9 @@
 //!   a batch's outcome per item), and an [`HttpRouter`] answers by method and [`PathPattern`]
 //!   (a prefix, or a template with variable segments), fixed or computed from the
 //!   [`HttpRequest`]. A login before an opening (decision 0195) is taken as [`StubLogin`] says:
-//!   answered with headers, refused, or never answered ([`HttpRouter::login`]). Venue crates take
-//!   this crate as a dev-dependency instead of writing servers of their own (design §6 step 12).
+//!   answered with headers, with a body or none, refused, or never answered
+//!   ([`HttpRouter::login`]). Venue crates take this crate as a dev-dependency instead of writing
+//!   servers of their own (design §6 step 12).
 //! - Scripts are typed Rust values; a text format is deferred (decision 0025).
 //! - Serving scripts (FBC-0lng, decision 0150), the second kind of [`WsScript`]: from
 //!   [`WsScript::serving`], the stub answers each data frame of every connection, several open
@@ -85,7 +86,11 @@
 //!   holds, the clock moved only once every HTTP exchange the stub accepted is over and the
 //!   session holds no request of its current epoch in flight but those the stub withholds in that
 //!   epoch, and a wait still unmet at the watchdog failing the check naming what is held
-//!   (`tests/suite_dead_man.rs`, FBC-7z00).
+//!   (`tests/suite_dead_man.rs`, FBC-7z00). One writing its orders and its refreshes in frames on
+//!   one connection says what each frame carries (decision 0199): the toy so declared passes
+//!   every order-entry check too, on either scope of timer, whenever its refreshes and its
+//!   codec's own reads come and however late a proxy delivers them or their answers, and fails as
+//!   over HTTP (`tests/suite_dead_man_frames.rs`, FBC-pid9).
 //!
 //! Not here yet: the suite's other checks, and the rest of the conformance toy venue.
 

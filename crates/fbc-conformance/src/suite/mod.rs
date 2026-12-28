@@ -155,18 +155,26 @@
 //! consumer's settings for it ([`Replier::dead_man`]), which each check hands the session with
 //! an authority for the first instrument, or, where its one timer covers the account (decision
 //! 0196), for the account, with a lease the suite takes in a directory of its own. One that states
-//! none fails each check saying so, and so does one answering nothing over HTTP, a limit of this
-//! kit, which answers refreshes over HTTP alone. An epoch the session ends `ArmFailed` (its first
-//! refresh refused, unanswered or
-//! not sent) or `DeadManLapsed`, on any connection epoch, fails the check naming that epoch; a
-//! later refresh refused or unanswered fails nothing while one accepted after it keeps the
-//! protection from running out. A first refresh the stub withheld before its epoch took places
-//! fails the check at once. Settings stated for a venue with no timer are refused by the session
-//! as it is built.
+//! none fails each check saying so, and so does one stating no way its session refreshes the
+//! timer; and so does any setup, a timer or none, stating both ways its session may carry its
+//! requests. One refreshing in frames on its order-entry connection says what each frame
+//! carries ([`Replier::in_frames`]; decision 0199): a command, a refresh, or neither, a read of
+//! the codec's own. The stub answers a refresh, and past the opening a read, as it reads it, on
+//! the connection it came on, whatever the check waits for, and counts none among the checks'
+//! commands, which it answers in order as it does any venue's; and the check moves the clock only
+//! once the stub has answered every frame it answers and the session has read those answers, a
+//! frame the session has written and the stub has not read holding the clock too, and so the
+//! stub's close of a connection until it reaches the session. An epoch the session ends
+//! `ArmFailed` (its first refresh refused, unanswered or not sent) or `DeadManLapsed`, on any
+//! connection epoch, fails the check naming that epoch; a later refresh refused or unanswered
+//! fails nothing while one accepted after it keeps the protection from running out. A first
+//! refresh the stub withheld before its epoch took places fails the check: at once where the
+//! check waits to place, and as the check ends on a reconnect, naming the connection. Settings
+//! stated for a venue with no timer are refused by the session as it is built.
 //! [`caps_truthful`] probes a dead-man venue's refreshes as it probes every other command.
 //! These checks take the venue for the program's life, as fbc-runtime's session does
-//! ([`Subject<'static>`](Subject), which the macro's factory, a constant, gives), build a runtime
-//! of their own, and so are not called from inside one.
+//! ([`Subject<'static>`](Subject), which the macro's factory, a constant, gives), build a
+//! runtime of their own, and so are not called from inside one.
 //!
 //! # The checks so far
 //!

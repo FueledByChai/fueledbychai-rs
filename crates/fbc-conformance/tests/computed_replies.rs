@@ -391,12 +391,16 @@ async fn a_chunked_request_or_an_unknown_method_token_is_refused() {
 }
 
 /// The stub takes a login (decision 0195) as its rule says for each request: answered with the
-/// headers a venue gives, refused with a status, a body and headers of its own, or held
-/// unanswered until the client gives up, one login's answer no other's.
+/// headers a venue gives, with a body or none, refused with a status, a body and headers of its
+/// own, or held unanswered until the client gives up, one login's answer no other's.
 #[tokio::test(start_paused = true)]
 async fn a_login_is_answered_with_headers_refused_or_never_answered() {
     let login = |req: &HttpRequest| match req.query.as_deref() {
         Some("never") => StubLogin::Never,
+        Some("body") => StubLogin::AnswersBody {
+            body: b"welcome".to_vec(),
+            headers: vec![("X-Account".into(), "made-up".into())],
+        },
         Some("refused") => StubLogin::Refuses {
             reply: HttpReply {
                 status: 307,
@@ -420,6 +424,10 @@ async fn a_login_is_answered_with_headers_refused_or_never_answered() {
         assert_eq!(answered.headers()["x-account"], "made-up");
         assert!(answered.body().is_empty());
     }
+    let body = call(&server, Method::POST, "/login?body", &[], b"").await;
+    assert_eq!(body.status(), StatusCode::OK);
+    assert_eq!(body.headers()["x-account"], "made-up");
+    assert_eq!(body.body().as_ref(), b"welcome");
     let refused = call(&server, Method::POST, "/login?refused", &[], b"").await;
     assert_eq!(refused.status(), StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(refused.headers()["location"], "/other");
@@ -438,7 +446,7 @@ async fn a_login_is_answered_with_headers_refused_or_never_answered() {
     }
     let waited = tokio::time::timeout(std::time::Duration::from_secs(60), never).await;
     assert!(waited.is_err());
-    assert_eq!(server.http_requests().len(), 4);
+    assert_eq!(server.http_requests().len(), 5);
 }
 
 #[test]
