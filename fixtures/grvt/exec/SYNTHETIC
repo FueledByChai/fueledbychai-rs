@@ -1,0 +1,16 @@
+Synthetic order requests and answers (decision 0009). Nothing in this directory was received from
+GRVT, sent to it, or belongs to an account.
+
+- requests/oracle.py wrote every file of requests/. Each place is signed with the synthetic key of
+  fixtures/grvt/signing/orders.tsv; fixtures/grvt/signing/SYNTHETIC says where that key comes from.
+- Every file of replies/ is one answer, hand-built in the shape GRVT publishes for that request;
+  README.md cites the source of each. The signer 0x5a5a..., the r 0x1a1a... and the s 0x2b2b... in
+  them are patterns, not an address or a signature.
+- The sub-account id 1234567890123456 and the order id 0x0d0e00000000000000000000000000a1 are made
+  up. The market is one of fixtures/grvt/rest/, its hash made up there.
+- The client id is the one fbc-core gives the first order of the made-up namespace 7 at the instant
+  1790000000123456789.
+- The nonce, prices, sizes, texts and instants are made up.
+
+This marker covers fixtures/grvt/exec/ and the two directories in it. Recorded GRVT answers never go
+here.

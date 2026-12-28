@@ -399,8 +399,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   public `/ws` codec (0180), its signer and delegated agent's sign-in (`src/sign`, `src/auth`,
   0184) and its order entry, on Monaco's testnet, or at the smallest size on its production under
   `production_probe` (`src/exec`, 0190, 0193), `crates/venues/fbc-venue-grvt` with its
-  discovery and public `/ws/full` codec (0194) and its order signer and login (`src/sign`,
-  `src/auth`, 0194, 0195), which no codec uses yet, `crates/fbc-live` with its link, its
+  discovery and public `/ws/full` codec (0194) and its order signer, login and order
+  requests (`src/sign`, `src/auth`, `src/exec`, 0194, 0195), which no codec uses yet,
+  `crates/fbc-live` with its link, its
   classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
   check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
   `src/reconcile.rs`, the samples' glue moved there, 0155) and its Exit path (`src/exit.rs`,
@@ -2757,7 +2758,37 @@ holds two of them for one pull request. The rules after the three roles bind all
     one well-formed value of each an error; no transfer, withdrawal, wallet login or key change is
     built, and the crate's docs say it cannot check that a key may only trade; held to
     `fixtures/grvt/signing/` (`tests/signing.rs`), in `tests/auth.rs`, and with no key, cookie,
-    account id, address or signature in a log line, error or printed form (`tests/no_leak.rs`)).
+    account id, address or signature in a log line, error or printed form, except a place's own
+    signature, which its frame's `Debug` shows (0006; `tests/no_leak.rs`);
+    and its order requests and what each answer means (FBC-llua, 0194, 0196, 0197, 0198), which the
+    factory declares none of until FBC-ry5q's codec drives them: `src/exec`, with `exec::caps`
+    (limit orders, good till time or IOC, post-only and reduce-only, no amend, batch or cancel-all,
+    a cancel and a query by GRVT's id or ours, a cancel before the acknowledgement, one `DeadMan`
+    timer for the account of 2 s to 300 s, `ClientIdFormat::U64`, random nonces, the snapshot
+    untrustworthy) and `exec::limits` (260 places a pair, 2,600 cancels in 10 s, the timer
+    counted with them, and 50 order reads in 10 s, tier 1's), its two required settings (`exec::FIELDS`: `grvt.order_expiry`, 30
+    days at most, and `grvt.rpc_timeout`), in no factory schema yet, and `GrvtOrders`, which turns a
+    place, a cancel, a timer refresh or an order query into one JSON-RPC frame, the sub-account and
+    the signer's address marked for redaction, or refuses it unsigned with nothing kept, a post-only
+    IOC as a flag conflict, and reads its answer into one outcome or query result: a create by its
+    order's status and only for the client id sent, one cancelled or filled ending by an order event
+    after its acceptance, a cancel's `ack` provisional and never an order's end, the timer's final;
+    refusals by code from one table (`REFUSALS`), never by a message, one that may name an account
+    withheld; an order ended by its status, its reason only saying why (`REASONS`; one not listed
+    `Venue`, or `Other` when refused), by our id where it has none of GRVT's, but for a client id
+    another active order has; `Unknown` for that and its code 2012 (an order under our client id
+    rests), for every 500, 503 and 504, for what GRVT does not document and for an answer or an end
+    that cannot be read; a place's documented refusal that comes after its timeout ending its order,
+    and no other late answer anything; 1006 holding the budget its request spent; and a 451 holding
+    back every later place and nothing else; each place encoded held until an answer refuses it, ends
+    it or gives it GRVT's id, or `heard` says GRVT has it, and, once its signed expiry and 10 s are
+    past, given by `expired` with when it was encoded and ended by `end_never_received`, cancelled by
+    the venue with nothing filled and counted apart (`never_received`), only on the codec's word that
+    the order by our id, the order history and the fill history were read whole after that and none
+    named it, and never once GRVT has named it, its own answer holding a result that names no order
+    included (`named`; 0198, `src/exec/unsettled.rs`); held to `fixtures/grvt/exec/` (`tests/exec_encode.rs`, its goldens
+    matched byte for byte, and `tests/exec_replies.rs`, through a real `RateLimiter` and an fbc-oms
+    registry's Unknown ladder and caps, `fbc-oms` a dev-dependency) and in `tests/no_leak.rs`).
   - Dependency direction (design §3): `fbc-core`, `fbc-book`, `fbc-oms`, `fbc-journal` and
     `fbc-sim` never depend on a venue crate; a venue crate depends on `fbc-core` and protocol
     crates only. Nothing here depends on the private consumer. `scripts/check-deps.sh` holds
@@ -2825,6 +2856,10 @@ holds two of them for one pull request. The rules after the three roles bind all
   `fixtures/grvt/signing/` (marked `SYNTHETIC`) holds the orders GRVT's own SDK publishes with their
   hashes and signatures under its test keys, and orders on a synthetic key written by `oracle.py`
   with Python's standard library alone, its README citing each file and saying how it was run.
+  `fixtures/grvt/exec/` (marked `SYNTHETIC`) holds the goldens of GRVT's signed order frames
+  (`requests/`, written by `oracle.py` with Python's standard library alone) and hand-built answers
+  to them (`replies/`) in the shapes of its trading API page, its README citing each and saying how
+  the oracle was run.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
   balance, a stop order and the `get_order_response` that answers an order query, which no

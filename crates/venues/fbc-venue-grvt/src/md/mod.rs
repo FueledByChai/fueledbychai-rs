@@ -120,7 +120,7 @@
 //! and its copy of each book on [`GrvtMd::book_copy`].
 
 mod book;
-mod json;
+pub(crate) mod json;
 mod line;
 mod mini;
 mod ticker;

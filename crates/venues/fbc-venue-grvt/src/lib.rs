@@ -1,5 +1,5 @@
 //! The GRVT venue adapter: its configuration, instrument discovery and public market data, and the
-//! signer and login its order entry will use, with no order entry yet (decision 0194).
+//! signer, login and requests its order entry will use, with no order entry yet (decision 0194).
 //!
 //! Its capabilities declare `exec: None` (decision 0015) and
 //! [`Readiness::Record`](fbc_core::Readiness) (decision 0194 item 9): [`Grvt`] builds no
@@ -32,6 +32,7 @@
 //! [`sign`] signs an order, and [`auth`] reads an account's credentials and plans the login that
 //! comes before each opening of the trading WebSocket (decision 0195). The factory uses neither
 //! yet: its schema lists none of [`auth::FIELDS`], and market data needs none of them.
+//! Nor does it use [`exec`], which turns each order command into its frame and reads each answer.
 //!
 //! Make the API key in GRVT with the trade permission alone. **This library cannot check that**:
 //! nothing it reads from GRVT says what a key may do, and one that may also transfer or withdraw is
@@ -42,6 +43,7 @@ pub mod auth;
 mod caps;
 mod config;
 pub mod discover;
+pub mod exec;
 mod md;
 pub mod sign;
 mod unread;

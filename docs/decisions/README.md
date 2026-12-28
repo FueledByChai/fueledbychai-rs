@@ -200,3 +200,4 @@ the old one. Cite a decision by its number. `scripts/decisions.sh new "<title>"`
 - [0195](0195-an-order-entry-connection-may-log-in-over-http-before-each-o.md) An order-entry connection may log in over HTTP before each opening, and its handshake carries what the login returned, amending 0116 — accepted
 - [0196](0196-a-dead-man-timer-may-cover-the-whole-account-refreshed-by-th.md) A dead-man timer may cover the whole account, refreshed by the one session that trades it, amending 0182 — accepted
 - [0197](0197-a-venue-that-takes-a-64-bit-client-id-gets-a-layout-and-a-se.md) A venue that takes a 64-bit client id gets a layout and a sequence floor that fit it, augmenting 0004 — accepted
+- [0198](0198-a-grvt-order-that-grvt-shows-no-trace-of-ends-once-its-signe.md) A GRVT order that GRVT shows no trace of ends once its signed expiry has passed, amending 0194 and augmenting 0005 and 0187 — accepted
