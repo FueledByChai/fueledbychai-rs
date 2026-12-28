@@ -84,7 +84,7 @@ impl Settings {
 }
 
 /// The schemes an origin may have, and why any other is refused.
-struct Schemes {
+pub(crate) struct Schemes {
     /// The one that runs over TLS.
     secure: &'static str,
     /// The one that does not, for a loopback host alone.
@@ -92,7 +92,7 @@ struct Schemes {
     refused: &'static str,
 }
 
-const HTTP: Schemes = Schemes {
+pub(crate) const HTTP: Schemes = Schemes {
     secure: "https://",
     plain: "http://",
     refused: "not an https:// origin, or an http:// origin on a loopback host",
@@ -106,7 +106,7 @@ const WS: Schemes = Schemes {
 
 /// The origin `key` holds, without a trailing slash: the secure scheme, or the plain one to a
 /// loopback host, then `host[:port]` and nothing more.
-fn origin<'a>(
+pub(crate) fn origin<'a>(
     cfg: &'a VenueConfig,
     key: &'static str,
     schemes: &Schemes,
@@ -129,7 +129,7 @@ fn origin<'a>(
 }
 
 /// The duration `key` holds: a positive whole number of milliseconds written `<n>ms`.
-fn millis(cfg: &VenueConfig, key: &'static str) -> Result<Duration, ConfigError> {
+pub(crate) fn millis(cfg: &VenueConfig, key: &'static str) -> Result<Duration, ConfigError> {
     let raw = cfg.get(key).ok_or(ConfigError::Missing(key))?;
     raw.strip_suffix("ms")
         .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))

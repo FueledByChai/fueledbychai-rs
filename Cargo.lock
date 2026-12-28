@@ -709,10 +709,13 @@ dependencies = [
  "fbc-core",
  "fbc-journal",
  "fbc-runtime",
+ "k256",
  "log",
  "rust_decimal",
  "serde_json",
+ "sha3",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

@@ -399,7 +399,8 @@ holds two of them for one pull request. The rules after the three roles bind all
   public `/ws` codec (0180), its signer and delegated agent's sign-in (`src/sign`, `src/auth`,
   0184) and its order entry, on Monaco's testnet, or at the smallest size on its production under
   `production_probe` (`src/exec`, 0190, 0193), `crates/venues/fbc-venue-grvt` with its
-  discovery and public `/ws/full` codec (0194), `crates/fbc-live` with its link, its
+  discovery and public `/ws/full` codec (0194) and its order signer and login (`src/sign`,
+  `src/auth`, 0194, 0195), which no codec uses yet, `crates/fbc-live` with its link, its
   classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
   check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
   `src/reconcile.rs`, the samples' glue moved there, 0155) and its Exit path (`src/exit.rs`,
@@ -2668,7 +2669,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     `fixtures/monaco/private/`, and in `tests/no_leak.rs`; the named suite passes but
     `amend_ack`, `mixed_batch` and `legacy_symbols`, which its caps leave nothing to check, its live
     checks over the stub's HTTP orders behind the dead-man timer), and
-    `crates/venues/fbc-venue-grvt` (discovery, FBC-tw23, and public market data, FBC-asng, decision
+    `crates/venues/fbc-venue-grvt` (discovery, FBC-tw23, public market data, FBC-asng, and the order
+    signer and login its order entry will use, FBC-z0mi, decision
     0194: `exec: None` and `Readiness::Record` caps in `src/caps.rs` citing GRVT's pages: the
     `v1.book.d` book, every level, `Capped` at its 50 ms rate, `PrevId` continuity, not windowed, no
     REST anchor, bracket-only; the `v1.mini.d` touch at its raw rate (`Cadence::Realtime`, its own
@@ -2737,7 +2739,25 @@ holds two of them for one pull request. The rules after the three roles bind all
     or malformed, or a zero tick, size or order value, refusing the answer by its name, as do two
     listed rows with one name or one hash; a member beside `result` passed over and named once
     (`src/unread.rs`, 0186); held to the hand-built `fixtures/grvt/rest/` in `tests/discover.rs`,
-    what it logs in `tests/warnings.rs`, and its factory in `tests/factory.rs`).
+    what it logs in `tests/warnings.rs`, and its factory in `tests/factory.rs`; and, both review
+    paths and used by no codec yet, its signer and its login (FBC-z0mi, 0194, 0195): `src/sign`,
+    pure, an `Order` (always a limit order of one leg) hashed as EIP-712 typed data in the form
+    GRVT's own SDK gives, under a chain id the caller names (`PRODUCTION_CHAIN_ID`, 325), the size
+    scaled by the base decimals and the price by 10^9, either refused when that is not whole, not
+    above zero or past 64 bits, never rounded, and signed with secp256k1 (`k256`) as r, s and v 27 or
+    28 by `GrvtSigner`, an expiry not after the wall time it is given or more than 30 days after it
+    refused and none rounded, the client id not among what is signed; and `src/auth`, whose
+    `Credentials::read` takes the API key, the signing key and the sub-account id from `Secrets`
+    (the id there too, so that nothing prints it) and the login's origin from `grvt.edge_url`, by
+    the REST origin's rules, none of the four in the factory's schema (`auth::FIELDS`), and gives
+    the signer, the sub-account and a `Login`, whose plan is one `POST /auth/api_key/login`, the key
+    redacted in its body, its answer read into the handshake's `Cookie: gravity=...` and
+    `X-Grvt-Account-Id`, 451 alone refused by region, 401 and 403 for the credential, any other
+    status but 200 and a body whose `status` is not `success` as other, and a 200 without exactly
+    one well-formed value of each an error; no transfer, withdrawal, wallet login or key change is
+    built, and the crate's docs say it cannot check that a key may only trade; held to
+    `fixtures/grvt/signing/` (`tests/signing.rs`), in `tests/auth.rs`, and with no key, cookie,
+    account id, address or signature in a log line, error or printed form (`tests/no_leak.rs`)).
   - Dependency direction (design §3): `fbc-core`, `fbc-book`, `fbc-oms`, `fbc-journal` and
     `fbc-sim` never depend on a venue crate; a venue crate depends on `fbc-core` and protocol
     crates only. Nothing here depends on the private consumer. `scripts/check-deps.sh` holds
@@ -2802,6 +2822,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   `SYNTHETIC`) hand-built `/ws/full` frames and answers, one per file, in the shapes GRVT's
   market-data streams page gives, its README citing each; and `fixtures/grvt/conformance/` (marked
   `SYNTHETIC`) the conformance suite's cases built from them.
+  `fixtures/grvt/signing/` (marked `SYNTHETIC`) holds the orders GRVT's own SDK publishes with their
+  hashes and signatures under its test keys, and orders on a synthetic key written by `oracle.py`
+  with Python's standard library alone, its README citing each file and saying how it was run.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
   balance, a stop order and the `get_order_response` that answers an order query, which no
