@@ -39,7 +39,7 @@ use fbc_core::{
     SubmitOutcome, VenueCommand, VenueConfig, VenueOrderSnapshot, WallNs,
 };
 use fbc_journal::{JournalReader, JournalWriter, RedactionKey, SinkConfig, journal_queue};
-use fbc_live::link::{Link, LinkHandler, Note};
+use fbc_live::link::{Link, LinkHandler, Note, OnDemand};
 use fbc_oms::{
     CancelChoice, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig, MarketCapsConfig,
     OrdState, PreTradeCaps, Registry, TerminalKind, TestnetRun,
@@ -48,7 +48,7 @@ use fbc_runtime::{
     Connector, DeadManAuthority, EndCause, ExecHandler, ExecOrders, ExecReplay, ExecReplayConfig,
     ExecSession, ExecSessionConfig, InFlight, IngestClock, Journal, LoginFailure, OnDemandResync,
     ProxyConfig, RandomNonces, Randomness, RandomnessFailed, RateLimiter, ReconnectPacing,
-    ReservedBound, ResyncDeadline, RpcIds, SafetyReserve, WallClock, WriteStall,
+    ReservedBound, ResyncDeadline, ResyncRefusal, RpcIds, SafetyReserve, WallClock, WriteStall,
 };
 use fbc_venue_grvt::Grvt as Factory;
 use fbc_venue_grvt::exec::{self, KEY_ORDER_EXPIRY, Meaning, REFUSALS, Request};
@@ -729,5 +729,56 @@ fn each_documented_refusal_reaches_the_consumer() {
             .registry()
             .resting_on(BTC, fbc_core::Side::Buy);
         assert_eq!(resting, Lots::new(0));
+    });
+}
+
+/// A list of an on-demand resync refused, for its rate or not, ends that resync and nothing else: the
+/// consumer is told, the connection and its orders stay, nothing is asked again, and the next one is
+/// applied (decision 0171 item 6).
+#[test]
+fn an_on_demand_resync_refused_fails_alone() {
+    play(HOUR, None, async |run| {
+        let (cid, rpc) = run.place();
+        run.until("accepted", |r| !r.outcomes(rpc).is_empty()).await;
+        run.settle().await;
+        // Past the looks that settle what a new connection may have missed.
+        run.advance(15).await;
+        let asked = |run: &Run| {
+            let mut link = run.link.borrow_mut();
+            link.resync(&run.orders)
+        };
+        for code in ["1002", "1006"] {
+            let reads = run.grvt().reads.len();
+            run.grvt().refusals.push_back(code);
+            asked(run).unwrap();
+            run.settle().await;
+            let state = run.link.borrow().on_demand();
+            assert!(
+                matches!(state, Some(OnDemand::Failed { .. })),
+                "{code}: {state:?}"
+            );
+            assert_eq!(run.grvt().reads.len(), reads + 2, "{code}");
+            assert_eq!(run.resyncs(), 1, "{code}");
+            assert!(run.orders.may_place(), "{code}");
+        }
+        // The budget it was refused for is held a while, and then the next is as any other.
+        let reads = run.grvt().reads.len();
+        asked(run).unwrap();
+        run.settle().await;
+        let state = run.link.borrow().on_demand();
+        assert!(matches!(state, Some(OnDemand::Unwritten)), "{state:?}");
+        assert_eq!(asked(run), Err(ResyncRefusal::RateBudget));
+        assert_eq!(run.grvt().reads.len(), reads);
+        run.advance(15).await;
+        asked(run).unwrap();
+        run.settle().await;
+        let state = run.link.borrow().on_demand();
+        assert!(
+            matches!(state, Some(OnDemand::Answered { .. })),
+            "{state:?}"
+        );
+        assert_eq!(run.resyncs(), 2);
+        assert_eq!(run.state(cid), OrdState::Open);
+        assert_eq!(run.server.connections().len(), 1);
     });
 }

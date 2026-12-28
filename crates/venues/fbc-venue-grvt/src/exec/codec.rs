@@ -49,8 +49,18 @@
 //!
 //! No page of GRVT's says that `open_orders` or `positions` is whole, that either has a limit, or how
 //! far any read lags. So the snapshot is declared untrustworthy, and an order known to rest that a list
-//! leaves out is not ended by that but read by itself. A list is refused when it may not be whole
-//! ([`reads`](super::reads)).
+//! leaves out is not ended by that but read by itself.
+//!
+//! Nor does any page say that `v1/order` finds an order that is open no more. One GRVT gave an id, and by
+//! that id finds nothing, is searched for in both histories back to a minute before it was placed, at the
+//! next look and then after twice as long each time, up to three hours ([`Book::found_nothing`]). Its row
+//! there ends it. Found nowhere it ends nothing, since GRVT named it (decisions 0194 item 5 and 0198): it
+//! is held, and counts as resting.
+//!
+//! An on-demand resync asks each of its two lists once. One refused, for its rate or anything else, fails
+//! it whole, and one never answered is left to the session's deadline (decision 0171).
+//!
+//! A list is refused when it may not be whole ([`reads`](super::reads)).
 
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -144,7 +154,7 @@ impl Sub {
 #[derive(Debug)]
 struct OnDemand {
     watermark: WallNs,
-    /// What each list was last asked under, or, after a refusal for its rate, what its timer has.
+    /// What each list was asked under.
     ids: [u32; 2],
     /// The number of its open list ([`Book::list_asked`]).
     list: u64,
@@ -159,12 +169,6 @@ impl OnDemand {
     /// Which list goes by `id`.
     fn at(&self, id: u32) -> Option<usize> {
         self.ids.iter().position(|asked| *asked == id)
-    }
-
-    /// The same, if it is not answered yet.
-    fn waits_at(&self, id: u32) -> Option<usize> {
-        let answered = [self.open.is_some(), self.positions.is_some()];
-        self.at(id).filter(|at| !answered[*at])
     }
 }
 
@@ -293,7 +297,7 @@ impl GrvtExec {
         fx: &mut Effects,
     ) -> Result<(), DecodeError> {
         note_others("a private subscription's answer", body, &ANSWER);
-        if refused(body, RateCharge::one(OpKind::Subscribe, None), fx).is_some() {
+        if refused(body, RateCharge::one(OpKind::Subscribe, None), fx) {
             self.reconnect("GRVT refused a private stream", fx);
             return Ok(());
         }
@@ -614,6 +618,9 @@ impl GrvtExec {
                         {
                             self.book.never_named(cid);
                         }
+                        if let Some(vid) = target.venue() {
+                            self.book.found_nothing(vid);
+                        }
                         reading.nothing.push(target.clone());
                     }
                     reading.answered(None)
@@ -835,6 +842,8 @@ impl GrvtExec {
             }
             Kind::Look if reading.lists => {
                 self.end_never_received(&reading, sink);
+                let reach = ExchNs(reading.from.0.saturating_add(OVERLAP_NS));
+                self.book.searched(reach);
                 self.settled = true;
             }
             Kind::Look => {}
@@ -898,7 +907,7 @@ impl GrvtExec {
         for rec in self.book.iter().filter(|rec| self.book.due(rec)) {
             let expired = expired.iter().find(|order| Some(order.cid) == rec.cid);
             let owes = self.book.owes(rec);
-            if owes || expired.is_some() {
+            if owes || expired.is_some() || self.book.sought(rec) {
                 lists = true;
                 from = rec.began().map_or(from, |at| from.min(before(at)));
             }
@@ -960,34 +969,6 @@ impl GrvtExec {
         let frame = self.orders.read(what.method(), "", None, id);
         self.send(frame, what.charge(), fx);
         id
-    }
-
-    /// A list of `resync` was refused for its rate, so it is asked again once the request timeout is
-    /// over, as one of the epoch's own is.
-    fn ask_later(&mut self, mut resync: OnDemand, at: usize, fx: &mut Effects) {
-        let id = self.next_id();
-        resync.ids[at] = id;
-        self.conn.on_demand = Some(resync);
-        fx.push(Effect::Timer {
-            tag: TimerTag(id.into()),
-            after: self.orders.rpc_timeout,
-        });
-    }
-
-    /// Asks the list at `at` of the on-demand resync again, and goes on doing so until it is answered: the
-    /// buckets may have no room for it yet, and no one says so.
-    fn ask_again(&mut self, at: usize, fx: &mut Effects) {
-        let what = &OnDemand::LISTS[at];
-        let id = self.ask_list(what, fx);
-        let list = (*what == What::Open).then(|| self.book.list_asked());
-        if let Some(resync) = &mut self.conn.on_demand {
-            resync.ids[at] = id;
-            resync.list = list.unwrap_or(resync.list);
-            fx.push(Effect::Timer {
-                tag: TimerTag(id.into()),
-                after: self.orders.rpc_timeout,
-            });
-        }
     }
 
     /// The answer to `what`, one list of the on-demand resync.
@@ -1074,14 +1055,14 @@ impl GrvtExec {
             && let Some(resync) = self.conn.on_demand.take()
         {
             let what = OnDemand::LISTS[at].clone();
-            match refused(body, what.charge(), fx) {
-                None => return self.on_demand(resync, what, body, scope, specs, sink),
-                Some(Refused::ForItsRate) => self.ask_later(resync, at, fx),
-                // The resync is left unanswered, and the session ends the epoch at its deadline.
-                Some(Refused::Otherwise) => {}
+            if !refused(body, what.charge(), fx) {
+                return self.on_demand(resync, what, body, scope, specs, sink);
             }
+            // Whatever it was refused for, and asked no more: decision 0171 items 2 and 6.
+            let watermark = resync.watermark;
+            sink.push(VenueMeta::NONE, ExecEvent::ResyncFailed { watermark });
         }
-        // The late answer of a read made again or replaced.
+        // The late answer of a read made again or replaced, or the other list's of a resync that failed.
         Ok(())
     }
 
@@ -1213,10 +1194,6 @@ impl ExecCodec for GrvtExec {
                 });
             }
             TimerTag(id) => {
-                let on_demand = self.conn.on_demand.as_ref().zip(u32::try_from(id).ok());
-                if let Some(at) = on_demand.and_then(|(resync, id)| resync.waits_at(id)) {
-                    return self.ask_again(at, fx);
-                }
                 let asked = |reading: &mut Reading| reading.asked.map(u64::from) == Some(id);
                 let Some(mut reading) = self.conn.reading.take_if(asked) else {
                     return;
@@ -1274,21 +1251,16 @@ impl ExecCodec for GrvtExec {
     }
 }
 
-/// Why GRVT refused a request.
-enum Refused {
-    ForItsRate,
-    Otherwise,
-}
-
 /// Whether `body` refuses the request it answers. One for its rate holds the budget `charge` spent.
-fn refused(body: &Obj, charge: RateCharge, fx: &mut Effects) -> Option<Refused> {
-    let error = body.get("error").filter(|error| !error.is_null())?;
+fn refused(body: &Obj, charge: RateCharge, fx: &mut Effects) -> bool {
+    let Some(error) = body.get("error").filter(|error| !error.is_null()) else {
+        return false;
+    };
     let failure = error.as_object().map(Failure::read);
-    if !failure.is_some_and(|failure| failure.limited()) {
-        return Some(Refused::Otherwise);
+    if failure.is_some_and(|failure| failure.limited()) {
+        fx.push(hold(charge));
     }
-    fx.push(hold(charge));
-    Some(Refused::ForItsRate)
+    true
 }
 
 /// How far back a history is read for what is no earlier than `at`.

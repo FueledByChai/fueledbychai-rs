@@ -2825,19 +2825,23 @@ holds two of them for one pull request. The rules after the three roles bind all
     history and the fill history, refused when a list may not be whole (a next page GRVT does not
     document, a history that does not say whether it has one, a list beside the open orders or the
     positions that holds an item, a row that cannot be read, an open order of no size or one on a
-    market the spec table lacks; `exec/reads.rs`), and an on-demand one of the two lists (0171), a
-    list of it refused for its rate asked for again; a look every 10 s
-    for what is left to settle, told as each answer comes: the open orders first, each order a new
-    connection may have missed the end of, or a list leaves out, read by itself, ended only by its
-    row, and last the histories for one that states more traded than the fills known of it, long
-    ones 8 lists and pages between two looks, each page refused or never answered asked for again by
-    itself, and, for one past its signed expiry that GRVT never named, 0198's three reads whole and
-    this machine's clock not 10 s ahead of a time GRVT stated; a place accepted provisionally
-    (`PENDING`) accepted at `Final`, or an `AsyncReject`, before the order event that shows which
-    (0092's rule), one whose answer comes after that event answered as what it showed; a client id
-    sent back as a JSON number taken only when no reader can have rounded it (0197); the account,
-    the signer, the signature's two halves and any address named to the journal, and any other
-    member that holds one whole, the members the codec reads kept in clear (`exec/redact.rs`); held
+    market the spec table lacks; `exec/reads.rs`), and an on-demand one of the two lists (0171), each
+    asked once, one refused for any reason, its rate included, reported `ResyncFailed` and the other's
+    answer passed over; a look every 10 s for what is left to settle, told as each answer comes: the
+    open orders first, each order a new connection may have missed the end of, or a list leaves out,
+    read by itself, ended only by its row, and last the histories for one that states more traded than
+    the fills known of it, long ones 8 lists and pages between two looks, each page refused or never
+    answered asked for again by itself, and, for one past its signed expiry that GRVT never named,
+    0198's three reads whole and this machine's clock not 10 s ahead of a time GRVT stated; one GRVT
+    gave an id that `v1/order` finds no more searched for in both histories from 60 s before it was
+    placed, at the next look and then after twice as long each time, up to about three hours, ended by
+    its row there and, found nowhere, by nothing; a place accepted provisionally (`PENDING`) accepted
+    at `Final`, or an `AsyncReject`, before the order event that shows which (0092's rule), one whose
+    answer comes after that event answered as what it showed; a client id sent back as a JSON number
+    taken only when no reader can have rounded it (0197); the account, the signer, the signature's two
+    halves and any address named to the journal, in a member's name as in a value, and any other member
+    that holds one whole, each value judged by the member it stands under whatever was nested before
+    it, the members the codec reads kept in clear (`exec/redact.rs`); held
     to `fixtures/grvt/private/` (`tests/exec_codec.rs`, driven by `tests/wire/`), in
     `tests/no_leak.rs`, and whole, through fbc-runtime's session, fbc-live's link and fbc-oms's
     registry against a model of the account on the conformance stub, its journal replayed exactly

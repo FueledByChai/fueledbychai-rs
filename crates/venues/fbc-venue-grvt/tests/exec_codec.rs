@@ -1325,97 +1325,82 @@ fn an_on_demand_resync_replaces_one_not_answered_and_a_bad_answer_tells_nothing(
     wire.answer(|_| {}).unwrap();
     assert!(wire.events().is_empty());
     assert!(wire.asked.is_empty());
-
-    // Refused for good: the same.
-    wire.resync();
-    wire.answer(|answer| *answer = with(error(1002), json!({"id": answer["id"]})))
-        .unwrap();
-    wire.answer(|_| {}).unwrap();
-    wire.advance(TIMEOUT);
-    assert!(wire.events().is_empty());
-    assert!(wire.asked.is_empty());
-    assert!(wire.reconnects.is_empty());
 }
 
-/// A list of it refused for its rate is asked for again once the request timeout is over, by itself, until
-/// it is answered; and then the resync is told whole, as of when it was asked.
+/// A list of it refused, for its rate or anything else, fails it whole: told once, nothing asked again and
+/// no reconnect, whichever list it was and whatever the other one answers (decision 0171 items 2 and 6).
 #[test]
-fn an_on_demand_resync_refused_for_its_rate_is_asked_again() {
-    let limited = |a: &mut Value| *a = with(error(1006), json!({"id": a["id"]}));
-    for (at, method) in ["v1/open_orders", "v1/positions"].into_iter().enumerate() {
-        let mut wire = Wire::ready();
-        wire.account = with_open(resting());
-        let watermark = WallNs(wire.wall);
-        wire.resync();
-        for n in 0..2 {
-            if n == at {
-                wire.answer(limited).unwrap();
-            } else {
-                wire.answer(|_| {}).unwrap();
+fn an_on_demand_resync_refused_is_told_as_failed_and_asked_no_more() {
+    // Its rate, "internal error", a malformed request, one the pages do not list, and no code at all.
+    for (code, holds) in [(1006, 1), (1002, 0), (1012, 0), (987_654, 0), (0, 0)] {
+        for refused in [[true, false], [false, true], [true, true]] {
+            for reversed in [false, true] {
+                let case = format!("{code} {refused:?} {reversed}");
+                let mut wire = Wire::ready();
+                wire.account = with_open(resting());
+                let watermark = WallNs(wire.wall);
+                wire.resync();
+                let mut answers = Vec::new();
+                for refused in refused {
+                    let asked = wire.read();
+                    let whole = wire.account.answer(&asked, wire.wall);
+                    let error = with(error(code), json!({"id": asked.id}));
+                    answers.push((if refused { error } else { whole }, refused));
+                }
+                if reversed {
+                    answers.reverse();
+                }
+                let first = answers.iter().position(|(_, refused)| *refused).unwrap();
+                for (at, (answer, _)) in answers.iter().enumerate() {
+                    wire.advance(Duration::from_millis(100));
+                    wire.frame(answer);
+                    let told = wire.events();
+                    match at == first {
+                        true => assert_eq!(told, [ExecEvent::ResyncFailed { watermark }], "{case}"),
+                        false => assert!(told.is_empty(), "{case}: {told:?}"),
+                    }
+                }
+                // Of a rate refused, the budget is held; the other's answer after it is not read.
+                assert_eq!(wire.limited, vec![held(list_charge()); holds], "{case}");
+                // Nothing of it is asked again, by any timer.
+                for _ in 0..4 {
+                    wire.advance(TIMEOUT);
+                    let asked = wire.methods();
+                    assert!(asked.iter().all(|m| *m == "v1/order"), "{case}: {asked:?}");
+                    wire.answer_all();
+                }
+                assert!(wire.reconnects.is_empty(), "{case}");
+                assert_eq!(wire.events().resyncs(), None, "{case}");
+                // The next one is a resync of its own.
+                let watermark = WallNs(wire.wall);
+                wire.resync();
+                assert_eq!(wire.methods(), ["v1/open_orders", "v1/positions"], "{case}");
+                // The late answers of the failed one are none of its.
+                for (answer, _) in &answers {
+                    wire.frame(answer);
+                }
+                assert!(wire.events().is_empty(), "{case}");
+                wire.answer_all();
+                let events = wire.events();
+                assert_eq!(events[0], ExecEvent::ResyncBegin { watermark }, "{case}");
+                assert_eq!(events.resyncs(), Some(1), "{case}");
             }
         }
-        assert_eq!(wire.limited, [held(list_charge())]);
-        wire.advance(TIMEOUT - Duration::from_nanos(1));
-        assert!(wire.asked.is_empty(), "not before the hold is over");
-        wire.advance(Duration::from_nanos(1));
-        assert_eq!(wire.methods(), [method]);
-        assert_eq!(wire.asked[0].charge, list_charge());
-        // Refused again, and then not answered, as when the buckets had no room.
-        wire.answer(limited).unwrap();
-        assert_eq!(wire.limited.len(), 2);
-        wire.advance(TIMEOUT);
-        let late = wire.read();
-        wire.advance(TIMEOUT);
-        assert_eq!(wire.methods(), [method]);
-        let late = wire.account.answer(&late, wire.wall);
-        wire.frame(&late);
-        assert!(wire.events().is_empty());
-        wire.answer(|_| {}).unwrap();
-        let events = wire.events();
-        assert_eq!(events[0], ExecEvent::ResyncBegin { watermark });
-        assert_eq!(events.resyncs(), Some(1));
-        // And no more: an order first seen in a list is read by itself, once.
-        wire.advance(TIMEOUT * 3);
-        assert!(wire.methods().iter().all(|m| *m == "v1/order"));
-        wire.answer_all();
-        assert_eq!(wire.events().resyncs(), None);
-
-        // One asked meanwhile replaces it, and is not disturbed by its timer.
-        wire.resync();
-        wire.answer(limited).unwrap();
-        wire.resync();
-        let asked: Vec<_> = wire.asked.iter().skip(1).map(|asked| asked.id).collect();
-        wire.advance(TIMEOUT);
-        let still: Vec<_> = wire.asked.iter().skip(1).map(|asked| asked.id).collect();
-        assert_eq!(asked, still);
-        wire.answer_all();
-        assert_eq!(wire.events().resyncs(), Some(1));
-        // The epoch's end ends it.
-        wire.resync();
-        wire.answer(limited).unwrap();
-        wire.again();
-        wire.events();
-        wire.advance(TIMEOUT);
-        assert!(wire.asked.is_empty());
     }
 }
 
-/// The list asked for again is judged as of then: an order known to rest since the first was asked, which it
-/// leaves out, is read by itself.
+/// One never answered is asked no more either: the session ends the epoch at its deadline.
 #[test]
-fn a_list_asked_again_is_judged_by_when_it_was() {
+fn an_on_demand_resync_never_answered_is_left_to_the_session() {
     let mut wire = Wire::ready();
     wire.resync();
-    let id = wire.asked[0].id;
-    placed(&mut wire);
     wire.asked.clear();
-    wire.frame(&with(error(1006), json!({"id": id})));
-    wire.advance(TIMEOUT);
-    assert_eq!(wire.methods(), ["v1/open_orders"], "{:?}", wire.asked);
-    wire.account = Account::default();
-    wire.answer_all();
-    wire.next_look();
-    assert_eq!(wire.methods(), ["v1/order"]);
+    for _ in 0..4 {
+        wire.advance(TIMEOUT);
+        assert!(wire.asked.is_empty(), "{:?}", wire.asked);
+    }
+    assert!(wire.events().is_empty());
+    assert!(wire.reconnects.is_empty());
 }
 
 // What ends an order.
@@ -2561,6 +2546,9 @@ struct Venue {
     held: i64,
     /// How many seconds its reads are behind.
     lag: i64,
+    /// As [`Account`]'s.
+    finds_open_only: bool,
+    by_creation: bool,
 }
 
 impl Venue {
@@ -2581,6 +2569,8 @@ impl Venue {
             orders,
             fills: fills.map(|(_, row)| row.clone()).collect(),
             positions: vec![position("BTC_USDT_Perp", &btc(self.held))],
+            finds_open_only: self.finds_open_only,
+            by_creation: self.by_creation,
             ..Account::default()
         }
     }
@@ -2604,6 +2594,8 @@ fn nothing_a_stream_loses_is_lost_or_told_twice() {
         let mut dice = Dice(seed);
         let mut venue = Venue {
             lag: dice.below(10) as i64,
+            finds_open_only: seed % 2 == 1,
+            by_creation: seed % 4 > 1,
             ..Venue::default()
         };
         // One frame in so many is lost, and one second in so many ends a connection.
@@ -4490,4 +4482,477 @@ fn a_resync_keeps_no_trade_it_knows() {
     wire.answer(|_| {}).unwrap();
     assert!(held(&wire, "7718-1") > 0);
     assert_eq!(held(&wire, "7717-1"), known);
+}
+
+/// An order that rests, whose end is lost and shown by no later frame of its stream, on a GRVT whose
+/// `v1/order` finds only open orders. The end is `secs` after [`orders::START`].
+fn end_lost_for_good(account: Account, secs: i64) -> Wire {
+    let mut wire = Wire::ready();
+    placed(&mut wire);
+    wire.idle(Duration::from_secs(280));
+    let end = cancelled(resting(), "0.0", secs);
+    wire.next("v1.order", &end);
+    wire.account = account;
+    wire.account.finds_open_only = true;
+    wire
+}
+
+/// Whether a history is asked for from before the order of [`end_lost_for_good`] was placed.
+fn is_search(asked: &wire::Asked) -> bool {
+    let from = asked.params["start_time"].as_str();
+    from.is_some_and(|from| from.parse::<i64>().unwrap() <= START)
+}
+
+/// Looks `n` times, a trade of another client's order heard at every tenth, and returns at which looks
+/// the order history was asked for from before the order was placed.
+fn searches(wire: &mut Wire, n: u32) -> Vec<u32> {
+    let mut searches = Vec::new();
+    for look in 0..n {
+        wire.next_look();
+        while let Some(asked) = wire.asked.front() {
+            if asked.method == "v1/order_history" && is_search(asked) {
+                searches.push(look);
+            }
+            wire.answer(|_| {}).unwrap();
+        }
+        if look % 10 == 0 {
+            let at = (wire.wall - START) / SEC;
+            let of = json!({"order_id": "0x0d0e07", "client_order_id": "5"});
+            let fill = with(trade(&format!("9-{look}"), "0.002", at), of);
+            wire.account.fills.insert(0, fill.clone());
+            wire.hears("v1.fill", &fill);
+        }
+    }
+    searches
+}
+
+/// The order history is read back to when the order was placed, whatever its filter goes by, and what it
+/// shows traded is read for too.
+#[test]
+fn an_end_only_the_order_history_shows_is_found() {
+    for by_creation in [false, true] {
+        for traded_too in [false, true] {
+            let case = format!("{by_creation} {traded_too}");
+            let end = match traded_too {
+                true => cancelled(resting(), "0.1", 295),
+                false => cancelled(resting(), "0.0", 295),
+            };
+            let account = Account {
+                orders: vec![end],
+                fills: match traded_too {
+                    true => vec![trade("1-1", "0.1", 294)],
+                    false => Vec::new(),
+                },
+                by_creation,
+                ..Account::default()
+            };
+            let mut wire = end_lost_for_good(account, 295);
+            let searches = searches(&mut wire, 40);
+            let events = wire.events();
+            let filled = if traded_too {
+                common::btc_qty("0.1").get()
+            } else {
+                0
+            };
+            assert_eq!(stood(&events), [(OID, canceled(), filled)], "{case}");
+            assert_eq!(
+                traded(&events).iter().filter(|t| t.0 == "1-1").count(),
+                usize::from(traded_too),
+                "{case}"
+            );
+            // Once.
+            assert_eq!(searches.len(), 1, "{case}: {searches:?}");
+        }
+    }
+}
+
+/// One whose end is nowhere is ended by nothing, however long it is looked for, and costs ever fewer reads.
+#[test]
+fn an_order_found_nowhere_is_held_and_searched_for_ever_less_often() {
+    let mut wire = end_lost_for_good(Account::default(), 295);
+    let searches = searches(&mut wire, 5_000);
+    assert_eq!(stood(&wire.events()), []);
+    let waits: Vec<_> = searches.windows(2).map(|two| two[1] - two[0]).collect();
+    assert!((10..=16).contains(&searches.len()), "{searches:?}");
+    assert!(waits.is_sorted(), "{waits:?}");
+    assert!(waits.iter().all(|wait| *wait <= 1_024 + 64), "{waits:?}");
+    // It is followed still: its end is told when GRVT tells of it at last.
+    wire.account.orders = vec![cancelled(resting(), "0.0", 295)];
+    for _ in 0..1_100 {
+        wire.look();
+    }
+    assert_eq!(stood(&wire.events()), [(OID, canceled(), 0)]);
+}
+
+/// A search that did not read its histories whole is made again at the order's next look, not put off as
+/// one that found nothing is; and one a list shows open after all is searched for no more.
+#[test]
+fn a_search_cut_short_is_made_again_and_one_settled_is_not() {
+    let mut wire = end_lost_for_good(Account::default(), 295);
+    wire.look_for("v1/order");
+    wire.answer_all();
+    let mut cut = 0;
+    for _ in 0..80 {
+        wire.next_look();
+        wire.answer_until(|method| method == "v1/order_history");
+        if wire.asked.front().is_some_and(is_search) {
+            // The connection goes before it is answered.
+            cut += 1;
+            wire.again();
+        }
+    }
+    assert!(cut > 30, "{cut}");
+
+    // It rested all along: the list lagged.
+    wire.account.open = vec![resting()];
+    wire.look_until((wire.wall - START) / SEC + 3_000);
+    let searches = searches(&mut wire, 200);
+    assert_eq!(searches, Vec::<u32>::new());
+    assert!(
+        stood(&wire.events())
+            .iter()
+            .all(|(_, state, _)| *state == VenueOrderState::Open)
+    );
+}
+
+/// A search given up is not counted as one made, though another order's histories, from later, are read whole
+/// meanwhile: it is made again at the order's next look, within 64, and not after the wait it had come to.
+#[test]
+fn another_orders_histories_are_no_search_for_this_one() {
+    let mut wire = end_lost_for_good(Account::default(), 295);
+    let before = searches(&mut wire, 600);
+    assert_eq!(before.len(), 10, "{before:?}");
+    // The next one, 512 looks after the last, is refused until it is given up.
+    let mut refused = 0;
+    for _ in 0..700 {
+        wire.next_look();
+        wire.answer_until(|method| method == "v1/order_history");
+        while wire.asked.front().is_some_and(is_search) {
+            wire.answer(|a| *a = with(error(1002), json!({"id": a["id"]})))
+                .unwrap();
+            refused += 1;
+            wire.advance(TIMEOUT);
+        }
+        if refused > 0 {
+            break;
+        }
+    }
+    assert_eq!(refused, 12);
+    // Another order owes a trade, so its histories are read, from a minute before it was placed.
+    let at = (wire.wall - START) / SEC;
+    let row = state(sale(), "OPEN", "UNSPECIFIED", "0.1", at);
+    wire.account.open = vec![row.clone()];
+    let answer = json!({"jsonrpc": "2.0", "result": row});
+    wire.ask(2, &VenueCommand::Place(orders::sale()), &answer);
+    let mut looks = 0;
+    loop {
+        looks += 1;
+        wire.next_look();
+        wire.answer_until(|method| method == "v1/order_history");
+        if !wire.asked.is_empty() {
+            assert!(!is_search(&wire.asked[0]), "{looks}");
+            wire.answer_all();
+            break;
+        }
+    }
+    let again = searches(&mut wire, 65 - looks);
+    assert_eq!(again.len(), 1, "{again:?}");
+}
+
+/// Once a list shows the order resting after all, a later end is searched for from the start again.
+#[test]
+fn an_order_seen_resting_is_searched_for_anew() {
+    let mut wire = end_lost_for_good(Account::default(), 295);
+    searches(&mut wire, 600);
+    wire.account.open = vec![resting()];
+    // A sweep's list shows it.
+    assert_eq!(searches(&mut wire, 31), Vec::<u32>::new());
+    wire.events();
+    wire.account.open.clear();
+    wire.account.orders = vec![cancelled(resting(), "0.0", (wire.wall - START) / SEC)];
+    wire.account.by_creation = true;
+    let found = searches(&mut wire, 40);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(stood(&wire.events()), [(OID, canceled(), 0)]);
+}
+
+/// What a frame leaves in clear once what the codec names of it is blanked, as the journal blanks it.
+fn blanked(codec: &Wire, text: &str) -> String {
+    let spans = codec
+        .exec
+        .redact_inbound(Inbound::Frame(RawFrame::Text(text)));
+    check_redactions(text.as_bytes(), spans.body()).unwrap();
+    let mut bytes = text.as_bytes().to_vec();
+    for span in spans.body() {
+        bytes[span.start as usize..span.end as usize].fill(b'2');
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+/// A value is judged by the member it stands under, whatever object or array came before it there; and a
+/// member's name is searched as a value is, at any depth.
+#[test]
+fn nothing_is_hidden_by_what_stood_before_it_nor_by_being_a_name() {
+    let codec = Wire::ready();
+    let address = crate::signing_vectors::header("address");
+    let bare = &address[2..];
+    let a = SUB_ACCOUNT;
+    let twos = |text: &str| "2".repeat(text.len());
+    let (x, y, z) = (twos(a), twos(&address), twos(bare));
+    for (frame, left) in [
+        // After an object, and after an array, in an array.
+        (
+            format!(r#"{{"extra":[{{"status":"ok"}},"{a}"]}}"#),
+            format!(r#"{{"extra":[{{"status":"ok"}},"{x}"]}}"#),
+        ),
+        (
+            format!(r#"{{"extra":[{{"status":"ok"}},{a}]}}"#),
+            format!(r#"{{"extra":[{{"status":"ok"}},{x}]}}"#),
+        ),
+        (
+            format!(r#"{{"extra":[{{"code":1}},"{address}"]}}"#),
+            format!(r#"{{"extra":[{{"code":1}},"{y}"]}}"#),
+        ),
+        (
+            format!(r#"{{"extra":[{{"code":[1]}},["{a}"],"{a}"]}}"#),
+            format!(r#"{{"extra":[{{"code":[1]}},["{x}"],"{x}"]}}"#),
+        ),
+        (
+            r#"{"signature":[{"status":1},"1a1a1a1a"]}"#.into(),
+            r#"{"signature":[{"status":1},"22222222"]}"#.into(),
+        ),
+        (
+            r#"{"signature":[[],"1a",{"id":[{}]},7]}"#.into(),
+            r#"{"signature":[[],"22",{"id":[{}]},2]}"#.into(),
+        ),
+        // And what is kept goes on being kept.
+        (
+            format!(r#"{{"status":[{{"signer":"5a"}},"{a}"],"signer":"5a"}}"#),
+            format!(r#"{{"status":[{{"signer":"22"}},"{a}"],"signer":"22"}}"#),
+        ),
+        // Names: at depth one and two, in an array, and part of one.
+        (format!(r#"{{"{a}":1}}"#), format!(r#"{{"{x}":1}}"#)),
+        (
+            format!(r#"{{"accounts":{{"{a}":{{"size":"1"}}}}}}"#),
+            format!(r#"{{"accounts":{{"{x}":{{"size":"1"}}}}}}"#),
+        ),
+        (
+            format!(r#"{{"accounts":[{{"{address}" : 1}}]}}"#),
+            format!(r#"{{"accounts":[{{"{y}" : 1}}]}}"#),
+        ),
+        (
+            format!(r#"{{"id":{{"{bare}":1}}}}"#),
+            format!(r#"{{"id":{{"{z}":1}}}}"#),
+        ),
+        (
+            format!(r#"{{"of-{a}/{address}":"{a}"}}"#),
+            format!(r#"{{"of-{x}/{y}":"{x}"}}"#),
+        ),
+        // Brackets inside a text open and end nothing.
+        (
+            format!(r#"{{"extra":["]}}[{{",{{"id":"}}"}},"{a}"]}}"#),
+            format!(r#"{{"extra":["]}}[{{",{{"id":"}}"}},"{x}"]}}"#),
+        ),
+        // Nor do more ends than there were beginnings.
+        (
+            format!(r#"]}}{{"extra":"{a}"}}"#),
+            format!(r#"]}}{{"extra":"{x}"}}"#),
+        ),
+    ] {
+        assert_eq!(blanked(&codec, &frame), left, "{frame}");
+    }
+}
+
+/// Of every documented frame, whatever the codec decodes is left as it was, and nothing but the members
+/// that name the account, its signer or a signature is changed.
+#[test]
+fn no_value_decoded_of_a_documented_frame_is_blanked() {
+    const HIDDEN: [&str; 6] = ["sub_account_id", "selector", "signer", "r", "s", "builder"];
+    fn differs(whole: &Value, left: &Value, member: &str, seen: &mut usize) {
+        match (whole, left) {
+            (Value::Object(whole), Value::Object(left)) => {
+                assert_eq!(whole.len(), left.len());
+                for (name, value) in whole {
+                    differs(value, &left[name], name, seen);
+                }
+            }
+            (Value::Array(whole), Value::Array(left)) => {
+                assert_eq!(whole.len(), left.len());
+                let both = whole.iter().zip(left);
+                both.for_each(|(whole, left)| differs(whole, left, member, seen));
+            }
+            _ if whole == left => {}
+            _ => {
+                assert!(
+                    HIDDEN.contains(&member) || member == "subs",
+                    "{member}: {whole}"
+                );
+                *seen += 1;
+            }
+        }
+    }
+    let codec = Wire::ready();
+    let mut seen = 0;
+    for name in [
+        "account_summary",
+        "fill",
+        "fill_history",
+        "liquidation",
+        "open_orders",
+        "order",
+        "order_history",
+        "position",
+        "positions",
+        "subscribe_refused",
+        "subscribed",
+    ] {
+        let whole = private(name);
+        let left = blanked(&codec, &whole.to_string());
+        differs(&whole, &serde_json::from_str(&left).unwrap(), "", &mut seen);
+    }
+    assert!(seen > 10, "{seen}");
+}
+
+/// JSON made at random, holding the account or an address anywhere: in names, in texts, as a number, after
+/// anything, at any depth.
+struct Wild<'a> {
+    dice: Dice,
+    text: String,
+    /// The account's id, and the signer's address with `0x` and without, in either case.
+    secrets: &'a [String],
+    /// How often each kind was written under a member that is kept as it is, and elsewhere.
+    kept: usize,
+    told: usize,
+}
+
+impl Wild<'_> {
+    fn pick<'s>(&mut self, of: &'s [&'s str]) -> &'s str {
+        of[self.dice.below(of.len() as u64) as usize]
+    }
+
+    fn space(&mut self) {
+        let space = self.pick(&["", "", " ", "\n\t"]);
+        self.text.push_str(space);
+    }
+
+    /// Some text, holding a secret at one in two.
+    fn words(&mut self, kept: bool) {
+        for _ in 0..self.dice.below(3) {
+            let plain = self.pick(&[
+                "ab", "-", "7", "\\\"", "\\\\", "]", "{", ":", "\u{e9}", "0x",
+            ]);
+            self.text.push_str(plain);
+        }
+        if self.dice.one_in(2) {
+            let secret = &self.secrets[self.dice.below(self.secrets.len() as u64) as usize];
+            self.text.push_str(secret);
+            *if kept { &mut self.kept } else { &mut self.told } += 1;
+            let after = self.pick(&["", "-BTC", "/", " z"]);
+            self.text.push_str(after);
+        }
+    }
+
+    /// A value under `member`.
+    fn value(&mut self, member: &str, depth: u32) {
+        const KEPT: [&str; 4] = ["status", "id", "size", "order_id"];
+        let kept = KEPT.contains(&member);
+        self.space();
+        match self.dice.below(if depth == 0 { 4 } else { 8 }) {
+            0 => self
+                .text
+                .push_str(["7", "true", "null", "-1.5e3"][self.dice.below(4) as usize]),
+            1 => {
+                self.text.push_str(&self.secrets[0]);
+                *if kept { &mut self.kept } else { &mut self.told } += 1;
+            }
+            2 | 3 => {
+                self.text.push('"');
+                self.words(kept);
+                self.text.push('"');
+            }
+            4 | 5 => {
+                self.text.push('[');
+                for n in 0..self.dice.below(4) {
+                    self.text.push_str(if n == 0 { "" } else { "," });
+                    self.value(member, depth - 1);
+                }
+                self.text.push(']');
+            }
+            _ => self.object(depth - 1),
+        }
+        self.space();
+    }
+
+    fn object(&mut self, depth: u32) {
+        self.text.push('{');
+        for n in 0..self.dice.below(4) {
+            self.text.push_str(if n == 0 { "\"" } else { ",\"" });
+            let name = self.pick(&[
+                "",
+                "status",
+                "id",
+                "size",
+                "order_id",
+                "signer",
+                "signature",
+                "r",
+                "extra",
+                "message",
+                "selector",
+                "next",
+                "added",
+            ]);
+            self.text.push_str(name);
+            if name.is_empty() {
+                // Never the name of a member kept: something always stands before what is random.
+                self.text.push('n');
+                self.words(false);
+            }
+            self.text.push('"');
+            self.space();
+            self.text.push(':');
+            self.value(name, depth);
+        }
+        self.text.push('}');
+    }
+}
+
+#[test]
+fn no_clear_copy_of_the_account_or_an_address_survives_in_any_json() {
+    let codec = Wire::ready();
+    let address = crate::signing_vectors::header("address");
+    let bare = address[2..].to_owned();
+    let secrets = [
+        SUB_ACCOUNT.to_owned(),
+        address.clone(),
+        bare.clone(),
+        bare.to_ascii_uppercase(),
+    ];
+    let (mut kept, mut told) = (0, 0);
+    for seed in 0..5_000 {
+        let mut wild = Wild {
+            dice: Dice(seed),
+            text: String::new(),
+            secrets: &secrets,
+            kept: 0,
+            told: 0,
+        };
+        wild.object(4);
+        let whole: Value =
+            serde_json::from_str(&wild.text).unwrap_or_else(|e| panic!("{e}: {}", wild.text));
+        let left = blanked(&codec, &wild.text);
+        // Still the JSON it was, for a replay to read.
+        let read: Value = serde_json::from_str(&left).unwrap_or_else(|e| panic!("{e}: {left}"));
+        assert_eq!(
+            whole.as_object().unwrap().is_empty(),
+            read.as_object().unwrap().is_empty()
+        );
+        let lower = left.to_ascii_lowercase();
+        let clear =
+            lower.matches(SUB_ACCOUNT).count() + lower.matches(&*bare.to_ascii_lowercase()).count();
+        assert_eq!(clear, wild.kept, "{seed}: {}\n{left}", wild.text);
+        kept += wild.kept;
+        told += wild.told;
+    }
+    assert!(kept > 1_000 && told > 5_000, "{kept} {told}");
 }

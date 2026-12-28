@@ -148,6 +148,8 @@ pub struct Grvt {
     pub commands: Vec<Value>,
     pub refreshes: Vec<Value>,
     pub reads: Vec<Value>,
+    /// The codes the next reads are refused under; the rest are answered.
+    pub refusals: VecDeque<&'static str>,
     /// When the account's timer cancels every order.
     pub armed: Option<i64>,
     seqs: [u64; 3],
@@ -165,6 +167,7 @@ impl Default for Grvt {
             commands: Vec::new(),
             refreshes: Vec::new(),
             reads: Vec::new(),
+            refusals: VecDeque::new(),
             armed: None,
             seqs: [0; 3],
             trades: 0,
@@ -194,6 +197,9 @@ impl Grvt {
             }
             Kind::Read => {
                 self.reads.push(frame.clone());
+                if let Some(code) = self.refusals.pop_front() {
+                    return Ok(vec![refusal(frame, code)?]);
+                }
                 if frame["method"] == "subscribe" {
                     let at = STREAMS
                         .iter()
