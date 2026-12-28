@@ -1,10 +1,14 @@
-//! GRVT's factory (FBC-tw23, FBC-asng): declared with no order entry (`exec: None`,
+//! GRVT's factory (FBC-tw23, FBC-asng, FBC-ry5q): with no mode set, declared with no order entry (`exec: None`,
 //! `Readiness::Record`, no order-entry codec, endpoint or credential; decision 0194 item 9), its
 //! feeds, its matching values and its rate limits as GRVT documents them; every
 //! configuration key required with no default and checked; and one connection planned to `/ws/full`
-//! until the streams pass the 150 GRVT allows, every subscription checked first.
+//! until the streams pass the 150 GRVT allows, every subscription checked first. And order entry, which
+//! opens by its mode alone and only where every origin is a loopback host's.
 
 mod common;
+mod orders;
+mod signing_vectors;
+mod wire;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -12,14 +16,15 @@ use std::time::Duration;
 use fbc_core::{
     BookCaps, BookId, Cadence, Channel, ConfigError, ConfigScope, ConnTopology, Continuity,
     DecodeError, Effects, Encoding, ExchTsKind, Feed, FeedSource, FieldUnit, FundingCaps,
-    HttpFailure, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, LimitScope,
+    Handshake, HttpFailure, HttpResponse, HttpTag, Inbound, InboundSpans, InstrumentId, LimitScope,
     MatchingCaps, MdCaps, MdCodec, MdTransport, OpKind, QueueModelQuality, RateLimit, RawFrame,
     Readiness, Secrets, SeqDomain, SpecTable, SpeedBump, SpeedBumpScope, StpScope, StreamId,
     Subscription, TagSet, TouchSourceCaps, TouchSourceId, TradeCaps, VenueCaps, VenueConfig,
     VenueError, VenueFactory, WireUrl, dispatch_market_data,
 };
 use fbc_venue_grvt::{
-    Grvt, KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_REST_TIMEOUT, KEY_RESUBSCRIBE_WAIT,
+    Grvt, KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_EXEC_MODE, KEY_REST_TIMEOUT,
+    KEY_RESUBSCRIBE_WAIT, KEY_TRADE_WS_URL, auth, exec,
 };
 
 use common::{
@@ -127,27 +132,172 @@ fn the_caps_declare_each_feed_and_grvts_matching() {
     assert_eq!(Grvt.caps(&config()), Ok(expected));
 }
 
+/// Order entry's keys after market data's, each asked for though none is read while it is off.
 #[test]
 fn the_schema_names_every_key_the_venue_reads() {
-    let schema = Grvt.config_schema();
-    let keys: Vec<_> = schema.iter().map(|f| f.key).collect();
-    assert_eq!(keys, CONFIG.map(|(key, _)| key));
-    assert_eq!(
-        keys,
-        [
-            "grvt.data_rest_url",
-            "grvt.rest_timeout",
-            "grvt.data_ws_url",
-            "grvt.resubscribe_wait"
-        ]
-    );
-    let units: Vec<_> = schema.iter().map(|f| f.unit).collect();
     let (origin, wait) = (FieldUnit::Dimensionless, FieldUnit::Duration);
-    assert_eq!(units, [origin, wait, origin, wait]);
-    assert!(schema.iter().all(|f| f.scope == ConfigScope::Process));
+    let (process, account) = (ConfigScope::Process, ConfigScope::Account);
+    let schema = Grvt.config_schema();
+    let listed: Vec<_> = schema.iter().map(|f| (f.key, f.unit, f.scope)).collect();
+    let market_data = [
+        ("grvt.data_rest_url", origin, process),
+        ("grvt.rest_timeout", wait, process),
+        ("grvt.data_ws_url", origin, process),
+        ("grvt.resubscribe_wait", wait, process),
+    ];
+    assert_eq!(listed[..4], market_data);
+    assert_eq!(market_data.map(|(key, ..)| key), CONFIG.map(|(key, _)| key));
+    let order_entry = [
+        ("grvt.exec.mode", origin, account),
+        ("grvt.trade_ws_url", origin, process),
+    ];
+    assert_eq!(listed[4..6], order_entry);
+    let others = auth::FIELDS.iter().chain(exec::FIELDS);
+    let others: Vec<_> = others.map(|f| (f.key, f.unit, f.scope)).collect();
+    assert_eq!(listed[6..], others);
     assert!(schema.iter().all(|f| !f.doc.is_empty()));
     // No host is written into the schema's text: the consumer configures it.
     assert!(schema.iter().all(|f| !f.doc.contains("grvt.io")));
+}
+
+// Order entry (FBC-ry5q).
+
+#[test]
+fn order_entry_opens_by_its_mode() {
+    let cfg = wire::config();
+    let caps = Grvt.caps(&cfg).unwrap();
+    let off = Grvt.caps(&config()).unwrap();
+    assert_eq!(caps.exec, Some(exec::caps()));
+    assert_eq!(caps.exec_limits, Some(exec::limits()));
+    // The rest is as it was, the readiness too.
+    let rest = VenueCaps {
+        exec: None,
+        exec_limits: None,
+        ..caps
+    };
+    assert_eq!(rest, off);
+    let [endpoint] = &Grvt.plan_exec(&cfg).unwrap()[..] else {
+        panic!("one connection");
+    };
+    assert_eq!(endpoint.stream, wire::STREAM);
+    assert_eq!(endpoint.url.as_str(), "ws://127.0.0.1:1/ws/full");
+    assert_eq!(
+        endpoint.handshake,
+        Handshake::Login(auth::LOGIN_HEADERS.to_vec())
+    );
+    let codec = Grvt.exec_codec(&cfg, wire::secrets()).unwrap();
+    assert!(codec.is_ok());
+
+    // Each credential and setting is asked for by its key.
+    let missing = |cfg: &VenueConfig, creds| Grvt.exec_codec(cfg, creds).unwrap().err();
+    let first = missing(&cfg, Secrets::new());
+    assert_eq!(
+        first,
+        Some(VenueError::Config(ConfigError::Missing(auth::API_KEY)))
+    );
+    for key in [exec::KEY_ORDER_EXPIRY, exec::KEY_RPC_TIMEOUT] {
+        let mut less = VenueConfig::new();
+        for (name, value) in wire::values().into_iter().filter(|(name, _)| *name != key) {
+            less.insert(name, value);
+        }
+        let err = ConfigError::Missing(key);
+        // Before any session is built.
+        assert_eq!(Grvt.caps(&less), Err(err));
+        let err = Some(VenueError::Config(err));
+        assert_eq!(missing(&less, wire::secrets()), err);
+    }
+}
+
+/// No order goes to GRVT, its production and its testnet included (decision 0194 item 9).
+#[test]
+fn every_origin_but_a_loopback_one_is_refused_by_its_key() {
+    let keys = [
+        (KEY_DATA_REST_URL, "https", "http"),
+        (KEY_DATA_WS_URL, "wss", "ws"),
+        (auth::EDGE_URL, "https", "http"),
+        (KEY_TRADE_WS_URL, "wss", "ws"),
+    ];
+    let hosts = [
+        "market-data.grvt.io",
+        "edge.grvt.io",
+        "trades.grvt.io",
+        "trades.testnet.grvt.io",
+        "trades.example.com",
+        "10.0.0.1:8080",
+        "localhost.example.com",
+        "127.0.0.1.example.com",
+        "[2001:db8::1]:8080",
+    ];
+    for (key, secure, plain) in keys {
+        for host in hosts {
+            for scheme in [secure, plain] {
+                refused(key, &format!("{scheme}://{host}"));
+            }
+        }
+        for bad in [
+            "",
+            "127.0.0.1:8080",
+            "ftp://127.0.0.1",
+            &format!("{plain}://127.0.0.1/ws"),
+            &format!("{plain}://user@127.0.0.1"),
+        ] {
+            refused(key, bad);
+        }
+        for host in ["127.0.0.1:8080", "[::1]:8080", "localhost:8080"] {
+            for scheme in [secure, plain] {
+                let mut cfg = wire::config();
+                cfg.insert(key, &format!("{scheme}://{host}"));
+                assert!(Grvt.caps(&cfg).is_ok(), "{key} {scheme}://{host}");
+                assert_eq!(Grvt.plan_exec(&cfg).unwrap().len(), 1);
+            }
+        }
+        let mut cfg = VenueConfig::new();
+        for (name, value) in wire::values().into_iter().filter(|(name, _)| *name != key) {
+            cfg.insert(name, value);
+        }
+        all_refuse(&cfg, ConfigError::Missing(key));
+    }
+}
+
+/// `value` for `key` alone is refused by that key, and never shown.
+fn refused(key: &'static str, value: &str) {
+    let mut cfg = wire::config();
+    cfg.insert(key, value);
+    let Err(err @ ConfigError::Invalid { key: named, .. }) = Grvt.caps(&cfg) else {
+        panic!("{key} {value}: {:?}", Grvt.caps(&cfg));
+    };
+    assert_eq!(named, key, "{value}");
+    assert!(value.is_empty() || !format!("{err} {err:?}").contains(value));
+    all_refuse(&cfg, err);
+}
+
+/// Whatever would open order entry refuses `cfg` alike.
+fn all_refuse(cfg: &VenueConfig, err: ConfigError) {
+    assert_eq!(Grvt.caps(cfg), Err(err));
+    let plan = Grvt.plan_exec(cfg);
+    assert_eq!(plan, Err(VenueError::Config(err)));
+    let codec = Grvt.exec_codec(cfg, wire::secrets()).unwrap();
+    assert_eq!(codec.err(), Some(VenueError::Config(err)));
+}
+
+/// Any other mode opens nothing, and is not market data alone either.
+#[test]
+fn a_mode_not_known_is_refused_and_no_mode_leaves_order_entrys_keys_unread() {
+    for mode in ["", "Orders", "orders ", "production", "testnet", "record"] {
+        refused(KEY_EXEC_MODE, mode);
+    }
+    let mut cfg = config();
+    for key in [
+        KEY_TRADE_WS_URL,
+        auth::EDGE_URL,
+        exec::KEY_ORDER_EXPIRY,
+        exec::KEY_RPC_TIMEOUT,
+    ] {
+        cfg.insert(key, "nothing that can be read");
+    }
+    assert_eq!(Grvt.caps(&cfg), Grvt.caps(&config()));
+    assert_eq!(Grvt.plan_exec(&cfg), Ok(Vec::new()));
+    assert!(Grvt.exec_codec(&cfg, wire::secrets()).is_none());
 }
 
 #[test]

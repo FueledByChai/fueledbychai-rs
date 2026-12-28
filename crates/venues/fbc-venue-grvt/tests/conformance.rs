@@ -1,12 +1,17 @@
-//! FBC-asng: fbc-venue-grvt runs the named conformance suite. GRVT declares no order entry
-//! (`exec: None`), so the order-entry and fill checks skip by name; the market-data checks run on
-//! the hand-built cases in `fixtures/grvt/conformance/`, `continuity` among them, on the
-//! `v1.book.d` stream's `Continuity::PrevId`.
+//! fbc-venue-grvt runs the named conformance suite, on `fixtures/grvt/conformance/`: the market-data
+//! checks (FBC-asng), `continuity` among them on the `v1.book.d` stream's `Continuity::PrevId`; and, with
+//! order entry on (FBC-ry5q), the order-entry checks, the live ones over the stub server, where the
+//! session's commands, its timer's refreshes and the codec's own reads all come in frames (decision 0199).
 
 mod common;
+mod orders;
 #[path = "conformance/setup.rs"]
 mod setup;
+mod signing_vectors;
+mod stub;
+mod wire;
 
+use fbc_conformance::suite::{self, Failure, Subject, Verdict};
 use fbc_venue_grvt::Grvt;
 use setup::assumed;
 
@@ -16,12 +21,11 @@ fbc_conformance::suite! {
     setup: assumed,
 }
 
-/// Every check of the suite, by name, and whether it passes: every market-data check for a
-/// `Continuity::PrevId` JSON channel does, and the others, which need order entry, skip.
+type Check = fn(&Subject<'static>) -> Result<Verdict, Failure>;
+
+/// Every check passes but the two GRVT's caps leave nothing to check: they declare no amend and no batch.
 #[test]
-fn the_market_data_checks_pass_and_the_order_entry_checks_skip_by_name() {
-    use fbc_conformance::suite::{self, Failure, Subject, Verdict};
-    type Check = fn(&Subject<'static>) -> Result<Verdict, Failure>;
+fn only_the_checks_the_caps_leave_nothing_for_skip() {
     let subject = Subject::new(&Grvt, setup::FIXTURES, assumed).unwrap();
     let checks: [(&str, Check, bool); 22] = [
         ("book_channels", |s| suite::book_channels(s), true),
@@ -41,43 +45,47 @@ fn the_market_data_checks_pass_and_the_order_entry_checks_skip_by_name() {
         (
             "commands_selfcontained",
             |s| suite::commands_selfcontained(s),
-            false,
+            true,
         ),
-        ("signing_golden", |s| suite::signing_golden(s), false),
-        ("fee_sign", |s| suite::fee_sign(s), false),
-        (
-            "liquidity_reported",
-            |s| suite::liquidity_reported(s),
-            false,
-        ),
-        ("position_signed", |s| suite::position_signed(s), false),
+        ("signing_golden", |s| suite::signing_golden(s), true),
+        ("fee_sign", |s| suite::fee_sign(s), true),
+        ("liquidity_reported", |s| suite::liquidity_reported(s), true),
+        ("position_signed", |s| suite::position_signed(s), true),
         (
             "decoder_deterministic",
             |s| suite::decoder_deterministic(s),
-            false,
+            true,
         ),
         (
             "encode_deterministic",
             |s| suite::encode_deterministic(s),
-            false,
+            true,
         ),
-        ("ids_roundtrip", |s| suite::ids_roundtrip(s), false),
-        ("restart_cid", |s| suite::restart_cid(s), false),
-        ("unknown_on_timeout", suite::unknown_on_timeout, false),
+        ("ids_roundtrip", |s| suite::ids_roundtrip(s), true),
+        ("restart_cid", |s| suite::restart_cid(s), true),
+        ("legacy_symbols", |s| suite::legacy_symbols(s), true),
+        ("unknown_on_timeout", suite::unknown_on_timeout, true),
         (
             "resync_after_reconnect",
             suite::resync_after_reconnect,
-            false,
+            true,
         ),
-        ("two_phase_ack", suite::two_phase_ack, false),
-        ("reject_coverage", suite::reject_coverage, false),
+        ("two_phase_ack", suite::two_phase_ack, true),
+        ("reject_coverage", suite::reject_coverage, true),
         ("amend_ack", suite::amend_ack, false),
         ("mixed_batch", suite::mixed_batch, false),
-        ("legacy_symbols", |s| suite::legacy_symbols(s), true),
     ];
+    let mut wrong = Vec::new();
     for (name, check, passes) in checks {
-        let verdict = check(&subject).unwrap_or_else(|f| panic!("{name}: {f}"));
-        let passed = matches!(verdict, Verdict::Passed { .. });
-        assert_eq!(passed, passes, "{name}: {verdict:?}");
+        let verdict = check(&subject);
+        let as_said = match &verdict {
+            Ok(Verdict::Passed { .. }) => passes,
+            Ok(Verdict::Skipped { .. }) => !passes,
+            Err(_) => false,
+        };
+        if !as_said {
+            wrong.push(format!("{name}: {verdict:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

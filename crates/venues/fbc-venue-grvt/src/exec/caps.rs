@@ -2,7 +2,7 @@
 //! source). Where the pages leave a value open the cautious one is declared, and the comment says it
 //! is a reading.
 //!
-//! Sources cited, each read 2026-12-26:
+//! Sources cited, each read 2026-12-26 but the last, read 2026-12-27:
 //!
 //! - [TRADE] GRVT's trading API, <https://api-docs.grvt.io/trading_api/>.
 //! - [STREAMS] GRVT's trading streams, <https://api-docs.grvt.io/trading_streams/>.
@@ -28,7 +28,8 @@ pub(super) const CLIENT_ID: ClientIdFormat = ClientIdFormat::U64;
 /// page bounds either. It is well past what an order takes, until the owner's run measures it.
 pub(super) const LAG: Duration = Duration::from_secs(10);
 
-/// What GRVT's order entry can do. The factory does not declare it yet (decision 0194 item 9).
+/// What GRVT's order entry can do. The factory declares it where the configuration turns order entry on
+/// (decision 0194 item 9).
 pub fn caps() -> ExecCaps {
     let [min_ttl, max_ttl] = TIMER;
     ExecCaps {
@@ -110,10 +111,11 @@ pub fn caps() -> ExecCaps {
             // Orders and positions are two requests [TRADE].
             snapshot_reads: SnapshotReads::Separate,
             snapshot_lag_bound: LAG,
-            // No resync is built yet (FBC-ry5q).
-            resync_on_demand: Support::Unsupported,
-            // `v1.state` "only streams state updates" [STREAMS]: it carries neither flag.
-            events_echo_flags: false,
+            // Both lists are asked in the one call, as frames, and reported whole (decision 0171
+            // item 2).
+            resync_on_demand: Support::Native,
+            // `v1.order` holds the whole order, `post_only` and `reduce_only` among it [STREAMS].
+            events_echo_flags: true,
             // A reading: it has been measured on neither this crate nor GRVT.
             sign_cost_hint_us: 500,
         },
@@ -141,7 +143,7 @@ pub fn caps() -> ExecCaps {
     }
 }
 
-/// The window of every limit on order requests [RATE].
+/// The window of every limit on requests [RATE].
 const WINDOW: Duration = Duration::from_secs(10);
 
 /// The limits on GRVT's order requests. They are the execution limits
@@ -151,7 +153,7 @@ const WINDOW: Duration = Duration::from_secs(10);
 /// WebSocket [RATE]. Nothing here can see what another sub-account's session spends: whoever runs
 /// several divides them (decision 0194, Consequences).
 pub fn limits() -> Vec<RateLimit> {
-    use OpKind::{Cancel, CancelAll, Place, Query};
+    use OpKind::{Cancel, CancelAll, Place, Query, Rest, Subscribe};
     vec![
         // 260 creates for each instrument [RATE].
         RateLimit {
@@ -170,13 +172,29 @@ pub fn limits() -> Vec<RateLimit> {
             units: 2_600,
         },
         // 50 reads of one order at tier 1, the lowest of nine [RATE]. A higher tier has more, which
-        // nothing here can see. Every other read of the account has a budget of its own, 25 in 10 s
-        // at tier 1, which whoever builds those reads declares.
+        // nothing here can see. The consumer's queries and the codec's own reads of one order share
+        // them.
         RateLimit {
             scope: LimitScope::Account,
             ops: TagSet::of(&[Query]),
             per: WINDOW,
             units: 50,
+        },
+        // 25 of every other read of the account, at tier 1 [RATE]: the lists and histories of the
+        // resync and of the looks after it. The login counts here too, though no page says that it
+        // does.
+        RateLimit {
+            scope: LimitScope::Account,
+            ops: TagSet::of(&[Rest]),
+            per: WINDOW,
+            units: 25,
+        },
+        // 30 subscriptions a minute on the trading WebSocket at tier 1 [RATE], three a connection.
+        RateLimit {
+            scope: LimitScope::Account,
+            ops: TagSet::of(&[Subscribe]),
+            per: Duration::from_secs(60),
+            units: 30,
         },
     ]
 }

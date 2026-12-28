@@ -1,0 +1,9 @@
+{
+  "jsonrpc": "2.0",
+  "error": {
+    "code": 1001,
+    "message": "You are not authorized to access this functionality"
+  },
+  "id": 1,
+  "method": "subscribe"
+}

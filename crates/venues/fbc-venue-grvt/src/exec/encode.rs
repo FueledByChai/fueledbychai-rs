@@ -4,7 +4,7 @@
 //! The fields and their order are those of GRVT's trading API page,
 //! <https://api-docs.grvt.io/trading_api/>, read 2026-12-26, in its full form.
 
-use core::ops::Range;
+use core::ops::{Range, RangeInclusive};
 use core::time::Duration;
 
 use fbc_core::{
@@ -14,6 +14,7 @@ use fbc_core::{
     VenueNativeId, WallNs, WireSlice, encode_cid,
 };
 use rust_decimal::Decimal;
+use serde_json::Value;
 
 use super::caps::{CLIENT_ID, TIMER};
 use super::unsettled::Held;
@@ -24,6 +25,10 @@ use crate::sign::{AssetId, Order, OrderSig, TimeInForce};
 /// takes, "capped at 5 seconds (i.e., '5000')". Of cancels of one order whose times overlap "only
 /// the first request will be considered", so a repeat inside it extends nothing.
 const CANCEL_TTL_MS: &str = "5000";
+
+/// The ids the codec's own requests take, the top sixteenth of the 32 bits GRVT gives one. No command
+/// is sent under any of them, so an answer to one is never taken for an answer to the other.
+pub(super) const OWN_IDS: RangeInclusive<u32> = 0xf000_0000..=u32::MAX;
 
 /// A frame being written, with the parts of it to redact.
 struct Frame {
@@ -81,7 +86,8 @@ impl GrvtOrders {
     /// an instrument the spec table lacks or whose spec has no `instrument_hash` or base decimals,
     /// no quantity, a price not above zero, either one finer or larger than GRVT signs, a context
     /// with no nonce or one past 32 bits, a venue id not of GRVT's form, a timer it does not take,
-    /// or a request id that is zero, which GRVT reads as none, or past 32 bits.
+    /// or a request id that is zero, which GRVT reads as none, past 32 bits, or one the codec keeps
+    /// for its own requests (`OWN_IDS`).
     pub fn encode(
         &mut self,
         cmd: &VenueCommand,
@@ -91,7 +97,8 @@ impl GrvtOrders {
         t: &mut PathStamps<'_>,
         fx: &mut Effects,
     ) -> Result<EncodeReceipt, NotSentReason> {
-        let id = u32::try_from(rpc.0).ok().filter(|id| *id != 0);
+        let id = u32::try_from(rpc.0).ok();
+        let id = id.filter(|id| *id != 0 && !OWN_IDS.contains(id));
         let id = id.ok_or(NotSentReason::Unencodable)?;
         let ask = match cmd {
             VenueCommand::Place(order) => self.place(order, specs, ctx, t),
@@ -330,6 +337,39 @@ impl GrvtOrders {
         frame.hide(&self.sub_account.get().to_string());
         frame.put("\"");
         frame
+    }
+
+    /// The subscription to `stream` for the whole sub-account, every instrument of it.
+    pub(super) fn subscription(&self, stream: &str, id: u32) -> WireSlice {
+        let mut frame = Frame::new("subscribe");
+        frame.put(&format!(r#""stream":"{stream}","selectors":[""#));
+        frame.hide(&self.sub_account.get().to_string());
+        frame.put(r#""]"#);
+        frame.close(id)
+    }
+
+    /// A read of the sub-account's: `method`, and after the account `params`, each written as
+    /// `,"name":value`. One that comes in pages names the one it asks for by its `cursor`, empty for the
+    /// first. That is GRVT's own text, and may hold the account, so it is hidden whole.
+    pub(super) fn read(
+        &self,
+        method: &str,
+        params: &str,
+        cursor: Option<&str>,
+        id: u32,
+    ) -> WireSlice {
+        let mut frame = self.of_account(method);
+        frame.put(params);
+        if let Some(cursor) = cursor {
+            frame.put(r#","cursor":""#);
+            // A JSON string's text, without its quotes.
+            let text = Value::from(cursor).to_string();
+            if !cursor.is_empty() {
+                frame.hide(&text[1..text.len() - 1]);
+            }
+            frame.put("\"");
+        }
+        frame.close(id)
     }
 
     /// A request about one order, named once: by GRVT's id when `target` holds it, else by ours.

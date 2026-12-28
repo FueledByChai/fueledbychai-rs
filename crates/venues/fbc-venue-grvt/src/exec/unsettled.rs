@@ -7,9 +7,9 @@
 //! has expired") [TRADE]. So past that time an order GRVT holds no trace of never reached it. Neither
 //! has been seen live.
 //!
-//! Whether it holds one is for the codec to read (FBC-ry5q). This says which orders to read, from
-//! when, and ends one on the codec's word. An order GRVT has named is never ended here: from then on
-//! only what decision 0194 item 5 lists ends it.
+//! Whether it holds one is for the codec to read ([`GrvtExec`](super::GrvtExec)). This says which
+//! orders to read, from when, and ends one on the codec's word. An order GRVT has named is never ended
+//! here: from then on only what decision 0194 item 5 lists ends it.
 //!
 //! TRADE: <https://api-docs.grvt.io/trading_api/>, read 2026-12-26.
 
@@ -81,6 +81,11 @@ impl GrvtOrders {
         if let Some(held) = self.unsettled.get_mut(&cid) {
             held.named = true;
         }
+    }
+
+    /// Whether `cid` is held, and then whether GRVT has named it.
+    pub(super) fn held(&self, cid: ClientOrderId) -> Option<bool> {
+        self.unsettled.get(&cid).map(|held| held.named)
     }
 
     /// How many orders [`Self::end_never_received`] ended. Each is an inference of the codec's, so

@@ -45,7 +45,7 @@ pub fn config() -> VenueConfig {
     cfg
 }
 
-/// GRVT's capabilities with order entry's beside them, as the factory will declare them.
+/// GRVT's capabilities with order entry's beside them, as the factory declares them where it is on.
 pub fn caps() -> VenueCaps {
     let mut caps = Grvt.caps(&common::config()).unwrap();
     caps.exec = Some(exec::caps());
@@ -53,7 +53,7 @@ pub fn caps() -> VenueCaps {
     caps
 }
 
-/// The first two client ids of [`OWN`] minted at [`START`], the first being the one the fixtures
+/// The first client ids of [`OWN`] minted at [`START`], the first being the one the fixtures
 /// name.
 pub fn cid(n: usize) -> ClientOrderId {
     static MINTED: OnceLock<Vec<ClientOrderId>> = OnceLock::new();
@@ -62,7 +62,7 @@ pub fn cid(n: usize) -> ClientOrderId {
         std::fs::create_dir_all(&dir).unwrap();
         let lease = NamespaceLease::acquire(&dir, AccountKey::new(3), OWN).unwrap();
         let mut mint = CidMint::new(lease, exec::caps().order.client_id, 0, 0, WallNs(START));
-        let ids = (0..3).map(|_| mint.mint().unwrap()).collect();
+        let ids = (0..40).map(|_| mint.mint().unwrap()).collect();
         drop(mint);
         std::fs::remove_dir_all(&dir).unwrap();
         ids

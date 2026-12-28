@@ -1,0 +1,11 @@
+# Client ids another system could send GRVT, each of which must read as Unparseable, never as one of
+# ours. The Java library never traded GRVT. GRVT takes a 64-bit number: one below 2^63 is what its own
+# application draws, and one above it, of a random client, reads as canonical one time in 512 (decision
+# 0197). Every value is made up.
+0
+1
+305419896
+1790000000001
+4611686018427387905
+9999999999999999999
+18446744073709551615

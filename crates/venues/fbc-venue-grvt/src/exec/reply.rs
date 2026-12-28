@@ -6,19 +6,23 @@
 //! `status` says so, and its `reject_reason`, each a row of [`REASONS`], only says why. A message is
 //! for people: a refusal carries it along ([`Reject::raw`]), and nothing is decided by it.
 
+use core::ops::Range;
+use std::borrow::Cow;
+
 use fbc_core::{
-    AckLevel, CancelReason, CidMatch, ClientOrderId, DecodeScope, Effect, Effects, ExchNs,
-    ExchTsKind, ExecEvent, ExecSink, Feature, InstrumentId, InstrumentSpec, ItemRef, Lots,
+    AckLevel, CancelReason, CidMatch, ClientOrderId, DecodeError, DecodeScope, Effect, Effects,
+    ExchNs, ExchTsKind, ExecEvent, ExecSink, Feature, InstrumentId, InstrumentSpec, ItemRef, Lots,
     ModeScope, OrderRef, OrderUpdate, QueryAnswer, RateCharge, Reject, RejectKind, RpcId, Side,
     SpecTable, SubmitOutcome, TerminalReject, Ticks, VenueMeta, VenueMode, VenueOrderId,
-    VenueOrderSnapshot, VenueOrderState,
+    VenueOrderSnapshot, VenueOrderState, encode_cid,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
 
+use super::caps::CLIENT_ID;
 use super::encode::order_id;
 use super::{Asked, Awaited, GrvtOrders, ORDER_STREAM, push};
-use crate::md::json::{Obj, array, boolean, count, decimal, lots, object, text, ticks};
+use crate::md::json::{Obj, array, boolean, count, decimal, lots, malformed, object, text, ticks};
 use crate::unread::note_others;
 
 /// The requests a code is documented for.
@@ -401,16 +405,20 @@ pub const REASONS: [Reason; 76] = [
 /// since an error over the WebSocket may state no status.
 const REGION: u64 = 451;
 
+/// "Order cancel time-to-live settings currently disabled": no cancel by our client id does
+/// anything until GRVT enables it again.
+const NO_TIME_TO_LIVE: u64 = 2300;
+
 /// An error as read.
-struct Failure<'a> {
-    code: Option<u64>,
+pub(super) struct Failure<'a> {
+    pub code: Option<u64>,
     /// `None` when it states none, as over a WebSocket; `Some(None)` when it is no whole number.
     status: Option<Option<u64>>,
     message: &'a str,
 }
 
 impl<'a> Failure<'a> {
-    fn read(error: &'a Obj) -> Failure<'a> {
+    pub(super) fn read(error: &'a Obj) -> Failure<'a> {
         note_others(
             "the error of an order request's answer",
             error,
@@ -423,7 +431,7 @@ impl<'a> Failure<'a> {
         }
     }
 
-    fn limited(&self) -> bool {
+    pub(super) fn limited(&self) -> bool {
         self.code == Some(1006)
     }
 
@@ -440,7 +448,7 @@ impl<'a> Failure<'a> {
     }
 
     /// Whether an order read found nothing.
-    fn nothing_found(&self) -> bool {
+    pub(super) fn nothing_found(&self) -> bool {
         // A refusal by region has no row.
         let row = self.row(Request::Read);
         row.is_some_and(|row| row.means == Meaning::NothingFound)
@@ -578,20 +586,31 @@ impl GrvtOrders {
             return;
         };
         let result = result.as_object();
-        let named = result
-            .and_then(|result| holding(result, "metadata"))
-            .and_then(|order| Some((order, client_id(order).filter(|id| is_a_number(id))?)));
-        let Some((order, id)) = named else {
+        let order = result.and_then(|result| holding(result, "metadata"));
+        if !order.is_some_and(|order| self.told_of(order, scope, settled)) {
             let state = result
                 .and_then(|result| holding(result, "state"))
                 .and_then(|order| object(order, "state").ok());
             if let Some(own) = own.filter(|_| !state.is_some_and(refused_untraded)) {
                 self.named(own);
             }
-            return;
+        }
+    }
+
+    /// Tells the places held what `order`, a stream's, a read's or an answer's, says of the order it
+    /// names, if that is one of ours, and whether it names one at all. `settled` is as for
+    /// [`Self::told`].
+    pub(super) fn told_of(&mut self, order: &Obj, scope: &DecodeScope<'_>, settled: bool) -> bool {
+        let id = match client_id(order) {
+            Some(ClientId::Is(id)) if is_a_number(&id) => id,
+            Some(ClientId::Rounded(id)) => {
+                self.named_rounded(id);
+                return false;
+            }
+            _ => return false,
         };
-        let CidMatch::Ours(cid) = scope.client_order_id(id) else {
-            return;
+        let CidMatch::Ours(cid) = scope.client_order_id(&id) else {
+            return true;
         };
         let state = object(order, "state").ok();
         let status = state.and_then(|state| text(state, "status").ok());
@@ -603,6 +622,18 @@ impl GrvtOrders {
             Some("REJECTED" | "CANCELLED" | "FILLED") => self.named(cid),
             _ if matches!(venue_id(order, scope), Ok(Some(_))) => self.heard(cid),
             _ => self.named(cid),
+        }
+        true
+    }
+
+    /// GRVT named an order whose client id a JSON reader may have rounded to `id`. Each place held
+    /// whose own id rounds to the same may be that order, so none of them is ended as never received
+    /// (decision 0198 item 2).
+    pub(super) fn named_rounded(&mut self, id: u64) {
+        for (cid, held) in &mut self.unsettled {
+            let ours = encode_cid(&CLIENT_ID, *cid).ok();
+            let ours = ours.and_then(|ours| ours.parse::<u64>().ok());
+            held.named |= ours.is_some_and(|ours| ours as f64 == id as f64);
         }
     }
 
@@ -665,6 +696,13 @@ impl GrvtOrders {
             return Some(false);
         }
         let kind = failure.refusal(asked.request())?;
+        // The table reads it of a cancel alone.
+        if failure.code == Some(NO_TIME_TO_LIVE) {
+            log::warn!(
+                "GRVT refused a cancel by our client id: such cancels are disabled now (code 2300), \
+                 so an order it has given no id cannot be cancelled"
+            );
+        }
         let rejected = SubmitOutcome::Rejected(Reject {
             kind,
             venue_code: failure.code.map(|code| code.to_string().into()),
@@ -678,16 +716,46 @@ impl GrvtOrders {
     /// `message`, unless it names the account, or holds what may name any: an address, or a number
     /// as long as an account's. A refusal is logged by whoever reads it.
     fn shown<'a>(&self, message: &'a str) -> &'a str {
-        let lower = message.to_ascii_lowercase();
-        let signer = self.signer.address().as_str().to_ascii_lowercase();
-        let names = lower.contains(signer.trim_start_matches("0x"))
-            || lower.contains(&self.sub_account.get().to_string())
-            || holds_account(&lower);
-        if names {
-            "a message that may name an account, not shown"
-        } else {
-            message
+        match self.may_show(message) {
+            true => message,
+            false => "a message that may name an account, not shown",
         }
+    }
+}
+
+impl GrvtOrders {
+    /// Whether `message` names no account that can be seen: neither what [`Self::told_in`] finds nor a
+    /// run of seven digits or more, as the shortest account id GRVT's pages show has. An order id's
+    /// digits may hide it too.
+    pub(super) fn may_show(&self, message: &str) -> bool {
+        let digits = |part: &str| part.len() >= 7;
+        let long = message.split(|c: char| !c.is_ascii_digit()).any(digits);
+        !long && self.told_in(message).is_empty()
+    }
+
+    /// Where `text` holds the account's id, the signer's address, with `0x` or without, or any other
+    /// address (`0x` and 40 hex digits or more), in order and apart.
+    pub(super) fn told_in(&self, text: &str) -> Vec<Range<usize>> {
+        let text = text.to_ascii_lowercase();
+        let account = self.sub_account.get().to_string();
+        let signer = self.signer.address().as_str().to_ascii_lowercase();
+        let known = [account.as_str(), signer.trim_start_matches("0x")];
+        let found = known.iter().flat_map(|known| text.match_indices(known));
+        let mut parts: Vec<_> = found.map(|(at, part)| at..at + part.len()).collect();
+        parts.extend(text.match_indices("0x").filter_map(|(at, _)| {
+            let digits = text[at + 2..].bytes();
+            let hex = digits.take_while(u8::is_ascii_hexdigit).count();
+            (hex >= 40).then_some(at..at + 2 + hex)
+        }));
+        parts.sort_by_key(|part| part.start);
+        parts.dedup_by(|next, last| {
+            let joined = next.start <= last.end;
+            if joined {
+                last.end = last.end.max(next.end);
+            }
+            joined
+        });
+        parts
     }
 }
 
@@ -738,7 +806,7 @@ impl Asked {
                 qty,
             } => {
                 let order = holding(result, "state")?;
-                if scope.client_order_id(client_id(order)?) != CidMatch::Ours(*cid) {
+                if matched(order, scope)? != Some(CidMatch::Ours(*cid)) {
                     return None;
                 }
                 let state = object(order, "state").ok()?;
@@ -803,8 +871,14 @@ impl Asked {
             }
             Asked::Query { target, inst } => {
                 let order = holding(result, "state")?;
-                let row = snapshot(order, specs.get(*inst)?, scope)?;
-                let Some(vid) = row.vid else {
+                // An answer about an order of ours that leaves its client id out is not one to go by.
+                matched(order, scope)?;
+                let row = read_order(order, specs.get(*inst)?, scope).ok()??;
+                if row.cid.is_none() && target.venue().is_none() {
+                    // Asked by our id, and what came back may be another's.
+                    return None;
+                }
+                let Some(vid) = row.vid.clone() else {
                     // A query result must give GRVT's id. An order that ended without one, asked for
                     // by our id alone, ends by an event instead.
                     let (OrderRef::Client(cid), false) =
@@ -812,7 +886,7 @@ impl Asked {
                     else {
                         return None;
                     };
-                    if row.cid != CidMatch::Ours(*cid) {
+                    if row.cid != Some(CidMatch::Ours(*cid)) {
                         return None;
                     }
                     let order = Order {
@@ -825,20 +899,10 @@ impl Asked {
                     push(sink, rpc, Some(self.item()), SubmitOutcome::Unknown);
                     return Some(true);
                 };
-                let found = VenueOrderSnapshot {
-                    cid: Some(row.cid),
-                    vid,
-                    inst: *inst,
-                    side: row.side,
-                    state: row.state,
-                    px: Some(row.px),
-                    qty: row.qty,
-                    cum_filled: row.filled,
-                    post_only: Some(row.post_only),
-                    reduce_only: Some(row.reduce_only),
-                };
+                let meta = row.meta;
+                let found = row.listed(*inst, vid);
                 let answer = QueryAnswer::new(rpc, target.clone(), Some(found))?;
-                sink.push(row.meta, ExecEvent::QueryResult(answer));
+                sink.push(meta, ExecEvent::QueryResult(answer));
                 Some(true)
             }
         }
@@ -872,7 +936,7 @@ impl Order {
 }
 
 /// The hold on the budget `charge` spent, after a rate refusal.
-fn hold(charge: RateCharge) -> Effect {
+pub(super) fn hold(charge: RateCharge) -> Effect {
     Effect::RateLimited {
         stream: ORDER_STREAM,
         charge: Some(charge),
@@ -880,24 +944,10 @@ fn hold(charge: RateCharge) -> Effect {
     }
 }
 
-/// Whether `message` holds an address (`0x` and 40 hex digits or more) or a run of seven digits or
-/// more, as the shortest account id GRVT's pages show has. An order id of GRVT's is shorter than an
-/// address, though its digits may hide it too.
-fn holds_account(message: &str) -> bool {
-    let run = |text: &str, of: fn(&u8) -> bool| text.bytes().take_while(of).count();
-    message
-        .split("0x")
-        .skip(1)
-        .any(|after| run(after, u8::is_ascii_hexdigit) >= 40)
-        || message
-            .split(|c: char| !c.is_ascii_digit())
-            .any(|digits| digits.len() >= 7)
-}
-
 /// The object that holds `key`: `result`, or the `result` within it. The page gives the first; an
 /// answer recorded in a comment of GRVT's own SDK (`grvt_ccxt_ws.py`) has the second, whose other
 /// members are named as the envelope's are (decision 0186).
-fn holding<'a>(result: &'a Obj, key: &'static str) -> Option<&'a Obj> {
+pub(super) fn holding<'a>(result: &'a Obj, key: &'static str) -> Option<&'a Obj> {
     if result.contains_key(key) {
         return Some(result);
     }
@@ -927,26 +977,70 @@ fn refused_untraded(state: &Obj) -> bool {
         && traded(state).is_some_and(|size| size.is_zero())
 }
 
-/// The client id `order` carries, as text.
-fn client_id(order: &Obj) -> Option<&str> {
-    text(object(order, "metadata").ok()?, "client_order_id").ok()
+/// A client id as GRVT sent it back.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub(super) enum ClientId<'a> {
+    /// Its digits.
+    Is(Cow<'a, str>),
+    /// A JSON number that a reader which holds numbers in 53 bits may have changed: its last digits
+    /// may not be those of the order it names, so it is never taken for ours (decision 0197).
+    Rounded(u64),
+}
+
+/// `value`, a member `client_order_id`: text, or a whole JSON number.
+///
+/// Our ids are above 2^63, and such a reader writes one back either as the double's own value or as
+/// the shortest digits that read as it. A number that is either is not taken for exact, though one
+/// id in 2,048 truly is one.
+pub(super) fn read_client_id(value: Option<&Value>) -> Option<ClientId<'_>> {
+    let id = match value? {
+        Value::String(id) => return Some(ClientId::Is(id.into())),
+        value => value.as_u64()?,
+    };
+    let digits = id.to_string();
+    let double = id as f64;
+    let rounded = double as u64 == id || double.to_string() == digits;
+    Some(match id >= 1 << 53 && rounded {
+        true => ClientId::Rounded(id),
+        false => ClientId::Is(digits.into()),
+    })
+}
+
+/// The client id `order` carries.
+fn client_id(order: &Obj) -> Option<ClientId<'_>> {
+    read_client_id(object(order, "metadata").ok()?.get("client_order_id"))
+}
+
+/// Whose `order` is by its client id: `Some(None)` when that may have been rounded, and `None` when
+/// it carries none that can be read.
+fn matched(order: &Obj, scope: &DecodeScope<'_>) -> Option<Option<CidMatch>> {
+    Some(match client_id(order)? {
+        ClientId::Is(id) => Some(scope.client_order_id(&id)),
+        ClientId::Rounded(_) => None,
+    })
 }
 
 /// `order`'s id: none when it is left out, empty or zero, the page's default for one GRVT has not
 /// given yet, and refused when it is not of the form GRVT gives.
-fn venue_id(order: &Obj, scope: &DecodeScope<'_>) -> Result<Option<VenueOrderId>, ()> {
+pub(super) fn venue_id(
+    order: &Obj,
+    scope: &DecodeScope<'_>,
+) -> Result<Option<VenueOrderId>, DecodeError> {
     let id = match order.get("order_id") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(id)) => id,
-        Some(_) => return Err(()),
+        Some(_) => return Err(malformed("order_id")),
     };
     if id.trim_start_matches("0x").bytes().all(|b| b == b'0') {
         return Ok(None);
     }
     if !order_id(id) {
-        return Err(());
+        return Err(malformed("order_id"));
     }
-    scope.venue_order_id(id).map(Some).map_err(|_| ())
+    scope
+        .venue_order_id(id)
+        .map(Some)
+        .map_err(|_| malformed("order_id"))
 }
 
 /// The reason an ended order gives, and what it means. A reason the page does not list is given only
@@ -972,7 +1066,7 @@ fn rejected<'a>(
 ) -> Option<(Option<&'a str>, RejectKind)> {
     let order = holding(result, "state")?;
     let state = object(order, "state").ok()?;
-    let ours = scope.client_order_id(client_id(order)?) == CidMatch::Ours(cid);
+    let ours = matched(order, scope)? == Some(CidMatch::Ours(cid));
     if !ours || text(state, "status").ok()? != "REJECTED" || !traded(state)?.is_zero() {
         return None;
     }
@@ -1017,60 +1111,164 @@ fn updated(state: &Obj) -> Option<VenueMeta> {
     })
 }
 
-/// An order as GRVT holds it.
-struct Row {
-    cid: CidMatch,
-    vid: Option<VenueOrderId>,
-    side: Side,
-    state: VenueOrderState,
-    px: Ticks,
-    qty: Lots,
-    filled: Lots,
-    post_only: bool,
-    reduce_only: bool,
-    /// When GRVT last updated it.
-    meta: VenueMeta,
+/// When GRVT last updated `order`, on whatever market, where it says so.
+pub(super) fn last_updated(order: &Obj) -> Option<ExchNs> {
+    updated(object(order, "state").ok()?)?.exch_ts
 }
 
-/// `order` as GRVT holds it, on `spec`'s market. `None` when a value is missing or not as
-/// documented, when the two sizes deny the status, or when its state decides nothing: `PENDING`,
-/// which may yet be refused, or a refusal that leaves it open.
-fn snapshot(order: &Obj, spec: &InstrumentSpec, scope: &DecodeScope<'_>) -> Option<Row> {
-    let [leg] = array(order, "legs").ok()? else {
-        return None;
-    };
-    let leg = leg.as_object()?;
-    if text(leg, "instrument").ok()? != spec.venue_symbol.as_wire() {
-        return None;
-    }
-    let sized = |size: Decimal| lots(size, spec, "size").ok();
-    let qty = sized(decimal(text(leg, "size").ok()?, "size").ok()?)?;
-    let px = decimal(text(leg, "limit_price").ok()?, "limit_price").ok()?;
-    let state = object(order, "state").ok()?;
-    let filled = sized(traded(state)?)?;
-    let reads = match text(state, "status").ok()? {
-        "OPEN" if filled < qty => VenueOrderState::Open,
-        "FILLED" if filled == qty => VenueOrderState::Filled,
-        "CANCELLED" if filled <= qty => canceled(ended_by(state).1)?,
-        "REJECTED" if filled == Lots::ZERO => {
-            VenueOrderState::Rejected(TerminalReject::new(refused(ended_by(state).1)?)?)
+/// An order as GRVT holds it.
+#[derive(Clone, Debug)]
+pub(super) struct Row {
+    /// Whose it is by its client id; none when that may have been rounded ([`ClientId::Rounded`]).
+    pub cid: Option<CidMatch>,
+    pub vid: Option<VenueOrderId>,
+    pub side: Side,
+    pub state: VenueOrderState,
+    /// None when it states none, as a market order of another client's does.
+    pub px: Option<Ticks>,
+    pub qty: Lots,
+    pub filled: Lots,
+    /// None when GRVT does not state it, of an order of another client's.
+    pub post_only: Option<bool>,
+    pub reduce_only: Option<bool>,
+    /// The reason GRVT gives for its end, as it writes it.
+    pub reason: Option<String>,
+    /// When GRVT received it.
+    pub created: Option<ExchNs>,
+    /// When GRVT last updated it.
+    pub meta: VenueMeta,
+}
+
+impl Row {
+    /// It as a row of a snapshot, under `vid`.
+    pub(super) fn listed(self, inst: InstrumentId, vid: VenueOrderId) -> VenueOrderSnapshot {
+        VenueOrderSnapshot {
+            cid: self.cid,
+            vid,
+            inst,
+            side: self.side,
+            state: self.state,
+            px: self.px,
+            qty: self.qty,
+            cum_filled: self.filled,
+            post_only: self.post_only,
+            reduce_only: self.reduce_only,
         }
-        _ => return None,
+    }
+
+    /// It as an order event.
+    pub(super) fn update(self, inst: InstrumentId) -> ExecEvent {
+        ExecEvent::Order(OrderUpdate {
+            cid: self.cid,
+            vid: self.vid,
+            inst,
+            side: self.side,
+            state: self.state,
+            cum_filled: self.filled,
+            px: self.px,
+            qty: Some(self.qty),
+            post_only: self.post_only,
+            reduce_only: self.reduce_only,
+        })
+    }
+}
+
+/// The instrument of `order`'s one leg.
+pub(super) fn instrument(order: &Obj) -> Result<&str, DecodeError> {
+    text(leg(order)?, "instrument")
+}
+
+fn leg(order: &Obj) -> Result<&Obj, DecodeError> {
+    let [leg] = array(order, "legs")? else {
+        return Err(malformed("legs"));
     };
-    Some(Row {
-        cid: scope.client_order_id(client_id(order)?),
-        vid: venue_id(order, scope).ok()?,
-        side: if boolean(leg, "is_buying_asset").ok()? {
-            Side::Buy
-        } else {
-            Side::Sell
+    leg.as_object().ok_or(malformed("legs"))
+}
+
+/// `order` as GRVT holds it, on `spec`'s market. `None` when its state decides nothing: `PENDING`,
+/// which may yet be refused, or a refusal that leaves it open. Refused when a value is missing or not
+/// as documented, or when the two sizes deny the status.
+///
+/// GRVT's page requires neither `post_only`, `reduce_only`, `is_market` nor `limit_price` ("Required:
+/// False"; [TRADE], Order and OrderLeg), so an order of another client's may leave each out, and is then
+/// told without it. It may leave out its client id too, though the page requires one, as long as it has an
+/// id of GRVT's. Ours states them all, since we do.
+///
+/// An open order of no size is refused, whoever's it is, and so is any order whose size, traded size or
+/// limit price is off the market's grid, which no whole number of lots or ticks states. No page says whether GRVT lists a trigger order
+/// that waits for its price, nor what size one that is to close a whole position states (`close_position`).
+/// If it states none, no quantity told for it would be true: it may trade the whole position. So while an
+/// order of either kind rests no list of the open orders can be read: no resync ends, each epoch is ended at the session's
+/// deadline, and nothing is placed until it is cancelled elsewhere.
+pub(super) fn read_order(
+    order: &Obj,
+    spec: &InstrumentSpec,
+    scope: &DecodeScope<'_>,
+) -> Result<Option<Row>, DecodeError> {
+    let leg = leg(order)?;
+    if text(leg, "instrument")? != spec.venue_symbol.as_wire() {
+        return Err(malformed("instrument"));
+    }
+    let qty = lots(decimal(text(leg, "size")?, "size")?, spec, "size")?;
+    let state = object(order, "state")?;
+    let filled = traded(state).ok_or(malformed("traded_size"))?;
+    let filled = lots(filled, spec, "traded_size")?;
+    let ended = match text(state, "status")? {
+        "PENDING" => return Ok(None),
+        "OPEN" if filled < qty => Some(VenueOrderState::Open),
+        "FILLED" if filled == qty => Some(VenueOrderState::Filled),
+        "CANCELLED" if filled <= qty => canceled(ended_by(state).1),
+        "REJECTED" if filled == Lots::ZERO => refused(ended_by(state).1)
+            .and_then(TerminalReject::new)
+            .map(VenueOrderState::Rejected),
+        "OPEN" if qty == Lots::ZERO => return Err(malformed("size")),
+        _ => return Err(malformed("status")),
+    };
+    let Some(ended) = ended else {
+        return Ok(None);
+    };
+    let given = |m: &'_ Obj, key| m.get(key).is_some_and(|v: &Value| !v.is_null());
+    let metadata = object(order, "metadata")?;
+    let vid = venue_id(order, scope)?;
+    let cid = match matched(order, scope) {
+        Some(cid) => cid,
+        None if vid.is_some() && !given(metadata, "client_order_id") => None,
+        None => return Err(malformed("client_order_id")),
+    };
+    let ours = matches!(cid, Some(CidMatch::Ours(_)));
+    let flag = |key| match ours || given(order, key) {
+        true => boolean(order, key).map(Some),
+        false => Ok(None),
+    };
+    // "This should be null/0 if the order is a market order".
+    let px = match (flag("is_market")?, given(leg, "limit_price")) {
+        (Some(true), _) => None,
+        (_, false) if !ours => None,
+        _ => {
+            let px = decimal(text(leg, "limit_price")?, "limit_price")?;
+            let stated = ours || !px.is_zero();
+            stated.then(|| ticks(px, spec, "limit_price")).transpose()?
+        }
+    };
+    Ok(Some(Row {
+        cid,
+        vid,
+        side: match boolean(leg, "is_buying_asset")? {
+            true => Side::Buy,
+            false => Side::Sell,
         },
-        state: reads,
-        px: ticks(px, spec, "limit_price").ok()?,
+        state: ended,
+        px,
         qty,
         filled,
-        post_only: boolean(order, "post_only").ok()?,
-        reduce_only: boolean(order, "reduce_only").ok()?,
-        meta: updated(state)?,
-    })
+        post_only: flag("post_only")?,
+        reduce_only: flag("reduce_only")?,
+        reason: ended_by(state).0.map(str::to_owned),
+        created: count(metadata.get("create_time"), "create_time")
+            .ok()
+            .and_then(|at| i64::try_from(at).ok())
+            .filter(|at| *at != 0)
+            .map(ExchNs),
+        meta: updated(state).ok_or(malformed("update_time"))?,
+    }))
 }

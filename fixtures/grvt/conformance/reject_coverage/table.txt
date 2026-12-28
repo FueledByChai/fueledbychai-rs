@@ -1,0 +1,85 @@
+# What GRVT's documented refusals of an order read as (its trading API page's errors of Create Order,
+# cited in fixtures/grvt/exec/README.md).
+#
+# Left out, each held in tests/exec_replies.rs or tests/exec_codec.rs: 1000, which says the connection is not
+# logged in and so ends it; 1006, the rate limit's, which holds back the placements after it; those that
+# leave the order Unknown (2012, 2084 and every 500, 503 and 504); and a refusal by region, which has no
+# code and lets no place follow it.
+1001  Other
+1003  Other
+1004  Other
+1008  Other
+1012  Other
+1400  Other
+2000  Other
+2001  Other
+2002  Other
+2003  Other
+2004  Other
+2005  Other
+2006  Other
+2007  Other
+2010  Other
+2011  Other
+2020  Other
+2021  InvalidPrice
+2030  Other
+2031  Other
+2032  FlagConflict(PostOnly, Ioc)
+2040  Other
+2041  Other
+2042  Other
+2050  Other
+2051  Other
+2060  VenueMode(Halted)
+2061  Other
+2062  InvalidQty
+2063  InvalidQty
+2064  InvalidPrice
+2065  InvalidQty
+2066  MinNotional
+2067  MinNotional
+2070  Other
+2080  Margin
+2081  InvalidQty
+2082  Other
+2083  InvalidQty
+2090  Other
+2091  VenueMode(ReduceOnly)
+2110  Other
+2111  Other
+2112  Other
+2113  Other
+2114  Other
+2115  Other
+2116  Other
+2117  Other
+2118  Other
+2147  Other
+2148  Other
+2242  Other
+2400  Other
+2401  Other
+2402  InvalidQty
+2450  Other
+2451  Other
+2452  Other
+2453  Other
+7303  VenueMode(Halted)
+7304  VenueMode(ReduceOnly)
+7600  Other
+7601  Other
+7602  Other
+7603  Other
+7701  Other
+7704  Other
+7705  Other
+7706  Other
+7707  Other
+7708  Other
+7709  Other
+7711  Other
+7712  Other
+7723  Other
+7724  Other
+7726  VenueMode(Halted)

@@ -1,0 +1,18 @@
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "stream": "v1.order",
+    "subs": [
+      "1234567890123456"
+    ],
+    "unsubs": [],
+    "num_snapshots": [
+      0
+    ],
+    "first_sequence_number": [
+      "871"
+    ]
+  },
+  "id": 1,
+  "method": "subscribe"
+}

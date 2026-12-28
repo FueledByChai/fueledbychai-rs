@@ -1,6 +1,6 @@
-//! GRVT's order entry so far (decision 0194): what it can do ([`caps()`], [`limits`]), and each
-//! command as one JSON-RPC frame and what each answer means ([`GrvtOrders`]). The factory declares
-//! none of it yet, and there is no codec, private stream or resync: FBC-ry5q builds those on this.
+//! GRVT's order entry (decision 0194): what it can do ([`caps()`], [`limits`]), each command as one
+//! JSON-RPC frame and what each answer means ([`GrvtOrders`]), and the codec that drives them with the
+//! private streams and the resync ([`GrvtExec`]; `codec.rs` says how an epoch goes).
 //!
 //! # Requests
 //!
@@ -14,8 +14,8 @@
 //! | dead-man refresh | `v1/cancel_on_disconnect`, for the whole sub-account (decision 0196) |
 //! | order query | `v1/order` |
 //!
-//! The JSON-RPC `id` is the runtime's request id. **Whatever else the codec sends on this
-//! connection must take ids no command has**: an acknowledgement names nothing but its id.
+//! The JSON-RPC `id` is the runtime's request id. The codec's own requests take ids no command is sent
+//! under, since an acknowledgement names nothing but its id.
 //!
 //! # Answers
 //!
@@ -39,11 +39,16 @@
 //! The sub-account id and the signer's address are marked for redaction in every frame that holds
 //! them, so the journal keeps a keyed hash of each and no `Debug` prints them. A signature is kept
 //! as it is, since an exact replay compares it (decision 0006), so the `Debug` of a place's frame
-//! shows it. GRVT's answers repeat all of them: whoever reads the socket must name them in
-//! [`redact_inbound`](fbc_core::ExecCodec::redact_inbound).
+//! shows it. GRVT's answers and streams repeat all of them, and the codec names them in
+//! [`redact_inbound`](fbc_core::ExecCodec::redact_inbound) (`redact.rs`).
 
+mod account;
+mod book;
 mod caps;
+mod codec;
 mod encode;
+mod reads;
+mod redact;
 mod reply;
 mod unsettled;
 
@@ -57,6 +62,7 @@ use fbc_core::{
 };
 
 pub use caps::{caps, limits};
+pub use codec::GrvtExec;
 pub use reply::{Ended, Meaning, REASONS, REFUSALS, Reason, Refusal, Request};
 pub use unsettled::Expired;
 
@@ -71,8 +77,8 @@ pub const KEY_ORDER_EXPIRY: &str = "grvt.order_expiry";
 /// How long an order request waits for its answer, in whole milliseconds (`5000ms`; zero refused).
 pub const KEY_RPC_TIMEOUT: &str = "grvt.rpc_timeout";
 
-/// The schema entries of the order requests' own keys, each required with no default. The factory
-/// lists neither until it builds order entry (FBC-ry5q).
+/// The schema entries of the order requests' own keys, each required with no default where order entry
+/// is on.
 pub const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: KEY_ORDER_EXPIRY,
@@ -177,6 +183,30 @@ impl Asked {
     }
 }
 
+/// The settings of the order requests, read and checked. A value refused is named by its key alone.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) struct Settings {
+    expiry: Duration,
+    rpc_timeout: Duration,
+}
+
+impl Settings {
+    /// Both keys, each checked.
+    pub fn read(cfg: &VenueConfig) -> Result<Settings, ConfigError> {
+        let expiry = millis(cfg, KEY_ORDER_EXPIRY)?;
+        if expiry > MAX_EXPIRY {
+            return Err(ConfigError::Invalid {
+                key: KEY_ORDER_EXPIRY,
+                reason: "more than the 30 days GRVT takes",
+            });
+        }
+        Ok(Settings {
+            expiry,
+            rpc_timeout: millis(cfg, KEY_RPC_TIMEOUT)?,
+        })
+    }
+}
+
 impl GrvtOrders {
     /// With nothing sent, for `sub_account`'s orders signed by `signer`, from `cfg`'s two settings
     /// ([`FIELDS`]). A value refused is named by its key alone.
@@ -185,18 +215,15 @@ impl GrvtOrders {
         signer: GrvtSigner,
         sub_account: SubAccountId,
     ) -> Result<GrvtOrders, ConfigError> {
-        let expiry = millis(cfg, KEY_ORDER_EXPIRY)?;
-        if expiry > MAX_EXPIRY {
-            return Err(ConfigError::Invalid {
-                key: KEY_ORDER_EXPIRY,
-                reason: "more than the 30 days GRVT takes",
-            });
-        }
+        let Settings {
+            expiry,
+            rpc_timeout,
+        } = Settings::read(cfg)?;
         Ok(GrvtOrders {
             signer,
             sub_account,
             expiry,
-            rpc_timeout: millis(cfg, KEY_RPC_TIMEOUT)?,
+            rpc_timeout,
             awaited: BTreeMap::new(),
             unsettled: BTreeMap::new(),
             never_received: 0,

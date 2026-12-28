@@ -1,5 +1,5 @@
-//! FBC-z0mi and FBC-llua: with the synthetic secrets of `fixtures/grvt/signing`, nothing the login,
-//! the signer or an order request holds, sends or reads shows in any log line, error or printed form:
+//! FBC-z0mi, FBC-llua and FBC-ry5q: with the synthetic secrets of `fixtures/grvt/signing`, nothing the
+//! login, the signer, an order request or the session's codec holds, sends or reads shows in any log line, error or printed form:
 //! not the API key, the signing key, the cookie, the account id, the sub-account id, the wallets'
 //! addresses or a signature. The one exception is a place's own signature, which the `Debug` of its
 //! frame shows, since the journal keeps signatures as they are (decision 0006). The
@@ -13,6 +13,7 @@
 mod common;
 mod orders;
 mod signing_vectors;
+mod wire;
 
 use std::collections::HashSet;
 use std::sync::{Mutex, Once};
@@ -515,6 +516,113 @@ fn no_order_request_or_answer_shows_the_account_or_the_signer() {
     for line in lines {
         assert_eq!(hidden.shows(&line), None, "a log line shows the account");
         assert!(!line.contains(&funding) && !line.contains("7000000001"));
+    }
+}
+
+/// The session's codec (FBC-ry5q): what it holds, asks for, reads and refuses, across two connections,
+/// every row and answer naming the account and the signer wherever GRVT may, and then where it does not.
+#[test]
+fn no_private_frame_or_read_shows_the_account_or_the_signer() {
+    use fbc_core::{ExecCodec, VenueCommand};
+    use fbc_venue_grvt::exec::GrvtExec;
+    use wire::{Account, LAG, STREAM, Wire, feed, position, resting, with};
+
+    install();
+    let address = header("address");
+    // What a row of GRVT's says of whose it is, and members it does not document.
+    let named = |row: serde_json::Value| {
+        with(
+            row,
+            json!({
+                "sub_account_id": SUB_ACCOUNT, "main_account_id": address, "signature":
+                    {"signer": address, "r": orders()[0]["r"]},
+                (SUB_ACCOUNT): address, "added_later": address,
+            }),
+        )
+    };
+    let mut wire = Wire::new();
+    wire.exec = GrvtExec::new(&wire::config(), secrets(API_KEY, KEY)).unwrap();
+    wire.account = Account {
+        open: vec![named(resting())],
+        positions: vec![named(position("BTC_USDT_Perp", "0.1"))],
+        orders: vec![named(wire::cancelled(wire::sale(), "0.0", 1))],
+        fills: vec![named(wire::trade("1-1", "0.1", 1))],
+        ..Account::default()
+    };
+    let login = wire.exec.login(STREAM, &wire.ctx()).unwrap();
+    log::info!("{login:?} {:?}", wire.exec);
+    let place = VenueCommand::Place(orders::order());
+    for epoch in 0..2 {
+        wire.again();
+        wire.try_send(epoch * 10 + 1, &place).unwrap();
+        for (stream, row) in [
+            ("v1.order", resting()),
+            ("v1.fill", wire::trade("2-1", "0.1", 1)),
+            ("v1.position", position("BTC_USDT_Perp", "0.1")),
+        ] {
+            wire.hears(stream, &named(row));
+        }
+        wire.look();
+        log::info!("{:?} {:#?}", wire.exec, wire.exec);
+    }
+
+    // The account in place of a value the codec reads, in a frame of each stream and an answer to each
+    // read: each is refused, or passed over, naming the member alone.
+    let mut refused = 0;
+    for name in [SUB_ACCOUNT, address.as_str()] {
+        for (stream, row) in [
+            ("v1.order", resting()),
+            ("v1.fill", wire::trade("2-1", "0.1", 1)),
+            ("v1.position", position("BTC_USDT_Perp", "0.1")),
+        ] {
+            for member in row.as_object().unwrap().keys() {
+                // Any number is a time and any text an id: one that stands there is no account's.
+                if ["event_time", "trade_id"].contains(&member.as_str()) {
+                    continue;
+                }
+                let mut wire = Wire::ready();
+                wire.exec = GrvtExec::new(&wire::config(), secrets(API_KEY, KEY)).unwrap();
+                wire.account = Account::default();
+                wire.again();
+                let mut bad = row.clone();
+                bad[member] = name.into();
+                if let Err(err) = wire.try_frame(&feed(stream, 1, &bad)) {
+                    log::error!("{err} {err:?}");
+                    refused += 1;
+                }
+                log::info!("{:?} {:?}", wire.reconnects, wire.exec);
+            }
+        }
+        for at in 0..4 {
+            let mut wire = Wire::new();
+            wire.exec = GrvtExec::new(&wire::config(), secrets(API_KEY, KEY)).unwrap();
+            wire.up();
+            wire.resync();
+            for _ in 0..at {
+                wire.answer(|_| {}).unwrap();
+            }
+            let read = wire.answer(|answer| {
+                answer["result"] = json!([{(name): name, "instrument": name}]);
+            });
+            log::error!("{read:?}");
+            wire.advance(LAG);
+            log::info!("{:?}", wire.exec);
+        }
+        let mut wire = Wire::ready();
+        let refusal = json!({"error": {"code": 1000, "message": name}, (name): name});
+        log::error!("{:?} {:?}", wire.try_frame(&refusal), wire.reconnects);
+        let unknown = json!({"signer": name, "order": {"account": name}});
+        log::error!("{:?}", wire.try_frame(&unknown));
+    }
+    assert!(refused > 20, "{refused}");
+
+    let hidden = hidden();
+    let lines = lines_of_this_thread();
+    assert!(lines.len() > 300, "{}", lines.len());
+    for line in lines {
+        // The frame of a place shows its signature, which the journal keeps (decision 0006), and the
+        // needles hold none of it.
+        assert_eq!(hidden.shows(&line), None, "a log line shows the account");
     }
 }
 

@@ -744,10 +744,12 @@ fn a_create_that_is_not_plainly_ours_and_documented_is_unknown() {
         // Another order's client id, one not in our form, and none.
         ("/metadata/client_order_id", json!("9224360184359421055")),
         ("/metadata/client_order_id", json!("7")),
+        // A number a reader of 53 bits may have changed: never taken for ours.
         (
             "/metadata/client_order_id",
-            json!(9_224_360_184_359_420_471_u64),
+            json!(9_224_360_184_359_419_904_u64),
         ),
+        ("/metadata/client_order_id", json!(7)),
         ("/metadata/client_order_id", Value::Null),
         ("/metadata", Value::Null),
         ("/order_id", json!("a1")),
@@ -2654,13 +2656,12 @@ fn a_places_own_answer_names_it_whatever_its_metadata_says() {
     for (answer, expected) in [
         (over("create_open", "/metadata", Value::Null), Named),
         (over("create_open", id, Value::Null), Named),
-        (over("create_open", id, json!(7)), Named),
         (over("create_open", id, json!("")), Named),
         (over("create_open", id, json!("0")), Named),
         (over("create_open", id, json!("0x7")), Named),
         (over("create_pending", id, Value::Null), Named),
         (over("create_filled", "/metadata", Value::Null), Named),
-        (over("create_cancelled", id, json!(7)), Named),
+        (over("create_cancelled", id, json!([])), Named),
         (traded, Named),
         (nested, Named),
         (whole(json!({})), Named),
@@ -2672,6 +2673,7 @@ fn a_places_own_answer_names_it_whatever_its_metadata_says() {
         (over("create_rejected", id, json!(7)), Held),
         (nested_refusal, Held),
         (over("create_open", id, json!("7")), Held),
+        (over("create_open", id, json!(7)), Held),
         (over("create_filled", id, json!("7")), Held),
         // No result at all.
         (whole(Value::Null), Held),
@@ -2710,6 +2712,29 @@ fn a_places_own_answer_names_it_whatever_its_metadata_says() {
             assert_eq!(fate(&mut desk), Held, "{answer}");
         }
     }
+}
+
+/// A number a reader of 53 bits may have changed is taken for no order of ours. But GRVT may have the
+/// place it could be, so that one is not ended as never received, and no other is held back by it.
+#[test]
+fn a_rounded_client_id_names_the_place_it_could_be() {
+    let id = "/metadata/client_order_id";
+    let rounded = json!(9_224_360_184_359_419_904_u64);
+    let mut desk = Desk::new();
+    desk.send(1, &place());
+    desk.send(2, &VenueCommand::Place(sale()));
+    desk.expire(1);
+    desk.expire(2);
+    desk.send(3, &query(ours()));
+    let read = desk.take(&to(3, &with("order_open", id, &rounded)));
+    assert!(
+        matches!(&read.events[..], [ExecEvent::Outcome { .. }]),
+        "no order was found: {:?}",
+        read.events
+    );
+    let due = desk.orders.expired(WallNs(i64::MAX));
+    let named: Vec<_> = due.iter().map(|of| of.named).collect();
+    assert_eq!(named, [true, false]);
 }
 
 /// GRVT named the order and then lost it, or its end cannot be read: every later read finds nothing,

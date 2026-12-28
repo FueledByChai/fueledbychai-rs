@@ -380,11 +380,11 @@ fn the_edge_origin_and_the_timeout_are_required_and_checked() {
     assert_eq!(refused(&cfg), ConfigError::Missing(KEY_REST_TIMEOUT));
 }
 
-/// What a consumer of market data alone states is unchanged: the factory lists none of these.
+/// The factory asks for each. With no order entry it reads none of them.
 #[test]
-fn the_fields_name_each_key_and_the_factory_asks_for_none_of_them() {
+fn the_fields_name_each_key_and_the_factory_lists_them() {
     let keys: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();
     assert_eq!(keys, [EDGE_URL, API_KEY, SIGNING_KEY, SUB_ACCOUNT_ID]);
-    let listed = Grvt.config_schema();
-    assert!(listed.iter().all(|field| !keys.contains(&field.key)));
+    let listed: Vec<&str> = Grvt.config_schema().iter().map(|f| f.key).collect();
+    assert!(keys.iter().all(|key| listed.contains(key)));
 }

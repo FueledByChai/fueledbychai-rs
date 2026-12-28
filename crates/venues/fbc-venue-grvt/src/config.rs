@@ -1,7 +1,11 @@
-//! The configuration GRVT reads so far: where its market-data API and WebSocket are, how long a
-//! request waits, and how long a stream asked for has to send its snapshot. Every key is required
-//! and none has a default, so no host is written in the crate's source: GRVT's hosts are named in
-//! the fixture READMEs (`fixtures/grvt/rest/README.md`, `fixtures/grvt/md/README.md`).
+//! The configuration GRVT reads: where its market-data API and WebSocket are, how long a request
+//! waits, and how long a stream asked for has to send its snapshot. Each is required and none has a
+//! default, so no host is written in the crate's source: GRVT's hosts are named in the fixture
+//! READMEs (`fixtures/grvt/rest/README.md`, `fixtures/grvt/md/README.md`).
+//!
+//! Order entry is off unless [`KEY_EXEC_MODE`] turns it on. Then its own keys are required too:
+//! [`KEY_TRADE_WS_URL`], [`auth::FIELDS`](crate::auth::FIELDS) and
+//! [`exec::FIELDS`](crate::exec::FIELDS).
 
 use core::time::Duration;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -27,7 +31,16 @@ pub const KEY_DATA_WS_URL: &str = "grvt.data_ws_url";
 /// asks the runtime for a reconnect, once an epoch.
 pub const KEY_RESUBSCRIBE_WAIT: &str = "grvt.resubscribe_wait";
 
-pub(crate) const SCHEMA: &[FieldSpec] = &[
+/// How order entry is turned on: [`MODE_ORDERS`], or left out for market data alone.
+pub const KEY_EXEC_MODE: &str = "grvt.exec.mode";
+/// Orders are sent, and only to this machine: every origin must be a loopback host's. No order goes to
+/// GRVT, production or testnet, until its own ticket opens it (decision 0194 item 9).
+pub const MODE_ORDERS: &str = "orders";
+/// The trading WebSocket origin: scheme, host and optional port, nothing more. GRVT trades on a host of
+/// its own. The codec connects to `/ws/full` on it.
+pub const KEY_TRADE_WS_URL: &str = "grvt.trade_ws_url";
+
+const MARKET_DATA: &[FieldSpec] = &[
     FieldSpec {
         key: KEY_DATA_REST_URL,
         scope: ConfigScope::Process,
@@ -57,6 +70,76 @@ pub(crate) const SCHEMA: &[FieldSpec] = &[
               again, and then for a reconnect, in whole milliseconds (e.g. 2000ms; zero refused)",
     },
 ];
+
+const ORDER_ENTRY: &[FieldSpec] = &[
+    FieldSpec {
+        key: KEY_EXEC_MODE,
+        scope: ConfigScope::Account,
+        unit: FieldUnit::Dimensionless,
+        doc: "orders: order entry on, while every origin is a loopback host's; left out: market \
+              data only, no other order-entry key read",
+    },
+    FieldSpec {
+        key: KEY_TRADE_WS_URL,
+        scope: ConfigScope::Process,
+        unit: FieldUnit::Dimensionless,
+        doc: "trading WebSocket origin (ws:// or wss:// to a loopback host[:port]); the codec \
+              connects to /ws/full on it",
+    },
+];
+
+/// Every key: market data's, then order entry's, the login's and the order requests'.
+pub(crate) const SCHEMA: &[FieldSpec] = &{
+    const PARTS: [&[FieldSpec]; 4] = [
+        MARKET_DATA,
+        ORDER_ENTRY,
+        crate::auth::FIELDS,
+        crate::exec::FIELDS,
+    ];
+    const COUNT: usize = PARTS[0].len() + PARTS[1].len() + PARTS[2].len() + PARTS[3].len();
+    let mut all = [MARKET_DATA[0]; COUNT];
+    let (mut part, mut at) = (0, 0);
+    while part < PARTS.len() {
+        let mut i = 0;
+        while i < PARTS[part].len() {
+            all[at] = PARTS[part][i];
+            at += 1;
+            i += 1;
+        }
+        part += 1;
+    }
+    all
+};
+
+/// The trading WebSocket origin where `cfg` turns order entry on, without a trailing slash, and none
+/// where it does not. Refused, naming the key, when any origin is not a loopback host's.
+pub(crate) fn order_entry(cfg: &VenueConfig) -> Result<Option<&str>, ConfigError> {
+    match cfg.get(KEY_EXEC_MODE) {
+        None => return Ok(None),
+        Some(MODE_ORDERS) => {}
+        Some(_) => {
+            return Err(ConfigError::Invalid {
+                key: KEY_EXEC_MODE,
+                reason: "not `orders`; leave it out for market data alone",
+            });
+        }
+    }
+    let local = |key, schemes| {
+        let origin = origin(cfg, key, schemes)?;
+        let host = origin.split_once("://").and_then(|(_, rest)| host_of(rest));
+        if !host.is_some_and(is_loopback) {
+            return Err(ConfigError::Invalid {
+                key,
+                reason: "order entry is on, and this is not a loopback host",
+            });
+        }
+        Ok(origin)
+    };
+    local(KEY_DATA_REST_URL, &HTTP)?;
+    local(KEY_DATA_WS_URL, &WS)?;
+    local(crate::auth::EDGE_URL, &HTTP)?;
+    local(KEY_TRADE_WS_URL, &WS).map(Some)
+}
 
 /// A configuration read and checked.
 #[derive(Clone, Eq, PartialEq, Debug)]

@@ -149,9 +149,9 @@ use crate::discover::money;
 use crate::unread::note_others;
 use crate::{BOOK_DELTA, TOUCH_MINI};
 
-/// The path of the market-data connection on the configured origin: the variant whose frames carry
-/// full field names [API].
-const WS_PATH: &str = "/ws/full";
+/// The path of the market-data connection on its configured origin, and of the trading one on its own:
+/// the variant whose frames carry full field names [API].
+pub(crate) const WS_PATH: &str = "/ws/full";
 
 /// The members of a stream's frame [STREAMS].
 const FRAME: [&str; 5] = [
