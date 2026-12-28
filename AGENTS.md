@@ -399,8 +399,8 @@ holds two of them for one pull request. The rules after the three roles bind all
   public `/ws` codec (0180), its signer and delegated agent's sign-in (`src/sign`, `src/auth`,
   0184) and its order entry, on Monaco's testnet, or at the smallest size on its production under
   `production_probe` (`src/exec`, 0190, 0193), `crates/venues/fbc-venue-grvt` with its
-  discovery and public `/ws/full` codec (0194) and its order signer, login and order
-  requests (`src/sign`, `src/auth`, `src/exec`, 0194, 0195), which no codec uses yet,
+  discovery and public `/ws/full` codec (0194), its order signer and login (`src/sign`,
+  `src/auth`, 0194, 0195) and its order entry, on a loopback host alone (`src/exec`, 0194),
   `crates/fbc-live` with its link, its
   classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
   check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
@@ -2685,9 +2685,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     `fixtures/monaco/private/`, and in `tests/no_leak.rs`; the named suite passes but
     `amend_ack`, `mixed_batch` and `legacy_symbols`, which its caps leave nothing to check, its live
     checks over the stub's HTTP orders behind the dead-man timer), and
-    `crates/venues/fbc-venue-grvt` (discovery, FBC-tw23, public market data, FBC-asng, and the order
-    signer and login its order entry will use, FBC-z0mi, decision
-    0194: `exec: None` and `Readiness::Record` caps in `src/caps.rs` citing GRVT's pages: the
+    `crates/venues/fbc-venue-grvt` (discovery, FBC-tw23, public market data, FBC-asng, and order
+    entry where `grvt.exec.mode` turns it on, FBC-ry5q, below, decision 0194: `Readiness::Record`
+    caps in `src/caps.rs`, `exec: None` without that key, citing GRVT's pages: the
     `v1.book.d` book, every level, `Capped` at its 50 ms rate, `PrevId` continuity, not windowed, no
     REST anchor, bracket-only; the `v1.mini.d` touch at its raw rate (`Cadence::Realtime`, its own
     sequence); trades with aggressor and no id, since GRVT's is two numbers joined by a hyphen;
@@ -2697,8 +2697,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     does not say, and no lifetime stated; the 25 ms hold on an order that is not post-only declared
     as `SpeedBumpScope::AllButCancels`, which overstates it until FBC-xmll; self-trade prevention
     within a sub-account (`StpScope::Account`); 500 REST requests and 300 subscriptions a minute an
-    IP; its four keys in `src/config.rs`, `grvt.data_rest_url` (`https://`, or `http://` to a
-    loopback host only, then `host[:port]` and nothing more), `grvt.rest_timeout` (whole
+    IP; of the keys `src/config.rs` reads, the four of market data, `grvt.data_rest_url` (`https://`, or
+    `http://` to a loopback host only, then `host[:port]` and nothing more), `grvt.rest_timeout` (whole
     milliseconds, zero refused), `grvt.data_ws_url` (`wss://`, or `ws://` to a loopback host only,
     the same shape) and `grvt.resubscribe_wait` (whole milliseconds, zero refused), each required
     with no default and no host in its source; `plan_md` (`src/md/`) one connection to `/ws/full`,
@@ -2756,7 +2756,7 @@ holds two of them for one pull request. The rules after the three roles bind all
     listed rows with one name or one hash; a member beside `result` passed over and named once
     (`src/unread.rs`, 0186); held to the hand-built `fixtures/grvt/rest/` in `tests/discover.rs`,
     what it logs in `tests/warnings.rs`, and its factory in `tests/factory.rs`; and, both review
-    paths and used by no codec yet, its signer and its login (FBC-z0mi, 0194, 0195): `src/sign`,
+    paths, its signer and its login (FBC-z0mi, 0194, 0195): `src/sign`,
     pure, an `Order` (always a limit order of one leg) hashed as EIP-712 typed data in the form
     GRVT's own SDK gives, under a chain id the caller names (`PRODUCTION_CHAIN_ID`, 325), the size
     scaled by the base decimals and the price by 10^9, either refused when that is not whole, not
@@ -2765,7 +2765,7 @@ holds two of them for one pull request. The rules after the three roles bind all
     refused and none rounded, the client id not among what is signed; and `src/auth`, whose
     `Credentials::read` takes the API key, the signing key and the sub-account id from `Secrets`
     (the id there too, so that nothing prints it) and the login's origin from `grvt.edge_url`, by
-    the REST origin's rules, none of the four in the factory's schema (`auth::FIELDS`), and gives
+    the REST origin's rules, all four in the factory's schema (`auth::FIELDS`), and gives
     the signer, the sub-account and a `Login`, whose plan is one `POST /auth/api_key/login`, the key
     redacted in its body, its answer read into the handshake's `Cookie: gravity=...` and
     `X-Grvt-Account-Id`, 451 alone refused by region, 401 and 403 for the credential, any other
@@ -2775,14 +2775,15 @@ holds two of them for one pull request. The rules after the three roles bind all
     `fixtures/grvt/signing/` (`tests/signing.rs`), in `tests/auth.rs`, and with no key, cookie,
     account id, address or signature in a log line, error or printed form, except a place's own
     signature, which its frame's `Debug` shows (0006; `tests/no_leak.rs`);
-    and its order requests and what each answer means (FBC-llua, 0194, 0196, 0197, 0198), which the
-    factory declares none of until FBC-ry5q's codec drives them: `src/exec`, with `exec::caps`
+    and its order requests and what each answer means (FBC-llua, 0194, 0196, 0197, 0198), which its
+    codec drives: `src/exec`, with `exec::caps`
     (limit orders, good till time or IOC, post-only and reduce-only, no amend, batch or cancel-all,
     a cancel and a query by GRVT's id or ours, a cancel before the acknowledgement, one `DeadMan`
     timer for the account of 2 s to 300 s, `ClientIdFormat::U64`, random nonces, the snapshot
-    untrustworthy) and `exec::limits` (260 places a pair, 2,600 cancels in 10 s, the timer
-    counted with them, and 50 order reads in 10 s, tier 1's), its two required settings (`exec::FIELDS`: `grvt.order_expiry`, 30
-    days at most, and `grvt.rpc_timeout`), in no factory schema yet, and `GrvtOrders`, which turns a
+    untrustworthy, a resync on demand `Native`) and `exec::limits` (260 places a pair, 2,600 cancels in
+    10 s, the timer counted with them, 50 order reads and 25 other reads of the account in 10 s and 30
+    subscriptions a minute, tier 1's), its two required settings (`exec::FIELDS`: `grvt.order_expiry`,
+    30 days at most, and `grvt.rpc_timeout`), and `GrvtOrders`, which turns a
     place, a cancel, a timer refresh or an order query into one JSON-RPC frame, the sub-account and
     the signer's address marked for redaction, or refuses it unsigned with nothing kept, a post-only
     IOC as a flag conflict, and reads its answer into one outcome or query result: a create by its
@@ -2801,9 +2802,48 @@ holds two of them for one pull request. The rules after the three roles bind all
     the venue with nothing filled and counted apart (`never_received`), only on the codec's word that
     the order by our id, the order history and the fill history were read whole after that and none
     named it, and never once GRVT has named it, its own answer holding a result that names no order
-    included (`named`; 0198, `src/exec/unsettled.rs`); held to `fixtures/grvt/exec/` (`tests/exec_encode.rs`, its goldens
-    matched byte for byte, and `tests/exec_replies.rs`, through a real `RateLimiter` and an fbc-oms
-    registry's Unknown ladder and caps, `fbc-oms` a dev-dependency) and in `tests/no_leak.rs`).
+    included (`named`; 0198, `src/exec/unsettled.rs`); held to `fixtures/grvt/exec/`
+    (`tests/exec_encode.rs`, its goldens matched byte for byte, and `tests/exec_replies.rs`, through a
+    real `RateLimiter` and an fbc-oms registry's Unknown ladder and caps, `fbc-oms` a dev-dependency)
+    and in `tests/no_leak.rs`; and the codec that joins them (FBC-ry5q), `exec::GrvtExec`
+    (`src/exec/codec.rs`), which the factory builds only where `grvt.exec.mode` is `orders` and every
+    origin, `grvt.trade_ws_url` among them, is a loopback host's, any other refused by its key, GRVT's
+    production host included (`config::order_entry`, `tests/factory.rs`): one connection to `/ws/full`,
+    opened with what the login gave and nothing sent on it to authenticate; `v1.order`, `v1.fill` and
+    `v1.position` for the whole sub-account, authenticated once each was answered and sent the snapshots
+    its answer announced; a stream refused, a number not one past the last (one repeated is passed
+    over), a private frame that cannot be read or an answer that the connection is not logged in asking
+    for a reconnect, an order of another client's read without a member GRVT's page does not require;
+    its own requests under ids no command may have (0xf0000000 up, a command's there `Unencodable`), one
+    read at a time, each asked again by its timer, a 1006 holding its budget; each trade told once
+    by its id, live or from the fill history, read from 60 s before the time
+    the streams had given when the last one read whole began, by each epoch's own resync and, with
+    the open orders, every five minutes though nothing seems amiss, since a stream shows a lost frame
+    only by its next (`exec/book.rs`), a trade from before every one was told counted towards its
+    order and never told, a liquidation naming no order of ours the venue's own fill
+    (0120, `exec/account.rs`); the epoch's resync from the open orders, the positions, the order
+    history and the fill history, refused when a list may not be whole (a next page GRVT does not
+    document, a history that does not say whether it has one, a list beside the open orders or the
+    positions that holds an item, a row that cannot be read, an open order of no size or one on a
+    market the spec table lacks; `exec/reads.rs`), and an on-demand one of the two lists (0171), a
+    list of it refused for its rate asked for again; a look every 10 s
+    for what is left to settle, told as each answer comes: the open orders first, each order a new
+    connection may have missed the end of, or a list leaves out, read by itself, ended only by its
+    row, and last the histories for one that states more traded than the fills known of it, long
+    ones 8 lists and pages between two looks, each page refused or never answered asked for again by
+    itself, and, for one past its signed expiry that GRVT never named, 0198's three reads whole and
+    this machine's clock not 10 s ahead of a time GRVT stated; a place accepted provisionally
+    (`PENDING`) accepted at `Final`, or an `AsyncReject`, before the order event that shows which
+    (0092's rule), one whose answer comes after that event answered as what it showed; a client id
+    sent back as a JSON number taken only when no reader can have rounded it (0197); the account,
+    the signer, the signature's two halves and any address named to the journal, and any other
+    member that holds one whole, the members the codec reads kept in clear (`exec/redact.rs`); held
+    to `fixtures/grvt/private/` (`tests/exec_codec.rs`, driven by `tests/wire/`), in
+    `tests/no_leak.rs`, and whole, through fbc-runtime's session, fbc-live's link and fbc-oms's
+    registry against a model of the account on the conformance stub, its journal replayed exactly
+    (`tests/session.rs`, `tests/stub/`, `fbc-live` a dev-dependency); the named suite passes but
+    `amend_ack` and `mixed_batch`, which its caps leave nothing to check, its live checks telling the
+    session's commands, refreshes and own reads apart in frames (0199, `tests/conformance.rs`)).
   - Dependency direction (design §3): `fbc-core`, `fbc-book`, `fbc-oms`, `fbc-journal` and
     `fbc-sim` never depend on a venue crate; a venue crate depends on `fbc-core` and protocol
     crates only. Nothing here depends on the private consumer. `scripts/check-deps.sh` holds
@@ -2874,7 +2914,9 @@ holds two of them for one pull request. The rules after the three roles bind all
   `fixtures/grvt/exec/` (marked `SYNTHETIC`) holds the goldens of GRVT's signed order frames
   (`requests/`, written by `oracle.py` with Python's standard library alone) and hand-built answers
   to them (`replies/`) in the shapes of its trading API page, its README citing each and saying how
-  the oracle was run.
+  the oracle was run. `fixtures/grvt/private/` (marked `SYNTHETIC`) holds hand-built private stream
+  frames and answers to the account's reads, one per file, in the shapes of GRVT's trading streams and
+  API pages, its README citing each.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
   balance, a stop order and the `get_order_response` that answers an order query, which no

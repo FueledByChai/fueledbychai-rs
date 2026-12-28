@@ -1,6 +1,6 @@
 [package]
 name = "fbc-venue-grvt"
-description = "GRVT venue adapter: instrument discovery from its all-instruments call and public market data over its WebSocket, and its order signer, login and order requests; order entry is not enabled yet."
+description = "GRVT venue adapter: instrument discovery from its all-instruments call and public market data and order entry over its WebSockets; order entry runs against a loopback host alone so far."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,6 +26,9 @@ zeroize.workspace = true
 fbc-book = { path = "../../fbc-book" }
 fbc-conformance = { path = "../../fbc-conformance" }
 fbc-journal = { path = "../../fbc-journal" }
+# tests/session.rs routes its session through fbc-live's link, as a consumer does (decision 0155).
+# fbc-live depends on no venue.
+fbc-live = { path = "../../fbc-live" }
 # tests/exec_replies.rs runs the answers through a registry.
 fbc-oms = { path = "../../fbc-oms" }
 fbc-runtime = { path = "../../fbc-runtime" }

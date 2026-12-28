@@ -20,11 +20,10 @@ use fbc_core::{
     LimitScope, Lots, NewOrder, NonceBlock, NonceScope, NotSentReason, OpKind, OrderKind,
     OrderKindTag, OrderRef, OrderingKey, PathEdge, PathMark, PathRecorder, PathStage, PathStamps,
     RateCharge, RefKind, RpcCall, RpcId, Side, SigningParams, SizeStep, SnapshotReads,
-    SnapshotSource, Support, TagSet, Ticks, Tif, TifTag, TrafficClass, VenueCommand, VenueFactory,
-    VenueFeeSign, VenueNativeId, WallNs,
+    SnapshotSource, Support, TagSet, Ticks, Tif, TifTag, TrafficClass, VenueCommand, VenueFeeSign,
+    VenueNativeId, WallNs,
 };
 use fbc_runtime::{RateLimiter, Request, SafetyReserve};
-use fbc_venue_grvt::Grvt;
 use fbc_venue_grvt::exec::{self, GrvtOrders, KEY_ORDER_EXPIRY, KEY_RPC_TIMEOUT, ORDER_STREAM};
 use fbc_venue_grvt::sign::{AssetId, Order, SubAccountId, TimeInForce};
 use orders::{
@@ -467,17 +466,18 @@ fn a_market_that_cannot_be_signed_for_is_refused_unsent() {
     }
 }
 
-/// GRVT reads an `id` of zero as none, and holds one in 32 bits.
+/// GRVT reads an `id` of zero as none, and holds one in 32 bits. The codec keeps the last of those for
+/// its own requests.
 #[test]
 fn a_request_number_grvt_cannot_give_back_is_refused_unsent() {
     for cmd in each_command() {
-        for rpc in [0, 1 << 32, u64::MAX] {
+        for rpc in [0, 0xf000_0000, u64::from(u32::MAX), 1 << 32, u64::MAX] {
             assert_eq!(
                 Desk::new().try_send(rpc, &cmd),
                 Err(NotSentReason::Unencodable)
             );
         }
-        let most = u64::from(u32::MAX);
+        let most = 0xefff_ffff;
         let sent = Desk::new().send(most, &cmd);
         assert!(sent.ends_with(&format!(r#""id":{most}}}"#)), "{sent}");
     }
@@ -623,18 +623,6 @@ fn each_setting_is_required_and_refused_by_its_key_alone() {
     );
 }
 
-/// Nothing is enabled by this (decision 0194 item 9): the factory still declares no order entry and
-/// asks for none of its settings.
-#[test]
-fn the_factory_declares_no_order_entry_yet() {
-    assert_eq!(Grvt.caps(&config()).unwrap().exec, None);
-    assert_eq!(Grvt.plan_exec(&config()).unwrap(), []);
-    let schema = Grvt.config_schema();
-    for field in exec::FIELDS {
-        assert!(schema.iter().all(|f| f.key != field.key), "{}", field.key);
-    }
-}
-
 #[test]
 fn the_capabilities_are_those_the_requests_have() {
     let ExecCaps {
@@ -676,8 +664,8 @@ fn the_capabilities_are_those_the_requests_have() {
     assert_eq!(order.snapshot_source, SnapshotSource::Untrustworthy);
     assert_eq!(order.snapshot_reads, SnapshotReads::Separate);
     assert_eq!(order.snapshot_lag_bound, window);
-    assert_eq!(order.resync_on_demand, Support::Unsupported);
-    assert!(!order.events_echo_flags);
+    assert_eq!(order.resync_on_demand, Support::Native);
+    assert!(order.events_echo_flags);
     assert_eq!(
         fills,
         FillCaps {
@@ -712,6 +700,8 @@ async fn the_limits_are_grvts_budgets() {
     assert_eq!(of(OpKind::CancelAll), of(OpKind::Cancel));
     // Tier 1's, the lowest.
     assert_eq!(of(OpKind::Query), [(LimitScope::Account, 50, 10)]);
+    assert_eq!(of(OpKind::Rest), [(LimitScope::Account, 25, 10)]);
+    assert_eq!(of(OpKind::Subscribe), [(LimitScope::Account, 30, 60)]);
 
     let reserve = SafetyReserve::percent(20).unwrap();
     let limiter = RateLimiter::new(&exec::limits(), reserve).unwrap();

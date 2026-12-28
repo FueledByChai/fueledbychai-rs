@@ -1,0 +1,13 @@
+Synthetic private frames and answers (decision 0009). Nothing in this directory was received from GRVT
+or belongs to an account.
+
+- Every file is hand-built in the shape GRVT publishes for it; README.md cites the source of each.
+- The signer 0x5a5a..., the r 0x1a1a... and the s 0x2b2b... are patterns, not an address or a
+  signature.
+- The sub-account id 1234567890123456, the order ids 0x0d0e... and the trade ids are made up. The
+  market is one of fixtures/grvt/rest/.
+- The client id is the one fbc-core gives the first order of the made-up namespace 7 at the instant
+  1790000000123456789.
+- The prices, sizes, balances, sequence numbers and instants are made up.
+
+This marker covers fixtures/grvt/private/. Recorded GRVT frames never go here.

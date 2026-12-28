@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"v1/cancel_on_disconnect","params":{"sub_account_id":"1234567890123456","countdown_time":"30000"},"id":41}

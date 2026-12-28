@@ -1,10 +1,11 @@
 //! What GRVT offers so far, and the limits it enforces (decision 0003: each value cites its
 //! source; decision 0015: order and fill capabilities are declared together or not at all;
-//! decision 0194 item 9: `exec: None` and `Readiness::Record` until its order entry is built).
+//! decision 0194 item 9: `Readiness::Record`). `exec` is `None` here; the factory adds what
+//! [`exec::caps`](crate::exec::caps) declares where order entry is on.
 //!
 //! Where GRVT's pages leave a value open, the conservative one is declared and the comment says so.
 //!
-//! Sources cited, each read 2026-12-26:
+//! Sources cited, each read 2026-12-26 but the last, read 2026-12-27:
 //!
 //! - [API] GRVT's overview, <https://api-docs.grvt.io/>: a feed is "a continuous stream of JSON
 //!   objects"; its `event_time` is "in unix nanoseconds"; "For each WebSocket stream, users may

@@ -1,0 +1,23 @@
+{
+  "stream": "v1.position",
+  "selector": "BTC_USDT_Perp",
+  "sequence_number": "31",
+  "feed": {
+    "event_time": "1790000001000000002",
+    "sub_account_id": "1234567890123456",
+    "instrument": "BTC_USDT_Perp",
+    "size": "-0.1",
+    "notional": "6200.04",
+    "entry_price": "62000.4",
+    "exit_price": "0.0",
+    "mark_price": "62001.0",
+    "unrealized_pnl": "0.06",
+    "realized_pnl": "0.0",
+    "total_pnl": "0.06",
+    "roi": "0.0",
+    "quote_index_price": "1.0",
+    "est_liquidation_price": "70000.0",
+    "leverage": "10.0"
+  },
+  "prev_sequence_number": "30"
+}

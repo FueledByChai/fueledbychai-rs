@@ -1,9 +1,13 @@
-Synthetic market-data frames (decision 0009). Nothing in this directory was received from GRVT or
+Synthetic market-data frames, private frames and answers (decision 0009). Nothing in this directory was received from GRVT or
 belongs to an account.
 
-- Every frame is a copy of one in fixtures/grvt/md/, hand-built in the shapes GRVT publishes; that
-  directory's README.md cites the source of each shape and its SYNTHETIC file says where the values
-  come from. The answers have an id, a selector and a first sequence number set to fit a case.
+- Every frame is a copy of one in fixtures/grvt/md/ or fixtures/grvt/private/, hand-built in the shapes
+  GRVT publishes; those directories' README.md files cite the source of each shape and their SYNTHETIC
+  files say where the values come from. A few have a sequence number, a time, an id, a side, a size or a fee
+  changed to fit a case.
+- The client ids in restart_cid/ and decoder_deterministic/ that are ours are the third, fourth and eighth
+  fbc-core gives the suite's namespace 1 at the instant 0. Those in ids_roundtrip/java_era.txt are made up.
 - The tickers in legacy_symbols/ are made up in the Java library's form.
+- signing_golden/ holds a SYNTHETIC file of its own.
 
 This marker covers fixtures/grvt/conformance/ only. Recorded GRVT frames never go here.

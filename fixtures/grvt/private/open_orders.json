@@ -1,0 +1,54 @@
+{
+  "jsonrpc": "2.0",
+  "result": [
+    {
+      "order_id": "0x0d0e00000000000000000000000000a1",
+      "sub_account_id": "1234567890123456",
+      "is_market": false,
+      "time_in_force": "GOOD_TILL_TIME",
+      "post_only": true,
+      "reduce_only": false,
+      "legs": [
+        {
+          "instrument": "BTC_USDT_Perp",
+          "size": "0.25",
+          "limit_price": "62000.4",
+          "is_buying_asset": true
+        }
+      ],
+      "signature": {
+        "signer": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+        "r": "0x1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+        "s": "0x2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+        "v": 28,
+        "expiration": "1790003600123456789",
+        "nonce": 305419896,
+        "chain_id": "325"
+      },
+      "metadata": {
+        "client_order_id": "9224360184359420471",
+        "create_time": "1790000000200000000",
+        "broker": "UNSPECIFIED",
+        "is_ecn": false
+      },
+      "state": {
+        "status": "OPEN",
+        "reject_reason": "UNSPECIFIED",
+        "book_size": [
+          "0.25"
+        ],
+        "traded_size": [
+          "0.0"
+        ],
+        "update_time": "1790000000200000001",
+        "avg_fill_price": [
+          "0.0"
+        ]
+      },
+      "builder": "0x00",
+      "builder_fee": "0.0"
+    }
+  ],
+  "id": 1,
+  "method": "v1/open_orders"
+}

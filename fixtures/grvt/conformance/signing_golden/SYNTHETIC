@@ -1,0 +1,8 @@
+Synthetic signed order-entry frames (decision 0009). Nothing in this directory was received from GRVT or
+belongs to an account.
+
+Each .golden file is a copy of one in fixtures/grvt/exec/requests/, which oracle.py there writes with
+Python's standard library alone on the synthetic key of fixtures/grvt/signing/. That directory's SYNTHETIC
+says where its key, address, signatures and ids come from.
+
+This marker covers fixtures/grvt/conformance/signing_golden/ only.

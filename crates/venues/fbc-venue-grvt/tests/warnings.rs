@@ -6,6 +6,7 @@
 mod common;
 mod orders;
 mod signing_vectors;
+mod wire;
 
 use std::sync::Mutex;
 
@@ -18,6 +19,8 @@ use fbc_venue_grvt::{
 };
 use log::{LevelFilter, Log, Metadata, Record};
 use serde_json::{Value, json};
+
+use wire::{Wire, error, feed, subscribed, trade, with};
 
 const ANSWER: &str = include_str!("../../../../fixtures/grvt/rest/all_instruments.json");
 
@@ -67,6 +70,15 @@ fn answered(cmd: &VenueCommand, answer: &Value) -> Vec<String> {
     LINES.lock().unwrap().clear();
     assert!(desk.ask(41, cmd, answer).held);
     std::mem::take(&mut *LINES.lock().unwrap())
+}
+
+/// The warnings logged as `wire` was given `frame`. The driver logs each effect itself, below them.
+fn told(wire: &mut Wire, frame: &Value) -> Vec<String> {
+    LINES.lock().unwrap().clear();
+    wire.frame(frame);
+    let mut lines = std::mem::take(&mut *LINES.lock().unwrap());
+    lines.retain(|line| line.starts_with("WARN "));
+    lines
 }
 
 /// The fixture with the status of its first perpetuals on the order book set, or removed.
@@ -167,6 +179,78 @@ fn a_member_not_read_and_a_status_not_known_are_each_said_as_they_should_be() {
         assert!(!lines[0].contains("a-value-not-shown"), "{lines:?}");
         assert_eq!(answered(cmd, &more), none, "once");
     }
+
+    // So is one of each frame of a session: a subscription's answer, a stream's frame, a read's answer and
+    // a frame of a kind not read. A history's extra list, which is passed over, is named too.
+    let more = json!({"added_later": [{"held": "a-value-not-shown"}]});
+    let mut wire = Wire::new();
+    wire.open();
+    let first = wire.read();
+    let answer = subscribed(&first, 0, 0);
+    let mut inside = answer.clone();
+    inside["result"] = with(inside["result"].take(), more.clone());
+    let mut up = Wire::ready();
+    up.resync();
+    let list = up.asked[0].clone();
+    let rows = json!({"jsonrpc": "2.0", "id": list.id, "result": [], "added_later": []});
+    let mut reads = Wire::ready();
+    reads
+        .try_send(1, &orders::each_command()[0])
+        .expect("it is sent");
+    reads.again();
+    reads.next_look();
+    reads.answer_until(|method| method == "v1/order");
+    let one = with(error(1002), json!({"id": reads.asked[0].id}));
+    let mut fed = Wire::ready();
+    for (wire, frame, place) in [
+        (
+            &mut Wire::new(),
+            with(answer, more.clone()),
+            "a private subscription's answer",
+        ),
+        (
+            &mut Wire::new(),
+            inside,
+            "the result of a private subscription",
+        ),
+        (
+            &mut fed,
+            with(feed("v1.fill", 1, &trade("1-1", "0.1", 1)), more.clone()),
+            "a private stream's frame",
+        ),
+        (&mut up, rows, "a list of the account's"),
+        (
+            &mut reads,
+            with(one, more.clone()),
+            "a read of the account's",
+        ),
+        (
+            &mut Wire::ready(),
+            with(json!({"stream": "v1.news"}), more.clone()),
+            "a frame of a kind not read",
+        ),
+    ] {
+        if place.contains("subscription") {
+            wire.open();
+        }
+        let lines = told(wire, &frame);
+        let said = format!("`added_later` in {place};");
+        assert_eq!(lines.len(), 1, "{place}: {lines:?}");
+        assert!(lines[0].starts_with("WARN "), "{lines:?}");
+        assert!(lines[0].contains(&said), "{lines:?}");
+        assert!(!lines[0].contains("a-value-not-shown"), "{lines:?}");
+    }
+
+    // A cancel by our client id that GRVT takes no more is said, since such an order cannot be cancelled;
+    // no other refusal of one is, nor the same of another request.
+    let by_ours = orders::cancel(orders::ours());
+    let refused = |code: u64| with(error(code), json!({"id": 0}));
+    let lines = answered(&by_ours, &refused(2300));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("WARN "), "{lines:?}");
+    assert!(lines[0].contains("code 2300"), "{lines:?}");
+    assert_eq!(answered(&by_ours, &refused(2301)), none);
+    assert_eq!(answered(&post, &refused(2300)), none);
 
     // Statuses not known: one line an answer whatever their number, and again for the next.
     for (statuses, count, said) in [

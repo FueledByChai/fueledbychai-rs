@@ -40,9 +40,9 @@ pub const SIGNING_KEY: &str = "grvt.signing_key";
 /// The credential key of the sub-account orders are for, in digits.
 pub const SUB_ACCOUNT_ID: &str = "grvt.sub_account_id";
 
-/// The schema entries of order entry's own keys. The factory lists none of them until it builds
-/// order entry (FBC-ry5q), so a consumer of market data alone states nothing new. The login waits
-/// for its answer as long as every REST request does ([`KEY_REST_TIMEOUT`]).
+/// The schema entries of order entry's own keys. The factory lists all of them, and reads them only
+/// where `grvt.exec.mode` turns order entry on, so a consumer of market data alone states nothing new.
+/// The login waits for its answer as long as every REST request does ([`KEY_REST_TIMEOUT`]).
 pub const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: EDGE_URL,

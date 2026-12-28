@@ -1,5 +1,5 @@
-//! Reading the fields of GRVT's market-data frames ([STREAMS]
-//! <https://api-docs.grvt.io/market_data_streams/>): full field names, every decimal, time and
+//! Reading the fields of the frames GRVT sends in their full form, market data's ([STREAMS]
+//! <https://api-docs.grvt.io/market_data_streams/>) and order entry's alike: every decimal, time and
 //! sequence number a JSON string. A sequence number is read as a JSON number too, since the page's
 //! examples of a subscribe answer show one.
 
