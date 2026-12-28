@@ -441,7 +441,7 @@ fn no_order_request_or_answer_shows_the_account_or_the_signer() {
     let funding = format!("0x{}", "c4".repeat(20));
     let named = [
         funding.clone(),
-        "2095919380".to_owned(),
+        "7000000001".to_owned(),
         SUB_ACCOUNT.to_owned(),
         address.clone(),
         address.to_uppercase(),
@@ -514,7 +514,7 @@ fn no_order_request_or_answer_shows_the_account_or_the_signer() {
     assert!(lines.iter().any(|l| l.contains("not shown")));
     for line in lines {
         assert_eq!(hidden.shows(&line), None, "a log line shows the account");
-        assert!(!line.contains(&funding) && !line.contains("2095919380"));
+        assert!(!line.contains(&funding) && !line.contains("7000000001"));
     }
 }
 

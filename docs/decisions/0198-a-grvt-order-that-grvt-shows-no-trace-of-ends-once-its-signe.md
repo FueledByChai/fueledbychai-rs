@@ -31,8 +31,9 @@ has been seen live.
    - none of them names the order, except as refused with nothing traded.
 2. **Anything less ends nothing.** A read that failed, was refused, was cut short or cannot be decoded is made again,
    and the order stays counted whole. A stream, an answer or a row that names the order any other way takes it out of
-   this rule for good: from then on GRVT has it, and 0194 item 5 alone says what ends it. The exception is for a
-   create refused because an active order already had its client id (2012): that one may rest until its expiry.
+   this rule for good: from then on GRVT has it, and 0194 item 5 alone says what ends it. One refusal does
+   neither: that an active order already has this client id (2012). It does not end our order, since the active one
+   may be that very order, resting until its expiry; and it does not take our order out of this rule.
 3. **The end is the codec's inference, and says so.** It is one order event, cancelled with nothing filled, with no
    venue time or sequence, since GRVT sent none. The codec counts each one apart, and the journal holds the reads it
    rests on. An end the order already has stands.

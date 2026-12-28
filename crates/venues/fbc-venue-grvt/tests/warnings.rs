@@ -143,6 +143,30 @@ fn a_member_not_read_and_a_status_not_known_are_each_said_as_they_should_be() {
         assert!(!lines[0].contains("a-value-not-shown"), "{lines:?}");
         assert_eq!(answered(cmd, &more), none, "once");
     }
+    // And one beside a result within the result, of an order or of an acknowledgement.
+    let nested = |name: &str, member: &str| {
+        orders::changed(name, |v| {
+            if v["result"].get("result").is_none() {
+                v["result"] = json!({"result": v["result"].take()});
+            }
+            v["result"][member] = json!("a-value-not-shown");
+        })
+    };
+    for (cmd, name, member) in [
+        (&post, "create_nested", "added_around_an_order"),
+        (&cancel, "cancel", "added_around_an_ack"),
+    ] {
+        let more = nested(name, member);
+        let lines = answered(cmd, &more);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let said = format!("`{member}` in the result around a result;");
+        assert!(
+            lines[0].starts_with("WARN ") && lines[0].contains(&said),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("a-value-not-shown"), "{lines:?}");
+        assert_eq!(answered(cmd, &more), none, "once");
+    }
 
     // Statuses not known: one line an answer whatever their number, and again for the next.
     for (statuses, count, said) in [

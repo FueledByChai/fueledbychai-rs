@@ -686,7 +686,7 @@ fn the_capabilities_are_those_the_requests_have() {
             realized_pnl: true,
             realized_funding: false,
             fee_sign: VenueFeeSign::PositiveIsCost,
-            fee_asset_reported: false,
+            fee_asset_reported: true,
             fill_id: true,
             replays_fills_on_reconnect: false,
         }
