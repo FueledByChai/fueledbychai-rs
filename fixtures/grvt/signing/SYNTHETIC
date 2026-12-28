@@ -1,0 +1,15 @@
+Synthetic signing fixtures (decision 0009). Nothing in this directory belongs to an account.
+
+- orders.tsv: the private key in its header is the SHA-256 of the made-up phrase on the line before
+  it, chosen for these vectors alone, and the address is that key's. oracle.py computes both, and
+  every hash and signature in the rows. The key was never registered with GRVT. The sub-account
+  ids, instrument hashes, sizes, prices, nonces and expiries are made up.
+- published.tsv: what GRVT publishes in the tests of its own Python SDK: two test keys, one of
+  them with its address, a test sub-account id, and the hashes and signatures of two orders. They
+  are GRVT's published test values, for its test environment's chain, and no account of anyone's
+  using this library.
+
+README.md cites each source. The Rust tests read all of it from here, so no key-, hash- or
+address-shaped value sits in crates/.
+
+This marker covers fixtures/grvt/signing/ only. Recorded GRVT answers never go here.

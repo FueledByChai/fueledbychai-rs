@@ -1,5 +1,5 @@
-//! The GRVT venue adapter: its configuration, instrument discovery and public market data, with no
-//! order entry yet (decision 0194).
+//! The GRVT venue adapter: its configuration, instrument discovery and public market data, and the
+//! signer and login its order entry will use, with no order entry yet (decision 0194).
 //!
 //! Its capabilities declare `exec: None` (decision 0015) and
 //! [`Readiness::Record`](fbc_core::Readiness) (decision 0194 item 9): [`Grvt`] builds no
@@ -26,11 +26,24 @@
 //! GRVT lists crypto, equity and commodity perpetuals among others, and closes some outside a
 //! trading window, but a row states no trading hours, so no draft carries a session calendar:
 //! none is guessed from its `asset_class`.
+//!
+//! # Signing and the login
+//!
+//! [`sign`] signs an order, and [`auth`] reads an account's credentials and plans the login that
+//! comes before each opening of the trading WebSocket (decision 0195). The factory uses neither
+//! yet: its schema lists none of [`auth::FIELDS`], and market data needs none of them.
+//!
+//! Make the API key in GRVT with the trade permission alone. **This library cannot check that**:
+//! nothing it reads from GRVT says what a key may do, and one that may also transfer or withdraw is
+//! taken like any other. Nothing here builds a transfer, a withdrawal, a wallet login or a change
+//! to a key (decision 0194 item 4).
 
+pub mod auth;
 mod caps;
 mod config;
 pub mod discover;
 mod md;
+pub mod sign;
 mod unread;
 
 use std::collections::BTreeSet;
