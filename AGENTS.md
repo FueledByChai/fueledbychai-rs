@@ -1144,8 +1144,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     connection then held until the client gives it up), each exchange open from its connection's
     accept until the client closes it after reading the response, or until its answer is
     withheld, and a login before an opening (0195) taken as its rule says for each request
-    (`HttpRouter::login`, `StubLogin`: answered with headers, refused, or never answered;
-    `tests/computed_replies.rs`); the reconnect-storm script and a check
+    (`HttpRouter::login`, `StubLogin`: answered with headers, with a body or none, refused, or never
+    answered; `tests/computed_replies.rs`); the reconnect-storm script and a check
     of connection attempts against `ReconnectPacing`; the duplicate-ack and
     silence-after-subscription scripts; venue crates take it as a dev-dependency instead of
     writing their own servers;
@@ -1225,18 +1225,33 @@ holds two of them for one pull request. The rules after the three roles bind all
     the stub has open; and behind a dead-man timer
     (0182) the setup's settings (`Replier::dead_man`) handed to the session with an authority for
     the first instrument, or, for an account-wide timer (0196), for the account trading it, with a
-    lease of the check's own, a setup stating none, or answering nothing over HTTP (a limit of this
-    kit), failing each check saying so, an epoch the session ends `ArmFailed` (its first refresh
-    refused, unanswered or not sent) or `DeadManLapsed`, on any connection epoch, failing it
-    naming that epoch, a later refresh refused or unanswered failing nothing while one accepted
-    after it keeps the protection from running out, and a first refresh withheld before its epoch
-    places failing it at once; the conformance toy so declared and so answered passing all six on
-    either scope,
+    lease of the check's own, a setup stating none, or no way its session refreshes the timer,
+    failing each check saying so, as any setup stating both ways below does, a timer or none, an
+    epoch the session ends `ArmFailed` (its first refresh refused, unanswered or not sent) or
+    `DeadManLapsed`, on any connection epoch, failing it naming that epoch, a later refresh
+    refused or unanswered failing nothing while one accepted after it keeps the protection from
+    running out, and a first refresh withheld before its epoch places failing it at once; the
+    conformance toy so declared and so answered passing all six on either scope,
     and failing the check that reads it when twisted to post a placement or an amend again, to
     make up a resync, or to write a request or a placement in a frame, a proxy holding back what
     the stub sends or takes showing each of the stub's waits holds, refreshes' requests before
     and after the stub accepts them, their answers and REST resyncs' answers included
-    (`tests/suite_dead_man.rs`); still
+    (`tests/suite_dead_man.rs`); or, for a venue whose session writes its orders and its refreshes
+    in frames on one connection (0199), its `Replier` telling what each frame carries
+    (`Replier::in_frames`: a command, a refresh, or neither, a read of the codec's own), a
+    refresh, and past the opening such a read, answered as the stub reads it, on the connection
+    it came on, by `Replier::new`'s function (asked to accept a refresh, an answer of no frame
+    withholding it, and given no answer for a read) and counted among no check's commands, every
+    command answered in order as any venue's, each step of the clock waiting until the stub has
+    answered every frame it answers and a barrier says the session has read those answers, a
+    frame the session has written and the stub has not read holding it too, and so an upgrade or
+    the stub's close on its way, and no barrier where nothing changed, since the session's pong
+    counts against its own limits, and the epochs failing as over HTTP; the conformance toy so
+    declared passing all six on either scope, its resync in frames or over REST, with extra
+    refreshes around each command, with reads of its codec's own on a timer, and with a proxy
+    holding back any of these, their answers or the stub's close, and a placement written again
+    found however its frame is told (`tests/suite_dead_man_frames.rs`, sharing `tests/proxies/`
+    with the HTTP form's); still
     planned: the suite's other checks and the rest of the conformance toy).
   - `crates/fbc-live` (0155): the order-safety glue a live consumer runs beside its order-entry
     sessions, depending on `fbc-core`, `fbc-oms` and `fbc-runtime` only, never on a venue crate

@@ -2,10 +2,12 @@
 //! order they were added, each a method and a [`PathPattern`] with a fixed [`HttpReply`] or one
 //! a function computes from the [`HttpRequest`]. 0025's fixed replies by path are rules too:
 //! an [`HttpRoutes`] map becomes one exact-path rule per entry, answering any method. A login's
-//! rule ([`HttpRouter::login`], decision 0195) answers with headers too, or never.
+//! rule ([`HttpRouter::login`], decision 0195) answers with headers too, or never, and is counted
+//! apart from the rest.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fbc_runtime::http::Method;
@@ -62,6 +64,12 @@ pub enum StubLogin {
     /// Answered 200 with an empty body and these headers, by name and value: where a venue gives
     /// what the opening handshake carries.
     Answers(Vec<(String, String)>),
+    /// Answered 200 with this body and these headers: where a venue says in the body, too, that
+    /// the login succeeded.
+    AnswersBody {
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+    },
     /// Refused with this status and body, and these headers: a redirect's `Location`, say.
     Refuses {
         reply: HttpReply,
@@ -316,6 +324,8 @@ pub struct HttpRouter {
     take: Option<Arc<TakeFn>>,
     /// The exchanges of the stub serving it that are open.
     exchanges: Exchanges,
+    /// How many requests it answered that are no login ([`HttpRouter::routed`]).
+    routed: Arc<AtomicUsize>,
 }
 
 impl HttpRouter {
@@ -377,6 +387,13 @@ impl HttpRouter {
         self.exchanges.clone()
     }
 
+    /// How many requests it has answered as the stub serves it, one no rule matches included, but
+    /// for those a login's rule answered: a login comes before its opening, so in order with what
+    /// the stub sends after it.
+    pub(crate) fn routed(&self) -> Arc<AtomicUsize> {
+        self.routed.clone()
+    }
+
     fn rule(mut self, method: Option<Method>, pattern: PathPattern, answer: Answer) -> HttpRouter {
         let rule = Rule {
             method,
@@ -404,13 +421,18 @@ impl HttpRouter {
                 Answer::Login(login) => {
                     return match login(&request) {
                         StubLogin::Answers(headers) => Some((empty(200), headers)),
+                        StubLogin::AnswersBody { body, headers } => {
+                            Some((HttpReply { status: 200, body }, headers))
+                        }
                         StubLogin::Refuses { reply, headers } => Some((reply, headers)),
                         StubLogin::Never => None,
                     };
                 }
             };
+            self.routed.fetch_add(1, Ordering::SeqCst);
             return Some((reply, Vec::new()));
         }
+        self.routed.fetch_add(1, Ordering::SeqCst);
         Some((empty(404), Vec::new()))
     }
 }
@@ -434,5 +456,35 @@ impl From<HttpRoutes> for HttpRouter {
             rules: routes.into_iter().map(fixed).collect(),
             ..HttpRouter::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every request the router answers counts, one no rule matches included, but a login,
+    /// answered or not.
+    #[test]
+    fn a_login_alone_is_not_counted_among_the_requests_answered() {
+        let never = |_: &HttpRequest| StubLogin::Never;
+        let read = |_: &HttpRequest| empty(200);
+        let router = HttpRouter::new()
+            .login(Method::POST, PathPattern::exact("/login"), never)
+            .route_fn(Method::GET, PathPattern::exact("/read"), read);
+        let ask = |method, path: &str| {
+            let _ = router.answer(HttpRequest {
+                method,
+                path: path.into(),
+                query: None,
+                headers: Vec::new(),
+                body: Vec::new(),
+                params: Vec::new(),
+            });
+            router.routed().load(Ordering::SeqCst)
+        };
+        assert_eq!(ask(Method::POST, "/login"), 0);
+        assert_eq!(ask(Method::GET, "/read"), 1);
+        assert_eq!(ask(Method::GET, "/other"), 2);
     }
 }

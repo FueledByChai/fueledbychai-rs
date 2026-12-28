@@ -11,9 +11,11 @@
 //! codec reports a batch's items refused or left unanswered ([`BatchFailures`]). A venue that
 //! takes its orders over HTTP states the answer to a request carried so too, and, behind a
 //! dead-man timer, the consumer's settings the session refreshes it by ([`Replier::over_http`],
-//! [`Replier::dead_man`]; decision 0188).
+//! [`Replier::dead_man`]; decision 0188), and what each frame carries where it sends its refreshes
+//! on its order-entry connection ([`Replier::in_frames`]; decision 0199).
 
 use core::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use fbc_core::VenueConfig;
@@ -21,7 +23,7 @@ use fbc_runtime::DeadManSettings;
 
 use crate::routes::{HttpReply, HttpRequest, HttpRouter};
 use crate::script::{Frame, Responded, Responder};
-use crate::server::StubServer;
+use crate::server::{StubServer, panic_text};
 
 /// How the stub answers one item of a request (an order of a batch; the one item of a single
 /// command).
@@ -44,6 +46,8 @@ pub enum Answer {
 
 type ReplyFn = dyn Fn(&Frame, &[Answer]) -> Responded + Send + Sync;
 
+type TellFn = dyn Fn(&Frame) -> Option<Carried> + Send + Sync;
+
 type CarriesFn = dyn Fn(&HttpRequest) -> Option<Carried> + Send + Sync;
 
 type HttpReplyFn = dyn Fn(&HttpRequest, &[Answer]) -> Result<HttpAnswer, String> + Send + Sync;
@@ -57,10 +61,12 @@ type HttpReplyFn = dyn Fn(&HttpRequest, &[Answer]) -> Result<HttpAnswer, String>
 /// A venue whose session carries its order-affecting commands and its dead-man refreshes over
 /// HTTP (decision 0181) answers them as [`Replier::over_http`] says, and a venue whose
 /// protection is a dead-man timer states the consumer's settings for it with
-/// [`Replier::dead_man`] (decision 0182).
+/// [`Replier::dead_man`] (decision 0182), and, where its session refreshes the timer in frames,
+/// what each frame carries with [`Replier::in_frames`] (decision 0199).
 #[derive(Clone)]
 pub struct Replier {
     frame: Arc<ReplyFn>,
+    tell: Option<Arc<TellFn>>,
     http: Option<OverHttp>,
     dead_man: Option<DeadManSettings>,
 }
@@ -89,8 +95,8 @@ impl OverHttp {
     }
 }
 
-/// What an HTTP request the session makes of the stub carries, as a [`Replier`] taking requests
-/// over HTTP reads it ([`Replier::over_http`]).
+/// What a request the session makes of the stub carries, as a [`Replier`] reads it: an HTTP one
+/// ([`Replier::over_http`]) or a frame ([`Replier::in_frames`]).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum Carried {
     /// An order-affecting command a check sends (a placement, a batch, an amend), answered as
@@ -119,6 +125,7 @@ impl Replier {
     pub fn new(reply: impl Fn(&Frame, &[Answer]) -> Responded + Send + Sync + 'static) -> Replier {
         Replier {
             frame: Arc::new(reply),
+            tell: None,
             http: None,
             dead_man: None,
         }
@@ -145,6 +152,35 @@ impl Replier {
         Replier { http, ..self }
     }
 
+    /// This replier, telling what each frame the session writes on its order-entry connection
+    /// carries, for a session that writes its dead-man refreshes there beside its commands
+    /// (decision 0199). The first frames of a connection that are no refresh are its opening's,
+    /// answered by [`OrderEntryStub::opening`] whatever `carries` says of them. After them a
+    /// [`Carried::Command`] is one of the check's, answered in order as without this, and a
+    /// [`Carried::Refresh`], at any time, and a frame carrying neither, `None` (a read of the
+    /// codec's own, a keepalive), come when the session decides: [`Replier::new`]'s function
+    /// answers each as the stub reads it, on the connection it came on, whatever the check
+    /// waits for, and none counts among the check's requests. It is asked to
+    /// [`Answer::Accept`] a refresh's one item, and given no [`Answer`] for a frame carrying
+    /// neither. An answer of no frame withholds it: a keepalive is answered so, and a refresh too,
+    /// where a connection's first refresh withheld fails the check, since its epoch waits for
+    /// that answer before it takes places. Not beside [`Replier::over_http`], on a venue with a
+    /// dead-man timer or none: a setup stating both fails each order-entry check.
+    ///
+    /// Whatever `carries` says of it, a frame naming a placement's client id as the venue's wire
+    /// spells it counts as that placement written, so that a placement written again is found
+    /// however it is told. A codec that by itself writes a frame naming the client id of a
+    /// placement a check watches (a query of it, say) therefore fails
+    /// [`mixed_batch`](super::mixed_batch), [`unknown_on_timeout`](super::unknown_on_timeout) or
+    /// [`resync_after_reconnect`](super::resync_after_reconnect).
+    pub fn in_frames(
+        self,
+        carries: impl Fn(&Frame) -> Option<Carried> + Send + Sync + 'static,
+    ) -> Replier {
+        let tell: Option<Arc<TellFn>> = Some(Arc::new(carries));
+        Replier { tell, ..self }
+    }
+
     /// This replier, behind a dead-man timer the session refreshes by `settings`, the
     /// consumer's length, refresh interval and margin (decision 0182 item 3), for the
     /// instrument the checks trade, the setup's first (decision 0188).
@@ -162,6 +198,23 @@ impl Replier {
     pub(crate) fn responder(&self, answers: Vec<Answer>) -> Responder {
         let replier = self.clone();
         Responder::new(move |frame| replier.reply(frame, &answers))
+    }
+
+    /// Whether it tells what the session's frames carry.
+    pub(crate) fn tells_frames(&self) -> bool {
+        self.tell.is_some()
+    }
+
+    /// What `frame` carries, a command where it tells none; or how telling it panicked.
+    pub(crate) fn told(&self, frame: &Frame) -> Result<Option<Carried>, String> {
+        let Some(tell) = &self.tell else {
+            return Ok(Some(Carried::Command));
+        };
+        let told = catch_unwind(AssertUnwindSafe(|| tell(frame)));
+        told.map_err(|panic| {
+            let text = panic_text(&*panic);
+            format!("telling what a frame carries panicked: {text}")
+        })
     }
 
     /// What it answers over HTTP, if anything.
@@ -199,7 +252,8 @@ pub struct OrderEntryStub {
     /// nothing of ours resting. Each answers one frame. Every epoch opens alike, the one after
     /// a reconnect too ([`resync_after_reconnect`](super::resync_after_reconnect)): the stub has
     /// closed the connection, so cancel-on-disconnect has cancelled what rested on it. Behind a
-    /// dead-man timer the session sends no arm; its first refresh goes over HTTP.
+    /// dead-man timer the session sends no arm, and its first refresh is none of these: the
+    /// replier answers it.
     pub opening: Vec<Responder>,
     /// The venue's answer to an order-entry request, over HTTP too where it says so, and the
     /// consumer's dead-man settings where it states them.

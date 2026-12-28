@@ -21,8 +21,11 @@
 //! read by the session, a withheld one excepted, and until the session's table of requests in
 //! flight holds none of the current epoch's but those the stub withholds in that epoch, so a
 //! dead-man refresh the session sends on its own timer is read before its deadline however late
-//! the host delivers its request or its answer; a venue answered in frames steps at once, as
-//! before. A venue whose protection is a dead-man timer (decision 0182) runs with the setup's
+//! the host delivers its request or its answer. A venue whose session refreshes in frames
+//! ([`Replier::in_frames`]) is served by `carried.rs` too, each step of the clock
+//! waiting until the stub has answered, and the session read, every frame it answers (decision
+//! 0199). Any other venue answered in frames steps at once, as before. A venue whose protection
+//! is a dead-man timer (decision 0182) runs with the setup's
 //! settings ([`Replier::dead_man`]) and the consumer's authority for the setup's first
 //! instrument, or for the account, its session trading that instrument, where the venue's one
 //! timer covers it (decision 0196), under an account lease in a directory of the suite's own. An
@@ -45,16 +48,19 @@ use fbc_core::{
     AccountKey, AccountLease, CancelOnDisconnect, ClientOrderId, ConnKey, DeadManScope, Envelope,
     ExecEvent, ItemRef, LimitScope, Lots, MarketLease, MonoNs, NewOrder, NonceBlock, NonceSource,
     OpKind, OrderCaps, OrderKind, OrderKindTag, RateLimit, RpcId, Side, SignedLots, SnapshotSource,
-    SubmitHandle, SubmitOutcome, Ticks, VenueCaps, VenueFactory, VenueOrderId, WallNs, encode_cid,
+    SubmitHandle, SubmitOutcome, Ticks, TrafficClass, VenueCaps, VenueFactory, VenueOrderId,
+    WallNs, encode_cid,
 };
+use fbc_journal::{JournalSink, Record, Recorded};
 use fbc_oms::{
     Authorization, LadderConfig, LeaseKeys, Leases, MarketCapsConfig, OrderKey, OrderOp,
     PreTradeCaps, Registry, ResyncSnapshot,
 };
 use fbc_runtime::{
     AccountWideCodAuthority, BucketKey, Connector, DeadManAuthority, EndCause, ExecHandler,
-    ExecOrders, ExecSession, ExecSessionConfig, InFlight, IngestClock, ProxyConfig, RateError,
-    RateLimiter, RateUserKey, ReconnectPacing, ReservedBound, RpcIds, SafetyReserve, WriteStall,
+    ExecOrders, ExecSession, ExecSessionConfig, InFlight, IngestClock, Journal, ProxyConfig,
+    RateError, RateLimiter, RateUserKey, ReconnectPacing, ReservedBound, RpcIds, SafetyReserve,
+    WriteStall,
 };
 use futures_util::FutureExt;
 
@@ -125,9 +131,9 @@ pub(crate) struct Live<'s> {
 
 impl<'s> Live<'s> {
     /// The venue's order entry: [`Verdict::Skipped`] when it declares none, a failure when it
-    /// declares one and the setup states no [`OrderEntryStub`], or when its protection is a
-    /// dead-man timer and the setup's [`Replier`] states no settings for it or answers nothing
-    /// over HTTP.
+    /// declares one and the setup states no [`OrderEntryStub`], when the setup's [`Replier`]
+    /// states two ways the session carries its requests, or when the venue's protection is a
+    /// dead-man timer and it states no settings for it, or no way the session refreshes it.
     pub fn new(
         check: &'static str,
         subject: &'s Subject<'static>,
@@ -147,6 +153,12 @@ impl<'s> Live<'s> {
                         for the stub server to answer it with";
             return Err(h.fail("Setup.order_entry", what));
         };
+        if stub.reply.http().is_some() && stub.reply.tells_frames() {
+            let what = "the setup's Replier states two ways the session carries its requests, over \
+                        HTTP (Replier::over_http) and in frames it tells (Replier::in_frames), \
+                        where the stub answers one (decision 0199)";
+            return Err(h.fail("OrderEntryStub.reply", what));
+        }
         if let CancelOnDisconnect::DeadMan { .. } = order.cancel_on_disconnect {
             dead_man_stated(&h, &stub.reply)?;
         }
@@ -189,8 +201,8 @@ impl<'s> Live<'s> {
     /// connection a barrier also comes before the opening's last answer, so that answer is
     /// given only once the session has handled every frame before it, and an event heard after
     /// it was given ([`Ctx::opened`]) came of it or of what followed (Codex r4226277849). A
-    /// setup answering its requests over HTTP has them answered so, in the same order
-    /// (`carried.rs`).
+    /// setup answering its requests over HTTP, or telling refreshes among the session's frames,
+    /// has them answered so, in the same order (`carried.rs`).
     pub fn run_epochs<T: Seen>(
         &self,
         epochs: Vec<Vec<Vec<Answer>>>,
@@ -202,17 +214,20 @@ impl<'s> Live<'s> {
         let (point, dead_man) = (stub.point, stub.reply.dead_man_settings());
         // How many of the opening's answers the stub has given, over every connection.
         let given = Arc::new(AtomicUsize::new(0));
-        let (script, router, answering, venue) = match stub.reply.http().cloned() {
-            None => {
+        let routed = stub.http.routed();
+        let served = stub.reply.http().is_some() || stub.reply.tells_frames();
+        let (script, router, answering, venue) = match served {
+            false => {
                 let (steps, replied) = steps(epochs, &stub, &given);
                 let script = WsScript::new(steps);
-                (script, stub.http, Answering::Frames(replied), None)
+                (script, stub.http, Answering::Script(replied), None)
             }
-            Some(http) => {
+            true => {
                 let (opening, router) = (stub.opening, stub.http);
-                let carried = carried::carried(epochs, opening, http, router, given.clone());
+                let given = given.clone();
+                let carried = carried::carried(epochs, opening, stub.reply, router, given);
                 let (script, router, carrier, venue) = carried;
-                (script, router, Answering::Http(carrier), Some(venue))
+                (script, router, Answering::Served(carrier), Some(venue))
             }
         };
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -237,8 +252,8 @@ impl<'s> Live<'s> {
             // step of the clock over HTTP (decision 0188).
             let in_flight = InFlight::new(ReservedBound::new(64, 64).unwrap());
             let stub = match &answering {
-                Answering::Frames(_) => None,
-                Answering::Http(carrier) => Some(carrier.ends()),
+                Answering::Script(_) => None,
+                Answering::Served(carrier) => Some(carrier.ends()),
             };
             let places = Places::new(in_flight.clone(), stub);
             let heard = Heard::new(given.clone(), places.clone());
@@ -298,6 +313,11 @@ impl<'s> Live<'s> {
                 self.h
                     .fail("ExecSession::new", format!("refused the venue: {e:?}"))
             })?;
+            let written = Rc::new(Cell::new(0));
+            if answering.in_frames() {
+                let sink = Rc::new(RefCell::new(Written(written.clone())));
+                session.set_journal(Journal::new(sink));
+            }
             let mut ctx = Ctx {
                 h: &self.h,
                 orders: session.orders(),
@@ -306,10 +326,13 @@ impl<'s> Live<'s> {
                 server: &server,
                 opening,
                 answering,
+                routed,
                 dead_man: dead_man.is_some(),
                 sent: Cell::new(0),
                 rates,
                 watchdog: self.watchdog,
+                settled: Cell::default(),
+                written,
                 stalled: RefCell::new(None),
                 places,
             };
@@ -335,10 +358,14 @@ impl<'s> Live<'s> {
                 })
                 .into_iter()
                 .collect();
-            after.extend(ctx.dead_man_failed());
+            let failed = ctx.dead_man_failed();
+            if failed.is_empty() {
+                after.extend(ctx.refresh_withheld());
+            }
+            after.extend(failed);
             after.extend(ctx.stalled.take());
             let read =
-                matches!(ctx.answering, Answering::Http(_)) || out.is_err() || session_failed;
+                matches!(ctx.answering, Answering::Served(_)) || out.is_err() || session_failed;
             if let Some(stopped) = ctx.stopped().filter(|_| read) {
                 let what = format!("the stub's script stopped: {stopped}");
                 after.push(Breach::new("OrderEntryStub", what));
@@ -368,10 +395,10 @@ impl<'s> Live<'s> {
 }
 
 /// Whether a setup's [`Replier`] states what the order-entry checks need of a venue whose
-/// protection is a dead-man timer: the consumer's settings for it, and the answers over HTTP to
-/// the refreshes the session sends on its own timer, which no step of a frame's timeline
-/// expects, so the kit answers them over HTTP alone (decision 0188). A failure naming what it
-/// lacks otherwise.
+/// protection is a dead-man timer: the consumer's settings for it, and a way the session sends
+/// the refreshes of its own timer, which no step of a frame's timeline expects: over HTTP
+/// (decision 0188) or in frames it tells (decision 0199). A failure naming what it lacks
+/// otherwise.
 fn dead_man_stated(h: &Harness<'_>, reply: &Replier) -> Result<(), Failure> {
     if reply.dead_man_settings().is_none() {
         let what = "the venue's protection is a dead-man timer (OrderCaps.cancel_on_disconnect), \
@@ -380,15 +407,13 @@ fn dead_man_stated(h: &Harness<'_>, reply: &Replier) -> Result<(), Failure> {
                     decision 0182 item 3)";
         return Err(h.fail("OrderEntryStub.reply", what));
     }
-    if reply.http().is_none() {
-        let what = "the venue's protection is a dead-man timer, yet the setup's Replier answers \
-                    nothing over HTTP: this kit answers the refreshes a session sends on its own \
-                    timer over HTTP alone, a limit of the kit, not of the venue, so the \
-                    order-entry checks cannot run on a venue refreshing in frames yet \
-                    (Replier::over_http; decision 0188)";
-        return Err(h.fail("OrderEntryStub.reply", what));
+    if reply.http().is_some() || reply.tells_frames() {
+        return Ok(());
     }
-    Ok(())
+    let what = "the venue's protection is a dead-man timer, yet the setup's Replier states no way \
+                the session refreshes it: neither over HTTP (Replier::over_http; decision 0188) \
+                nor in frames on its order-entry connection (Replier::in_frames; decision 0199)";
+    Err(h.fail("OrderEntryStub.reply", what))
 }
 
 /// The capability a breach of a failed or lapsed dead-man refresh names: the command whose
@@ -477,9 +502,16 @@ fn steps(
 enum Answering {
     /// In frames, by its step script: how many of the script's steps have played once the
     /// session has read each reply, in request order.
-    Frames(Vec<usize>),
-    /// Over HTTP (`carried.rs`).
-    Http(Carrier),
+    Script(Vec<usize>),
+    /// By its serving script, over HTTP or in frames told from refreshes (`carried.rs`).
+    Served(Carrier),
+}
+
+impl Answering {
+    /// Whether the stub tells what the session's frames carry.
+    fn in_frames(&self) -> bool {
+        matches!(self, Answering::Served(carrier) if carrier.in_frames())
+    }
 }
 
 /// The limits an order-entry session is charged under, as `ExecSession` checks its limiter
@@ -537,6 +569,25 @@ mod user_rate_tests {
             harness_limiter(&[user, account], reserve).unwrap_err(),
             RateError::MixedUserScopes
         );
+    }
+}
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+    use fbc_journal::Marker;
+
+    /// What the settle reads of the journal is each frame written, and nothing of any other
+    /// record or of one the journal leaves out, which it never keeps.
+    #[test]
+    fn only_the_frames_written_are_counted() {
+        let written = Rc::default();
+        let mut sink = Written(Rc::clone(&written));
+        let marker = Record::Marker(Marker::Recovered);
+        let class = TrafficClass::Safety;
+        assert_eq!(sink.record(class, WallNs(1), &marker), Recorded::Ok);
+        assert_eq!(sink.omit(class, WallNs(2)), Recorded::DroppedCounted);
+        assert_eq!(written.get(), 0);
     }
 }
 
@@ -692,6 +743,34 @@ impl ExecHandler for Heard {
     }
 }
 
+/// What changes as the session writes a frame or its requests in flight do, beside what the stub
+/// has read ([`carried::settle`]).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct Look {
+    /// The places the session's requests hold in flight.
+    held: u32,
+    /// The frames the session journaled as it wrote them.
+    written: usize,
+}
+
+/// The journal of a session answered by a stub that tells what its frames carry: how many frames
+/// it wrote, each counted right before its write, and nothing else kept. A frame that takes no
+/// place in flight, a read of the codec's own, is seen by it alone until the stub reads it.
+struct Written(Rc<Cell<usize>>);
+
+impl JournalSink for Written {
+    fn record(&mut self, _: TrafficClass, _: WallNs, record: &Record) -> Recorded {
+        if let Record::Outbound { .. } = record {
+            self.0.set(self.0.get() + 1);
+        }
+        Recorded::Ok
+    }
+
+    fn omit(&mut self, _: TrafficClass, _: WallNs) -> Recorded {
+        Recorded::DroppedCounted
+    }
+}
+
 /// What a scenario drives the session with.
 pub(crate) struct Ctx<'a> {
     pub h: &'a Harness<'a>,
@@ -703,6 +782,8 @@ pub(crate) struct Ctx<'a> {
     opening: usize,
     /// How the stub answers the requests.
     answering: Answering,
+    /// How many HTTP requests the setup's router answered, a login's rule aside.
+    routed: Arc<AtomicUsize>,
     /// Whether the session runs behind a dead-man timer.
     dead_man: bool,
     /// How many requests the check has sent.
@@ -711,9 +792,13 @@ pub(crate) struct Ctx<'a> {
     rates: RateLimiter,
     /// How long, by the wall clock, a wait lasts before the check fails.
     watchdog: Duration,
-    /// Over HTTP, the breach of what was still on its way when a clock step had waited the
-    /// watchdog for it ([`Ctx::settled`]); the clock steps without waiting from then on.
+    /// Of a stub that serves, the breach of what was still on its way when a clock step had
+    /// waited the watchdog for it ([`Ctx::settled`]); the clock steps without waiting from then on.
     stalled: RefCell<Option<Breach>>,
+    /// In frames, how things stood when a barrier last found nothing on its way.
+    settled: Cell<Option<(usize, usize, Look)>>,
+    /// In frames, how many the session wrote ([`Written`]).
+    written: Rc<Cell<usize>>,
     /// The places the session's requests hold in flight.
     places: Places,
 }
@@ -740,8 +825,8 @@ impl Ctx<'_> {
         let script = self.server.finished().now_or_never();
         let script = script.map(|end| end.map_err(|e| e.to_string()));
         match &self.answering {
-            Answering::Frames(_) => script,
-            Answering::Http(carrier) => script.filter(Result::is_err).or_else(|| carrier.end()),
+            Answering::Script(_) => script,
+            Answering::Served(carrier) => script.filter(Result::is_err).or_else(|| carrier.end()),
         }
     }
 
@@ -758,8 +843,8 @@ impl Ctx<'_> {
     /// How the stub's script ended so far, as a failure shows it.
     fn finished(&self) -> String {
         match &self.answering {
-            Answering::Frames(_) => format!("{:?}", self.server.finished().now_or_never()),
-            Answering::Http(_) => format!("{:?}", self.end()),
+            Answering::Script(_) => format!("{:?}", self.server.finished().now_or_never()),
+            Answering::Served(_) => format!("{:?}", self.end()),
         }
     }
 
@@ -786,13 +871,22 @@ impl Ctx<'_> {
         failure
     }
 
-    /// The connection the stub took the first dead-man refresh it withheld on, if it withheld
-    /// one: over HTTP alone.
-    fn refresh_withheld(&self) -> Option<usize> {
-        match &self.answering {
-            Answering::Frames(_) => None,
-            Answering::Http(carrier) => carrier.withheld(),
-        }
+    /// The breach of a connection whose first dead-man refresh the stub withheld the answer to,
+    /// the last such one: its epoch waits for that answer before it takes places, so it never
+    /// does. Only where the stub tells refreshes, over HTTP or in frames.
+    fn refresh_withheld(&self) -> Option<Breach> {
+        let Answering::Served(carrier) = &self.answering else {
+            return None;
+        };
+        let conn = carrier.withheld()?;
+        let what = format!(
+            "the setup's Replier withheld its answer to a dead-man refresh the session sent on \
+             connection {conn} before its epoch took places (an HttpAnswer with no reply, or an \
+             answer of no frame): the session places nothing until the epoch's first refresh is \
+             accepted, and ends the epoch at that refresh's deadline (EndCause::ArmFailed); the \
+             stub asks the Replier to accept each refresh, so it must answer one"
+        );
+        Some(Breach::new("OrderEntryStub.reply", what))
     }
 
     /// Waits until the session's epoch takes places, as it does once the stub has answered
@@ -814,15 +908,8 @@ impl Ctx<'_> {
         if !failed.is_empty() {
             return Err(self.failure(failed));
         }
-        if let Some(conn) = self.refresh_withheld() {
-            let what = format!(
-                "the setup's Replier withheld its answer to a dead-man refresh the session sent \
-                 on connection {conn} before its epoch took places (an HttpAnswer with no \
-                 reply): the session places nothing until the epoch's first refresh is \
-                 accepted, and ends the epoch at that refresh's deadline (EndCause::ArmFailed); \
-                 the stub asks the Replier to accept each refresh, so it must answer one"
-            );
-            return Err(self.h.fail("OrderEntryStub.reply", what));
+        if let Some(withheld) = self.refresh_withheld() {
+            return Err(self.failure(vec![withheld]));
         }
         let what = if self.dead_man {
             "the session's epoch never took places: the opening the stub answered with did not \
@@ -871,8 +958,8 @@ impl Ctx<'_> {
             outcomes.iter().find(not_sent).map(|(_, o)| o.clone())
         };
         let taken = |c: &Ctx<'_>| match &c.answering {
-            Answering::Frames(_) => true,
-            Answering::Http(carrier) => carrier.taken() >= sent,
+            Answering::Script(_) => true,
+            Answering::Served(carrier) => carrier.in_frames() || carrier.taken() >= sent,
         };
         let done = |c: &Ctx<'_>| match handle(c).map(|h| h.receipt) {
             Some(Ok(_)) => taken(c) || unsent(c).is_some() || c.ended(),
@@ -939,14 +1026,14 @@ impl Ctx<'_> {
     pub async fn replied(&self) -> Result<(), Failure> {
         let sent = self.sent.get();
         let reached = |c: &Ctx<'_>| match &c.answering {
-            Answering::Frames(replied) => {
+            Answering::Script(replied) => {
                 let at = sent.checked_sub(1).and_then(|i| replied.get(i)).copied();
                 let at = at.expect(
                     "a check waits for the reply to a request it sent and the stub answers",
                 );
                 c.server.played() >= at
             }
-            Answering::Http(carrier) => carrier.answered() >= sent,
+            Answering::Served(carrier) => carrier.answered() >= sent,
         };
         if self.until(|c| reached(c) || c.ended()).await && reached(self) {
             return Ok(());
@@ -1037,24 +1124,82 @@ impl Ctx<'_> {
         }
     }
 
-    /// Over HTTP, waits without moving the clock until no HTTP exchange the stub accepted is on
-    /// its way (a request it has not read whole, or an answer to come or not yet read by the
-    /// session, but for one it withholds: `carried.rs`), and the session holds no request of its
-    /// current epoch in flight but those whose answer the stub withholds in that epoch, those of
-    /// an ended epoch counted apart ([`Places`]): a request still on its way to the stub holds the
-    /// clock too. A deadline then passes only when the check moves the clock past it, never while
-    /// an answer is on its way, however late the host or a proxy delivers it (decision 0188). A
-    /// request the setup's routes answer (a resync over REST) takes no place in flight, so only
-    /// its exchange is waited for. Past the watchdog, what the session still holds and what the
-    /// stub has on its way is a breach of the check, and every step from then on moves at once,
-    /// so the check never hangs. A venue answered in frames does not wait.
+    /// Waits without moving the clock until nothing is on its way between the session and a stub
+    /// that serves it ([`Ctx::settled_over_http`], [`Ctx::settled_in_frames`]). Past the
+    /// watchdog, what was still on its way is a breach of the check, and every step from then on
+    /// moves at once, so the check never hangs. A venue answered by the step script does not
+    /// wait.
     async fn settled(&self) {
-        let Answering::Http(carrier) = &self.answering else {
+        let Answering::Served(carrier) = &self.answering else {
             return;
         };
         if self.stalled.borrow().is_some() {
             return;
         }
+        let late = match carrier.in_frames() {
+            true => self.settled_in_frames(carrier).await,
+            false => self.settled_over_http(carrier).await,
+        };
+        if let Some(what) = late {
+            let breach = Breach::new("OrderEntryStub", what);
+            self.stalled.replace(Some(breach));
+        }
+    }
+
+    /// Waits until the stub has answered every frame it has read that it answers, a dead-man
+    /// refresh or a read of the codec's own above all, and the session has read those answers,
+    /// however late the host or a proxy delivers either (decision 0199); what was still on its
+    /// way once the watchdog passed, if it did. By events, on the session's open connection: the
+    /// stub's answers counted, then a barrier, whose pong the stub reads only once the session
+    /// has read every answer before the ping, and once the stub has read every frame the session
+    /// wrote before the pong. A frame written meanwhile, or a place in flight taken for one not
+    /// written yet, starts the wait again, so it holds the clock too. A withheld answer is on no
+    /// way, and an ended connection's frames wait for nothing. The setup's routes' exchanges are
+    /// waited for as over HTTP.
+    ///
+    /// The session's pong is charged to its own limits (decision 0030), so a barrier comes only
+    /// where something may be on its way ([`carried::settle`]).
+    async fn settled_in_frames(&self, carrier: &Carrier) -> Option<String> {
+        tokio::select! {
+            () = carried::settle(self.server, carrier, &self.settled, || self.look()) => {
+                return None;
+            }
+            _ = self.until(|_| false) => {}
+        }
+        let (held, watchdog) = (self.look().held, self.watchdog);
+        let received = self.server.received().1;
+        let (played, owed) = (self.server.played(), carrier.owed());
+        let open = carrier.on_their_way().join("; ");
+        Some(format!(
+            "before moving the clock on, the check waited the watchdog's {watchdog:?} by the wall \
+             clock for the session to have read the stub's answer to every frame, a dead-man \
+             refresh's among them, and it had not: the session held {held} request(s) in flight, \
+             the stub had taken up {played} of the {received} frame(s) it read, owed {owed} an \
+             answer, and had these HTTP exchanges on their way: [{open}]. With none of those \
+             outstanding, a frame, a socket's upgrade or the stub's close was still on its way \
+             between the two (decision 0199); from here on it moved the clock without waiting"
+        ))
+    }
+
+    /// What the session holds in flight and has written, as they are now.
+    fn look(&self) -> Look {
+        Look {
+            held: self.places.table.held(),
+            written: self.written.get(),
+        }
+    }
+
+    /// Waits until no HTTP exchange the stub accepted is on its way (a request it has not read
+    /// whole, or an answer to come or not yet read by the session, but for one it withholds:
+    /// `carried.rs`), and the session holds no request of its current epoch in flight but those
+    /// whose answer the stub withholds in that epoch, those of an ended epoch counted apart
+    /// ([`Places`]): a request still on its way to the stub holds the clock too. A deadline then
+    /// passes only when the check moves the clock past it, never while an answer is on its way,
+    /// however late the host or a proxy delivers it (decision 0188). A request the setup's
+    /// routes answer (a resync over REST) takes no place in flight, so only its exchange is
+    /// waited for. What the session still held and the stub had on its way once the watchdog
+    /// passed, if it did.
+    async fn settled_over_http(&self, carrier: &Carrier) -> Option<String> {
         // What the session held and the stub withheld and had on its way when last looked at,
         // for the breach.
         let counts = Cell::new((0, 0));
@@ -1068,7 +1213,7 @@ impl Ctx<'_> {
             over
         };
         if self.until(over).await {
-            return;
+            return None;
         }
         let ((held, withheld), watchdog) = (counts.get(), self.watchdog);
         let open = seen.take();
@@ -1077,21 +1222,20 @@ impl Ctx<'_> {
         } else {
             open.join("; ")
         };
-        let what = format!(
+        Some(format!(
             "before moving the clock on, the check waited the watchdog's {watchdog:?} by the wall \
              clock for every request the session held in flight to be answered, and the session \
              still held {held} beside any of an ended connection epoch, the stub withholding its \
-             answer to {withheld} of this epoch and having this on its way: {open}. A request the session holds \
-             that the stub neither has on its way nor withholds is still on its way to the stub, \
-             or was written in a frame after the opening, which the stub records and never \
-             answers. The check moves the clock only once every HTTP exchange the stub accepted \
+             answer to {withheld} of this epoch and having this on its way: {open}. A request the \
+             session holds that the stub neither has on its way nor withholds is still on its way \
+             to the stub, or was written in a frame after the opening, which the stub \
+             records and never answers. The check moves the clock only once every HTTP exchange \
+             the stub accepted \
              is over, its request read and its response read by the session, and the session \
              holds no request of its current epoch in flight but those whose answer the stub \
              withholds in that epoch, so that no deadline passes while an answer is on its way \
              (decision 0188); from here on it moved the clock without waiting"
-        );
-        let breach = Breach::new("OrderEntryStub", what);
-        self.stalled.replace(Some(breach));
+        ))
     }
 
     /// Every outcome the session reported for request `rpc`, in order.
@@ -1133,26 +1277,27 @@ impl Ctx<'_> {
         self.opening
     }
 
-    /// Whether the session made an HTTP request of the stub that the stub's router answered, in
+    /// Whether the session made an HTTP request of the stub that the setup's router answered, in
     /// no order with what the stub sends on the session's socket: a venue doing so may resync
-    /// over REST. Answering in frames, any HTTP request; answering over HTTP, one the setup's
-    /// router answered, not a command or a refresh, whose answers the stub orders with its
-    /// frames (decision 0188, reading such a request as 0085 does).
+    /// over REST. Not a command or a refresh the setup's replier answers over HTTP, whose answers
+    /// the stub orders with its frames (decision 0188, reading such a request as 0085 does), nor
+    /// a login (decision 0195), which comes before the opening it is for.
     pub fn over_http(&self) -> bool {
-        match &self.answering {
-            Answering::Frames(_) => !self.server.http_requests().is_empty(),
-            Answering::Http(carrier) => carrier.routed() > 0,
-        }
+        self.routed.load(Ordering::SeqCst) > 0
     }
 
     /// How many requests the stub received that carry `cid` as the venue's wire spells it
     /// (Codex r4222138042: a request rebuilt and signed again is another frame carrying the same
-    /// order): the frames on every connection of the session, and over HTTP each command's body
-    /// too; where none does, the venue does not send our id as text, and the requests equal to
-    /// the first the check sent (the first frame after the opening, or over HTTP the first
-    /// command, the one request a check sends that carries `cid`) are counted instead.
+    /// order): every frame on every connection of the session, whatever the setup tells it to
+    /// carry, and over HTTP each command's body too; where none does, the venue does not send
+    /// our id as text, and the requests equal to the first the check sent (the first frame after
+    /// the opening, or over HTTP the first command, the one request a check sends that carries
+    /// `cid`) are counted instead.
     pub fn written(&self, cid: ClientOrderId) -> usize {
-        let (frames, first) = self.requests();
+        let mut all = self.frames();
+        if let Answering::Served(carrier) = &self.answering {
+            all.extend(carrier.commands().into_iter().map(Frame::Binary));
+        }
         let wire = encode_cid(&self.oms.order.client_id, cid).ok();
         let carries = |f: &Frame| {
             let bytes = match f {
@@ -1162,8 +1307,9 @@ impl Ctx<'_> {
             let wire = wire.as_ref().map_or(&[][..], |w| w.as_bytes());
             !wire.is_empty() && bytes.windows(wire.len()).any(|w| w == wire)
         };
-        match frames.iter().filter(|f| carries(f)).count() {
+        match all.iter().filter(|f| carries(f)).count() {
             0 => {
+                let (frames, first) = self.requests();
                 let request = frames.get(first);
                 frames.iter().filter(|f| Some(*f) == request).count()
             }
@@ -1174,19 +1320,26 @@ impl Ctx<'_> {
     /// How many requests the stub received beyond the opening's frames and one for each request
     /// the check sent: frames, and commands over HTTP, the session wrote that no step of the
     /// check asked for, which a check that never moves the clock after its last request expects
-    /// none of (Codex r4224021315). A dead-man refresh is the session's own, and none.
+    /// none of (Codex r4224021315). A frame the setup tells to be the session's own is none.
     pub fn unasked(&self) -> usize {
         let asked = self.opening + self.sent.get();
         self.requests().0.len().saturating_sub(asked)
     }
 
-    /// Every frame the stub received, then over HTTP each command's body as a binary frame, and
+    /// Every frame the stub received but those it tells to be the session's own (a dead-man
+    /// refresh, a read of the codec's), then over HTTP each command's body as a binary frame, and
     /// where the first request the check sent is among them.
     fn requests(&self) -> (Vec<Frame>, usize) {
         let mut frames = self.frames();
         let first = match &self.answering {
-            Answering::Frames(_) => self.opening,
-            Answering::Http(carrier) => {
+            Answering::Script(_) => self.opening,
+            Answering::Served(carrier) if carrier.in_frames() => {
+                let conns = self.server.connections().into_iter();
+                let asked = conns.map(|c| carrier.asked_in_frames(c.received, self.opening));
+                frames = asked.flatten().collect();
+                self.opening
+            }
+            Answering::Served(carrier) => {
                 let first = frames.len();
                 frames.extend(carrier.commands().into_iter().map(Frame::Binary));
                 first

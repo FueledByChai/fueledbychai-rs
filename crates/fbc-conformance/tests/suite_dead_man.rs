@@ -12,8 +12,9 @@
 //! nothing; a first refresh withheld, at once and not at the watchdog; a refresh's answer failing
 //! once the plan has played, its first failure kept; the first command's answer withheld,
 //! breaching each check that needs it; a command written in a frame, which the stub never takes,
-//! failing the check naming it without hanging; no timer's settings, no answer over HTTP, an
-//! opening answer it refuses, a reply that cannot answer a refresh or a command, and a reading of
+//! failing the check naming it without hanging; no timer's settings, no way stated to refresh it
+//! (over HTTP or, as `suite_dead_man_frames.rs` does, in frames; decision 0199), an opening
+//! answer it refuses, a reply that cannot answer a refresh or a command, and a reading of
 //! what a request carries that panics.
 //!
 //! And that a check moves the clock only once every HTTP exchange the stub accepted is over and
@@ -46,12 +47,10 @@
 //! And, beside them, settings for a timer stated for the WebSocket toy, which has none, are
 //! refused as its session is built.
 
+mod proxies;
 mod toy_setup;
 
 use std::collections::BTreeSet;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -75,6 +74,7 @@ use fbc_core::{
 };
 use fbc_runtime::DeadManSettings;
 use fbc_runtime::http::Method;
+use proxies::{Held, contains, http_through_proxy, socket_through_proxy};
 use toy_setup::FIXTURES;
 
 /// An order-entry check.
@@ -160,6 +160,8 @@ enum Twist {
     /// with nothing, so the stub ends no epoch before that refresh is answered; on its first
     /// connection, right after that frame, it also makes the extra request named.
     TellsRefreshes(Extra),
+    /// Each refresh's deadline is [`SLOW`], in place of the toy's.
+    SlowRefreshes,
 }
 
 /// The request a toy telling its refreshes ([`Twist::TellsRefreshes`]) makes of its own on its
@@ -175,6 +177,10 @@ enum Extra {
     /// stub reads as a refresh.
     RefreshAgain,
 }
+
+/// The deadline of [`Twist::SlowRefreshes`]'s refreshes: past what `resync_after_reconnect` moves
+/// its clock by once its stub has played, and within the refresh interval.
+const SLOW: Duration = Duration::from_secs(8);
 
 /// What a toy telling its refreshes writes once it has read a connection's first refresh's
 /// answer.
@@ -435,7 +441,12 @@ impl ExecCodec for Twisted {
     ) -> Result<EncodeReceipt, NotSentReason> {
         let mut mine = Effects::new();
         let receipt = self.inner.encode(cmd, rpc, specs, ctx, t, &mut mine)?;
-        for effect in mine.take() {
+        for mut effect in mine.take() {
+            if let (Twist::SlowRefreshes, VenueCommand::RefreshDeadMan { .. }) = (self.twist, cmd)
+                && let Effect::Http { timeout, .. } = &mut effect
+            {
+                *timeout = SLOW;
+            }
             let place = matches!(cmd, VenueCommand::Place(_) | VenueCommand::PlaceBatch(_));
             if let (
                 Twist::PlacesInFrames,
@@ -972,7 +983,7 @@ fn no_settings() -> Setup {
     setup_with(order_entry(http_side(accepted, never)))
 }
 
-/// The dead-man toy with its settings, answering nothing over HTTP.
+/// The dead-man toy with its settings, stating no way its session refreshes the timer.
 fn no_http() -> Setup {
     answered_by(toy_setup::replier(true))
 }
@@ -1160,102 +1171,6 @@ fn point_counting_pushed(cfg: &mut VenueConfig, stub: &StubServer) {
         None
     };
     socket_through_proxy(cfg, stub, count);
-}
-
-/// What a socket proxy holds back, and by how long: by the connection (from 0) and the text
-/// frame the stub sends on it.
-type Hold = fn(usize, &[u8]) -> Option<Duration>;
-
-/// Points the toy's socket at a proxy in front of the stub's that forwards every byte at once,
-/// but for each text frame `hold` holds back, which it forwards that long after it read it, in
-/// order: what follows that frame waits behind it.
-fn socket_through_proxy(cfg: &mut VenueConfig, stub: &StubServer, hold: Hold) {
-    let url = stub.ws_url("");
-    let upstream: SocketAddr = url.trim_start_matches("ws://").parse().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = listener.local_addr().unwrap();
-    thread::spawn(move || {
-        for (conn, client) in listener.incoming().enumerate() {
-            let Ok(client) = client else { return };
-            let Ok(server) = TcpStream::connect(upstream) else {
-                return;
-            };
-            socket_proxy(conn, client, server, hold);
-        }
-    });
-    cfg.insert(toy::EXEC_URL_KEY, &format!("ws://{at}/exec"));
-}
-
-/// Forwards `client`'s bytes to `server` as they come, and `server`'s to `client` frame by
-/// frame, holding back what `hold` says.
-fn socket_proxy(conn: usize, client: TcpStream, server: TcpStream, hold: Hold) {
-    let (mut up_from, mut up_to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
-    thread::spawn(move || {
-        let _ = io::copy(&mut up_from, &mut up_to);
-        let _ = up_to.shutdown(Shutdown::Write);
-    });
-    thread::spawn(move || {
-        let mut down_to = client;
-        let mut from = BufReader::new(server);
-        let _ = forward_down(conn, &mut from, &mut down_to, hold);
-        let _ = down_to.shutdown(Shutdown::Both);
-    });
-}
-
-/// Forwards the stub's side of socket connection `conn` from `from` to `to`: the upgrade's
-/// response as it is, then each frame whole, holding back what `hold` says.
-fn forward_down(
-    conn: usize,
-    from: &mut BufReader<TcpStream>,
-    to: &mut TcpStream,
-    hold: Hold,
-) -> io::Result<()> {
-    // The upgrade's response head, as it is.
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if from.read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
-        }
-        to.write_all(&line)?;
-        if line == b"\r\n" {
-            break;
-        }
-    }
-    // Then each frame whole: the stub's are unmasked.
-    loop {
-        let mut head = [0u8; 2];
-        from.read_exact(&mut head)?;
-        let mut raw = head.to_vec();
-        let len = match head[1] & 0x7f {
-            126 => {
-                let mut ext = [0u8; 2];
-                from.read_exact(&mut ext)?;
-                raw.extend_from_slice(&ext);
-                u64::from(u16::from_be_bytes(ext))
-            }
-            127 => {
-                let mut ext = [0u8; 8];
-                from.read_exact(&mut ext)?;
-                raw.extend_from_slice(&ext);
-                u64::from_be_bytes(ext)
-            }
-            n => u64::from(n),
-        };
-        let mut payload = vec![0u8; usize::try_from(len).unwrap()];
-        from.read_exact(&mut payload)?;
-        let text = head[0] & 0x0f == 1;
-        if let Some(late) = hold(conn, &payload).filter(|_| text) {
-            thread::sleep(late);
-        }
-        raw.extend_from_slice(&payload);
-        to.write_all(&raw)?;
-    }
-}
-
-/// Whether `bytes` holds `needle`.
-fn contains(bytes: &[u8], needle: &[u8]) -> bool {
-    bytes.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Points the toy at the stub with the base it posts under through a proxy that forwards each
@@ -1462,85 +1377,6 @@ fn later_refreshes(
     }
 }
 
-/// What a request proxy holds back of one request, by the wall clock.
-#[derive(Copy, Clone, Default)]
-struct Held {
-    /// Before it connects to the stub, which sees nothing of the request meanwhile.
-    connecting: Duration,
-    /// Once connected, before it forwards the request: the stub has accepted the connection and
-    /// read nothing of it.
-    forwarding: Duration,
-    /// Once it forwarded the request, before it forwards the response back: the stub has
-    /// answered, and the session read nothing of the answer.
-    answering: Duration,
-}
-
-/// Points the configuration's `key` at a proxy in front of the stub's HTTP endpoint that
-/// forwards each request and its response, holding back of each what `hold` says by what it read
-/// of the request: its head and the start of its body.
-fn http_through_proxy(
-    cfg: &mut VenueConfig,
-    stub: &StubServer,
-    key: &str,
-    hold: impl Fn(&[u8]) -> Held + Send + Sync + 'static,
-) {
-    let url = stub.http_url("");
-    let upstream: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = listener.local_addr().unwrap();
-    let hold = Arc::new(hold);
-    thread::spawn(move || {
-        for client in listener.incoming() {
-            let Ok(client) = client else { return };
-            let hold = hold.clone();
-            thread::spawn(move || request_proxy(client, upstream, &*hold));
-        }
-    });
-    cfg.insert(key, &format!("http://{at}"));
-}
-
-/// Whether `read` holds a request's head and enough of its body to tell what it is: its first
-/// eight bytes, or all of it where it is shorter.
-fn told(read: &[u8]) -> bool {
-    let Some(at) = read.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&read[..at]).to_ascii_lowercase();
-    let length = head.lines().find_map(|l| l.strip_prefix("content-length:"));
-    let length: usize = length.and_then(|l| l.trim().parse().ok()).unwrap_or(0);
-    read.len() >= at + 4 + length.min(b"deadman|".len())
-}
-
-/// Forwards one request from `client` to `upstream`, and its response back, holding back what
-/// `hold` says of it once read.
-fn request_proxy(mut client: TcpStream, upstream: SocketAddr, hold: &dyn Fn(&[u8]) -> Held) {
-    let mut read = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while !told(&read) {
-        match client.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => read.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let held = hold(&read);
-    thread::sleep(held.connecting);
-    let Ok(mut server) = TcpStream::connect(upstream) else {
-        return;
-    };
-    thread::sleep(held.forwarding);
-    if server.write_all(&read).is_err() {
-        return;
-    }
-    let (mut up_from, mut up_to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
-    thread::spawn(move || {
-        let _ = io::copy(&mut up_from, &mut up_to);
-        let _ = up_to.shutdown(Shutdown::Write);
-    });
-    thread::sleep(held.answering);
-    let _ = io::copy(&mut server, &mut client);
-    let _ = client.shutdown(Shutdown::Both);
-}
-
 /// `check` run on `toy` under `setup`.
 fn run_on(
     toy: &'static DeadManToy,
@@ -1707,6 +1543,21 @@ fn the_reconnects_first_refresh_refused_or_withheld_fails_resync_after_reconnect
 }
 
 #[test]
+fn the_reconnects_first_refresh_withheld_past_the_checks_end_fails_naming_the_reconnect() {
+    // Its deadline comes after the check has ended, so no epoch ends by it.
+    static PATIENT: DeadManToy = DeadManToy {
+        twist: Twist::SlowRefreshes,
+        scope: DeadManScope::Instrument,
+    };
+    let (check, withheld) = (suite::resync_after_reconnect, second_refresh_withheld);
+    let breaches = failed_on(&PATIENT, check, withheld);
+    assert_eq!(breaches.len(), 1, "{breaches:#?}");
+    let (on, what) = &breaches[0];
+    assert_eq!(on, "OrderEntryStub.reply");
+    assert!(what.contains("on connection 1"), "{what}");
+}
+
+#[test]
 fn refreshes_refused_after_the_first_fail_each_check_whose_epoch_they_end() {
     // The checks that move the clock past the protection the first refresh gave, and the one
     // whose reconnect's first refresh is the second.
@@ -1853,14 +1704,16 @@ fn a_dead_man_setup_without_the_timers_settings_fails_each_order_entry_check_say
 }
 
 #[test]
-fn a_dead_man_setup_answering_nothing_over_http_fails_saying_it_is_the_kits_limit() {
-    let breaches = failed(suite::two_phase_ack, no_http);
-    assert_eq!(breaches.len(), 1, "{breaches:#?}");
-    let (on, what) = &breaches[0];
-    assert_eq!(on, "OrderEntryStub.reply");
-    assert!(what.contains("answers nothing over HTTP"), "{what}");
-    assert!(what.contains("a limit of the kit"), "{what}");
-    assert!(!what.contains("0181"), "{what}");
+fn a_dead_man_setup_stating_no_way_to_refresh_fails_each_order_entry_check_saying_so() {
+    for (name, check) in CHECKS {
+        let breaches = failed(check, no_http);
+        assert_eq!(breaches.len(), 1, "{name}: {breaches:#?}");
+        let (on, what) = &breaches[0];
+        assert_eq!(on, "OrderEntryStub.reply", "{name}");
+        assert!(what.contains("states no way"), "{name}: {what}");
+        assert!(what.contains("Replier::over_http"), "{name}: {what}");
+        assert!(what.contains("Replier::in_frames"), "{name}: {what}");
+    }
 }
 
 #[test]
