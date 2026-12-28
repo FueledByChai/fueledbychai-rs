@@ -1,0 +1,9 @@
+{
+  "jsonrpc": "2.0",
+  "error": {
+    "code": 2064,
+    "message": "Invalid limit price tick"
+  },
+  "id": 41,
+  "method": "v1/create_order"
+}

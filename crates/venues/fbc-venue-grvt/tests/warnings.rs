@@ -1,10 +1,17 @@
-//! What discovery writes to the log: a member it does not read, once (decision 0186), and once an
-//! answer how many markets it listed as halted because their status is missing or not known. The
-//! capture is the test binary's one logger, so everything it proves is in one test.
+//! What discovery and the order requests' answers write to the log: a member not read, once
+//! (decision 0186), and once an answer how many markets discovery listed as halted because their
+//! status is missing or not known. The capture is the test binary's one logger, so everything it
+//! proves is in one test.
+
+mod common;
+mod orders;
+mod signing_vectors;
 
 use std::sync::Mutex;
 
-use fbc_core::{HttpResponse, PlanStep, VenueConfig, VenueFactory, dispatch_market_data};
+use fbc_core::{
+    HttpResponse, PlanStep, VenueCommand, VenueConfig, VenueFactory, dispatch_market_data,
+};
 use fbc_venue_grvt::discover::INSTRUMENTS_TAG;
 use fbc_venue_grvt::{
     Grvt, KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_REST_TIMEOUT, KEY_RESUBSCRIBE_WAIT,
@@ -54,6 +61,14 @@ fn run(answer: &Value) -> (bool, Vec<String>) {
     (read, std::mem::take(&mut *LINES.lock().unwrap()))
 }
 
+/// The lines logged as `answer` was read as the one to `cmd`.
+fn answered(cmd: &VenueCommand, answer: &Value) -> Vec<String> {
+    let mut desk = orders::Desk::new();
+    LINES.lock().unwrap().clear();
+    assert!(desk.ask(41, cmd, answer).held);
+    std::mem::take(&mut *LINES.lock().unwrap())
+}
+
 /// The fixture with the status of its first perpetuals on the order book set, or removed.
 fn with_statuses(statuses: &[Option<Value>]) -> Value {
     let mut answer: Value = serde_json::from_str(ANSWER).unwrap();
@@ -95,6 +110,39 @@ fn a_member_not_read_and_a_status_not_known_are_each_said_as_they_should_be() {
     assert!(lines[0].contains("`added_later`"), "{lines:?}");
     assert!(!lines[0].contains("a-value-not-shown"), "{lines:?}");
     assert_eq!(run(&added), (true, vec![]));
+
+    // So is one of an order request's answer, in each of the three places one is looked for.
+    let [post, cancel, timer, _] = orders::each_command();
+    let none: [String; 0] = [];
+    for (cmd, name) in [
+        (&post, "create_open"),
+        (&post, "refused"),
+        (&cancel, "cancel"),
+        (&timer, "dead_man"),
+    ] {
+        assert_eq!(answered(cmd, &orders::reply(name)), none, "{name}");
+    }
+    for (cmd, name, at, place) in [
+        (&post, "create_open", "", "an order request's answer"),
+        (
+            &post,
+            "refused",
+            "/error",
+            "the error of an order request's answer",
+        ),
+        (&cancel, "cancel", "/result", "an acknowledgement"),
+    ] {
+        let more = orders::changed(name, |v| {
+            v.pointer_mut(at).unwrap()["added_later"] = json!("a-value-not-shown");
+        });
+        let lines = answered(cmd, &more);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("WARN "), "{lines:?}");
+        let said = format!("`added_later` in {place};");
+        assert!(lines[0].contains(&said), "{lines:?}");
+        assert!(!lines[0].contains("a-value-not-shown"), "{lines:?}");
+        assert_eq!(answered(cmd, &more), none, "once");
+    }
 
     // Statuses not known: one line an answer whatever their number, and again for the next.
     for (statuses, count, said) in [

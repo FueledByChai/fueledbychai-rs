@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "ack": "true"
+  },
+  "id": 41,
+  "method": "v1/cancel_order"
+}

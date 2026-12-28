@@ -1,6 +1,8 @@
-//! FBC-z0mi: with the synthetic secrets of `fixtures/grvt/signing`, nothing the login or the signer
-//! holds, sends or reads shows in any log line, error or printed form: not the API key, the signing
-//! key, the cookie, the account id, the sub-account id, the wallets' addresses or a signature. The
+//! FBC-z0mi and FBC-llua: with the synthetic secrets of `fixtures/grvt/signing`, nothing the login,
+//! the signer or an order request holds, sends or reads shows in any log line, error or printed form:
+//! not the API key, the signing key, the cookie, the account id, the sub-account id, the wallets'
+//! addresses or a signature. The one exception is a place's own signature, which the `Debug` of its
+//! frame shows, since the journal keeps signatures as they are (decision 0006). The
 //! method is Monaco's (`fbc-venue-monaco`'s test of this name): a logger takes every record any
 //! crate emits, at TRACE; the values a careless caller might log are logged on purpose; and the
 //! search ([`Needles::shows`]) is shown to find each form it looks for before it is trusted.
@@ -8,6 +10,8 @@
 //! The test's own lines go at DEBUG and above: a workspace build that links fbc-runtime compiles
 //! TRACE out of the log facade (decision 0079).
 
+mod common;
+mod orders;
 mod signing_vectors;
 
 use std::collections::HashSet;
@@ -416,6 +420,101 @@ fn no_log_line_error_or_printed_form_shows_a_credential_or_an_account() {
     );
     for line in lines {
         assert_eq!(hidden.shows(&line), None, "a log line shows a secret");
+    }
+}
+
+/// Order entry (FBC-llua): the holder of the account and the key, every command's frame, and every
+/// answer, those that name the account in GRVT's own text included. A frame's signature alone
+/// shows, since the journal keeps signatures as they are (decision 0006).
+#[test]
+fn no_order_request_or_answer_shows_the_account_or_the_signer() {
+    use fbc_core::{SpecTable, VenueCommand};
+    use fbc_venue_grvt::exec::GrvtOrders;
+    use orders::{Desk, each_command, reply, to};
+
+    install();
+    let creds = read(secrets(API_KEY, KEY));
+    let mut desk = Desk::new();
+    desk.orders = GrvtOrders::new(&orders::config(), creds.signer, creds.sub_account).unwrap();
+    let address = header("address");
+    // An answer may name another account of the same owner, which nothing here knows.
+    let funding = format!("0x{}", "c4".repeat(20));
+    let named = [
+        funding.clone(),
+        "2095919380".to_owned(),
+        SUB_ACCOUNT.to_owned(),
+        address.clone(),
+        address.to_uppercase(),
+        address[2..].to_lowercase(),
+    ];
+    let mut answers: Vec<serde_json::Value> = named
+        .iter()
+        .flat_map(|name| {
+            [1000, 2003, 1006, 451, 4_242].map(|code| {
+                let message = format!("account {name} refused");
+                json!({"jsonrpc": "2.0", "error": {"code": code, "message": message}})
+            })
+        })
+        .collect();
+    for name in [
+        "create_open",
+        "create_rejected",
+        "create_cancelled",
+        "order_open",
+        "cancel",
+    ] {
+        let mut answer = reply(name);
+        if let Some(order) = answer["result"].as_object_mut() {
+            order.insert("sub_account_id".into(), SUB_ACCOUNT.into());
+            order.insert(SUB_ACCOUNT.into(), address.clone().into());
+        }
+        answer["signer"] = address.clone().into();
+        answer[&address] = 1.into();
+        answers.push(answer.clone());
+        // What cannot be read of it is not shown either.
+        answer["result"]["order_id"] = address.clone().into();
+        answer["result"]["ack"] = SUB_ACCOUNT.into();
+        answer["result"]["state"] = json!({"status": SUB_ACCOUNT, "reject_reason": address});
+        answers.push(answer);
+    }
+    let mut refused = 0;
+    for (n, answer) in answers.iter().enumerate() {
+        for (k, cmd) in each_command().iter().enumerate() {
+            let rpc = (n * 10 + k + 1) as u64;
+            // A region refusal stops places, and one cannot be lifted.
+            match desk.try_send(rpc, cmd) {
+                Ok(effect) => {
+                    log::debug!("{effect:?} {effect:#?}");
+                    let Effect::Send { frame, .. } = &effect else {
+                        panic!("{effect:?}");
+                    };
+                    let whole = String::from_utf8(frame.bytes().to_vec()).unwrap();
+                    assert!(whole.contains(SUB_ACCOUNT), "it is sent");
+                    if let VenueCommand::Place(_) = cmd {
+                        assert!(whole.contains(&address));
+                    }
+                }
+                Err(why) => {
+                    log::warn!("{why:?}");
+                    refused += 1;
+                }
+            }
+            log::info!("{:?} {:#?}", desk.orders, desk.orders);
+            let read = desk.take(&to(rpc, answer));
+            log::info!("{:?} {:?} {:?}", read.events, read.metas, read.effects);
+        }
+    }
+    assert!(refused > 0, "the region's refusal is among them");
+    desk.specs = SpecTable::new();
+    log::warn!("{:?}", desk.try_send(9_999, &each_command()[1]).map(|_| ()));
+
+    let hidden = hidden();
+    let lines = lines_of_this_thread();
+    assert!(lines.len() > 300, "{}", lines.len());
+    assert!(lines.iter().any(|l| l.contains("not shown")));
+    for line in lines {
+        assert_eq!(hidden.shows(&line), None, "a log line shows the account");
+        assert!(!line.contains(&funding) && !line.contains("2095919380"));
     }
 }
 
