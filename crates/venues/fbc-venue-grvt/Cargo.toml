@@ -1,6 +1,6 @@
 [package]
 name = "fbc-venue-grvt"
-description = "GRVT venue adapter: instrument discovery from its all-instruments call and public market data and order entry over its WebSockets; order entry runs against a loopback host alone so far."
+description = "GRVT venue adapter: instrument discovery from its all-instruments call and public market data and order entry over its WebSockets; order entry runs against a loopback host, or behind a fence on GRVT's production for the owner's first run."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

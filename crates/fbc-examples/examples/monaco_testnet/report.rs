@@ -145,9 +145,9 @@ impl Report {
         self.early.is_none() && !self.steps.iter().any(bad)
     }
 
-    /// The report as Markdown, under `head`'s lines.
-    pub fn markdown(&self, head: &[String]) -> String {
-        let mut out = String::from("# monaco_testnet\n\n");
+    /// The report as Markdown, titled `program`, under `head`'s lines.
+    pub fn markdown(&self, program: &str, head: &[String]) -> String {
+        let mut out = format!("# {program}\n\n");
         for line in head {
             let _ = writeln!(out, "- {line}");
         }

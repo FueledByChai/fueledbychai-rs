@@ -202,3 +202,4 @@ the old one. Cite a decision by its number. `scripts/decisions.sh new "<title>"`
 - [0197](0197-a-venue-that-takes-a-64-bit-client-id-gets-a-layout-and-a-se.md) A venue that takes a 64-bit client id gets a layout and a sequence floor that fit it, augmenting 0004 — accepted
 - [0198](0198-a-grvt-order-that-grvt-shows-no-trace-of-ends-once-its-signe.md) A GRVT order that GRVT shows no trace of ends once its signed expiry has passed, amending 0194 and augmenting 0005 and 0187 — accepted
 - [0199](0199-the-conformance-stub-answers-dead-man-refreshes-sent-in-fram.md) The conformance stub answers dead-man refreshes sent in frames, augmenting 0188 — accepted
+- [0200](0200-grvt-s-first-order-entry-run-is-on-production-under-a-produc.md) GRVT's first order-entry run is on production, under a production_probe mode whose fence is twice the smallest order value, amending 0140, 0148 and 0196 — accepted

@@ -47,6 +47,7 @@ mod book;
 mod caps;
 mod codec;
 mod encode;
+mod fence;
 mod reads;
 mod redact;
 mod reply;
@@ -63,10 +64,11 @@ use fbc_core::{
 
 pub use caps::{caps, limits};
 pub use codec::GrvtExec;
+pub use fence::probe_fence;
 pub use reply::{Ended, Meaning, REASONS, REFUSALS, Reason, Refusal, Request};
 pub use unsettled::Expired;
 
-use crate::config::millis;
+use crate::config::{is_probe, millis};
 use crate::sign::{GrvtSigner, SubAccountId};
 use unsettled::Held;
 
@@ -120,6 +122,8 @@ pub struct GrvtOrders {
     sub_account: SubAccountId,
     expiry: Duration,
     rpc_timeout: Duration,
+    /// A place past the fence is refused ([`fence`]).
+    probe: bool,
     /// The requests sent and not answered yet. The session may refuse a command after its encode
     /// and tell the codec nothing, so one can be here that was never sent; it goes at a later
     /// encode ([`Self::forget_unanswerable`]) or at the next opening.
@@ -188,10 +192,12 @@ impl Asked {
 pub(crate) struct Settings {
     expiry: Duration,
     rpc_timeout: Duration,
+    /// The mode is [`MODE_PRODUCTION_PROBE`](crate::MODE_PRODUCTION_PROBE).
+    probe: bool,
 }
 
 impl Settings {
-    /// Both keys, each checked.
+    /// Both keys, each checked, and the mode.
     pub fn read(cfg: &VenueConfig) -> Result<Settings, ConfigError> {
         let expiry = millis(cfg, KEY_ORDER_EXPIRY)?;
         if expiry > MAX_EXPIRY {
@@ -203,13 +209,16 @@ impl Settings {
         Ok(Settings {
             expiry,
             rpc_timeout: millis(cfg, KEY_RPC_TIMEOUT)?,
+            probe: is_probe(cfg),
         })
     }
 }
 
 impl GrvtOrders {
     /// With nothing sent, for `sub_account`'s orders signed by `signer`, from `cfg`'s two settings
-    /// ([`FIELDS`]). A value refused is named by its key alone.
+    /// ([`FIELDS`]), and under the fence when its mode is
+    /// [`MODE_PRODUCTION_PROBE`](crate::MODE_PRODUCTION_PROBE). A value refused is named by its key
+    /// alone.
     pub fn new(
         cfg: &VenueConfig,
         signer: GrvtSigner,
@@ -218,12 +227,14 @@ impl GrvtOrders {
         let Settings {
             expiry,
             rpc_timeout,
+            probe,
         } = Settings::read(cfg)?;
         Ok(GrvtOrders {
             signer,
             sub_account,
             expiry,
             rpc_timeout,
+            probe,
             awaited: BTreeMap::new(),
             unsettled: BTreeMap::new(),
             never_received: 0,

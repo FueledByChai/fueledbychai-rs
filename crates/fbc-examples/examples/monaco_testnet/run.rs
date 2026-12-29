@@ -2155,7 +2155,8 @@ impl<'a> Run<'a> {
             self.report.fail(format!("the journal's writer: {e}"));
         }
         let path = self.opts.evidence_dir.join("report.md");
-        fs::write(&path, self.report.markdown(&head)).map_err(|e| format!("report.md: {e}"))?;
+        fs::write(&path, self.report.markdown("monaco_testnet", &head))
+            .map_err(|e| format!("report.md: {e}"))?;
         let ok = self.report.ok();
         self.report.line(format_args!(
             "DONE {} report {}",

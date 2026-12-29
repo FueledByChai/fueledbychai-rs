@@ -1,10 +1,14 @@
 //! The GRVT venue adapter: its configuration, instrument discovery, public market data and order
-//! entry, the last to a loopback host alone (decision 0194).
+//! entry, the last to a loopback host, or for the owner's first run to GRVT's production behind a fence
+//! (decisions 0194 and 0200).
 //!
 //! With no [`KEY_EXEC_MODE`] its capabilities declare `exec: None` (decision 0015), and [`Grvt`]
 //! builds no order-entry codec, plans no order-entry connection and takes no credential. With
 //! [`MODE_ORDERS`] it does all three, and refuses every origin that is not a loopback host's, by its
-//! key. Either way it stands at [`Readiness::Record`](fbc_core::Readiness) (decision 0194 item 9).
+//! key. With [`MODE_PRODUCTION_PROBE`] it does so on GRVT's four production origins, or on four loopback
+//! ones, any other and any mix refused by its key; and the codec refuses unsent every place that is
+//! neither a small buy, at most [`exec::probe_fence`], nor a reduce-only IOC sell (decision 0200). The
+//! capabilities are the same in both modes: none can say it. In every mode it stands at [`Readiness::Record`](fbc_core::Readiness) (decision 0194 item 9).
 //! What the factory does:
 //!
 //! - [`caps`](VenueFactory::caps): the feeds the codec decodes, the matching values and the rate
@@ -13,7 +17,7 @@
 //! - [`config_schema`](VenueFactory::config_schema): the market-data REST origin
 //!   ([`KEY_DATA_REST_URL`]) and its timeout ([`KEY_REST_TIMEOUT`]), and the market-data WebSocket
 //!   origin ([`KEY_DATA_WS_URL`]) and how long a stream asked for there has to send its snapshot
-//!   ([`KEY_RESUBSCRIBE_WAIT`]), each required with no default, so no host is written in code. Order
+//!   ([`KEY_RESUBSCRIBE_WAIT`]), each required with no default. Order
 //!   entry's keys follow them, read only where it is turned on: [`KEY_TRADE_WS_URL`],
 //!   [`auth::FIELDS`] and [`exec::FIELDS`].
 //! - [`discover`](VenueFactory::discover): one `POST /full/v1/all_instruments`, read into a draft
@@ -62,7 +66,7 @@ use fbc_core::{
 
 pub use config::{
     KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_EXEC_MODE, KEY_REST_TIMEOUT, KEY_RESUBSCRIBE_WAIT,
-    KEY_TRADE_WS_URL, MODE_ORDERS,
+    KEY_TRADE_WS_URL, MODE_ORDERS, MODE_PRODUCTION_PROBE,
 };
 pub use md::{GrvtMd, GrvtMdCounts};
 
@@ -74,7 +78,7 @@ pub const BOOK_DELTA: BookId = BookId(0);
 /// The `v1.mini.d` stream's touch: the one touch source a market has.
 pub const TOUCH_MINI: TouchSourceId = TouchSourceId(0);
 
-/// The GRVT venue: configuration, discovery, public market data and, to a loopback host alone, order
+/// The GRVT venue: configuration, discovery, public market data and, where its mode turns it on, order
 /// entry.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct Grvt;

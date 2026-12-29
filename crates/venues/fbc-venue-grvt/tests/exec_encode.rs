@@ -24,8 +24,11 @@ use fbc_core::{
     VenueNativeId, WallNs,
 };
 use fbc_runtime::{RateLimiter, Request, SafetyReserve};
-use fbc_venue_grvt::exec::{self, GrvtOrders, KEY_ORDER_EXPIRY, KEY_RPC_TIMEOUT, ORDER_STREAM};
+use fbc_venue_grvt::exec::{
+    self, GrvtOrders, KEY_ORDER_EXPIRY, KEY_RPC_TIMEOUT, ORDER_STREAM, probe_fence,
+};
 use fbc_venue_grvt::sign::{AssetId, Order, SubAccountId, TimeInForce};
+use fbc_venue_grvt::{KEY_EXEC_MODE, MODE_ORDERS, MODE_PRODUCTION_PROBE};
 use orders::{
     Desk, NONCE, OID, START, SUB_ACCOUNT, TIMEOUT, both, cancel, config, ctx, dead_man,
     each_command, fixture, ioc, order, ours, query, sale, signer, text, vid,
@@ -580,6 +583,144 @@ fn a_refused_place_is_never_signed() {
             "{refused:?}"
         );
     }
+}
+
+/// Order requests under `mode`, with BTC's spec changed.
+fn under(mode: &str, change: impl FnOnce(&mut InstrumentSpec)) -> Desk {
+    let mut cfg = config();
+    cfg.insert(KEY_EXEC_MODE, mode);
+    let mut desk = Desk::of(&cfg);
+    let mut spec = desk.specs.get(BTC).unwrap().clone();
+    change(&mut spec);
+    desk.specs.insert(spec);
+    desk
+}
+
+fn of(order: NewOrder, px: &str, lots: i64) -> NewOrder {
+    NewOrder {
+        qty: Lots::new(lots).unwrap(),
+        ..limit(order, px)
+    }
+}
+
+/// On GRVT's production a buy is at most the smallest number of steps worth twice the smallest order
+/// value at its own limit, or the smallest order where that is larger (decision 0200 item 2). BTC's step
+/// is 0.002 and its smallest value 130, so at 65000 two steps are worth exactly twice it, and one tick
+/// lower they are not.
+#[test]
+fn production_probe_refuses_a_buy_past_its_fence() {
+    let as_listed = |_: &mut InstrumentSpec| {};
+    let least_is_ten = |spec: &mut InstrumentSpec| spec.min_size = Lots::new(10).unwrap();
+    let finer = |spec: &mut InstrumentSpec| {
+        // Half of a nano past two steps' worth at 65000.
+        spec.min_notional.as_mut().unwrap().nanos += 1;
+    };
+    type Change = fn(&mut InstrumentSpec);
+    let cases: [(Change, &str, i64); 7] = [
+        (as_listed, "65000", 2),
+        (as_listed, "64999.8", 3),
+        (as_listed, "0.2", 650_000),
+        (as_listed, "13000000", 1),
+        (least_is_ten, "65000", 10),
+        (least_is_ten, "13000", 10),
+        (finer, "65000", 3),
+    ];
+    for (change, px, most) in cases {
+        let mut desk = under(MODE_PRODUCTION_PROBE, change);
+        let spec = desk.specs.get(BTC).unwrap();
+        assert_eq!(probe_fence(spec, btc_px(px)), Lots::new(most), "{px}");
+        // A reducing buy is held to it like any other.
+        let reducing = NewOrder {
+            reduce_only: true,
+            reducing: true,
+            ..ioc()
+        };
+        for form in [order(), ioc(), reducing] {
+            let past = place(of(form.clone(), px, most + 1));
+            refused(&mut desk, &past, NotSentReason::Unsupported);
+            // `orders` sends it, as it sends any size.
+            assert!(under(MODE_ORDERS, change).try_send(5, &past).is_ok());
+            for within in [1, most] {
+                let within = place(of(form.clone(), px, within));
+                assert!(desk.try_send(6, &within).is_ok(), "{px} {within:?}");
+            }
+        }
+    }
+}
+
+/// And nothing leaves but a post-only buy that rests, a buy IOC, and a reduce-only sell IOC, whatever
+/// its size, since its limit bounds nothing.
+#[test]
+fn production_probe_sends_two_kinds_of_order_alone() {
+    let sell = NewOrder {
+        side: Side::Sell,
+        reduce_only: true,
+        reducing: true,
+        ..ioc()
+    };
+    let refused_forms = [
+        // A sell that may open a position, though its caller says it reduces one.
+        NewOrder {
+            reduce_only: false,
+            ..sell.clone()
+        },
+        NewOrder {
+            reduce_only: false,
+            reducing: false,
+            ..sell.clone()
+        },
+        // A reducing sell that rests.
+        NewOrder {
+            tif: Tif::Gtc,
+            post_only: true,
+            ..sell.clone()
+        },
+        NewOrder {
+            tif: Tif::Gtc,
+            ..sell.clone()
+        },
+        // A buy that rests and may take.
+        NewOrder {
+            post_only: false,
+            ..order()
+        },
+        NewOrder {
+            post_only: false,
+            reduce_only: true,
+            reducing: true,
+            ..order()
+        },
+    ];
+    let mut desk = under(MODE_PRODUCTION_PROBE, |_| {});
+    for form in refused_forms {
+        let cmd = place(of(form, "65000", 1));
+        refused(&mut desk, &cmd, NotSentReason::Unsupported);
+        assert_eq!(desk.orders.expired(WallNs(i64::MAX)), [], "nothing is held");
+        assert!(Desk::new().try_send(5, &cmd).is_ok(), "{cmd:?}");
+    }
+    for lots in [1, 1_000_000] {
+        assert!(
+            desk.try_send(6, &place(of(sell.clone(), "0.2", lots)))
+                .is_ok()
+        );
+    }
+    // Whatever is no place goes out as ever.
+    let [_, others @ ..] = each_command();
+    for cmd in others {
+        assert!(desk.try_send(7, &cmd).is_ok(), "{cmd:?}");
+    }
+    // No smallest value, no fence: no buy, and still a sell that closes.
+    let mut none = under(MODE_PRODUCTION_PROBE, |spec| spec.min_notional = None);
+    for buy in [order(), ioc()] {
+        let buy = place(of(buy, "65000", 1));
+        refused(&mut none, &buy, NotSentReason::Unsupported);
+        assert!(
+            under(MODE_ORDERS, |spec| spec.min_notional = None)
+                .try_send(5, &buy)
+                .is_ok()
+        );
+    }
+    assert!(none.try_send(8, &place(of(sell, "65000", 1))).is_ok());
 }
 
 /// A value no text of ours holds, so a refusal that showed it would be told.

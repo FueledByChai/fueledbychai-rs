@@ -14,6 +14,7 @@ program's flags.
 | `mainnet_smoke` | Paradex MAINNET, real money: testnet_trade's round trip (one post-only order of `--order-usd`, the operator's own size, well away from the touch, its cancel, Stop, the session's drain and the audit after it) on a separate small account, behind `--mainnet` and `--sole-trader` (FBC-p0aa). It Starts only after a trustworthy resync seeded the market (Paradex's snapshot source is trustworthy, decision 0094) and the account is flat. See below. |
 | `qfex_preprod_probe` | QFEX PRE-PRODUCTION, or with `--production` QFEX PRODUCTION (decision 0143): stage one of decision 0132 item 7's probe (FBC-l931). It arms cancel-on-disconnect once per account and records what answers the arm, placing nothing; with `--hold-secs` it first holds one trade connection that never arms and records each server ping and close (decision 0146); with `--production --trades-by-order` it makes the read-only capture of decision 0164 item 5's per-order `get_user_trades` read that decision 0164 item 11 asks for (FBC-cz6w). See below. With `--production --place-stages`, the place stages (FBC-9sk2, decision 0148): each named account's drop test, then on each in turn a crossing post-only, a taker IOC whose fill is flattened, and stage three's pages at a page size of 1, its report answering decision 0132's list for each named account. |
 | `monaco_testnet` | Monaco's testnet, or with `--production` its production with real money at the pair's smallest size (decision 0193): a fixed list of order-entry steps on one perpetual through fbc-oms, the account's lists compared with the stream after each, then Stop and a report of what Monaco did (FBC-hwz4). The dead-man timer it sets cancels EVERY order the account has on the market, one placed by hand included. See below. |
+| `grvt_production` | GRVT's PRODUCTION, real money, on a sub-account of its own: decision 0200's fixed list of order-entry steps on one perpetual through fbc-oms, each buy held to a fence of about twice GRVT's smallest order value, then Stop and a report of what GRVT did (FBC-o7bh). The timer it sets cancels EVERY order of the sub-account, one placed by hand included. See below. |
 
 ## md_watch
 
@@ -1158,6 +1159,90 @@ ours, a last look at the account. A position it could not flatten, or an order i
 ended, is an `OWNER` line. While it holds a position it does not Stop until the flatten has ended.
 
 `tests/monaco_testnet.rs` runs every step, and a Stop from each, against a Monaco-shaped model on the
+conformance stub, on 127.0.0.1.
+
+## grvt_production
+
+GRVT's PRODUCTION, with real money (FBC-o7bh, decision 0200). It has no testnet mode: any origin but
+GRVT's production ones or a loopback stub's is refused before anything connects.
+
+**The timer cancels everything on the sub-account.** GRVT's cancel-on-disconnect timer, which protects
+the orders the program places, cancels every order of the sub-account when it runs out, on every
+market, one you placed by hand included. The program says so first and again at its end.
+
+Before you run it:
+
+- Give it a sub-account of its own, funded with only what the run needs, holding no position and no
+  order. Look for take-profit, stop-loss and other trigger orders on GRVT's site: its list of open
+  orders may not show them, and the program cannot check.
+- Make an API key for that sub-account with the Trade permission alone. The program cannot check that
+  either.
+- Stop everything else that trades the sub-account or sets its timer, and anything on the main
+  account's other sub-accounts that spends its rate limits.
+
+```bash
+export GRVT_API_KEY=...          # the API key
+export GRVT_SIGNING_KEY=...      # its signing key: 0x and 64 hex digits
+export GRVT_SUB_ACCOUNT_ID=...   # the sub-account's id
+cargo run -p fbc-examples --example grvt_production -- --sole-trader --namespace <N> \
+  --symbol <NAME> --size <DEC> --resting-cap-usd <USD> --inventory-cap-usd <USD> \
+  --away-bps <BPS> --through-bps <BPS> --fall-bps <BPS> --timer-s <S> --long-expiry-s <S> \
+  --short-expiry-s <S> --duration-s <S> --allow-fill \
+  --evidence-dir <an absolute path, not there yet>
+```
+
+`--help` lists every flag with its bounds, and every step. Each flag above but `--allow-fill` is
+required and has no default. Every buy is of `--size`, which the program never changes: when it does not
+fit, nothing more is placed and the sizes that would do are printed. Without `--allow-fill` nothing here
+takes, and a position that a resting order leaves is yours to close.
+
+With `--allow-fill` the position is held for up to 5 s, while GRVT's lists are compared with it, and then
+closed by a reduce-only order. At most three closes are sent in the whole run, the step's and Stop's
+together. A position under GRVT's smallest order value is never closed by the program: it is yours. A
+connection that Stop opens only cancels and never closes a position, which is then yours too.
+
+What it can cost: fees, the spread twice with `--allow-fill`, and a fill of an order that was to rest.
+It drops its connection with an order resting, three times. If GRVT's timer does not cancel one, the
+program cancels it on a new connection, or tells you to. Stay beside it until it says `DONE`.
+
+After it:
+
+- Read the `OWNER` lines, which are under "Left for the owner" in the report too: each order not seen
+  to end, a position that may be left, and whatever it saw that is not the run's. What could not be read
+  is said to be unknown. An order's client id, to find it by, is on the terminal alone.
+- Look at the sub-account on GRVT's site: no position, no open order.
+- Wait `--timer-s` before you place an order there by hand.
+- If the program was killed, nothing names what it left. The timer runs out by itself, but look.
+
+What the report rests on:
+
+- What GRVT did is seen on a second login and socket that only read. When that login ends the first
+  one's, the steps end there.
+- An order missing from a list is never taken for an ended one. It is over when its own event, or its
+  row read by its id or in the history, says so, or when decision 0198's reading found that GRVT never
+  had it. GRVT may keep no trace of an order it refused, so one found nowhere is no fault then.
+- An order whose place was refused, or that GRVT was taken never to have had, and that GRVT then shows open
+  ends the steps: Stop cancels it and the report names its step. One that GRVT's own row ended and that its
+  list of open orders still shows at the end is named for you, and the run fails.
+- An event that comes late never makes an end look later than it was first known.
+- When a place and its cancel are sent at once, the report says which won only where GRVT's reason does. A
+  place refused for a reason of its own ends the steps.
+- If GRVT cancels an order as the connection drops, the timer's own cancel, and that a new connection finds
+  an order by its client id, are not shown, and the report says so with GRVT's reason.
+- The timer counts as fired only when GRVT gives that reason and the end came no sooner than the timer's
+  length after the last refresh was sent, by this machine's steady clock. GRVT's own times are beside it.
+- A place that is never answered is not sent again (decision 0005).
+- After each step the open orders, the positions and, once something traded, the fills are read until
+  they agree with the stream. The table gives how far behind each was seen, and the report says how fine
+  that is.
+- `report.md` and `evidence.json` hold no credential, id, size, price, cap or amount; an error of the
+  program's own is there by its name, and whole on the terminal alone. The journal beside them holds
+  account data, the sizes and prices of your orders included: keep that to yourself.
+
+Ctrl-C, `--duration-s` or anything decision 0200 item 9 lists goes to Stop, which Ctrl-C does not cut
+short: it can take the timer's length and a few minutes. While a position is being closed, Ctrl-C waits.
+
+`tests/grvt_production.rs` runs every step, and a Stop from each, against a GRVT-shaped model on the
 conformance stub, on 127.0.0.1.
 
 ## paradex_testnet_acceptance
