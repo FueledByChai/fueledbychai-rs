@@ -9,9 +9,11 @@
 //!   still come of it, ended as never received (decision 0198);
 //! - a reconnect places nothing, and what the account's timer cancelled meanwhile is found ended;
 //! - a place answered `PENDING` is accepted for good, or refused, by what the stream says after it;
+//! - a position the account already holds is the market's from the first resync, with no hand seed
+//!   (decision 0201 item 2);
 //! - each refusal of `fixtures/grvt/conformance/reject_coverage/table.txt` reaches the consumer.
 //!
-//! The last four go past the suite's `unknown_on_timeout`, `resync_after_reconnect`, `two_phase_ack` and
+//! The others but the first go past the suite's `unknown_on_timeout`, `resync_after_reconnect`, `two_phase_ack` and
 //! `reject_coverage` (`tests/conformance.rs`): here a registry and a link hear what the session tells.
 
 mod common;
@@ -35,14 +37,14 @@ use fbc_conformance::suite::Answer;
 use fbc_conformance::{Frame, Pusher, Responder, StubServer, WsScript};
 use fbc_core::{
     AccountKey, AccountLease, AckLevel, CidMint, ClientOrderId, ConnKey, Envelope, ExecEvent, Lots,
-    MarketLease, NamespaceLease, NewOrder, RejectKind, RpcId, SignedLots, SubmitHandle,
-    SubmitOutcome, VenueCommand, VenueConfig, VenueOrderSnapshot, WallNs,
+    MarketLease, NamespaceLease, NewOrder, RejectKind, RpcId, SubmitHandle, SubmitOutcome,
+    VenueCommand, VenueConfig, VenueOrderSnapshot, WallNs,
 };
 use fbc_journal::{JournalReader, JournalWriter, RedactionKey, SinkConfig, journal_queue};
 use fbc_live::link::{Link, LinkHandler, Note, OnDemand};
 use fbc_oms::{
     CancelChoice, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig, MarketCapsConfig,
-    OrdState, PreTradeCaps, Registry, TerminalKind, TestnetRun,
+    OrdState, PreTradeCaps, Registry, TerminalKind,
 };
 use fbc_runtime::{
     Connector, DeadManAuthority, EndCause, ExecHandler, ExecOrders, ExecReplay, ExecReplayConfig,
@@ -162,8 +164,7 @@ fn tap(link: &Rc<RefCell<Link>>) -> (Tap, Rc<RefCell<Vec<String>>>) {
     (tap, heard)
 }
 
-/// The account's link: one market, seeded flat by hand as a declared testnet run's, since GRVT's snapshot
-/// seeds none (decisions 0055 and 0067).
+/// The account's link: one market, whose position the first resync gives (decisions 0055 and 0201 item 2).
 fn link() -> Link {
     let caps = exec::caps().order;
     let symbol = common::specs().get(BTC).unwrap().venue_symbol.clone();
@@ -174,11 +175,8 @@ fn link() -> Link {
         resting: cap,
     };
     let pre = PreTradeCaps::new().with_market(BTC, limits).unwrap();
-    let mut reg = Registry::with_caps(pre)
-        .with_lease_keys(keys)
-        .for_testnet_run(TestnetRun::owner_assisted());
+    let mut reg = Registry::with_caps(pre).with_lease_keys(keys);
     reg.bind_account(ACCT).unwrap();
-    reg.seed_position(BTC, SignedLots(0)).unwrap();
     let ledger = LedgerConfig {
         max_age: Duration::from_secs(86_400),
         max_entries: 10_000,
@@ -394,6 +392,16 @@ struct Played {
 /// Runs `scenario` on a session whose orders expire `expiry` after they are sent, journaled under
 /// `journal` when given.
 fn play(expiry: &str, journal: Option<&Path>, scenario: impl AsyncFnOnce(&mut Run)) -> Played {
+    play_on(Grvt::default(), expiry, journal, scenario)
+}
+
+/// [`play`] on an account that is already so.
+fn play_on(
+    grvt: Grvt,
+    expiry: &str,
+    journal: Option<&Path>,
+    scenario: impl AsyncFnOnce(&mut Run),
+) -> Played {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -403,7 +411,7 @@ fn play(expiry: &str, journal: Option<&Path>, scenario: impl AsyncFnOnce(&mut Ru
         // A blocked thread keeps the paused clock from moving by itself.
         let (thaw, frozen) = std::sync::mpsc::channel::<()>();
         tokio::task::spawn_blocking(move || frozen.recv());
-        let grvt = Arc::new(Mutex::new(Grvt::default()));
+        let grvt = Arc::new(Mutex::new(grvt));
         let wall = Arc::clone(&grvt.lock().unwrap().wall);
         let served = Arc::clone(&grvt);
         let (script, pusher) = WsScript::serving(move |_| {
@@ -780,5 +788,22 @@ fn an_on_demand_resync_refused_fails_alone() {
         assert_eq!(run.resyncs(), 2);
         assert_eq!(run.state(cid), OrdState::Open);
         assert_eq!(run.server.connections().len(), 1);
+    });
+}
+
+/// Decision 0201 item 2: the market starts from the position GRVT's own list states, never from a hand
+/// seed, and a trade moves it from there.
+#[test]
+fn a_position_held_from_before_is_the_markets_from_the_first_resync() {
+    let mut grvt = Grvt::default();
+    grvt.account.positions = vec![wire::position("BTC_USDT_Perp", "0.2")];
+    play_on(grvt, HOUR, None, async |run| {
+        assert_eq!(run.position(), btc_qty("0.2").get());
+        let (_, rpc) = run.place();
+        run.until("accepted", |r| !r.outcomes(rpc).is_empty()).await;
+        run.settle().await;
+        let frames = run.grvt().trades(1, "0.1", "0.1");
+        run.push(frames).await;
+        assert_eq!(run.position(), btc_qty("0.3").get());
     });
 }

@@ -24,7 +24,7 @@ use fbc_core::{
 };
 use fbc_venue_grvt::{
     Grvt, KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_EXEC_MODE, KEY_REST_TIMEOUT,
-    KEY_RESUBSCRIBE_WAIT, KEY_TRADE_WS_URL, MODE_PRODUCTION_PROBE, auth, exec,
+    KEY_RESUBSCRIBE_WAIT, KEY_TRADE_WS_URL, MODE_ORDERS, MODE_PRODUCTION_PROBE, auth, exec,
 };
 
 use common::{
@@ -208,9 +208,10 @@ fn order_entry_opens_by_its_mode() {
     }
 }
 
-/// Under `orders` no order goes to GRVT, its production and its testnet included (decision 0194 item 9).
+/// With the other three on this machine, each origin is on this machine too, by any of its names, or order
+/// entry is refused: GRVT's own production host included, since a mix is neither (decision 0201 item 1).
 #[test]
-fn every_origin_but_a_loopback_one_is_refused_by_its_key() {
+fn beside_loopback_origins_no_other_is_taken() {
     let keys = [
         (KEY_DATA_REST_URL, "https", "http"),
         (KEY_DATA_WS_URL, "wss", "ws"),
@@ -231,7 +232,12 @@ fn every_origin_but_a_loopback_one_is_refused_by_its_key() {
     for (key, secure, plain) in keys {
         for host in hosts {
             for scheme in [secure, plain] {
-                refused(key, &format!("{scheme}://{host}"));
+                let mut cfg = wire::config();
+                cfg.insert(key, &format!("{scheme}://{host}"));
+                let Err(err @ ConfigError::Invalid { .. }) = Grvt.caps(&cfg) else {
+                    panic!("{key} {scheme}://{host}: {:?}", Grvt.caps(&cfg));
+                };
+                all_refuse(&cfg, err);
             }
         }
         for bad in [
@@ -259,11 +265,11 @@ fn every_origin_but_a_loopback_one_is_refused_by_its_key() {
     }
 }
 
-/// GRVT's production as [`MODE_PRODUCTION_PROBE`] opens it.
-fn production() -> VenueConfig {
+/// GRVT's production, with order entry on by `mode`.
+fn production(mode: &str) -> VenueConfig {
     let mut cfg = wire::config();
     for (key, value) in [
-        (KEY_EXEC_MODE, MODE_PRODUCTION_PROBE),
+        (KEY_EXEC_MODE, mode),
         (KEY_DATA_REST_URL, "https://market-data.grvt.io"),
         (KEY_DATA_WS_URL, "wss://market-data.grvt.io"),
         (auth::EDGE_URL, "https://edge.grvt.io"),
@@ -274,10 +280,18 @@ fn production() -> VenueConfig {
     cfg
 }
 
-/// Decision 0200 item 1: GRVT's four production origins as they are written, or four of this machine's.
-/// Everything else is refused by its key, and what order entry can do is the same as under `orders`.
+/// Decisions 0200 item 1 and 0201 item 1: under either mode, GRVT's four production origins as they are
+/// written, or four of this machine's. Everything else is refused by its key, and what order entry can do is
+/// the same.
 #[test]
-fn production_probe_is_grvts_production_or_this_machine_and_nothing_else() {
+fn order_entry_is_on_grvts_production_or_this_machine_and_nothing_else() {
+    for mode in [MODE_ORDERS, MODE_PRODUCTION_PROBE] {
+        opens_on_production_or_this_machine(mode);
+    }
+}
+
+fn opens_on_production_or_this_machine(mode: &str) {
+    let production = || production(mode);
     let orders = Grvt.caps(&wire::config()).unwrap();
     let open = |cfg: &VenueConfig| {
         assert_eq!(Grvt.caps(cfg), Ok(orders.clone()));

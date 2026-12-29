@@ -48,8 +48,9 @@
 //! # What the reads rely on
 //!
 //! No page of GRVT's says that `open_orders` or `positions` is whole, that either has a limit, or how
-//! far any read lags. So the snapshot is declared untrustworthy, and an order known to rest that a list
-//! leaves out is not ended by that but read by itself.
+//! far any read lags. The owner's run saw both agree with the streams each time, so the snapshot is declared
+//! trustworthy (decision 0201). Even so, an order known to rest that a list leaves out is not ended here by
+//! that, but read by itself.
 //!
 //! Nor does any page say that `v1/order` finds an order that is open no more. One GRVT gave an id, and by
 //! that id finds nothing, is searched for in both histories back to a minute before it was placed, at the

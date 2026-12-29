@@ -34,12 +34,11 @@ pub const KEY_RESUBSCRIBE_WAIT: &str = "grvt.resubscribe_wait";
 /// How order entry is turned on: [`MODE_ORDERS`] or [`MODE_PRODUCTION_PROBE`], and no other value.
 /// Left out, the adapter is market data alone.
 pub const KEY_EXEC_MODE: &str = "grvt.exec.mode";
-/// Orders are sent, and only to this machine: every origin must be a loopback host's (decision 0194
-/// item 9).
+/// Orders are sent, to GRVT's production or to this machine: the four origins are exactly GRVT's production
+/// ones, or all four are loopback hosts' (decision 0201 item 1). The consumer's caps alone bound a size.
 pub const MODE_ORDERS: &str = "orders";
-/// Orders are sent to GRVT's production, or to this machine, for the owner's first run there (decision
-/// 0200): the four origins are exactly GRVT's production ones, or all four are loopback hosts', and a
-/// place past the fence ([`probe_fence`](crate::exec::probe_fence)) is refused unsent.
+/// As [`MODE_ORDERS`], for a first run on GRVT's production (decision 0200): on the same origins, and a place
+/// past the fence ([`probe_fence`](crate::exec::probe_fence)) is refused unsent.
 pub const MODE_PRODUCTION_PROBE: &str = "production_probe";
 /// The trading WebSocket origin: scheme, host and optional port, nothing more. GRVT trades on a host of
 /// its own. The codec connects to `/ws/full` on it.
@@ -81,17 +80,17 @@ const ORDER_ENTRY: &[FieldSpec] = &[
         key: KEY_EXEC_MODE,
         scope: ConfigScope::Account,
         unit: FieldUnit::Dimensionless,
-        doc: "orders: order entry on, while every origin is a loopback host's; production_probe: on \
-              GRVT's production, or loopback hosts, for the owner's own first run, each buy at most \
-              about twice the smallest order value; left out: market data only, no other order-entry \
+        doc: "orders: order entry on, on GRVT's production or on loopback hosts, with no limit on size \
+              but the consumer's caps; production_probe: the same, each buy at most about twice the \
+              smallest order value; left out: market data only, no other order-entry \
               key read",
     },
     FieldSpec {
         key: KEY_TRADE_WS_URL,
         scope: ConfigScope::Process,
         unit: FieldUnit::Dimensionless,
-        doc: "trading WebSocket origin (ws:// or wss:// to a loopback host[:port], or under \
-              production_probe GRVT's production one); the codec connects to /ws/full on it",
+        doc: "trading WebSocket origin (GRVT's production one, or ws:// or wss:// to a loopback \
+              host[:port]); the codec connects to /ws/full on it",
     },
 ];
 
@@ -133,23 +132,19 @@ pub(crate) fn is_probe(cfg: &VenueConfig) -> bool {
 }
 
 /// The trading WebSocket origin where `cfg` turns order entry on, without a trailing slash, and none
-/// where it does not. Refused, naming the key, when an origin is not one its mode may run on: a
-/// loopback host's for each, or, under [`MODE_PRODUCTION_PROBE`], [`PRODUCTION`]'s for each.
+/// where it does not. Refused, naming the key, unless the four origins are [`PRODUCTION`]'s, or all four
+/// are loopback hosts' (decisions 0200 item 1 and 0201 item 1).
 pub(crate) fn order_entry(cfg: &VenueConfig) -> Result<Option<&str>, ConfigError> {
-    let reason = match cfg.get(KEY_EXEC_MODE) {
+    match cfg.get(KEY_EXEC_MODE) {
         None => return Ok(None),
-        Some(MODE_ORDERS) => "order entry is on, and this is not a loopback host",
-        Some(MODE_PRODUCTION_PROBE) => {
-            "the mode is production_probe, and this is not GRVT's production origin, nor are all four \
-             loopback hosts"
-        }
+        Some(MODE_ORDERS | MODE_PRODUCTION_PROBE) => {}
         Some(_) => {
             return Err(ConfigError::Invalid {
                 key: KEY_EXEC_MODE,
                 reason: "neither `orders` nor `production_probe`; leave it out for market data alone",
             });
         }
-    };
+    }
     let origins = [
         origin(cfg, KEY_DATA_REST_URL, &HTTP)?,
         origin(cfg, KEY_DATA_WS_URL, &WS)?,
@@ -162,12 +157,12 @@ pub(crate) fn order_entry(cfg: &VenueConfig) -> Result<Option<&str>, ConfigError
     };
     let all_local = origins.iter().all(|origin| local(origin));
     for ((key, theirs), origin) in PRODUCTION.into_iter().zip(origins) {
-        let may = match is_probe(cfg) {
-            false => local(origin),
-            true => all_local || origin.strip_suffix(":443").unwrap_or(origin) == theirs,
-        };
-        if !may {
-            return Err(ConfigError::Invalid { key, reason });
+        if !all_local && origin.strip_suffix(":443").unwrap_or(origin) != theirs {
+            return Err(ConfigError::Invalid {
+                key,
+                reason: "order entry is on, and this is not GRVT's production origin, nor are all four \
+                         loopback hosts",
+            });
         }
     }
     Ok(Some(origins[3]))

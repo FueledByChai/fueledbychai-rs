@@ -801,8 +801,8 @@ fn the_capabilities_are_those_the_requests_have() {
     assert!(order.cid_echoed_on_events);
     assert_eq!(order.nonce_scope, NonceScope::Random);
     assert_eq!(order.ordering_key, OrderingKey::VenueTs);
-    // An order's absence from a snapshot proves nothing.
-    assert_eq!(order.snapshot_source, SnapshotSource::Untrustworthy);
+    // On the owner's run (decision 0201 item 2).
+    assert_eq!(order.snapshot_source, SnapshotSource::Trustworthy);
     assert_eq!(order.snapshot_reads, SnapshotReads::Separate);
     assert_eq!(order.snapshot_lag_bound, window);
     assert_eq!(order.resync_on_demand, Support::Native);

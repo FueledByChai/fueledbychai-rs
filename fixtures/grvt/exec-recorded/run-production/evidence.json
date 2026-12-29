@@ -1,0 +1,153 @@
+{
+  "cancels_as_the_connection_drops_ms": null,
+  "cancels_as_the_connection_drops_reason": null,
+  "ended_early": null,
+  "list_pace_ms": 1250,
+  "lists": [
+    {
+      "agreed": 6,
+      "list": "fills",
+      "longest_behind_ms": 0,
+      "not_in_time": 0
+    },
+    {
+      "agreed": 12,
+      "list": "open orders",
+      "longest_behind_ms": 0,
+      "not_in_time": 0
+    },
+    {
+      "agreed": 12,
+      "list": "positions",
+      "longest_behind_ms": 0,
+      "not_in_time": 0
+    }
+  ],
+  "market": "SOL_USDT_Perp",
+  "network": "GRVT's PRODUCTION, real money",
+  "ok": true,
+  "order_pace_ms": 500,
+  "orders": [
+    {
+      "answered_ms": 204,
+      "end": "EXPIRED",
+      "end_known_by": "its event",
+      "ended_ms": 30085,
+      "event_ms": 200,
+      "seen_to_rest": true,
+      "side": "buy",
+      "step": "2-expiry",
+      "traded": false
+    },
+    {
+      "answered_ms": 126,
+      "end": "CLIENT_CANCEL",
+      "end_known_by": "its event",
+      "ended_ms": 123,
+      "event_ms": 123,
+      "seen_to_rest": false,
+      "side": "buy",
+      "step": "3-race",
+      "traded": false
+    },
+    {
+      "answered_ms": 119,
+      "end": "CLIENT_CANCEL",
+      "end_known_by": "its event",
+      "ended_ms": 2096,
+      "event_ms": 121,
+      "seen_to_rest": true,
+      "side": "buy",
+      "step": "4-cancel",
+      "traded": false
+    },
+    {
+      "answered_ms": 211,
+      "end": "FAIL_POST_ONLY",
+      "end_known_by": "its event",
+      "ended_ms": 208,
+      "event_ms": 208,
+      "seen_to_rest": false,
+      "side": "buy",
+      "step": "5-cross",
+      "traded": false
+    },
+    {
+      "answered_ms": 123,
+      "end": "FILLED",
+      "end_known_by": "its event",
+      "ended_ms": 219,
+      "event_ms": 219,
+      "seen_to_rest": false,
+      "side": "buy",
+      "step": "6-fill",
+      "traded": true
+    },
+    {
+      "answered_ms": 198,
+      "end": "FILLED",
+      "end_known_by": "its event",
+      "ended_ms": 216,
+      "event_ms": 216,
+      "seen_to_rest": false,
+      "side": "sell",
+      "step": "6-fill",
+      "traded": true
+    },
+    {
+      "answered_ms": 197,
+      "end": "CLIENT_CANCEL",
+      "end_known_by": "its event",
+      "ended_ms": 22019,
+      "event_ms": 194,
+      "seen_to_rest": true,
+      "side": "buy",
+      "step": "7-drop",
+      "traded": false
+    },
+    {
+      "answered_ms": 185,
+      "end": "CLIENT_CANCEL_ON_DISCONNECT_TRIGGERED",
+      "end_known_by": "its event",
+      "ended_ms": 101396,
+      "event_ms": 182,
+      "seen_to_rest": true,
+      "side": "buy",
+      "step": "8-timer",
+      "traded": false
+    },
+    {
+      "answered_ms": 209,
+      "end": "CLIENT_CANCEL_ON_DISCONNECT_TRIGGERED",
+      "end_known_by": "its event",
+      "ended_ms": 89632,
+      "event_ms": 209,
+      "seen_to_rest": true,
+      "side": "buy",
+      "step": "9-timer",
+      "traded": false
+    }
+  ],
+  "program": "grvt_production",
+  "refreshes_accepted": 8,
+  "sessions": 4,
+  "timer_runs": [
+    {
+      "fired": true,
+      "grvt_ms_after_refresh": 90778,
+      "late_ms": 769,
+      "length_ms": 90000,
+      "seen_by": "its event",
+      "step": "8-timer"
+    },
+    {
+      "fired": true,
+      "grvt_ms_after_refresh": 90180,
+      "late_ms": 170,
+      "length_ms": 90000,
+      "seen_by": "its event",
+      "step": "9-timer"
+    }
+  ],
+  "timer_s": 90
+}

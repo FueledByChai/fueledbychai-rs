@@ -1369,8 +1369,8 @@ impl<'a> Run<'a> {
 
     /// Opens a session: logged in, its streams up, its timer set and its resync applied. With `keep` it is
     /// Stop's, on the link that last held an order, and only cancels. Otherwise it is on a registry of its
-    /// own, seeded flat by hand as a declared probe's may be (0140, 0148) once the sub-account was read
-    /// again, and Started; `seek` is the one order that may be open then.
+    /// own, whose position GRVT's own list gives (0201), and Started once the sub-account was read again and
+    /// both show it flat; `seek` is the one order that may be open then.
     async fn open(&mut self, keep: Option<Rc<RefCell<Link>>>, seek: Option<usize>) -> Did {
         self.end_session().await;
         let stops = keep.is_some();
@@ -1486,8 +1486,9 @@ impl<'a> Run<'a> {
             .map_err(|e| self.says("the market's lease is not to be had", &format!("{e:?}")))?;
         let mut link = self.link.borrow_mut();
         let reg = link.reg();
-        reg.seed_position(INST, SignedLots(0))
-            .map_err(|e| self.says("the market could not be seeded", &format!("{e:?}")))?;
+        if reg.position(INST) != Some(SignedLots(0)) {
+            return Err("the session's first reading does not show the market flat".into());
+        }
         reg.start(INST, Leases::market(lease))
             .map_err(|e| self.says("the market could not be Started", &format!("{e:?}")))?;
         Ok(())
@@ -3243,7 +3244,7 @@ impl<'a> Run<'a> {
     fn head(&self) -> Vec<String> {
         let mut head = vec![
             format!(
-                "network: {}, under the adapter's production_probe (decision 0200); each session on a declared probe's registry, seeded flat by hand",
+                "network: {}, under the adapter's production_probe (decision 0200); each session on a declared probe's registry, on the position GRVT's own list gave",
                 whose(self.opts)
             ),
             format!("market: {}", self.opts.symbol),

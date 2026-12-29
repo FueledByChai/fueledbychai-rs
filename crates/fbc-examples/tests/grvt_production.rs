@@ -1832,6 +1832,23 @@ async fn a_position_that_is_not_the_runs_ends_the_steps_and_is_named() {
     left_clean(&venue, &ran);
 }
 
+/// The market is Started only on the position the session's own first reading gave (decision 0201 item 2).
+#[tokio::test(start_paused = true)]
+async fn a_market_the_session_does_not_read_as_flat_is_not_started() {
+    let knobs = Knobs {
+        held_in_session: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, NO_FILL).await;
+    ended_in(
+        &ran,
+        "1-open",
+        "the session's first reading does not show the market flat",
+    );
+    assert!(venue.state().places.is_empty());
+}
+
 // -- refusals by region, by rate, and a login host that is down
 
 #[tokio::test(start_paused = true)]

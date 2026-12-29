@@ -24,7 +24,7 @@ use fbc_oms::{
 };
 use fbc_runtime::{RateLimiter, SafetyReserve};
 use fbc_venue_grvt::exec::{self, GrvtExec};
-use fbc_venue_grvt::{KEY_EXEC_MODE, KEY_TRADE_WS_URL};
+use fbc_venue_grvt::{KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_EXEC_MODE, KEY_TRADE_WS_URL};
 use serde_json::{Value, json};
 
 use common::{BTC, ETH};
@@ -1565,8 +1565,8 @@ fn resynced(books: &mut Books, events: &[ExecEvent], source: SnapshotSource) {
     books.reg.resync(&ladder, &caps, &snapshot, key).unwrap();
 }
 
-/// GRVT's snapshot is declared untrustworthy, so its silence on an order in doubt ends nothing. Were it
-/// declared trustworthy, the same resync would.
+/// GRVT's snapshot is declared trustworthy (decision 0201 item 2), so its silence on an order in doubt ends
+/// it. Were it not, the same resync would end nothing.
 #[test]
 fn an_orders_absence_ends_it_only_in_a_trustworthy_resync() {
     for source in [SnapshotSource::Untrustworthy, SnapshotSource::Trustworthy] {
@@ -1600,7 +1600,7 @@ fn an_orders_absence_ends_it_only_in_a_trustworthy_resync() {
         assert_eq!(books.state().is_terminal(), ended, "{source:?}");
     }
     let declared = exec::caps().order.snapshot_source;
-    assert_eq!(declared, SnapshotSource::Untrustworthy);
+    assert_eq!(declared, SnapshotSource::Trustworthy);
 }
 
 /// An order whose end was missed while disconnected is found by a read of that order.
@@ -4053,7 +4053,13 @@ fn the_codec_is_built_only_where_order_entry_is_on() {
     assert!(err.to_string().contains(KEY_EXEC_MODE), "{err}");
     let err = refused(|cfg| drop(cfg.insert(KEY_EXEC_MODE, "on")));
     assert!(err.contains(KEY_EXEC_MODE), "{err}");
-    let err = refused(|cfg| drop(cfg.insert(KEY_TRADE_WS_URL, "wss://trades.example")));
+    let err = refused(|cfg| {
+        // The other three GRVT's own.
+        cfg.insert(KEY_DATA_REST_URL, "https://market-data.grvt.io");
+        cfg.insert(KEY_DATA_WS_URL, "wss://market-data.grvt.io");
+        cfg.insert(fbc_venue_grvt::auth::EDGE_URL, "https://edge.grvt.io");
+        cfg.insert(KEY_TRADE_WS_URL, "wss://trades.example");
+    });
     assert!(err.contains(KEY_TRADE_WS_URL), "{err}");
 }
 
