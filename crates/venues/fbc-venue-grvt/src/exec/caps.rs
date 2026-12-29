@@ -109,7 +109,9 @@ pub fn caps() -> ExecCaps {
             // No page says how far `open_orders` and `positions` lag, or that they are whole. In [RUN]
             // each agreed with the stream at every one of 12 readings (decision 0201 item 2). An order
             // that ends by its absence keeps what it may have filled on the inventory cap until a read
-            // shows it ended (decision 0187).
+            // shows it ended (decision 0187), and no read ever shows one GRVT never received. So the
+            // consumer's settle time must outlast its orders' expiry: then decision 0198's ending comes
+            // first (decision 0201 item 2).
             snapshot_source: SnapshotSource::Trustworthy,
             // Orders and positions are two requests [TRADE].
             snapshot_reads: SnapshotReads::Separate,

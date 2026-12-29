@@ -32,9 +32,9 @@ use common::{BTC, ETH, btc_px};
 use fbc_core::{
     AccountKey, AckLevel, CancelReason, CidMatch, ConnKey, Effect, EncodeCtx, ExchNs, ExchTsKind,
     ExecEvent, Feature, ItemRef, Lots, MarketLease, ModeScope, MonoNs, NewOrder, NotSentReason,
-    OrderCaps, OrderRef, OrderUpdate, QueryOrder, RateCharge, Reject, RejectKind, RpcId, Side,
-    SignedLots, SnapshotSource, SubmitOutcome, TerminalReject, Ticks, VenueCommand, VenueConfig,
-    VenueMeta, VenueMode, VenueOrderSnapshot, VenueOrderState, WallNs,
+    OrderRef, OrderUpdate, QueryOrder, RateCharge, Reject, RejectKind, RpcId, Side, SignedLots,
+    SubmitOutcome, TerminalReject, Ticks, VenueCommand, VenueConfig, VenueMeta, VenueMode,
+    VenueOrderSnapshot, VenueOrderState, WallNs,
 };
 use fbc_oms::{
     Applied, CapRefusal, ControlCommand, LadderConfig, LeaseKeys, MarketCapsConfig, OmsError,
@@ -1722,8 +1722,8 @@ impl Drop for Leases {
     }
 }
 
-/// A registry on GRVT's own capabilities under `caps`, seeded flat and Started on [`BTC`].
-fn quoting(dir: &Leases, caps: MarketCapsConfig) -> Registry {
+/// A registry on GRVT's own capabilities under `caps`, seeded with `held` and Started on [`BTC`].
+fn quoting(dir: &Leases, caps: MarketCapsConfig, held: SignedLots) -> Registry {
     let venue = exec::caps().order;
     let symbol = common::specs().get(BTC).unwrap().venue_symbol.clone();
     let caps = PreTradeCaps::new().with_market(BTC, caps).unwrap();
@@ -1733,7 +1733,7 @@ fn quoting(dir: &Leases, caps: MarketCapsConfig) -> Registry {
         watermark: WallNs(0),
         requested_at: MonoNs(0),
         orders: vec![],
-        positions: vec![(BTC, SignedLots(0))],
+        positions: vec![(BTC, held)],
     };
     let sec = Duration::from_secs(1);
     let cfg = LadderConfig::new(sec, sec, sec, 1).unwrap();
@@ -1741,18 +1741,10 @@ fn quoting(dir: &Leases, caps: MarketCapsConfig) -> Registry {
         venue: None,
         ingest: 1,
     };
-    reg.resync(&cfg, &trusted(), &snapshot, key).unwrap();
+    reg.resync(&cfg, &venue, &snapshot, key).unwrap();
     let lease = MarketLease::acquire(&dir.0, "grvt", "acct", &symbol).unwrap();
     reg.start(BTC, fbc_oms::Leases::market(lease)).unwrap();
     reg
-}
-
-/// GRVT's order capabilities, its snapshot declared trustworthy.
-fn trusted() -> OrderCaps {
-    OrderCaps {
-        snapshot_source: SnapshotSource::Trustworthy,
-        ..exec::caps().order
-    }
 }
 
 /// One order of ours, its codec, the registry that holds it, and GRVT, on the consumer's clock.
@@ -1766,6 +1758,8 @@ struct Ladder {
     cancels: Value,
     /// The ladder asks again after this long, first after the order went Unknown.
     every: Duration,
+    /// The consumer's settle time.
+    settle: Duration,
     rpc: u64,
     ingest: u64,
 }
@@ -1784,7 +1778,18 @@ impl Ladder {
 
     /// The same of `order`.
     fn lost(order: NewOrder, every: u64, cfg: &VenueConfig, caps: MarketCapsConfig) -> Ladder {
-        let mut ladder = Ladder::sent(order, every, cfg, caps);
+        Ladder::holding(SignedLots(0), order, every, cfg, caps)
+    }
+
+    /// The same on a market that holds `held`.
+    fn holding(
+        held: SignedLots,
+        order: NewOrder,
+        every: u64,
+        cfg: &VenueConfig,
+        caps: MarketCapsConfig,
+    ) -> Ladder {
+        let mut ladder = Ladder::sent_holding(held, order, every, cfg, caps);
         let events = ladder.desk.expire(1);
         let [ExecEvent::Outcome { outcome, .. }] = &events[..] else {
             panic!("{events:?}");
@@ -1796,14 +1801,25 @@ impl Ladder {
 
     /// Our order sent at the first second, on a market Started flat, and nothing heard yet.
     fn sent(order: NewOrder, every: u64, cfg: &VenueConfig, caps: MarketCapsConfig) -> Ladder {
+        Ladder::sent_holding(SignedLots(0), order, every, cfg, caps)
+    }
+
+    fn sent_holding(
+        held: SignedLots,
+        order: NewOrder,
+        every: u64,
+        cfg: &VenueConfig,
+        caps: MarketCapsConfig,
+    ) -> Ladder {
         let dir = Leases::new();
         let mut ladder = Ladder {
             desk: Desk::of(cfg),
-            reg: quoting(&dir, caps),
+            reg: quoting(&dir, caps, held),
             _dir: dir,
             grvt: Matching::default(),
             cancels: reply("cancel"),
             every: Duration::from_secs(every),
+            settle: Duration::from_secs(1),
             rpc: 100,
             ingest: 1,
         };
@@ -1819,13 +1835,7 @@ impl Ladder {
     }
 
     fn config(&self) -> LadderConfig {
-        LadderConfig::new(
-            Duration::from_secs(5),
-            Duration::from_secs(1),
-            self.every,
-            2,
-        )
-        .unwrap()
+        LadderConfig::new(Duration::from_secs(5), self.settle, self.every, 2).unwrap()
     }
 
     fn state(&self) -> OrdState {
@@ -1887,7 +1897,10 @@ impl Ladder {
         }
         for (of, stone) in plan.tombstones {
             let cmd = stone.command().clone();
-            assert_eq!(cmd, cancel(ours()));
+            let VenueCommand::Cancel(asked) = &cmd else {
+                panic!("{cmd:?}");
+            };
+            assert_eq!((&asked.target, asked.inst), (&ours(), BTC));
             self.rpc += 1;
             let rpc = self.rpc;
             assert!(self.reg.tombstone_sent(of, RpcId(rpc), now).unwrap());
@@ -2876,30 +2889,79 @@ fn only_an_encoded_place_is_held_and_each_by_its_own_time() {
     assert_eq!(end(&mut desk, far), None);
 }
 
-/// Why the snapshot must not be declared trustworthy for this alone. Its absence from one ends the
-/// order `Lost`, which keeps what it may have filled on the inventory cap until a read shows it
-/// ended (decision 0187). No read ever shows an order GRVT never received, and the ending here then
-/// comes too late to release it.
-#[test]
-fn an_absence_from_a_trusted_snapshot_would_hold_it_for_ever() {
-    let mut ladder = Ladder::capped(20, &a_minute(), market_caps("10", "0.25"));
+/// Passes each second to the 70th with nothing found and an empty snapshot each 30 s, then the codec's
+/// word that GRVT never received the order: what the event did, and its state before it.
+fn never_received_among_snapshots(ladder: &mut Ladder) -> (OrdState, Routed) {
+    let caps = exec::caps().order;
     ladder.pass(7, Some(&nothing_found()));
     for secs in 8..=70 {
         ladder.pass(secs, Some(&nothing_found()));
         if secs % 30 == 0 {
             let watermark = wall(secs as i64 - 1, 0);
             let (cfg, key) = (ladder.config(), ladder.key(None));
-            let reg = &mut ladder.reg;
-            reg.on_resync(&cfg, &trusted(), watermark, &[], key);
+            ladder.reg.on_resync(&cfg, &caps, watermark, &[], key);
         }
     }
-    assert_eq!(ladder.state(), OrdState::Terminal(TerminalKind::Lost));
+    let before = ladder.state();
     let event = end(&mut ladder.desk, wall(71, 0)).unwrap();
-    assert_eq!(
-        ladder.applied(&event),
-        Routed::Ours(cid(0), Applied::IgnoredLate)
-    );
+    (before, ladder.applied(&event))
+}
+
+/// Why a consumer's settle time must outlast its orders' signed expiry (decision 0201 item 2). With a
+/// shorter one the order's absence from GRVT's trusted lists ends it `Lost` first, which keeps what it may
+/// have filled on the inventory cap until a read shows it ended (decision 0187). No read ever shows an
+/// order GRVT never received, and the codec's word on it then comes too late to release it.
+#[test]
+fn an_absence_that_counts_before_the_expiry_holds_a_never_received_order_for_ever() {
+    let mut ladder = Ladder::capped(20, &a_minute(), market_caps("10", "0.25"));
+    let (before, routed) = never_received_among_snapshots(&mut ladder);
+    assert_eq!(before, OrdState::Terminal(TerminalKind::Lost));
+    assert_eq!(routed, Routed::Ours(cid(0), Applied::IgnoredLate));
     let unheard = ladder.reg.held_unheard();
     assert_eq!((unheard.len(), unheard[0].qty), (1, order().qty));
     assert!(ladder.room().is_err());
+}
+
+/// With a settle time past the expiry the codec's word comes first, and the order's room is free again.
+#[test]
+fn a_settle_time_past_the_expiry_lets_a_never_received_order_go() {
+    let mut ladder = Ladder::capped(20, &a_minute(), market_caps("10", "0.25"));
+    ladder.settle = Duration::from_secs(120);
+    let (before, routed) = never_received_among_snapshots(&mut ladder);
+    assert_eq!(before, OrdState::Unknown);
+    assert_eq!(routed, Routed::Ours(cid(0), Applied::Advanced));
+    assert_eq!(ladder.state(), NEVER_RECEIVED);
+    assert_eq!(ladder.reg.held_unheard(), []);
+    assert_eq!(ladder.room(), Ok(()));
+}
+
+/// The same of a reduce-only order that would have closed the whole position: held for ever, it keeps the
+/// owner's Flatten from sending another. With the longer settle time the position can be closed.
+#[test]
+fn a_never_received_close_blocks_the_next_one_unless_the_settle_time_outlasts_it() {
+    let close = |n| NewOrder {
+        cid: cid(n),
+        side: Side::Sell,
+        reduce_only: true,
+        ..ioc()
+    };
+    for (settle, closes) in [(1, false), (120, true)] {
+        let long = SignedLots(order().qty.get());
+        let mut ladder = Ladder::holding(long, close(0), 20, &a_minute(), market_caps("10", "10"));
+        ladder.settle = Duration::from_secs(settle);
+        never_received_among_snapshots(&mut ladder);
+        ladder.reg.disarm(BTC);
+        let symbol = common::specs().get(BTC).unwrap().venue_symbol.clone();
+        let lease = MarketLease::acquire(&ladder._dir.0, "grvt", "acct", &symbol).unwrap();
+        ladder
+            .reg
+            .flatten(BTC, fbc_oms::Leases::market(lease))
+            .unwrap();
+        let next = ladder.reg.place(close(1));
+        assert_eq!(next.is_ok(), closes, "{settle} s: {next:?}");
+        if !closes {
+            let err = format!("{:?}", next.unwrap_err());
+            assert!(err.contains("CrossesZero"), "{err}");
+        }
+    }
 }

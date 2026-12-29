@@ -2829,7 +2829,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     (limit orders, good till time or IOC, post-only and reduce-only, no amend, batch or cancel-all,
     a cancel and a query by GRVT's id or ours, a cancel before the acknowledgement, one `DeadMan`
     timer for the account of 2 s to 300 s, `ClientIdFormat::U64`, random nonces, the snapshot
-    trustworthy on the owner's production run (0201), a resync on demand `Native`) and `exec::limits` (260 places a pair, 2,600 cancels in
+    trustworthy on the owner's production run (0201, which has a consumer's settle time outlast its
+    orders' expiry, or 0198's ending comes too late), a resync on demand `Native`) and `exec::limits` (260 places a pair, 2,600 cancels in
     10 s, the timer counted with them, 50 order reads and 25 other reads of the account in 10 s and 30
     subscriptions a minute, tier 1's), its two required settings (`exec::FIELDS`: `grvt.order_expiry`,
     30 days at most, and `grvt.rpc_timeout`), and `GrvtOrders`, which turns a

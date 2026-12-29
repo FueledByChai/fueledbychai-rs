@@ -34,6 +34,14 @@ allowed.", and to answer a login without a key with 401. 0194 item 8 counts HTTP
 2. **GRVT's lists are trusted.** `snapshot_source` becomes `Trustworthy`. A resync then seeds a market's position, and
    an order that the lists no longer show can be ended by the Unknown ladder. The lag bound stays 10 s: the run saw no
    lag, and one quiet run is no reason to shorten it.
+   - **A consumer's settle time must outlast its orders' signed expiry by a minute.** The settle time is how long after
+     an order was sent its absence from a list may count. The minute covers 0198's 10 s and the codec's reads.
+   - With a shorter one, an order GRVT never received is ended as Lost by its absence before 0198 can end it. 0187 then
+     keeps its size on the inventory cap until a restart, since GRVT will never show it ended. A lost closing order so
+     held can stop the position from being closed.
+   - With the longer one, 0198 ends the order first, as it does today, and its room is free again, unless the codec's
+     reads go on failing past the minute. The library cannot check this: the settle time and the expiry are set in
+     different places. The crate's documentation says it, and `grvt_production` follows it.
 3. **A disagreement stops trading.** As 0094 has it for Paradex: a consumer whose position by its fills differs from
    GRVT's, and still differs after one more reading, Stops and places nothing after it.
 4. **One supervised session comes first.** The library allows production once this lands. The owner runs FBC-pwzb's
@@ -56,6 +64,10 @@ allowed.", and to answer a login without a key with 401. 0194 item 8 counts HTTP
 ## Consequences
 
 - A program that sets `orders` with GRVT's hosts can place orders of any size its own caps allow.
+- 0198 turned down trusting the snapshot because nothing supported it yet and because of 0187's effect. The run is the
+  support, and item 2's settle time avoids the effect. 0198's rule itself is unchanged.
+- An order whose fate is not known counts whole on both caps until it is heard of or its expiry has passed, and a close
+  behind it waits as long. A shorter expiry shortens that wait.
 - Not shown, and so relied on from GRVT's pages or not at all: a partial fill; a short position; a resting order that
   fills; a busy market; the rate limits; a used nonce; how an untriggered stop order is listed; how long the histories
   are kept; any timer length but 90 s.
