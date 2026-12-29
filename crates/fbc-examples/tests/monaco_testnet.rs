@@ -27,6 +27,8 @@ mod run;
 #[allow(dead_code)]
 #[path = "../src/testnet.rs"]
 mod testnet;
+#[path = "../src/unread.rs"]
+mod unread;
 #[path = "monaco_testnet/venue.rs"]
 mod venue;
 mod watch {

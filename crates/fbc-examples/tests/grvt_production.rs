@@ -30,6 +30,8 @@ mod sizes;
 #[allow(dead_code)]
 #[path = "../src/testnet.rs"]
 mod testnet;
+#[path = "../src/unread.rs"]
+mod unread;
 #[path = "grvt_production/venue.rs"]
 mod venue;
 mod watch {
@@ -851,6 +853,134 @@ async fn another_end_as_the_connection_drops_ends_the_steps() {
     }
 }
 
+/// The timer runs out a moment early while the reading socket is down. The one opened again begins with a
+/// snapshot in which the order is over, which says nothing of when: it is not a timer seen to fire. Nor is it
+/// where the snapshot is an old one, in which the order is still open.
+#[tokio::test(start_paused = true)]
+async fn an_early_end_hidden_by_a_lost_socket_is_not_the_timers() {
+    for early in [60, 120, 200, 300].map(Duration::from_millis) {
+        for before in [20, 150].map(Duration::from_millis) {
+            for stale in [Duration::ZERO, Duration::from_secs(2)] {
+                let knobs = Knobs {
+                    timer: Timer::Early(early),
+                    loses_before_timer: Some(early + before),
+                    stale,
+                    ..Knobs::default()
+                };
+                let venue = Venue::start(knobs).await;
+                let ran = go(&venue, None, NO_FILL).await;
+                ended_in(&ran, "8-timer", "the timer cancelled the order");
+                let run = &ran.evidence["timer_runs"][0];
+                assert_eq!(run["fired"], false, "{early:?} {before:?} {stale:?}: {run}");
+                left_clean(&venue, &ran);
+            }
+        }
+    }
+}
+
+/// One that keeps its time is seen to, though the reading socket is lost just before.
+#[tokio::test(start_paused = true)]
+async fn a_timer_is_seen_to_fire_over_a_socket_opened_again() {
+    let knobs = Knobs {
+        loses_before_timer: Some(Duration::from_millis(500)),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, NO_FILL).await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    assert_eq!(ran.evidence["timer_runs"][0]["fired"], true);
+    left_clean(&venue, &ran);
+}
+
+/// What the account did before is not something else that trades it now: a run after another, whose orders
+/// and trades are in every snapshot and history it is sent, goes as the first did.
+#[tokio::test(start_paused = true)]
+async fn a_run_after_another_on_one_account_goes_as_it_did() {
+    let venue = Venue::start(Knobs::default()).await;
+    let first = go(&venue, None, FILL).await;
+    assert!(first.ok, "{}\n{}", first.printed, first.report);
+    let placed = venue.state().places.len();
+    let second = go(&venue, None, FILL).await;
+    assert!(second.ok, "{}\n{}", second.printed, second.report);
+    assert_eq!(second.steps(), first.steps());
+    assert_eq!(venue.state().places.len(), 2 * placed);
+    left_clean(&venue, &second);
+}
+
+// -- what the reading socket is sent
+
+/// Client ids sent as numbers that a reader may have rounded: those of one run are all the same then, and
+/// every order is told from the others by GRVT's id.
+#[tokio::test(start_paused = true)]
+async fn client_ids_sent_as_numbers_are_not_taken_for_each_other() {
+    let knobs = Knobs {
+        numbers: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, FILL).await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    let rounded = |place: &Value| client_id(place).parse::<u64>().expect("a number") as f64;
+    let state = venue.state();
+    let mut ids: Vec<f64> = state.places.iter().map(rounded).collect();
+    ids.dedup();
+    assert!(ids.len() < state.places.len(), "{ids:?}");
+    drop(state);
+    left_clean(&venue, &ran);
+}
+
+/// An event that never came shows as a gap, which is told; what it said is read.
+#[tokio::test(start_paused = true)]
+async fn a_gap_in_the_reading_stream_is_told() {
+    let knobs = Knobs {
+        drops: Some(3),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, NO_FILL).await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    let gap = "a gap in the v1.order stream";
+    assert_eq!(ran.printed.matches(gap).count(), 1, "{}", ran.printed);
+    left_clean(&venue, &ran);
+}
+
+/// A member GRVT adds beside those of an answer or a frame is passed over, and named once at WARN: never
+/// its value, nor a name that could be an id.
+#[tokio::test(start_paused = true)]
+async fn a_member_added_is_named_once_and_passed_over() {
+    static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            let line = format!("{} {}", record.level(), record.args());
+            LINES.lock().expect("the lines").push(line);
+        }
+        fn flush(&self) {}
+    }
+    log::set_logger(&Capture).expect("no other logger in this test binary");
+    log::set_max_level(log::LevelFilter::Warn);
+    let knobs = Knobs {
+        added_members: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, NO_FILL).await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    let lines = LINES.lock().expect("the lines");
+    for name in ["addedLater", "<a name not shown>"] {
+        for place in ["an answer", "a stream's frame"] {
+            let said =
+                format!("WARN GRVT sent a member the sample does not read, `{name}` in {place};");
+            let times = lines.iter().filter(|l| l.starts_with(&said)).count();
+            assert_eq!(times, 1, "{said}\n{lines:#?}");
+        }
+    }
+    assert!(!lines.iter().any(|l| l.contains("5a5a5a5a")), "{lines:#?}");
+}
+
 // -- two connections
 
 #[tokio::test(start_paused = true)]
@@ -1547,6 +1677,23 @@ async fn a_rate_refusal_ends_the_steps() {
         ended_in(&ran, step, rate);
         left_clean(&venue, &ran);
     }
+}
+
+/// A 451 once the run holds a position: nothing more is placed, not even what would close it.
+#[tokio::test(start_paused = true)]
+async fn no_order_closes_a_position_after_a_451() {
+    let knobs = Knobs {
+        lists: Some((5, 451)),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, FILL).await;
+    assert!(!ran.ok);
+    assert_eq!(venue.state().places.len(), 5, "{}", ran.printed);
+    assert!(!venue.state().position().is_zero());
+    let why = "GRVT takes no order from where this runs: a position is left";
+    assert!(ran.printed.contains(why), "{}", ran.printed);
+    assert!(ran.owner().contains("position"), "{}", ran.report);
 }
 
 /// The lists refused from a step on: what the sub-account holds at the end is said to be unknown, never none.

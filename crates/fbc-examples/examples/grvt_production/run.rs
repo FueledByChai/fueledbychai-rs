@@ -67,7 +67,7 @@ use crate::auth_grvt::{self, Ask, Door, Refused};
 use crate::grvt;
 use crate::link::{Link, LinkHandler, Note, shown};
 use crate::reads::{
-    Barred, FillRow, Heard, LIST_PACE, Miss, ORDER_PACE, OrderRow, Reader, Touch, touch,
+    Barred, FillRow, Heard, LIST_PACE, Miss, ORDER_PACE, OrderRow, Reader, Same, Told, Touch, touch,
 };
 use crate::report::{Came, Report};
 use crate::sizes::{self, Room};
@@ -419,6 +419,72 @@ struct Live {
     stops: bool,
 }
 
+/// How a row of an order came here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// On the stream, as it happened.
+    Event,
+    /// On the stream as it began: from some time before.
+    Snapshot,
+    /// Read by its id.
+    ById,
+    /// In the list of open orders, which may lag.
+    List,
+    /// In the order history.
+    History,
+}
+
+/// Whose a row is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whose {
+    /// The run's order at this place.
+    Ours(usize),
+    /// One of the run's, perhaps: its client id may have been rounded, and GRVT's id for ours is not known.
+    Unsure,
+    Other,
+}
+
+/// Which of the orders `ours`, each by GRVT's id where it is known and by ours, a row is of. GRVT's id comes
+/// first: ours is not believed against it.
+fn order_of<'a>(
+    ours: impl Iterator<Item = (Option<&'a str>, &'a str)>,
+    vid: Option<&str>,
+    is_of: impl Fn(&str) -> Same,
+) -> Whose {
+    let mut found = Whose::Other;
+    for (i, (known, wire)) in ours.enumerate() {
+        if known.is_some() && known == vid {
+            return Whose::Ours(i);
+        }
+        if known.is_some() && vid.is_some() {
+            continue;
+        }
+        match is_of(wire) {
+            Same::Yes => found = Whose::Ours(i),
+            Same::Perhaps if found == Whose::Other => found = Whose::Unsure,
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Why no order may be placed now, if none may: another of the run's is `open` or in doubt, or, for a buy, the
+/// run Stops or holds a position, by its trades (`held`) or by the registry (`inventory`).
+fn kept_back(
+    side: Side,
+    open: usize,
+    stopping: bool,
+    held: Decimal,
+    inventory: i64,
+) -> Option<&'static str> {
+    if open > 0 {
+        return Some("an earlier order of the run is open or in doubt");
+    }
+    let holds = !held.is_zero() || inventory != 0;
+    (side == Side::Buy && (stopping || holds))
+        .then_some("the run holds a position, or Stops: it buys nothing")
+}
+
 /// How it is known that an order is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum By {
@@ -444,6 +510,8 @@ impl By {
 #[derive(Clone, Debug)]
 struct End {
     by: By,
+    /// It was known first by a stream's snapshot, which says nothing of when.
+    snapshot: bool,
     /// GRVT's reason, or ours in words.
     reason: String,
     /// When it was known here.
@@ -473,6 +541,8 @@ struct Order {
     had: bool,
     /// When it was last seen to rest.
     rested: Option<Instant>,
+    /// When the last reading by its id that showed it open was asked for.
+    read_open: Option<Instant>,
     /// What it traded, as its rows state it.
     traded: Decimal,
     /// The size its fills add up to, by their ids.
@@ -515,8 +585,11 @@ enum Fired {
 }
 
 /// Judges how an order ended against the timer set at `set` (0200 item 8): by GRVT's reason, and by when it
-/// was known here, on the steady clock.
-fn fired(end: Option<&End>, rested: Option<Instant>, set: Instant, length: Duration) -> Fired {
+/// was known here, on the steady clock. One told by its event came when that did, or when a reading showed it
+/// before. One known by a reading alone, or first by a stream's snapshot, may have come before that: it is the
+/// timer's only when a reading by the order's id, `read_open`, was asked for after the timer's time and still
+/// showed it open.
+fn fired(end: Option<&End>, read_open: Option<Instant>, set: Instant, length: Duration) -> Fired {
     let due = set + length;
     let Some(end) = end else {
         return Fired::No("the timer was not seen to fire: the order is still open".to_owned());
@@ -534,9 +607,8 @@ fn fired(end: Option<&End>, rested: Option<Instant>, set: Instant, length: Durat
         ));
     }
     match end.by {
-        By::Stream => Fired::Late(end.at - due),
-        // First read ended after the time: it may have ended before it, unless it was seen to rest then.
-        _ if rested.is_some_and(|at| at >= due) => Fired::By(end.at - due),
+        By::Stream if !end.snapshot => Fired::Late(end.at - due),
+        _ if read_open.is_some_and(|at| at >= due) => Fired::By(end.at - due),
         _ => Fired::No(
             "the timer cancelled the order, but whether before its time was not seen".to_owned(),
         ),
@@ -845,10 +917,28 @@ impl<'a> Run<'a> {
 
     /// Folds what the reading socket and the session said into the run's own record.
     fn absorb(&mut self) {
+        // GRVT's ids first: a row may name its order by nothing else.
+        for order in &mut self.orders {
+            let link = order.link.borrow();
+            let Some(record) = link.registry().get(order.cid) else {
+                continue;
+            };
+            if order.vid.is_none() {
+                order.vid = record.vid().map(|vid| vid.as_str().to_owned());
+                order.had |= order.vid.is_some();
+            }
+            let counted = record.cum_fills().max(record.cum_venue()).get();
+            order.traded = order
+                .traded
+                .max(Decimal::from(counted) * self.spec.size_step.get());
+        }
         for heard in self.reader.heard() {
             match heard {
-                Heard::Order(row, at) => self.note_row(&row, at, By::Stream),
-                Heard::Fill(row, at) => self.note_fill(&row, at),
+                Heard::Order(row, at, Told::Live) => self.note_row(&row, at, Seen::Event),
+                Heard::Order(row, at, Told::Snapshot) => {
+                    self.note_row(&row, at, Seen::Snapshot);
+                }
+                Heard::Fill(row, at, told) => self.note_fill(&row, at, told == Told::Live),
                 Heard::Lost(why) => self
                     .report
                     .line(format_args!("NOTE on the reading socket: {why}")),
@@ -873,35 +963,35 @@ impl<'a> Run<'a> {
             }
             live.noted = link.notes().len();
         }
-        for order in &mut self.orders {
-            let link = order.link.borrow();
-            let Some(record) = link.registry().get(order.cid) else {
-                continue;
-            };
-            if order.vid.is_none() {
-                order.vid = record.vid().map(|vid| vid.as_str().to_owned());
-                order.had |= order.vid.is_some();
+    }
+
+    /// The run's order a row is of.
+    fn whose_row(&self, vid: Option<&str>, is_of: impl Fn(&str) -> Same) -> Whose {
+        let ids = self.orders.iter().map(|o| (o.vid.as_deref(), &*o.wire));
+        order_of(ids, vid, is_of)
+    }
+
+    /// Takes in a row of an order. `at` is when an event or a snapshot arrived, or when a reading was asked
+    /// for.
+    fn note_row(&mut self, row: &OrderRow, at: Instant, seen: Seen) {
+        match self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)) {
+            Whose::Ours(i) => self.note_ours(i, row, at, seen),
+            // One of ours, by an id that does not say which. A reading by its own id tells.
+            Whose::Unsure => {}
+            // An order that was over before anyone looked is the account's past.
+            Whose::Other if row.over() && matches!(seen, Seen::Snapshot | Seen::History) => {}
+            Whose::Other => {
+                let id = row.vid.clone().unwrap_or_default();
+                let others = self.foreign_orders.entry(row.inst.clone()).or_default();
+                others.insert(id);
             }
-            let counted = record.cum_fills().max(record.cum_venue()).get();
-            order.traded = order
-                .traded
-                .max(Decimal::from(counted) * self.spec.size_step.get());
         }
     }
 
-    /// The run's order a row is of: by GRVT's id, or by ours.
-    fn whose_row(&self, vid: Option<&str>, is_of: impl Fn(&str) -> bool) -> Option<usize> {
-        let by_id = |o: &Order| o.vid.is_some() && o.vid.as_deref() == vid;
-        let found = self.orders.iter().position(by_id);
-        found.or_else(|| self.orders.iter().position(|o| is_of(&o.wire)))
-    }
-
-    fn note_row(&mut self, row: &OrderRow, at: Instant, by: By) {
-        let Some(i) = self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)) else {
-            let id = row.vid.clone().unwrap_or_default();
-            let seen = self.foreign_orders.entry(row.inst.clone()).or_default();
-            seen.insert(id);
-            return;
+    fn note_ours(&mut self, i: usize, row: &OrderRow, at: Instant, seen: Seen) {
+        let by = match seen {
+            Seen::Event => By::Stream,
+            _ => By::Read,
         };
         let alone = self.live.is_none();
         let order = &mut self.orders[i];
@@ -917,6 +1007,13 @@ impl<'a> Run<'a> {
             order.heard.get_or_insert(at - order.sent);
         }
         if row.rests() {
+            // A snapshot may be from before anything known since: a reading by the order's id decides.
+            if seen == Seen::Snapshot {
+                return;
+            }
+            if seen == Seen::ById {
+                order.read_open = order.read_open.max(Some(at));
+            }
             // A row read may have been sent before the order's end was. Later it undoes an end that GRVT's own
             // row did not tell.
             let undone = order
@@ -943,11 +1040,21 @@ impl<'a> Run<'a> {
             Some(end) => !end.by.its_row() || (by == By::Stream && end.by != By::Stream),
         };
         if better {
+            // A reading tells of the end only once it is answered.
+            let at = match seen {
+                Seen::Event | Seen::Snapshot => at,
+                _ => Instant::now(),
+            };
+            let snapshot = order
+                .end
+                .as_ref()
+                .map_or(seen == Seen::Snapshot, |end| end.snapshot);
             // It was over no later than when that was first known: an event that comes late never makes an
             // end look later than it was.
             let at = order.end.as_ref().map_or(at, |end| end.at.min(at));
             order.end = Some(End {
                 by,
+                snapshot,
                 reason: match row.status.as_str() {
                     "FILLED" => "FILLED".to_owned(),
                     _ => word(&row.reason),
@@ -959,11 +1066,16 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn note_fill(&mut self, row: &FillRow, at: Instant) {
-        let Some(i) = self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)) else {
-            let seen = self.foreign_orders.entry(row.inst.clone()).or_default();
-            seen.insert(format!("trade {}", row.id));
-            return;
+    /// Takes in a trade, told `live` or read. One of another's that was not told live is the account's past.
+    fn note_fill(&mut self, row: &FillRow, at: Instant, live: bool) {
+        let i = match self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)) {
+            Whose::Ours(i) => i,
+            Whose::Other if live => {
+                let others = self.foreign_orders.entry(row.inst.clone()).or_default();
+                others.insert(format!("trade {}", row.id));
+                return;
+            }
+            Whose::Other | Whose::Unsure => return,
         };
         let alone = self.live.is_none();
         let order = &mut self.orders[i];
@@ -1515,22 +1627,21 @@ impl<'a> Run<'a> {
     fn place(&mut self, step: &'static str, how: How, px: Ticks, qty: Lots) -> Did<usize> {
         self.absorb();
         self.halted()?;
-        if !self.left().is_empty() {
-            return Err("an earlier order of the run is open or in doubt".into());
-        }
         let side = if how == How::Close {
             Side::Sell
         } else {
             Side::Buy
         };
-        if side == Side::Buy {
-            if self.stopping || !self.held().is_zero() || self.inventory() != 0 {
-                return Err("the run holds a position, or Stops: it buys nothing".into());
-            }
-            if let Err(why) = sizes::fits(&self.spec, qty, px, self.room()) {
-                self.say_sizes(px, px);
-                return Err(format!("the size does not fit at the price now: {why}").into());
-            }
+        let open = self.left().len();
+        let kept = kept_back(side, open, self.stopping, self.held(), self.inventory());
+        if let Some(why) = kept {
+            return Err(why.into());
+        }
+        if side == Side::Buy
+            && let Err(why) = sizes::fits(&self.spec, qty, px, self.room())
+        {
+            self.say_sizes(px, px);
+            return Err(format!("the size does not fit at the price now: {why}").into());
         }
         self.admitted(side, px, qty)?;
         let cid = self.ids.next().ok_or("no client id is left")?;
@@ -1577,6 +1688,7 @@ impl<'a> Run<'a> {
             heard: None,
             had: false,
             rested: None,
+            read_open: None,
             traded: Decimal::ZERO,
             fills: BTreeMap::new(),
             cancelled: None,
@@ -1600,6 +1712,7 @@ impl<'a> Run<'a> {
         let took = order.sent.elapsed();
         let ended = |reason: String| End {
             by: By::Refused,
+            snapshot: false,
             reason,
             at: Instant::now(),
             grvt: None,
@@ -1737,8 +1850,17 @@ impl<'a> Run<'a> {
         let asked = Instant::now();
         if let Some(row) = self.reader.order(&named).await? {
             // It rested when it was asked for; that it does as the answer comes is not known.
-            let at = if row.rests() { asked } else { Instant::now() };
-            self.note_row(&row, at, By::Read);
+            let whose = self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid));
+            let another = match whose {
+                Whose::Ours(found) => found != i,
+                // It was asked for by our id, whole, so a rounded one in the answer is that.
+                Whose::Unsure => row.is_of(&self.orders[i].wire) != Same::Perhaps,
+                Whose::Other => true,
+            };
+            if another {
+                return Err(Miss::Odd("it is of another order".to_owned()));
+            }
+            self.note_ours(i, &row, asked, Seen::ById);
             return Ok(true);
         }
         let order = &self.orders[i];
@@ -1762,10 +1884,11 @@ impl<'a> Run<'a> {
         let mut found = false;
         if order.vid.is_some() {
             let from = self.from();
+            let asked = Instant::now();
             let rows = self.reader.order_history(from).await?;
             for row in rows {
-                if self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)) == Some(i) {
-                    self.note_row(&row, Instant::now(), By::Read);
+                if self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)) == Whose::Ours(i) {
+                    self.note_ours(i, &row, asked, Seen::History);
                     found = true;
                 }
             }
@@ -1781,6 +1904,7 @@ impl<'a> Run<'a> {
             };
             self.orders[i].end = Some(End {
                 by,
+                snapshot: false,
                 reason: reason.to_owned(),
                 at: Instant::now(),
                 grvt: None,
@@ -1892,12 +2016,12 @@ impl<'a> Run<'a> {
                 self.still_listed.clear();
                 for row in &rows {
                     match self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)) {
-                        Some(i) => {
+                        Whose::Ours(i) => {
                             shown.insert(i);
                             // It may lag, so it says nothing of when an order rested: only that one taken for
                             // over may not be.
                             if self.orders[i].end.is_some() {
-                                self.note_row(row, asked, By::Read);
+                                self.note_ours(i, row, asked, Seen::List);
                             }
                             if self.orders[i]
                                 .end
@@ -1907,8 +2031,8 @@ impl<'a> Run<'a> {
                                 self.still_listed.push(i);
                             }
                         }
-                        // Noted as an order that is not the run's.
-                        None => self.note_row(row, Instant::now(), By::Read),
+                        // Noted as an order that is not the run's, unless it may be.
+                        Whose::Unsure | Whose::Other => self.note_row(row, asked, Seen::List),
                     }
                 }
                 Ok(shown == self.left().into_iter().collect())
@@ -1933,7 +2057,7 @@ impl<'a> Run<'a> {
                 for row in &rows {
                     shown.insert(row.id.clone());
                     // One the stream did not tell counts all the same.
-                    self.note_fill(row, now);
+                    self.note_fill(row, now, false);
                 }
                 let mut told = self.orders.iter().flat_map(|o| o.fills.keys());
                 Ok(told.all(|id| shown.contains(id)))
@@ -2007,7 +2131,7 @@ impl<'a> Run<'a> {
             .await
             .map_err(|miss| format!("the positions: {miss}"))?;
         for row in &orders {
-            self.note_row(row, Instant::now(), By::Read);
+            self.note_row(row, Instant::now(), Seen::List);
         }
         for row in &positions {
             self.foreign_positions.insert(row.inst.clone());
@@ -2419,10 +2543,18 @@ impl<'a> Run<'a> {
             (length + OVERDUE).as_secs()
         ));
         // Read often around its time: should the stream say nothing of the end, only a reading after that time
-        // that still shows the order open tells that the timer did not end it before.
-        if !self.ended(i, set + length - Duration::from_secs(2)).await? {
-            let until = set + length + OVERDUE;
-            self.ended_reading(i, until, ORDER_PACE).await?;
+        // that still shows the order open tells that the timer did not end it before. One is asked for at
+        // that time, and none just before it, so that it does not wait for its turn.
+        let due = set + length;
+        if !self.ended(i, due - Duration::from_secs(2)).await?
+            && !self.ended_reading(i, due - ORDER_PACE, ORDER_PACE).await?
+        {
+            let ended = |run: &Run<'a>| run.orders[i].end.as_ref().map(|_| ());
+            let left = due.saturating_duration_since(Instant::now());
+            if self.wait(left, ended).await?.is_none() {
+                let _ = self.look(i).await;
+                self.ended_reading(i, due + OVERDUE, ORDER_PACE).await?;
+            }
         }
         // A reading may be ahead of the event, which says more.
         self.wait(SETTLE, |run| {
@@ -2431,7 +2563,7 @@ impl<'a> Run<'a> {
         })
         .await?;
         let order = &self.orders[i];
-        let verdict = fired(order.end.as_ref(), order.rested, set, length);
+        let verdict = fired(order.end.as_ref(), order.read_open, set, length);
         let grvt = order.end.as_ref().and_then(|end| end.grvt);
         let grvt = grvt.map(|at| (at - set_wall.0) / 1_000_000);
         let late = match &verdict {
@@ -2482,6 +2614,7 @@ impl<'a> Run<'a> {
         let until = Instant::now() + PATIENCE;
         let from = self.from();
         loop {
+            let asked = Instant::now();
             let orders = self.reader.order_history(from).await;
             let fills = self.reader.fill_history(from).await;
             let missing = match (orders, fills) {
@@ -2489,11 +2622,14 @@ impl<'a> Run<'a> {
                     let now = Instant::now();
                     let mut shown = BTreeSet::new();
                     for row in &orders {
-                        shown.extend(self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)));
-                        self.note_row(row, now, By::Read);
+                        let whose = self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid));
+                        if let Whose::Ours(i) = whose {
+                            shown.insert(i);
+                        }
+                        self.note_row(row, asked, Seen::History);
                     }
                     for row in &fills {
-                        self.note_fill(row, now);
+                        self.note_fill(row, now, false);
                     }
                     let had = (0..self.orders.len()).filter(|i| self.orders[*i].had);
                     let lost = had.filter(|i| !shown.contains(i)).count();
@@ -3118,6 +3254,7 @@ mod tests {
         let ms = |ms: u64| set + Duration::from_millis(ms);
         let end = |by, reason: &str, at| End {
             by,
+            snapshot: false,
             reason: reason.to_owned(),
             at,
             grvt: None,
@@ -3138,6 +3275,52 @@ mod tests {
         let other = Some(end(By::Stream, "CLIENT_CANCEL", ms(60_700)));
         assert_eq!(judge(other, Some(ms(60_100))), "no");
         assert_eq!(judge(None, Some(ms(90_000))), "no");
+        // In a snapshot first, and told by an event only later: when it ended is still not known.
+        let snapshot_first = |read_open| {
+            let mut end = end(By::Stream, TIMER_FIRED, ms(60_300));
+            end.snapshot = true;
+            judge(Some(end), read_open)
+        };
+        assert_eq!(snapshot_first(None), "no");
+        assert_eq!(snapshot_first(Some(ms(60_100))), "by 300");
+    }
+
+    /// No order while another of the run's is open or in doubt, and no buy on a position or once it Stops.
+    #[test]
+    fn a_place_is_kept_back_by_an_open_order_or_a_position() {
+        let flat = Decimal::ZERO;
+        let one = Decimal::ONE;
+        assert_eq!(kept_back(Side::Buy, 0, false, flat, 0), None);
+        for side in [Side::Buy, Side::Sell] {
+            let why = kept_back(side, 1, false, flat, 0).expect("kept back");
+            assert!(why.contains("open or in doubt"), "{why}");
+        }
+        for (stopping, held, inventory) in [(true, flat, 0), (false, one, 0), (false, flat, 1)] {
+            let why = kept_back(Side::Buy, 0, stopping, held, inventory).expect("kept back");
+            assert!(why.contains("it buys nothing"), "{why}");
+            // The order that closes a position is a sell.
+            assert_eq!(kept_back(Side::Sell, 0, stopping, held, inventory), None);
+        }
+    }
+
+    /// GRVT's id says whose a row is, before ours: orders of one run whose client ids a reader cannot tell
+    /// apart as numbers are not taken for each other.
+    #[test]
+    fn a_row_is_matched_by_grvts_id_before_ours() {
+        let ours = [(Some("0xa"), "1"), (None, "2"), (None, "3")];
+        let of = |vid, same: [Same; 3]| {
+            order_of(ours.iter().copied(), vid, |wire| {
+                same[wire.parse::<usize>().expect("a number") - 1]
+            })
+        };
+        let (yes, no, perhaps) = (Same::Yes, Same::No, Same::Perhaps);
+        assert_eq!(of(Some("0xa"), [no, perhaps, yes]), Whose::Ours(0));
+        // The first is known by another id.
+        assert_eq!(of(Some("0xb"), [yes, no, no]), Whose::Other);
+        assert_eq!(of(None, [yes, no, no]), Whose::Ours(0));
+        assert_eq!(of(Some("0xb"), [perhaps, yes, perhaps]), Whose::Ours(1));
+        assert_eq!(of(Some("0xb"), [no, perhaps, perhaps]), Whose::Unsure);
+        assert_eq!(of(Some("0xb"), [no, no, no]), Whose::Other);
     }
 
     /// Every error of the registry's by its names alone, whatever it holds.
@@ -3199,6 +3382,7 @@ mod tests {
         };
         let end = |by, reason: &str| End {
             by,
+            snapshot: false,
             reason: reason.to_owned(),
             at: Instant::now(),
             grvt: None,

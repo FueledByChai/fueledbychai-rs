@@ -33,6 +33,8 @@ mod sizes;
 #[allow(dead_code)]
 #[path = "../../src/testnet.rs"]
 mod testnet;
+#[path = "../../src/unread.rs"]
+mod unread;
 /// The wall clock md_watch's market read asks for.
 mod watch {
     pub use crate::testnet::wall_now as now;
