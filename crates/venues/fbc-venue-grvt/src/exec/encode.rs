@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use super::caps::{CLIENT_ID, TIMER};
 use super::unsettled::Held;
-use super::{Asked, Awaited, GrvtOrders, ORDER_STREAM};
+use super::{Asked, Awaited, GrvtOrders, ORDER_STREAM, fence};
 use crate::sign::{AssetId, Order, OrderSig, TimeInForce};
 
 /// How long a cancel by our id stands against a create that arrives after it: the longest GRVT
@@ -80,7 +80,8 @@ impl GrvtOrders {
     /// not sent, with nothing asked for and nothing held. The receipt names the nonce a place used.
     ///
     /// [`Unsupported`](NotSentReason::Unsupported) is a form [`caps`](super::caps()) does not
-    /// declare, and every place once GRVT has refused the region ([`Self::region_refused`]).
+    /// declare, every place once GRVT has refused the region ([`Self::region_refused`]), and under
+    /// [`MODE_PRODUCTION_PROBE`](crate::MODE_PRODUCTION_PROBE) one past the fence (decision 0200).
     /// [`FlagConflict`](NotSentReason::FlagConflict) is a post-only IOC, which the signer would
     /// sign. [`Unencodable`](NotSentReason::Unencodable) is a value that cannot be written exactly:
     /// an instrument the spec table lacks or whose spec has no `instrument_hash` or base decimals,
@@ -162,6 +163,13 @@ impl GrvtOrders {
             Tif::Ioc => TimeInForce::ImmediateOrCancel,
             Tif::Fok => return Err(NotSentReason::Unsupported),
         };
+        if self.probe
+            && !specs
+                .get(new.inst)
+                .is_some_and(|spec| fence::admits(new, px, spec))
+        {
+            return Err(NotSentReason::Unsupported);
+        }
         let mut receipt = EncodeReceipt::new();
         let built = || {
             let spec = specs.get(new.inst)?;

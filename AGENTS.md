@@ -400,7 +400,8 @@ holds two of them for one pull request. The rules after the three roles bind all
   0184) and its order entry, on Monaco's testnet, or at the smallest size on its production under
   `production_probe` (`src/exec`, 0190, 0193), `crates/venues/fbc-venue-grvt` with its
   discovery and public `/ws/full` codec (0194), its order signer and login (`src/sign`,
-  `src/auth`, 0194, 0195) and its order entry, on a loopback host alone (`src/exec`, 0194),
+  `src/auth`, 0194, 0195) and its order entry, on a loopback host, or fenced on its production under
+  `production_probe` (`src/exec`, 0194, 0200),
   `crates/fbc-live` with its link, its
   classifier of cancels not ours, its sizing, its sweep, its positions comparison and its stream
   check (`src/link.rs`, `src/not_ours.rs`, `src/sizing.rs`, `src/sweep.rs`, `src/positions.rs`,
@@ -700,7 +701,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     round's part given back as the round is charged as it is sent and the rest as the attempt ends,
     whatever ends it, and one they never could so admit ending the session
     (`ExecSessionError::LoginNeverFits`); nothing of it is journaled, so a replay plans and tells
-    none (`tests/exec_login.rs`, the stub's login by path);
+    none (`tests/exec_login.rs`, the stub's login by path); and a caller's own socket that only reads,
+    beside a session's, is opened by `Connector::websocket_logged_in` with the headers of a login the
+    caller made itself, refused as a session's are before anything connects (FBC-o7bh,
+    `tests/exec_handshake.rs`);
     an account-wide cancel-on-disconnect cap requires explicit authority for that account
     before a session plans or opens its endpoints; once armed, a disconnect cancels that
     account's orders across connections, including orders placed after the arm, and each new
@@ -2345,6 +2349,40 @@ holds two of them for one pull request. The rules after the three roles bind all
     read, a list that is not whole), with a Stop from each step and with an order resting, and no credential,
     address or id in the report or on the terminal. Its credentials come from the environment through
     `src/auth_monaco.rs`, a review path, which also signs its reads.
+    And `examples/grvt_production/` (FBC-o7bh, 0200): GRVT's production alone, or a loopback stub, under
+    the adapter's `production_probe`, on a sub-account that is the run's alone; ten steps, a Stop and a
+    report. Before anything connects it refuses any other origin (the adapter's caps, by key), a missing
+    flag or variable by its name and an evidence directory that exists; it prints first, on the terminal
+    alone, that the money is real, that the timer cancels every order of the sub-account and what both
+    caps are (0113). A sub-account that holds an order or a position opens no session, so its timer is
+    never set. The size is judged by `sizes.rs` (the fence, and worth enough to close after the owner's
+    fall) at every price before the first session and again before each buy, never changed, the sizes
+    that would do printed. `run.rs` runs the steps, each session that may place on a registry of its own,
+    declared `CodProbeRun::owner_supervised_places` and seeded flat only once the sub-account and every
+    earlier order were read again: an order left to its own expiry; a place and its cancel by our id at
+    once, one GRVT never had waited out (0198); a cancel by GRVT's id; a post-only that crosses; behind
+    `--allow-fill` an IOC and its reduce-only close; the socket dropped with an order resting, and that
+    order found by a new session; the timer left to fire over an order placed before its last refresh and
+    over one placed after; and both histories. `reads.rs` is the run's own login and socket, which only
+    read: what GRVT did is judged by it, its reads paced and charged to the session's limiter. The timer
+    counts as fired only by GRVT's reason and no sooner than its length after the last refresh was
+    written, on the steady clock (`fired`), an end never taken for later than it was first known.
+    `Run::trouble` is the one list of what ends the steps early (item 9). An end that GRVT's own row did not
+    tell (its place refused, never had, the session alone) is undone once GRVT shows the order open, and only
+    its row ends it then. Step 3 names a winner, and step 7 takes an end for the drop's, only by the
+    adapter's table of GRVT's reasons (`cause`). A place never answered is not
+    sent again. Stop cancels every order by name, on a session of its own that only cancels when none is
+    open, one its registry holds as over on a fresh registry that finds it by its client id, reads again the
+    orders taken for over, flattens by at most three closes over the run where item 10 allows it, closes the session, reads
+    until every order was seen to end or the timer's time and 30 s passed, and names each order not seen
+    to end, each one ended that the open list still shows, the position unless a reading shows it flat and the
+    fills add up to nothing, and whatever is not the run's; what could not be read is said to be unknown. The report and the evidence hold no id,
+    size, price, cap or amount, an error of ours by its names alone (`Run::says`); the journal beside them
+    holds account data and stays with the owner. Its credentials, its login and its frames that name the sub-account are in `src/auth_grvt.rs`, a review
+    path. It shares Monaco's `report.rs`, md_watch's market read and `src/testnet.rs` by path.
+    `tests/grvt_production.rs` runs it whole on a paused clock against a model of GRVT on the stub
+    (`tests/grvt_production/venue.rs`), with a Stop from each step, and asserts that every origin is a
+    loopback one.
     They share `src/testnet.rs` (guard and wiring), `testnet_trade`, `testnet_quote` and
     `mainnet_smoke` `src/positions.rs` (`PositionCheck`, their own `GET /positions` read over
     `src/auth_rest.rs` after the first fill and at Stop, judged by fbc-live's `PositionWatch`, and
@@ -2808,7 +2846,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     and in `tests/no_leak.rs`; and the codec that joins them (FBC-ry5q), `exec::GrvtExec`
     (`src/exec/codec.rs`), which the factory builds only where `grvt.exec.mode` is `orders` and every
     origin, `grvt.trade_ws_url` among them, is a loopback host's, any other refused by its key, GRVT's
-    production host included (`config::order_entry`, `tests/factory.rs`): one connection to `/ws/full`,
+    production host included, or is `production_probe` (FBC-o7bh, 0200) and the four are GRVT's
+    production hosts, over TLS on its default port, or all loopback, never a mix (`config::order_entry`,
+    `tests/factory.rs`), the probe's codec refusing unsent, `Unsupported`, any place but a post-only or
+    IOC buy no larger than `exec::probe_fence` (the fewest size steps worth twice the smallest order
+    value at its limit) and a reduce-only IOC sell (`src/exec/fence.rs`, `tests/exec_encode.rs`), its
+    caps otherwise the same: one connection to `/ws/full`,
     opened with what the login gave and nothing sent on it to authenticate; `v1.order`, `v1.fill` and
     `v1.position` for the whole sub-account, authenticated once each was answered and sent the snapshots
     its answer announced; a stream refused, a number not one past the last (one repeated is passed

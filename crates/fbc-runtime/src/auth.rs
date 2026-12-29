@@ -15,6 +15,9 @@
 //! An endpoint may name a login instead, which gives the values before each opening (decision
 //! 0195): [`login`]'s, under the same rules for names, values and cleartext.
 //!
+//! A consumer that holds a login of its own, for a connection that only reads, gives the values
+//! itself ([`HandshakeHeaders::given`]), under the same rules.
+//!
 //! Nothing here shows a value: [`HandshakeHeaders`]' `Debug` names each header with
 //! `<redacted>`, the request's header values `Debug` as `Sensitive`, an error names the header
 //! or the key and never the value, and the journal records no handshake. The bytes hyper
@@ -28,6 +31,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::http::request::Builder;
 
 use crate::connector::ProxyConfig;
+use crate::error::{NetError, Step};
 use crate::exec_session::ExecSessionError;
 use crate::target;
 
@@ -92,6 +96,31 @@ impl HandshakeHeaders {
                 return Err(ExecSessionError::Venue(VenueError::Config(invalid)));
             }
             headers.push((parsed, Secret::new(value.expose().to_owned())));
+        }
+        Ok(HandshakeHeaders { headers })
+    }
+
+    /// The headers `given`, for a connection of the caller's own to `url` through `proxy`
+    /// ([`Connector::websocket_logged_in`](crate::Connector::websocket_logged_in)), under the
+    /// rules [`fixed`](Self::fixed) keeps for a session's. An error names no header or value.
+    pub(crate) fn given(
+        url: &str,
+        given: Vec<(&'static str, Secret)>,
+        proxy: &ProxyConfig,
+    ) -> Result<HandshakeHeaders, NetError> {
+        let refused = |why| Err(NetError::protocol(Step::Url, why));
+        if !given.is_empty() && !private_wire(url, proxy, "ws", "wss") {
+            return refused("credential headers go only over TLS, or directly to this machine");
+        }
+        let mut headers: Vec<(HeaderName, Secret)> = Vec::with_capacity(given.len());
+        for (name, value) in given {
+            let Ok(name) = checked_name(StreamId(0), name, headers.iter().map(|(n, _)| n)) else {
+                return refused("a header the handshake sets itself, named twice, or no header");
+            };
+            if !sendable(&value) {
+                return refused("a header's value is empty, or not one a header can carry");
+            }
+            headers.push((name, value));
         }
         Ok(HandshakeHeaders { headers })
     }
@@ -328,6 +357,41 @@ mod tests {
         // An endpoint naming no header sends no credential, whatever its scheme.
         let none = fixed(&at("ws://toy.invalid/", &[]), &Secrets::new(), &DIRECT);
         assert!(none.is_ok());
+    }
+
+    #[test]
+    fn headers_a_caller_gives_keep_the_rules_of_a_session_s() {
+        let socks = ProxyConfig::Socks5 {
+            host: "127.0.0.1".into(),
+            port: 1080,
+        };
+        let one = |name, value: &str| vec![(name, Secret::new(value.to_owned()))];
+        let twice = || {
+            let mut both = one("Cookie", &value());
+            both.extend(one("cookie", &value()));
+            both
+        };
+        let (tls, stub) = ("wss://toy.invalid/", "ws://127.0.0.1:9/");
+        for (url, headers, proxy) in [
+            ("ws://toy.invalid/", one("Cookie", &value()), &DIRECT),
+            (stub, one("Cookie", &value()), &socks),
+            (tls, one("Host", &value()), &DIRECT),
+            (tls, one("Sec-WebSocket-Key", &value()), &DIRECT),
+            (tls, one("Bad Name", &value()), &DIRECT),
+            (tls, twice(), &DIRECT),
+            (tls, one("Cookie", ""), &DIRECT),
+            (tls, one("Cookie", &format!("{}\r\n", value())), &DIRECT),
+        ] {
+            let err = HandshakeHeaders::given(url, headers, proxy).unwrap_err();
+            assert_eq!(err.step(), Step::Url);
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains(&value()), "{shown}");
+        }
+        for (url, proxy) in [(tls, &DIRECT), (tls, &socks), (stub, &DIRECT)] {
+            let headers = HandshakeHeaders::given(url, one("Cookie", &value()), proxy).unwrap();
+            assert_eq!(format!("{headers:?}"), "[cookie: <redacted>]");
+        }
+        assert!(HandshakeHeaders::given("ws://toy.invalid/", Vec::new(), &DIRECT).is_ok());
     }
 
     #[test]

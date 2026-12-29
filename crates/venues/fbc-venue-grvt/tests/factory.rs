@@ -3,7 +3,7 @@
 //! feeds, its matching values and its rate limits as GRVT documents them; every
 //! configuration key required with no default and checked; and one connection planned to `/ws/full`
 //! until the streams pass the 150 GRVT allows, every subscription checked first. And order entry, which
-//! opens by its mode alone and only where every origin is a loopback host's.
+//! opens by its mode alone, and only on the origins that mode may run on (decisions 0194 and 0200).
 
 mod common;
 mod orders;
@@ -24,7 +24,7 @@ use fbc_core::{
 };
 use fbc_venue_grvt::{
     Grvt, KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_EXEC_MODE, KEY_REST_TIMEOUT,
-    KEY_RESUBSCRIBE_WAIT, KEY_TRADE_WS_URL, auth, exec,
+    KEY_RESUBSCRIBE_WAIT, KEY_TRADE_WS_URL, MODE_PRODUCTION_PROBE, auth, exec,
 };
 
 use common::{
@@ -208,7 +208,7 @@ fn order_entry_opens_by_its_mode() {
     }
 }
 
-/// No order goes to GRVT, its production and its testnet included (decision 0194 item 9).
+/// Under `orders` no order goes to GRVT, its production and its testnet included (decision 0194 item 9).
 #[test]
 fn every_origin_but_a_loopback_one_is_refused_by_its_key() {
     let keys = [
@@ -259,6 +259,117 @@ fn every_origin_but_a_loopback_one_is_refused_by_its_key() {
     }
 }
 
+/// GRVT's production as [`MODE_PRODUCTION_PROBE`] opens it.
+fn production() -> VenueConfig {
+    let mut cfg = wire::config();
+    for (key, value) in [
+        (KEY_EXEC_MODE, MODE_PRODUCTION_PROBE),
+        (KEY_DATA_REST_URL, "https://market-data.grvt.io"),
+        (KEY_DATA_WS_URL, "wss://market-data.grvt.io"),
+        (auth::EDGE_URL, "https://edge.grvt.io"),
+        (KEY_TRADE_WS_URL, "wss://trades.grvt.io"),
+    ] {
+        cfg.insert(key, value);
+    }
+    cfg
+}
+
+/// Decision 0200 item 1: GRVT's four production origins as they are written, or four of this machine's.
+/// Everything else is refused by its key, and what order entry can do is the same as under `orders`.
+#[test]
+fn production_probe_is_grvts_production_or_this_machine_and_nothing_else() {
+    let orders = Grvt.caps(&wire::config()).unwrap();
+    let open = |cfg: &VenueConfig| {
+        assert_eq!(Grvt.caps(cfg), Ok(orders.clone()));
+        assert!(Grvt.exec_codec(cfg, wire::secrets()).unwrap().is_ok());
+        let [endpoint] = &Grvt.plan_exec(cfg).unwrap()[..] else {
+            panic!("one connection");
+        };
+        endpoint.url.as_str().to_owned()
+    };
+    assert_eq!(open(&production()), "wss://trades.grvt.io/ws/full");
+    let keys = [
+        (KEY_DATA_REST_URL, "https", "http", "market-data.grvt.io"),
+        (KEY_DATA_WS_URL, "wss", "ws", "market-data.grvt.io"),
+        (auth::EDGE_URL, "https", "http", "edge.grvt.io"),
+        (KEY_TRADE_WS_URL, "wss", "ws", "trades.grvt.io"),
+    ];
+    // Four of this machine's, by any of its names.
+    let mut local = production();
+    for ((key, secure, plain, _), (tls, host)) in keys.into_iter().zip([
+        (false, "127.0.0.1:1"),
+        (true, "localhost"),
+        (false, "[::1]:9000"),
+        (false, "127.0.0.2:2/"),
+    ]) {
+        let scheme = if tls { secure } else { plain };
+        local.insert(key, &format!("{scheme}://{host}"));
+    }
+    assert_eq!(open(&local), "ws://127.0.0.2:2/ws/full");
+
+    for (key, secure, plain, host) in keys {
+        let refused = |base: &VenueConfig, value: &str, named: &str| {
+            let mut cfg = base.clone();
+            cfg.insert(key, value);
+            let Err(err @ ConfigError::Invalid { key: refused, .. }) = Grvt.caps(&cfg) else {
+                panic!("{key} {value}: {:?}", Grvt.caps(&cfg));
+            };
+            assert_eq!(refused, named, "{value}");
+            all_refuse(&cfg, err);
+        };
+        // Its default port may be stated.
+        for same in [
+            format!("{secure}://{host}/"),
+            format!("{secure}://{host}:443"),
+        ] {
+            let mut cfg = production();
+            cfg.insert(key, &same);
+            open(&cfg);
+        }
+        for bad in [
+            format!("{plain}://{host}"),
+            format!("{secure}://{host}:8443"),
+            format!("{secure}://{host}:443:443"),
+            format!("{secure}://{host}:0443"),
+            format!("{secure}://{host}."),
+            format!("{secure}://{host}/ws"),
+            format!("{secure}://user@{host}"),
+            format!("{secure}://{}", host.to_uppercase()),
+            format!("{secure}://x{host}"),
+            format!("{secure}://x.{host}"),
+            format!("{secure}://{host}.example.com"),
+            format!("{secure}://{}", host.replace(".grvt", ".testnet.grvt")),
+            format!("{secure}://{}", host.replace(".grvt", ".staging.grvt")),
+            format!("{secure}://{}", host.replace(".grvt", "-grvt")),
+            format!("{secure}://grvt.io"),
+            format!("{secure}://10.0.0.1"),
+            format!("{} ", production().get(key).unwrap()),
+            String::new(),
+            host.to_owned(),
+        ] {
+            refused(&production(), &bad, key);
+        }
+        // Another of GRVT's own hosts is not this key's.
+        for (_, _, _, other) in keys.iter().filter(|(.., other)| *other != host) {
+            refused(&production(), &format!("{secure}://{other}"), key);
+        }
+        // One of this machine's among GRVT's, plain or over TLS.
+        refused(&production(), &format!("{plain}://127.0.0.1:1"), key);
+        refused(&production(), &format!("{secure}://localhost"), key);
+        // And one of GRVT's among this machine's: the others are then the ones that are not GRVT's.
+        let first = keys
+            .iter()
+            .map(|(key, ..)| *key)
+            .find(|other| *other != key);
+        refused(&local, &format!("{secure}://{host}"), first.unwrap());
+        let mut without = VenueConfig::new();
+        for (name, _) in wire::values().into_iter().filter(|(name, _)| *name != key) {
+            without.insert(name, production().get(name).unwrap());
+        }
+        all_refuse(&without, ConfigError::Missing(key));
+    }
+}
+
 /// `value` for `key` alone is refused by that key, and never shown.
 fn refused(key: &'static str, value: &str) {
     let mut cfg = wire::config();
@@ -283,9 +394,24 @@ fn all_refuse(cfg: &VenueConfig, err: ConfigError) {
 /// Any other mode opens nothing, and is not market data alone either.
 #[test]
 fn a_mode_not_known_is_refused_and_no_mode_leaves_order_entrys_keys_unread() {
-    for mode in ["", "Orders", "orders ", "production", "testnet", "record"] {
+    for mode in [
+        "",
+        "Orders",
+        "orders ",
+        "PRODUCTION",
+        "production_probe ",
+        "Production_probe",
+        "production-probe",
+        "testnet",
+        "record",
+    ] {
         refused(KEY_EXEC_MODE, mode);
     }
+    // A word the refusal itself uses.
+    let mut cfg = wire::config();
+    cfg.insert(KEY_EXEC_MODE, "production");
+    let refused = Grvt.caps(&cfg);
+    assert!(matches!(refused, Err(ConfigError::Invalid { key, .. }) if key == KEY_EXEC_MODE));
     let mut cfg = config();
     for key in [
         KEY_TRADE_WS_URL,

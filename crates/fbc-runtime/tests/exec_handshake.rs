@@ -38,7 +38,7 @@ use fbc_core::{
 use fbc_journal::{JournalWriter, RedactionKey, SinkConfig, journal_queue};
 use fbc_runtime::{
     Connector, ExecSession, ExecSessionConfig, ExecSessionError, IngestClock, Journal, Liveness,
-    MdSession, MdSessionConfig, ProxyConfig, RateLimiter, ReconnectPacing, SafetyReserve,
+    MdSession, MdSessionConfig, ProxyConfig, RateLimiter, ReconnectPacing, SafetyReserve, Step,
     WriteStall,
 };
 use log::{LevelFilter, Log, Metadata, Record};
@@ -313,6 +313,28 @@ async fn each_planned_endpoint_sends_the_header_on_its_first_connection_and_on_a
     assert_authed(&a_again, "the account stream's reconnect");
     // The codec was still handed the key: the runtime reads it, it does not take it.
     assert!(venue.codec_had_key.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_socket_the_caller_logged_in_itself_sends_the_headers_it_gives() {
+    let mut server = ScriptedWs::start().await;
+    let given = || vec![("Authorization", Secret::new(synthetic_key()))];
+    let url = server.url();
+    let ws = direct().websocket_logged_in(&url, given()).await.unwrap();
+    let upgrade = server.accept().await.upgrade().await;
+    assert_eq!(
+        upgrade.values("authorization"),
+        [synthetic_key().as_str()],
+        "{upgrade:?}"
+    );
+    drop(ws);
+    // Off this machine in the clear, nothing is opened: the refusal is the URL's.
+    let err = direct()
+        .websocket_logged_in("ws://toy.invalid/", given())
+        .await
+        .unwrap_err();
+    assert_eq!(err.step(), Step::Url);
+    assert!(!format!("{err} {err:?}").contains(&synthetic_key()));
 }
 
 #[tokio::test]

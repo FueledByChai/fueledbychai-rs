@@ -10,6 +10,7 @@ use std::convert::Infallible;
 use std::future::pending;
 use std::io;
 
+use fbc_core::Secret;
 use futures_util::FutureExt;
 use http_body_util::Empty;
 use hyper::client::conn::http1;
@@ -42,6 +43,21 @@ impl Connector {
     /// from the URL; user information in the URL is never sent.
     pub async fn websocket(&self, url: &str) -> Result<WebSocket, NetError> {
         self.websocket_with(url, &HandshakeHeaders::none()).await
+    }
+
+    /// [`websocket`](Connector::websocket), the upgrade request also carrying `headers`: for a
+    /// connection beside an order-entry session's that only reads, on a login of the caller's own.
+    /// Refused before anything connects, as a session's credential headers are (decisions 0116,
+    /// 0195), when the URL is not `wss://` nor `ws://` directly to this machine, or a header is one
+    /// no handshake can carry. No error names a header or a value, and none is kept once the call
+    /// returns.
+    pub async fn websocket_logged_in(
+        &self,
+        url: &str,
+        headers: Vec<(&'static str, Secret)>,
+    ) -> Result<WebSocket, NetError> {
+        let headers = HandshakeHeaders::given(url, headers, self.proxy())?;
+        self.websocket_with(url, &headers).await
     }
 
     /// [`websocket`](Connector::websocket), the upgrade request also carrying `headers`, an
