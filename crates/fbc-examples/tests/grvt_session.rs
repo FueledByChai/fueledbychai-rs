@@ -932,11 +932,16 @@ async fn an_answer_about_another_order_ends_none() {
     let venue = Venue::start(Knobs {
         cancels: Some((1, Goes::Ignored)),
         timer: Timer::Never,
-        answers_another: Some(1),
         ..Knobs::default()
     })
     .await;
-    let ran = go(&venue, None, "--timer-s 300").await;
+    let answer = async {
+        placed(&venue, 2).await;
+        // The session's 90 s and Stop's 30 s for its cancels are over: each order is read by its id.
+        tokio::time::sleep(Duration::from_secs(130)).await;
+        venue.state().answer_with_another();
+    };
+    let (ran, ()) = tokio::join!(go(&venue, None, "--timer-s 300"), answer);
     let owner = ran.owner();
     assert!(
         owner.contains("2 orders of the session's not seen to end"),
