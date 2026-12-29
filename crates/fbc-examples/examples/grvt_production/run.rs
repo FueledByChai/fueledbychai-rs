@@ -101,8 +101,6 @@ const HOLD: Duration = Duration::from_secs(5);
 const CLOSES: u32 = 3;
 /// How many client ids are minted before the first session: the eight buys and the closes.
 const IDS: u32 = 8 + CLOSES;
-/// How long GRVT's order snapshot may lag, as the adapter's caps declare it.
-const SNAPSHOT_LAG: Duration = Duration::from_secs(10);
 /// How far before the first order the histories are read from.
 const BEFORE_FIRST: Duration = Duration::from_secs(10);
 /// GRVT's reason for an order its timer cancelled.
@@ -898,7 +896,7 @@ impl<'a> Run<'a> {
             inventory: Some(Lots::ZERO),
             resting: Some(Lots::ZERO),
         };
-        let link = link(caps, &keys, &order_caps, wall())?;
+        let link = link(caps, &keys, &order_caps, opts.long_expiry, wall())?;
         Ok(Run {
             opts,
             lookup,
@@ -1376,7 +1374,13 @@ impl<'a> Run<'a> {
         let stops = keep.is_some();
         let next = match keep {
             Some(link) => link,
-            None => link(self.caps, &self.keys, &self.order_caps, (self.wall)())?,
+            None => link(
+                self.caps,
+                &self.keys,
+                &self.order_caps,
+                self.opts.long_expiry,
+                (self.wall)(),
+            )?,
         };
         let former = std::mem::replace(&mut self.link, next);
         self.links.push(former);
@@ -2915,7 +2919,13 @@ impl<'a> Run<'a> {
             did = self.cancel_on(link, &held).await;
         }
         if !given_up.is_empty() {
-            let fresh = link(self.caps, &self.keys, &self.order_caps, (self.wall)());
+            let fresh = link(
+                self.caps,
+                &self.keys,
+                &self.order_caps,
+                self.opts.long_expiry,
+                (self.wall)(),
+            );
             let on_it = match fresh {
                 Ok(fresh) => self.cancel_on(fresh, &given_up).await,
                 Err(why) => Err(why.into()),
@@ -3400,6 +3410,7 @@ fn link(
     caps: MarketCapsConfig,
     keys: &LeaseKeys,
     order_caps: &OrderCaps,
+    long_expiry: Duration,
     now: WallNs,
 ) -> Result<Rc<RefCell<Link>>, String> {
     let caps = PreTradeCaps::new()
@@ -3415,7 +3426,9 @@ fn link(
     let ledger =
         FillLedger::new(bounds, now).map_err(|e| in_words("the fill ledger", &format!("{e:?}")))?;
     let intent = RPC + Duration::from_secs(1);
-    let ladder = LadderConfig::new(intent, SNAPSHOT_LAG, Duration::from_secs(60), 2)
+    // Past every order's expiry and the codec's own look for one GRVT never had (decision 0201 item 2).
+    let settle = long_expiry + Duration::from_secs(60);
+    let ladder = LadderConfig::new(intent, settle, Duration::from_secs(60), 2)
         .map_err(|e| in_words("the Unknown ladder", &format!("{e:?}")))?;
     let link = Link::new(reg, ledger, order_caps.clone(), ladder);
     Ok(Rc::new(RefCell::new(link)))
