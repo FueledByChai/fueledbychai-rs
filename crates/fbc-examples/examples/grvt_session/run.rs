@@ -599,9 +599,14 @@ impl<'a> Run<'a> {
     async fn compare(&mut self, session: &mut Session) {
         // A fill heard while it is read asks for the next one sooner.
         session.check_at = Instant::now() + CHECK;
-        let before = session.inventory();
+        let (before, second) = (session.inventory(), session.watch.is_some());
         let read = self.reader.positions().await;
         self.absorb(session);
+        if session.watch.is_some() && !second {
+            // A resync disagreed meanwhile. This reading was asked for before that, so it is not the second
+            // one, which stays due.
+            return;
+        }
         let after = session.inventory();
         let venue = match read {
             Ok(rows) => self.on_market(&rows),

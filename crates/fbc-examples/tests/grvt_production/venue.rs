@@ -162,6 +162,8 @@ pub struct Knobs {
     /// Once this many places came, the list of positions is wrong on the market, for so many readings of the
     /// reading socket, the first to open.
     pub misstates: Option<(usize, usize)>,
+    /// The reading socket's next list of positions is answered so late.
+    pub slow_positions: Option<Duration>,
     /// Answers and frames have members no page names.
     pub added_members: bool,
 }
@@ -206,6 +208,7 @@ impl Default for Knobs {
             pending: false,
             held_in_session: false,
             misstates: None,
+            slow_positions: None,
             added_members: false,
         }
     }
@@ -374,6 +377,35 @@ impl Model {
     /// Cancels every order that rests, as another client of the account's does.
     pub fn cancel_by_hand(&mut self) {
         self.end("CLIENT_CANCEL", |_| true);
+    }
+
+    /// Trades the first order that rests, whole.
+    pub fn fill_first(&mut self) {
+        let vid = self.books.open[0]["order_id"].as_str().expect("an id");
+        self.trades
+            .push((Instant::now(), vid.to_owned(), Decimal::ONE));
+    }
+
+    /// An order on another market, not the run's, that a snapshot alone shows: open, or long over.
+    pub fn holds_elsewhere(&mut self, open: bool) {
+        let mut order = stranger();
+        order["legs"][0]["instrument"] = "ETH_USDT_Perp".into();
+        if open {
+            self.knobs.stranger = Some(usize::MAX);
+            self.books.open.push(order);
+        } else {
+            order["state"]["status"] = "CANCELLED".into();
+            self.books.ended.push(order);
+        }
+        self.changed();
+    }
+
+    /// Tells of a trade on another market, not the run's.
+    pub fn tell_trade_elsewhere(&mut self) {
+        let mut row = past().1;
+        row["trade_id"] = "209362-1".into();
+        row["instrument"] = "ETH_USDT_Perp".into();
+        self.tell(1, &row);
     }
 
     /// Tells of an order on another market, not the run's: open, or over.
@@ -731,6 +763,14 @@ impl Model {
                 answer["result"]["num_snapshots"] = json!([self.snapshot(conn, stream)]);
                 answer["result"]["first_sequence_number"] = json!(["1"]);
                 Some(answer)
+            }
+            "v1/positions" if conn == 0 && self.knobs.slow_positions.is_some() => {
+                let after = self.knobs.slow_positions.take().expect("the knob");
+                if let Some(mut answer) = self.answer(conn, frame)? {
+                    answer["id"] = frame["id"].clone();
+                    self.due.push((Instant::now() + after, conn, answer));
+                }
+                return Ok(None);
             }
             "v1/create_order" => {
                 let answer = self.place(frame);

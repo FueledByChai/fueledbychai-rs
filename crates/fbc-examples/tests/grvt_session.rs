@@ -126,13 +126,16 @@ impl Ran {
 /// run: no secret and no number of the owner's in what it writes, no order sent twice, and never more than one
 /// order a side.
 async fn go(venue: &Venue, press: Option<&'static str>, more: &str) -> Ran {
+    go_in(&Dir::new(), venue, press, more).await
+}
+
+async fn go_in(dir: &Dir, venue: &Venue, press: Option<&'static str>, more: &str) -> Ran {
     let (http, ws) = (venue.stub.http_url(""), venue.stub.ws_url(""));
     for origin in [&http, &ws] {
         let (_, host) = origin.split_once("://").expect("an origin");
         assert!(host.starts_with("127.0.0.1:"), "{origin}");
     }
-    let dir = Dir::new();
-    let opts = options(line(&dir, (&http, &ws), more));
+    let opts = options(line(dir, (&http, &ws), more));
     assert!(!opts.production());
     let (text, pressed) = (Rc::<RefCell<String>>::default(), Rc::new(Notify::new()));
     let out = Rc::new(RefCell::new(Terminal {
@@ -887,14 +890,24 @@ async fn another_hand_on_the_sub_account_stops_it() {
         ),
         (|m| m.tell_elsewhere(true), elsewhere),
         (|m| m.tell_elsewhere(false), elsewhere),
+        (Model::tell_trade_elsewhere, elsewhere),
+        (
+            // Told by the snapshot alone, as the reading socket opens again.
+            |m| {
+                m.holds_elsewhere(true);
+                m.lose(0);
+            },
+            elsewhere,
+        ),
     ] {
         let venue = Venue::start(Knobs::default()).await;
         let act = async {
             placed(&venue, 2).await;
             tokio::time::sleep(Duration::from_secs(10)).await;
             does(&mut venue.state());
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            assert_eq!(venue.state().resting(), 0, "it was Stopped by then");
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let others = usize::from(venue.state().strange());
+            assert_eq!(venue.state().resting(), others, "it was Stopped by then");
         };
         let (ran, ()) = tokio::join!(go(&venue, None, ""), act);
         ran.stopped_for(why);
@@ -947,4 +960,95 @@ async fn an_answer_about_another_order_ends_none() {
         owner.contains("2 orders of the session's not seen to end"),
         "{owner}"
     );
+}
+
+/// An order on another market that was over before the run is the sub-account's past.
+#[tokio::test(start_paused = true)]
+async fn an_order_long_over_on_another_market_is_the_past() {
+    let venue = Venue::start(Knobs::default()).await;
+    venue.state().holds_elsewhere(false);
+    let ran = go(&venue, None, "").await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    left_none(&venue, &ran);
+}
+
+/// A list of positions asked for before a resync disagreed, and answered after it, is not the second reading:
+/// it neither clears the first nor confirms it.
+#[tokio::test(start_paused = true)]
+async fn a_list_asked_for_before_a_resync_is_not_the_second_reading() {
+    // What that list shows: a flat market, or the position the resync shows.
+    for misstates in [None, Some((2, 1))] {
+        let venue = Venue::start(Knobs::default()).await;
+        let watch = async {
+            placed(&venue, 2).await;
+            {
+                let mut state = venue.state();
+                state.knobs.misstates = misstates;
+                state.knobs.slow_positions = Some(Duration::from_secs(4));
+            }
+            until(&venue, |state| state.knobs.slow_positions.is_none()).await;
+            {
+                let mut state = venue.state();
+                state.knobs.held_in_session = true;
+                state.lose(1);
+            }
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            assert_eq!(venue.state().places.len(), 2, "{misstates:?}");
+            placed(&venue, 4).await;
+        };
+        let (ran, ()) = tokio::join!(go(&venue, None, ""), watch);
+        assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+        left_none(&venue, &ran);
+    }
+}
+
+/// A fill heard while the positions are read has them read again soon, not a whole round later.
+#[tokio::test(start_paused = true)]
+async fn a_fill_during_a_reading_asks_for_the_next_one_soon() {
+    let venue = Venue::start(Knobs::default()).await;
+    let watch = async {
+        placed(&venue, 2).await;
+        venue.state().knobs.slow_positions = Some(Duration::from_secs(4));
+        until(&venue, |state| state.knobs.slow_positions.is_none()).await;
+        venue.state().fill_first();
+        let reads = venue.state().position_reads.len();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(venue.state().position_reads.len() > reads);
+    };
+    let (ran, ()) = tokio::join!(go(&venue, None, ""), watch);
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    left_none(&venue, &ran);
+}
+
+/// After a reconnect no cancel is answered: each time it begins again, the sweep has only the time left.
+#[tokio::test(start_paused = true)]
+async fn a_sweep_that_begins_again_has_no_new_time() {
+    let venue = Venue::start(Knobs {
+        loses: Some((1, 2)),
+        cancels: Some((1, Goes::Unanswered)),
+        ..Knobs::default()
+    })
+    .await;
+    let ran = go(&venue, None, "--duration-s 600").await;
+    ran.stopped_for("the orders of the connection before were not all seen to end in 30 s");
+    left_none(&venue, &ran);
+}
+
+/// A high-water mark that cannot be read opens no session, and the report does not hold its path.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_mark_opens_no_session_and_shows_no_path() {
+    let venue = Venue::start(Knobs::default()).await;
+    let dir = Dir::new();
+    let leases = dir.0.join("leases");
+    let mark = testnet::HighWater::at(&leases, fbc_core::Namespace::new(7));
+    std::fs::create_dir_all(&leases).expect("a directory");
+    mark.write(1).expect("a mark");
+    for file in std::fs::read_dir(&leases).expect("a directory") {
+        std::fs::write(file.expect("a file").path(), "no number").expect("written");
+    }
+    let ran = go_in(&dir, &venue, None, "").await;
+    ran.stopped_for("the client ids' mark could not be read");
+    let path = dir.0.display().to_string();
+    assert!(!ran.report.contains(&path), "{}", ran.report);
+    assert!(venue.state().refreshes.is_empty());
 }
