@@ -1534,8 +1534,9 @@ fn a_query_ends_an_order_only_when_it_shows_it_ended() {
     assert_eq!(wire.events(), [ExecEvent::QueryResult(nothing)]);
 }
 
-/// Applies the last resync told to `reg` with GRVT's snapshot declared `source`.
-fn resynced(books: &mut Books, events: &[ExecEvent], source: SnapshotSource) {
+/// Applies the last resync told to `reg` with GRVT's snapshot declared `source`, an absence counting
+/// `settle` after the order was sent.
+fn resynced(books: &mut Books, events: &[ExecEvent], source: SnapshotSource, settle: Duration) {
     let caps = fbc_core::OrderCaps {
         snapshot_source: source,
         ..exec::caps().order
@@ -1556,7 +1557,7 @@ fn resynced(books: &mut Books, events: &[ExecEvent], source: SnapshotSource) {
     }
     snapshot.requested_at = MonoNs(1_000 * SEC as u64);
     let sec = Duration::from_secs(1);
-    let ladder = LadderConfig::new(sec, sec, sec, 1).unwrap();
+    let ladder = LadderConfig::new(sec, settle, sec, 1).unwrap();
     books.ingest += 1;
     let key = OrderKey {
         venue: None,
@@ -1565,8 +1566,27 @@ fn resynced(books: &mut Books, events: &[ExecEvent], source: SnapshotSource) {
     books.reg.resync(&ladder, &caps, &snapshot, key).unwrap();
 }
 
+/// The place's deadline passes: `Unknown`, in the codec and in the registry.
+fn unanswered(wire: &mut Wire, books: &mut Books) {
+    wire.expire(1);
+    let events = wire.events();
+    let [ExecEvent::Outcome { outcome, .. }] = &events[..] else {
+        panic!("{events:?}");
+    };
+    let item = ItemRef {
+        idx: 0,
+        cid: Some(cid(0)),
+        vid: None,
+    };
+    let at = MonoNs(5 * SEC as u64);
+    let reg = &mut books.reg;
+    reg.on_outcome(cid(0), OrderOp::Place, &item, outcome, at)
+        .unwrap();
+    assert_eq!(books.state(), OrdState::Unknown);
+}
+
 /// GRVT's snapshot is declared trustworthy (decision 0201 item 2), so its silence on an order in doubt ends
-/// it. Were it not, the same resync would end nothing.
+/// it once the consumer's settle time has passed. Were it not, the same resync would end nothing.
 #[test]
 fn an_orders_absence_ends_it_only_in_a_trustworthy_resync() {
     for source in [SnapshotSource::Untrustworthy, SnapshotSource::Trustworthy] {
@@ -1575,27 +1595,12 @@ fn an_orders_absence_ends_it_only_in_a_trustworthy_resync() {
         wire.try_send(1, &VenueCommand::Place(order())).unwrap();
         let sent = WallNs(wire.wall);
         books.reg.placement_sent(cid(0), MonoNs(1), sent).unwrap();
-        wire.expire(1);
-        let events = wire.events();
-        let [ExecEvent::Outcome { outcome, .. }] = &events[..] else {
-            panic!("{events:?}");
-        };
-        let item = ItemRef {
-            idx: 0,
-            cid: Some(cid(0)),
-            vid: None,
-        };
-        let at = MonoNs(5 * SEC as u64);
-        books
-            .reg
-            .on_outcome(cid(0), OrderOp::Place, &item, outcome, at)
-            .unwrap();
-        assert_eq!(books.state(), OrdState::Unknown);
+        unanswered(&mut wire, &mut books);
         wire.advance(LAG);
         wire.again();
         let events = wire.events();
         assert_eq!(events.resyncs(), Some(1));
-        resynced(&mut books, &events, source);
+        resynced(&mut books, &events, source, Duration::from_secs(1));
         let ended = source == SnapshotSource::Trustworthy;
         assert_eq!(books.state().is_terminal(), ended, "{source:?}");
     }
@@ -1857,6 +1862,40 @@ fn an_order_grvt_never_received_is_ended_once_its_expiry_and_the_lag_are_past() 
     assert_eq!(wire.exec.orders().never_received(), 1);
     wire.idle(Duration::from_secs(600));
     assert!(wire.asked.is_empty());
+}
+
+/// Why an absence must never count on GRVT (decision 0201 item 2). The place is lost with its connection,
+/// which comes back only well past the order's expiry. The new connection's resync misses the order before
+/// the codec has read that GRVT never had it, however long past the expiry a settle time reaches. One that
+/// never passes leaves the order to the codec, and it is let go.
+#[test]
+fn an_order_lost_with_its_connection_is_let_go_only_if_no_absence_counts() {
+    let past_expiry = EXPIRY + Duration::from_secs(60);
+    for (settle, let_go) in [(past_expiry, false), (Duration::MAX, true)] {
+        let mut wire = Wire::ready();
+        let mut books = Books::holding(order());
+        wire.try_send(1, &VenueCommand::Place(order())).unwrap();
+        let sent = WallNs(wire.wall);
+        books.reg.placement_sent(cid(0), MonoNs(1), sent).unwrap();
+        unanswered(&mut wire, &mut books);
+        wire.drop_connection();
+        wire.advance(EXPIRY + Duration::from_secs(120));
+        wire.again();
+        let events = wire.events();
+        assert_eq!(events.resyncs(), Some(1));
+        assert_eq!(wire.exec.orders().never_received(), 0);
+        let source = exec::caps().order.snapshot_source;
+        resynced(&mut books, &events, source, settle);
+        assert_eq!(books.state().is_terminal(), !let_go, "{settle:?}");
+
+        for _ in 0..3 {
+            wire.look();
+            books.apply(&mut wire);
+        }
+        assert_eq!(wire.exec.orders().never_received(), 1);
+        assert!(books.state().is_terminal());
+        assert_eq!(books.reg.held_unheard().is_empty(), let_go, "{settle:?}");
+    }
 }
 
 /// Any one of the reads that fails, is refused, is not whole or names the order leaves it as it is,

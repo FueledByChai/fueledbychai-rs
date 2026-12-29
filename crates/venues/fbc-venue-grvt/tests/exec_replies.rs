@@ -2907,12 +2907,11 @@ fn never_received_among_snapshots(ladder: &mut Ladder) -> (OrdState, Routed) {
     (before, ladder.applied(&event))
 }
 
-/// Why a consumer's settle time must outlast its orders' signed expiry (decision 0201 item 2). With a
-/// shorter one the order's absence from GRVT's trusted lists ends it `Lost` first, which keeps what it may
+/// Why no absence may end an order on GRVT (decision 0201 item 2). Where one counts, the order's absence from GRVT's trusted lists ends it `Lost` first, which keeps what it may
 /// have filled on the inventory cap until a read shows it ended (decision 0187). No read ever shows an
 /// order GRVT never received, and the codec's word on it then comes too late to release it.
 #[test]
-fn an_absence_that_counts_before_the_expiry_holds_a_never_received_order_for_ever() {
+fn an_absence_that_counts_holds_a_never_received_order_for_ever() {
     let mut ladder = Ladder::capped(20, &a_minute(), market_caps("10", "0.25"));
     let (before, routed) = never_received_among_snapshots(&mut ladder);
     assert_eq!(before, OrdState::Terminal(TerminalKind::Lost));
@@ -2922,11 +2921,11 @@ fn an_absence_that_counts_before_the_expiry_holds_a_never_received_order_for_eve
     assert!(ladder.room().is_err());
 }
 
-/// With a settle time past the expiry the codec's word comes first, and the order's room is free again.
+/// With a settle time that never passes the codec's word ends it, and the order's room is free again.
 #[test]
-fn a_settle_time_past_the_expiry_lets_a_never_received_order_go() {
+fn a_settle_time_that_never_passes_lets_a_never_received_order_go() {
     let mut ladder = Ladder::capped(20, &a_minute(), market_caps("10", "0.25"));
-    ladder.settle = Duration::from_secs(120);
+    ladder.settle = Duration::MAX;
     let (before, routed) = never_received_among_snapshots(&mut ladder);
     assert_eq!(before, OrdState::Unknown);
     assert_eq!(routed, Routed::Ours(cid(0), Applied::Advanced));
@@ -2936,19 +2935,19 @@ fn a_settle_time_past_the_expiry_lets_a_never_received_order_go() {
 }
 
 /// The same of a reduce-only order that would have closed the whole position: held for ever, it keeps the
-/// owner's Flatten from sending another. With the longer settle time the position can be closed.
+/// owner's Flatten from sending another. Where no absence counts the position can be closed.
 #[test]
-fn a_never_received_close_blocks_the_next_one_unless_the_settle_time_outlasts_it() {
+fn a_never_received_close_blocks_the_next_one_where_an_absence_counts() {
     let close = |n| NewOrder {
         cid: cid(n),
         side: Side::Sell,
         reduce_only: true,
         ..ioc()
     };
-    for (settle, closes) in [(1, false), (120, true)] {
+    for (settle, closes) in [(Duration::from_secs(1), false), (Duration::MAX, true)] {
         let long = SignedLots(order().qty.get());
         let mut ladder = Ladder::holding(long, close(0), 20, &a_minute(), market_caps("10", "10"));
-        ladder.settle = Duration::from_secs(settle);
+        ladder.settle = settle;
         never_received_among_snapshots(&mut ladder);
         ladder.reg.disarm(BTC);
         let symbol = common::specs().get(BTC).unwrap().venue_symbol.clone();
@@ -2958,7 +2957,7 @@ fn a_never_received_close_blocks_the_next_one_unless_the_settle_time_outlasts_it
             .flatten(BTC, fbc_oms::Leases::market(lease))
             .unwrap();
         let next = ladder.reg.place(close(1));
-        assert_eq!(next.is_ok(), closes, "{settle} s: {next:?}");
+        assert_eq!(next.is_ok(), closes, "{settle:?}: {next:?}");
         if !closes {
             let err = format!("{:?}", next.unwrap_err());
             assert!(err.contains("CrossesZero"), "{err}");
