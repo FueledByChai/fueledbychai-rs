@@ -159,6 +159,9 @@ pub struct Knobs {
     pub pending: bool,
     /// The list of positions shows one on the market to every connection but the reading one.
     pub held_in_session: bool,
+    /// Once this many places came, the list of positions is wrong on the market, for so many readings of the
+    /// reading socket, the first to open.
+    pub misstates: Option<(usize, usize)>,
     /// Answers and frames have members no page names.
     pub added_members: bool,
 }
@@ -202,6 +205,7 @@ impl Default for Knobs {
             answers_another: None,
             pending: false,
             held_in_session: false,
+            misstates: None,
             added_members: false,
         }
     }
@@ -233,6 +237,10 @@ pub struct Model {
     pub refreshes: Vec<Value>,
     /// How many places had come when an order taken for lost rested.
     pub placed_before_it: Option<usize>,
+    /// When a connection was shown the open orders, and how many; and when the reading socket, the first to
+    /// open, was shown the positions.
+    pub open_reads: Vec<(Instant, usize)>,
+    pub position_reads: Vec<Instant>,
     order_reads: usize,
     touch_reads: usize,
     follows: usize,
@@ -306,6 +314,8 @@ impl Model {
             cancels: Vec::new(),
             refreshes: Vec::new(),
             placed_before_it: None,
+            open_reads: Vec::new(),
+            position_reads: Vec::new(),
             order_reads: 0,
             touch_reads: 0,
             follows: 0,
@@ -349,6 +359,11 @@ impl Model {
     /// How many orders rest, and the position.
     pub fn resting(&self) -> usize {
         self.books.open.len()
+    }
+
+    /// When what GRVT holds last changed.
+    pub fn last_change(&self) -> Instant {
+        self.shown.last().expect("the first").0
     }
 
     pub fn position(&self) -> Decimal {
@@ -725,13 +740,25 @@ impl Model {
                         order
                     }));
                 }
+                self.open_reads.push((Instant::now(), rows.len()));
                 Some(result(rows.into()))
             }
             "v1/positions" => {
                 let mut rows = Vec::new();
-                if !self.listed().position.is_zero() {
+                let mut position = self.listed().position;
+                if conn == 0 {
+                    self.position_reads.push(Instant::now());
+                    let places = self.places.len();
+                    let misstates = self.knobs.misstates.as_mut();
+                    if let Some((_, left)) = misstates.filter(|(n, left)| places >= *n && *left > 0)
+                    {
+                        *left -= 1;
+                        position += dec("0.5");
+                    }
+                }
+                if !position.is_zero() {
                     let mut row = self.position_row();
-                    row["size"] = self.listed().position.normalize().to_string().into();
+                    row["size"] = position.normalize().to_string().into();
                     rows.push(row);
                 }
                 if self.knobs.held_in_session && conn != 0 {

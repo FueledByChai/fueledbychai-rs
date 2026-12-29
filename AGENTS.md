@@ -2394,6 +2394,24 @@ holds two of them for one pull request. The rules after the three roles bind all
     (`tests/grvt_production/venue.rs`; its account has a past, and its streams begin with snapshots), with a
     Stop from each step, and asserts that every origin is a
     loopback one.
+    And `examples/grvt_session/` (FBC-pwzb): one short supervised session on GRVT's production, or a loopback
+    stub, under the adapter's `orders` mode and the owner's own caps; a PLUMBING TEST, NOT A STRATEGY. Every
+    flag of the owner's is required and has no default, `--production` and `--sole-trader` among them, and it
+    prints the caps on the terminal alone (0113). `session.rs` is the order side on `fbc_live`'s link: one
+    post-only order a side `--away-bps` behind the touch, through the `ExecutionPlanner` by cancel and
+    replace, sized by `admit_side`; each of the link's notes read once, and whatever it does not expect Stops
+    the session; after each reconnect the sweep before any place; the Unknown ladder with a settle time that
+    never passes, its resyncs 10 s apart (0201). The account's past in a stream's snapshot is told from a
+    stranger's order by `Registry::not_ours_shown`. `run.rs` refuses a sub-account that is not empty or a size
+    a cap does not admit before any session, compares GRVT's position on `grvt_production`'s read-only socket
+    (`reads.rs` by path) with the fills' every 15 s and soon after a fill by `PositionWatch`, places nothing
+    from a first reading that disagrees and Stops on a second 10 s later, and at Stop, whatever came before
+    it, cancels, closes, then reads each order not seen to end by its id, the open orders and the position,
+    waits for the timer when one rests, and names for the owner what is left. It never closes a position. It
+    adds no credential code: its login is `src/auth_grvt.rs`, unchanged. `tests/grvt_session.rs` runs it whole
+    on `grvt_production`'s model, sharing `tests/grvt_production/common.rs` with its test. The two share
+    `src/grvt_samples.rs` (the origins, the wall clock, the lease labels, the ladder's numbers and its test,
+    and how an error is told by its names alone).
     They share `src/testnet.rs` (guard and wiring), `testnet_trade`, `testnet_quote` and
     `mainnet_smoke` `src/positions.rs` (`PositionCheck`, their own `GET /positions` read over
     `src/auth_rest.rs` after the first fill and at Stop, judged by fbc-live's `PositionWatch`, and

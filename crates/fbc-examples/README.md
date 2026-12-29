@@ -15,6 +15,7 @@ program's flags.
 | `qfex_preprod_probe` | QFEX PRE-PRODUCTION, or with `--production` QFEX PRODUCTION (decision 0143): stage one of decision 0132 item 7's probe (FBC-l931). It arms cancel-on-disconnect once per account and records what answers the arm, placing nothing; with `--hold-secs` it first holds one trade connection that never arms and records each server ping and close (decision 0146); with `--production --trades-by-order` it makes the read-only capture of decision 0164 item 5's per-order `get_user_trades` read that decision 0164 item 11 asks for (FBC-cz6w). See below. With `--production --place-stages`, the place stages (FBC-9sk2, decision 0148): each named account's drop test, then on each in turn a crossing post-only, a taker IOC whose fill is flattened, and stage three's pages at a page size of 1, its report answering decision 0132's list for each named account. |
 | `monaco_testnet` | Monaco's testnet, or with `--production` its production with real money at the pair's smallest size (decision 0193): a fixed list of order-entry steps on one perpetual through fbc-oms, the account's lists compared with the stream after each, then Stop and a report of what Monaco did (FBC-hwz4). The dead-man timer it sets cancels EVERY order the account has on the market, one placed by hand included. See below. |
 | `grvt_production` | GRVT's PRODUCTION, real money, on a sub-account of its own: decision 0200's fixed list of order-entry steps on one perpetual through fbc-oms, each buy held to a fence of about twice GRVT's smallest order value, then Stop and a report of what GRVT did (FBC-o7bh). The timer it sets cancels EVERY order of the sub-account, one placed by hand included. See below. |
+| `grvt_session` | GRVT's PRODUCTION, real money, on a sub-account of its own: one short supervised session under your own caps, a plumbing test, not a strategy (FBC-pwzb). It keeps one post-only order a side a fixed distance behind the touch through fbc-oms's execution planner until `--duration-s`, Ctrl-C or anything it does not expect, then Stops and reads the sub-account. It never closes a position. The timer it sets cancels EVERY order of the sub-account, one placed by hand included. See below. |
 
 ## md_watch
 
@@ -1254,6 +1255,63 @@ short: it can take the timer's length and a few minutes. While a position is bei
 
 `tests/grvt_production.rs` runs every step, and a Stop from each, against a GRVT-shaped model on the
 conformance stub, on 127.0.0.1.
+
+## grvt_session
+
+One short supervised session on GRVT's PRODUCTION, with real money, under your own caps (FBC-pwzb). A
+plumbing test, not a strategy: one post-only order a side, `--away-bps` behind the touch, placed again when
+the touch has moved it `--requote-bps` from where it would be placed now. It has no testnet mode: any origin
+but GRVT's production ones or a loopback stub's is refused before anything connects.
+
+Everything `grvt_production` says of the sub-account, the API key, the environment and the timer holds here
+too: read "Before you run it" above. Run `grvt_production` first: it shows whether your sub-account takes
+this program's kind of order at all.
+
+```bash
+cargo run -p fbc-examples --example grvt_session -- --production --sole-trader --namespace <N> \
+  --symbol <NAME> --size <DEC> --resting-cap-usd <USD> --inventory-cap-usd <USD> \
+  --away-bps <BPS> --requote-bps <BPS> --timer-s <S> --duration-s <S> \
+  --evidence-dir <an absolute path, not there yet>
+```
+
+Each flag above is required and has no default; `--help` gives their bounds. The size is never changed: one
+that a cap or GRVT's smallest order value does not admit on both sides at the start opens no session.
+
+What it can cost: every fill, and the position fills leave, which moves with the market until you close it.
+**The program never closes a position.** Its orders are there to be filled: `--away-bps` decides how soon.
+A side whose fill would pass the inventory cap is not quoted, by the program and again by fbc-oms.
+
+What Stops it, beside `--duration-s` and Ctrl-C:
+
+- GRVT's position differs from the one the fills add up to, or cannot be read, and still so when read once
+  more 10 s later (decision 0201). Nothing is placed from the first such reading on. It is compared on a
+  second login and socket that only read, every 15 s and soon after each fill.
+- An order in doubt for a minute. It is asked about, and never sent again (decision 0005).
+- An open order, a fill or a position on another market that is not the session's, or an order of the
+  session's cancelled by anything else.
+- A refusal it does not expect. One for an order that would cross is placed again behind the next touch, and
+  one for the rate holds everything back for a while.
+- The session, the reading socket or the touch not back in 30 s. After a reconnect every order of the
+  connection before is cancelled before anything is placed.
+
+Stop turns the kill switch on, cancels every order of the session and waits until each ended, closes the
+session, then reads each order not seen to end by its id, the open orders and the position. An order that no
+cancel ended is left to the timer, which nothing sets any more. Stop can take the timer's length and a
+minute or two more, and Ctrl-C does not cut it short.
+
+After it:
+
+- Read the `OWNER` lines, which are under "Left for the owner" in the report too: a position that is left,
+  each order not seen to end, and what could not be read.
+- Look at the sub-account on GRVT's site, and wait `--timer-s` before you place an order there by hand.
+- If the program was killed, nothing names what it left. The timer runs out by itself, but look. An order
+  can rest no longer than `--duration-s` and twice `--timer-s` after it was placed.
+
+`report.md` holds no credential, id, size, price, cap or amount; your caps are on the terminal alone. The
+journal beside it holds account data, the sizes and prices of your orders included: keep that to yourself.
+A position that is flat and lists that agree say that the plumbing works, not that quoting on GRVT pays.
+
+`tests/grvt_session.rs` runs it whole against `grvt_production`'s model of GRVT, on 127.0.0.1.
 
 ## paradex_testnet_acceptance
 

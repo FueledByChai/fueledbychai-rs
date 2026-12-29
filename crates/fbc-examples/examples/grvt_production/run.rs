@@ -43,15 +43,13 @@ use fbc_journal::{
     SinkConfig, WriteRes, journal_queue,
 };
 use fbc_oms::{
-    CancelChoice, CodProbeRun, FillLedger, LadderConfig, LadderConfigError, LeaseKeys, Leases,
-    LedgerConfig, MarketCapsConfig, OrdState, OrderRecord, PermittedCommand, PreTradeCaps,
-    Registry, TerminalKind,
+    CancelChoice, CodProbeRun, FillLedger, LeaseKeys, Leases, LedgerConfig, MarketCapsConfig,
+    OrdState, OrderRecord, PermittedCommand, PreTradeCaps, Registry, TerminalKind,
 };
 use fbc_runtime::{
     Connector, DeadManAuthority, DeadManSettings, DrainBound, ExecControl, ExecOrders, ExecSession,
     ExecSessionConfig, HttpKeep, InFlight, IngestClock, Journal, Liveness, RandomNonces,
-    RateLimiter, ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds, SafetyReserve, WallClock,
-    WriteStall,
+    RateLimiter, ReconnectPacing, ReservedBound, ResyncDeadline, RpcIds, SafetyReserve, WriteStall,
 };
 use fbc_venue_grvt::auth::EDGE_URL;
 use fbc_venue_grvt::exec::{Ended, KEY_ORDER_EXPIRY, KEY_RPC_TIMEOUT, REASONS};
@@ -65,6 +63,10 @@ use tokio::time::Instant;
 use crate::args::Options;
 use crate::auth_grvt::{self, Ask, Door, Refused};
 use crate::grvt;
+use crate::grvt_samples::{
+    ACCOUNT, Lookup, RPC, VENUE, Wall, WallOf, in_words, ladder, millis, moved, plural, run_key,
+    whose,
+};
 use crate::link::{Link, LinkHandler, Note, shown};
 use crate::reads::{
     Barred, FillRow, Heard, LIST_PACE, Miss, ORDER_PACE, OrderRow, Reader, Same, Told, Touch, touch,
@@ -73,13 +75,8 @@ use crate::report::{Came, Report};
 use crate::sizes::{self, Room};
 use crate::testnet::{ACCT, HighWater, INST, Lines, Out, cap_lots, latest_resync};
 
-/// The venue's label in the lease files, and the account's: never an id of the account's.
-const VENUE: &str = "GRVT";
-const ACCOUNT: &str = "production";
 /// The journal's shard number.
 const SHARD: u16 = 0;
-/// How long an order request waits for its answer.
-const RPC: Duration = Duration::from_secs(5);
 /// How long a login, a session's opening, an order's event or a loss may take (0200 item 9).
 const PATIENCE: Duration = Duration::from_secs(30);
 /// How often an order waited for is read by its id, beside the stream.
@@ -115,19 +112,6 @@ const REFRESH: &str = "\"v1/cancel_on_disconnect\"";
 const OPEN_ORDERS: &str = "open orders";
 const POSITIONS: &str = "positions";
 const FILLS: &str = "fills";
-
-/// What the environment holds, by name.
-pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
-/// The wall clock: the system's when run, one the test moves under test.
-pub type Wall = Arc<dyn Fn() -> WallNs + Send + Sync>;
-
-struct WallOf(Wall);
-
-impl WallClock for WallOf {
-    fn now(&self) -> WallNs {
-        (self.0)()
-    }
-}
 
 /// One source of nonces for every session of the run, so that none is used twice across them.
 #[derive(Clone)]
@@ -170,34 +154,6 @@ impl From<&str> for Halt {
 }
 
 type Did<T = ()> = Result<T, Halt>;
-
-/// The names an error's `Debug` text begins with, such as `Capped, RestingCap`, and nothing that it holds: a
-/// cap, a size, a client id, a path.
-fn names(debug: &str) -> String {
-    let mut names = Vec::new();
-    let mut rest = debug;
-    loop {
-        let end = rest.find(|c: char| !c.is_ascii_alphabetic());
-        let (name, after) = rest.split_at(end.unwrap_or(rest.len()));
-        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
-            break;
-        }
-        names.push(name);
-        let Some(within) = after.strip_prefix('(') else {
-            break;
-        };
-        rest = within;
-    }
-    names.join(", ")
-}
-
-/// `what` went wrong, with the names of `debug` alone.
-fn in_words(what: &str, debug: &str) -> String {
-    match names(debug) {
-        names if names.is_empty() => what.to_owned(),
-        names => format!("{what} ({names})"),
-    }
-}
 
 /// What GRVT's reason for an order's end, or for its refusal, says of who ended it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -760,26 +716,6 @@ struct Run<'a> {
     timers: Vec<Value>,
 }
 
-fn millis(of: Duration) -> String {
-    format!("{}ms", of.as_millis())
-}
-
-/// This run's journal key: 32 bytes from the operating system's random source, never written.
-fn run_key() -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let mut key = vec![0u8; 32];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut key))
-        .map_err(|e| format!("no journal key from /dev/urandom: {e}"))?;
-    Ok(key)
-}
-
-/// `px` moved by `bps` of itself, up or down.
-fn moved(px: Ticks, bps: u32, up: bool) -> Ticks {
-    let by = px.0 / 10_000 * i64::from(bps) + px.0 % 10_000 * i64::from(bps) / 10_000;
-    Ticks(if up { px.0 + by } else { px.0 - by })
-}
-
 /// A reason of GRVT's as it may be shown: a word of its list, never free text.
 fn word(reason: &str) -> String {
     let plain = |b: u8| b.is_ascii_uppercase() || b == b'_';
@@ -788,10 +724,6 @@ fn word(reason: &str) -> String {
     } else {
         "a reason that is no word of GRVT's list".to_owned()
     }
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
 }
 
 impl<'a> Run<'a> {
@@ -849,7 +781,7 @@ impl<'a> Run<'a> {
         });
         report.line(format_args!(
             "THE MONEY IS REAL: {}, {}",
-            whose(opts),
+            whose(&opts.trade),
             opts.symbol
         ));
         report.line(format_args!(
@@ -3243,7 +3175,7 @@ impl<'a> Run<'a> {
         let mut head = vec![
             format!(
                 "network: {}, under the adapter's production_probe (decision 0200); each session on a declared probe's registry, on the position GRVT's own list gave",
-                whose(self.opts)
+                whose(&self.opts.trade)
             ),
             format!("market: {}", self.opts.symbol),
             format!(
@@ -3325,7 +3257,7 @@ impl<'a> Run<'a> {
         });
         json!({
             "program": "grvt_production",
-            "network": whose(self.opts),
+            "network": whose(&self.opts.trade),
             "market": self.opts.symbol,
             "ok": ok,
             "ended_early": self.report.early,
@@ -3381,17 +3313,6 @@ fn told(outcome: &SubmitOutcome) -> String {
     }
 }
 
-/// Whose the origins are: the adapter admitted them, so they are GRVT's production ones or this machine's.
-pub(crate) fn whose(opts: &Options) -> &'static str {
-    let host = opts.trade.split_once("://").map_or("", |(_, rest)| rest);
-    let local = ["localhost", "127.", "[::1]"];
-    if local.iter().any(|name| host.starts_with(name)) {
-        "a loopback test stub, not GRVT"
-    } else {
-        "GRVT's PRODUCTION, real money"
-    }
-}
-
 /// A registry declared a probe's place stages on this one market, which never arms any other seed (0148,
 /// 0200 item 4), its ledger and its link.
 fn link(
@@ -3417,23 +3338,9 @@ fn link(
     Ok(Rc::new(RefCell::new(link)))
 }
 
-/// The Unknown ladder's numbers. Its settle time never passes, so no order ends because a list of GRVT's
-/// leaves it out (decision 0201 item 2).
-fn ladder() -> Result<LadderConfig, LadderConfigError> {
-    let secs = Duration::from_secs;
-    LadderConfig::new(RPC + secs(1), Duration::MAX, secs(60), 2)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Decision 0201 item 2: on what the adapter declares, no absence ever counts.
-    #[test]
-    fn no_absence_ends_an_order() {
-        let caps = fbc_venue_grvt::exec::caps().order;
-        assert_eq!(ladder().unwrap().absence_settle(&caps), Duration::MAX);
-    }
 
     /// 0200 item 8, at each side of the timer's time: an end known before it, or that may have come before it,
     /// never counts as the timer's.
@@ -3525,32 +3432,6 @@ mod tests {
         assert_eq!(of(Some("0xb"), [perhaps, yes, perhaps]), Whose::Ours(1));
         assert_eq!(of(Some("0xb"), [no, perhaps, perhaps]), Whose::Unsure);
         assert_eq!(of(Some("0xb"), [no, no, no]), Whose::Other);
-    }
-
-    /// Every error of the registry's by its names alone, whatever it holds.
-    #[test]
-    fn an_error_is_told_by_its_names_and_no_value() {
-        let resting = fbc_oms::CapRefusal::RestingCap {
-            side: Side::Buy,
-            inst: INST,
-            resting: Lots::new(918),
-            cap: Lots::new(645).expect("a size"),
-        };
-        for (e, names) in [
-            (
-                format!("{:?}", fbc_oms::OmsError::Capped(resting)),
-                "Capped, RestingCap",
-            ),
-            (
-                "DuplicateCid(ClientOrderId(918273645))".to_owned(),
-                "DuplicateCid, ClientOrderId",
-            ),
-            ("Io { path: \"/a/b\" }".to_owned(), "Io"),
-        ] {
-            assert_eq!(in_words("refused", &e), format!("refused ({names})"));
-        }
-        assert_eq!(in_words("refused", "/a/b/mark: denied"), "refused");
-        assert_eq!(in_words("refused", ""), "refused");
     }
 
     /// What GRVT's reasons say, each by the adapter's table.
