@@ -222,7 +222,7 @@ struct Books {
 }
 
 pub struct Model {
-    knobs: Knobs,
+    pub knobs: Knobs,
     began: Instant,
     books: Books,
     /// What the lists showed, and since when.
@@ -359,6 +359,31 @@ impl Model {
     /// How many orders rest, and the position.
     pub fn resting(&self) -> usize {
         self.books.open.len()
+    }
+
+    /// Ends the connection numbered so, from 0.
+    pub fn lose(&mut self, conn: usize) {
+        self.closing.push(conn);
+    }
+
+    /// Cancels every order that rests, as another client of the account's does.
+    pub fn cancel_by_hand(&mut self) {
+        self.end("CLIENT_CANCEL", |_| true);
+    }
+
+    /// Tells of an order on another market, not the run's: open, or over.
+    pub fn tell_elsewhere(&mut self, open: bool) {
+        let mut order = stranger();
+        order["legs"][0]["instrument"] = "ETH_USDT_Perp".into();
+        order["state"]["status"] = if open { "OPEN" } else { "CANCELLED" }.into();
+        self.tell(0, &order);
+    }
+
+    /// Tells of a position on the market that no fill made and no list shows.
+    pub fn tell_position(&mut self, size: &str) {
+        let mut row = self.position_row();
+        row["size"] = size.into();
+        self.tell(2, &row);
     }
 
     /// When what GRVT holds last changed.
@@ -523,7 +548,7 @@ impl Model {
         self.tell(2, &position);
     }
 
-    fn move_touch(&mut self, by: Decimal) {
+    pub fn move_touch(&mut self, by: Decimal) {
         let bid = (self.touch.0 * by).round_dp(0);
         self.touch = (bid, bid + dec("0.2"));
     }

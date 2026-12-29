@@ -53,7 +53,7 @@ use auth_grvt::{KEY_VAR, SIGNING_VAR, SUB_VAR};
 use common::{Dir, Terminal, client_id, environment, journal_is_clean, no_secret, without_times};
 use rust_decimal::Decimal;
 use tokio::sync::Notify;
-use venue::{Goes, Knobs, Login, Place, Timer, Venue, dec};
+use venue::{Goes, Knobs, Login, Model, Place, Timer, Venue, dec};
 
 /// The flags of a run, but for its directories and its origins.
 const FLAGS: &str = "--production --sole-trader --namespace 7 --symbol BTC_USDT_Perp --size 0.004 \
@@ -541,7 +541,15 @@ async fn an_order_in_doubt_stops_the_session_and_is_named() {
         ..Knobs::default()
     })
     .await;
-    let ran = go(&venue, None, "--duration-s 600 --timer-s 300").await;
+    let watch = async {
+        placed(&venue, 2).await;
+        tokio::time::sleep(Duration::from_secs(55)).await;
+        // Before it, the first two; then one every 10 s at the most.
+        let lists = venue.state().open_reads.len();
+        assert!((4..=8).contains(&lists), "{lists}");
+    };
+    let run = go(&venue, None, "--duration-s 600 --timer-s 300");
+    let (ran, ()) = tokio::join!(run, watch);
     ran.stopped_for("an order was in doubt for a minute");
     assert_eq!(venue.state().resting(), 0);
     assert!(
@@ -666,12 +674,22 @@ async fn what_it_does_not_expect_stops_it() {
             knobs(|k| k.logins = Some((2, Login::Status(451)))),
             "GRVT serves no one where this runs",
         ),
-        (knobs(|k| k.logins = Some((2, Login::Status(401)))), ""),
+        (
+            knobs(|k| k.logins = Some((2, Login::Status(401)))),
+            "GRVT refused the order-entry session's login",
+        ),
+        (
+            knobs(|k| k.logins = Some((2, Login::Status(503)))),
+            "the order-entry session was not connected for 30 s",
+        ),
         (
             knobs(|k| k.held_in_session = true),
             "the session's first reading does not show the market flat",
         ),
-        (knobs(|k| k.refreshes = Some((1, Goes::Refused(1002)))), ""),
+        (
+            knobs(|k| k.refreshes = Some((1, Goes::Refused(1002)))),
+            "the order-entry session was not connected for 30 s",
+        ),
     ] {
         let venue = Venue::start(knobs).await;
         let ran = go(&venue, None, "").await;
@@ -688,8 +706,240 @@ async fn a_place_refused_for_its_rate_waits() {
         ..Knobs::default()
     })
     .await;
-    let ran = go(&venue, None, "").await;
+    let watch = async {
+        placed(&venue, 2).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(venue.state().places.len(), 2);
+    };
+    let (ran, ()) = tokio::join!(go(&venue, None, ""), watch);
     assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
     left_none(&venue, &ran);
-    assert!(venue.state().places.len() >= 3);
+    assert_eq!(venue.state().places.len(), 3, "{}", ran.printed);
+}
+
+// -- what happens at its own time, beside the run
+
+/// Waits until `so` holds of the model.
+async fn until(venue: &Venue, so: impl Fn(&Model) -> bool) {
+    for _ in 0..6_000 {
+        if so(&venue.state()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("it never came");
+}
+
+async fn placed(venue: &Venue, places: usize) {
+    until(venue, |state| state.places.len() >= places).await;
+}
+
+/// The connection is lost while Stop's cancels wait for their answers: on the next one they are sent again.
+#[tokio::test(start_paused = true)]
+async fn a_connection_lost_during_stop_is_swept_again() {
+    let venue = Venue::start(Knobs {
+        cancels: Some((1, Goes::Unanswered)),
+        ..Knobs::default()
+    })
+    .await;
+    let lose = async {
+        until(&venue, |state| !state.cancels.is_empty()).await;
+        let mut state = venue.state();
+        state.knobs.cancels = None;
+        state.lose(1);
+    };
+    let (ran, ()) = tokio::join!(go(&venue, None, ""), lose);
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    left_none(&venue, &ran);
+    ran.says("the session connected 2 times");
+    assert!(!ran.printed.contains("WAITING"), "{}", ran.printed);
+}
+
+/// The same, and it does not come back: the run says so, and the timer cancels them.
+#[tokio::test(start_paused = true)]
+async fn a_connection_lost_for_good_during_stop_is_no_clean_end() {
+    let venue = Venue::start(Knobs {
+        cancels: Some((1, Goes::Unanswered)),
+        logins: Some((3, Login::Status(503))),
+        ..Knobs::default()
+    })
+    .await;
+    let lose = async {
+        until(&venue, |state| !state.cancels.is_empty()).await;
+        venue.state().lose(1);
+    };
+    let (ran, ()) = tokio::join!(go(&venue, None, ""), lose);
+    assert!(!ran.ok, "{}", ran.report);
+    ran.says("not every order was seen to end by its cancel");
+    assert!(!ran.report.contains("every order of the session was seen"));
+    left_none(&venue, &ran);
+}
+
+/// What Stops it is reported and fails the run, though Ctrl-C comes at the same moment.
+#[tokio::test(start_paused = true)]
+async fn a_reason_to_stop_is_not_lost_to_ctrl_c() {
+    let venue = Venue::start(Knobs {
+        misstates: Some((2, usize::MAX)),
+        ..Knobs::default()
+    })
+    .await;
+    let second = "add up to 0 lots\nNOTE GRVT's position reads";
+    let ran = go(&venue, Some(second), "").await;
+    ran.stopped_for("GRVT's position differs from the one the fills add up to");
+}
+
+/// From a first reading that disagrees nothing is placed, whatever the touch does, until one agrees.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_placed_while_a_reading_disagrees() {
+    let venue = Venue::start(Knobs {
+        misstates: Some((2, 1)),
+        ..Knobs::default()
+    })
+    .await;
+    let watch = async {
+        until(&venue, |state| state.knobs.misstates == Some((2, 0))).await;
+        venue.state().move_touch(dec("1.01"));
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(venue.state().places.len(), 2);
+        placed(&venue, 4).await;
+    };
+    let (ran, ()) = tokio::join!(go(&venue, None, ""), watch);
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    left_none(&venue, &ran);
+}
+
+/// The session's own reading after a reconnect disagrees: it counts as a first one, and holds the orders.
+#[tokio::test(start_paused = true)]
+async fn a_resync_that_disagrees_holds_the_orders() {
+    let venue = Venue::start(Knobs::default()).await;
+    let watch = async {
+        placed(&venue, 2).await;
+        {
+            let mut state = venue.state();
+            state.knobs.held_in_session = true;
+            state.lose(1);
+        }
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(venue.state().places.len(), 2);
+        placed(&venue, 4).await;
+    };
+    let (ran, ()) = tokio::join!(go(&venue, None, ""), watch);
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    assert!(ran.printed.contains("GRVT's position reads 250 lots"));
+    left_none(&venue, &ran);
+}
+
+/// GRVT's stream tells of a position that the fills do not make: nothing is placed, and 30 s of it Stop it.
+#[tokio::test(start_paused = true)]
+async fn a_streamed_position_the_fills_do_not_make_stops_it() {
+    let venue = Venue::start(Knobs::default()).await;
+    let tell = async {
+        placed(&venue, 2).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        venue.state().tell_position("0.5");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        venue.state().move_touch(dec("1.01"));
+    };
+    let (ran, ()) = tokio::join!(go(&venue, None, ""), tell);
+    ran.stopped_for("GRVT's order, fill and position streams did not agree for 30 s");
+    assert_eq!(venue.state().places.len(), 2, "{}", ran.printed);
+    left_none(&venue, &ran);
+}
+
+/// After a reconnect nothing is placed until every order of the connection before was seen to end.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_placed_before_the_last_connection_is_cleared() {
+    let venue = Venue::start(Knobs {
+        loses: Some((1, 2)),
+        // The first of the two is cancelled, the other is not.
+        cancels: Some((2, Goes::Ignored)),
+        ..Knobs::default()
+    })
+    .await;
+    let ran = go(&venue, None, "").await;
+    ran.stopped_for("the orders of the connection before were not all seen to end in 30 s");
+    assert_eq!(venue.state().places.len(), 2, "{}", ran.printed);
+    left_none(&venue, &ran);
+}
+
+/// A cancel that is never answered leaves its order in doubt, as a place does.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_cancel_is_a_doubt_too() {
+    let venue = Venue::start(Knobs {
+        moves: Some((2, dec("1.01"))),
+        cancels: Some((1, Goes::Unanswered)),
+        ..Knobs::default()
+    })
+    .await;
+    let ran = go(&venue, None, "--duration-s 600").await;
+    ran.stopped_for("an order was in doubt for a minute");
+    left_none(&venue, &ran);
+}
+
+/// Another client of the account's cancels the session's orders, or does something on another market.
+#[tokio::test(start_paused = true)]
+async fn another_hand_on_the_sub_account_stops_it() {
+    let elsewhere = "an order or a trade on another market is on the sub-account";
+    for (does, why) in [
+        (
+            Model::cancel_by_hand as fn(&mut Model),
+            "an order ended, and not by this program",
+        ),
+        (|m| m.tell_elsewhere(true), elsewhere),
+        (|m| m.tell_elsewhere(false), elsewhere),
+    ] {
+        let venue = Venue::start(Knobs::default()).await;
+        let act = async {
+            placed(&venue, 2).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            does(&mut venue.state());
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(venue.state().resting(), 0, "it was Stopped by then");
+        };
+        let (ran, ()) = tokio::join!(go(&venue, None, ""), act);
+        ran.stopped_for(why);
+        left_none(&venue, &ran);
+    }
+}
+
+/// The reading socket does not come back: nothing is placed meanwhile, and 30 s of it Stop the session.
+#[tokio::test(start_paused = true)]
+async fn a_reading_socket_lost_for_good_stops_it() {
+    let venue = Venue::start(Knobs {
+        logins: Some((3, Login::Status(503))),
+        ..Knobs::default()
+    })
+    .await;
+    let lose = async {
+        placed(&venue, 2).await;
+        venue.state().lose(0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        venue.state().move_touch(dec("1.01"));
+    };
+    let (ran, ()) = tokio::join!(go(&venue, None, ""), lose);
+    ran.stopped_for("the reading socket was lost, and not back in 30 s");
+    assert_eq!(venue.state().resting(), 0);
+    assert_eq!(venue.state().places.len(), 2, "{}", ran.printed);
+    assert!(
+        ran.owner()
+            .contains("whether an order is open is not known")
+    );
+}
+
+/// GRVT answers a reading of one order with another that is over: the one asked for is not taken for ended.
+#[tokio::test(start_paused = true)]
+async fn an_answer_about_another_order_ends_none() {
+    let venue = Venue::start(Knobs {
+        cancels: Some((1, Goes::Ignored)),
+        timer: Timer::Never,
+        answers_another: Some(1),
+        ..Knobs::default()
+    })
+    .await;
+    let ran = go(&venue, None, "--timer-s 300").await;
+    let owner = ran.owner();
+    assert!(
+        owner.contains("2 orders of the session's not seen to end"),
+        "{owner}"
+    );
 }

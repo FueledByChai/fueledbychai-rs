@@ -15,13 +15,13 @@ use fbc_core::{
     LoginRefusal, Lots, MarketLease, MonoNs, NotSentReason, OpKind, OrderCaps, Reject, RejectKind,
     Side, SignedLots, SubmitOutcome, Ticks, Tif, TradingStatus, VenueMode,
 };
-use fbc_live::positions::PositionWatch;
+use fbc_live::positions::{Next, PositionWatch, Reading, Verdict, resync_reading};
 use fbc_live::reconcile::{fills_behind, unreconciled};
 use fbc_live::sizing::{LeftOut, Market, SideQuote, UsdCaps, admit_side};
 use fbc_live::sweep::{RateHold, Sweep, SweepEnd, SweepState};
 use fbc_oms::{
-    Batching, DesiredBook, DesiredQuote, ExecutionPlanner, Leases, OrdState, PlanVenue, RateView,
-    ReduceFallback, Routed, TerminalKind,
+    Batching, DesiredBook, DesiredQuote, ExecutionPlanner, Leases, OrdState, PlanVenue,
+    PositionCheck, RateView, ReduceFallback, Routed, TerminalKind,
 };
 use fbc_runtime::{DrainBound, ExecControl, ExecOrders};
 use rust_decimal::Decimal;
@@ -44,6 +44,10 @@ const RESYNC_PACE: Duration = Duration::from_secs(10);
 /// How soon after a fill or a new connection the positions are compared.
 const SOON: Duration = Duration::from_secs(2);
 
+/// How long after a reading of the position that disagrees it is read once more.
+pub const REREAD: Duration = Duration::from_secs(10);
+/// The report's name for GRVT's list of positions.
+pub const POSITIONS: &str = "positions";
 const STRANGER: &str = "an order that is not the session's is on the sub-account";
 
 /// What is quoted, and under what.
@@ -171,6 +175,8 @@ pub struct Session {
     resynced: bool,
     sweep_due: bool,
     sweep: Option<(Sweep, Instant)>,
+    /// Whether it Stops: each sweep is then Stop's own, on whatever connection.
+    stopping: bool,
     hold: RateHold,
     /// The position GRVT's stream reported last on this connection.
     streamed: Option<SignedLots>,
@@ -231,6 +237,7 @@ impl Session {
             resynced: false,
             sweep_due: true,
             sweep: None,
+            stopping: false,
             hold: RateHold::new(RATE_HOLD).expect("not zero"),
             streamed: None,
             behind: Vec::new(),
@@ -311,7 +318,7 @@ impl Session {
     // -- what was heard
 
     /// Reads what the link noted since the last call.
-    pub fn absorb(&mut self, report: &Report) {
+    pub fn absorb(&mut self, report: &mut Report) {
         let (notes, failures) = {
             let mut link = self.link.borrow_mut();
             // An order in doubt is judged by its state, below.
@@ -345,16 +352,17 @@ impl Session {
         }
         let doubt = {
             let link = self.link.borrow();
+            // On the Unknown ladder: its place, or a cancel of it, was not answered.
             let unknown = |cid: &ClientOrderId| {
                 let order = link.registry().get(*cid);
-                order.is_some_and(|order| order.state() == OrdState::Unknown)
+                order.is_some_and(|order| order.unknown_since().is_some())
             };
             link.live_on(INST).iter().any(unknown)
         };
         self.doubt = doubt.then(|| self.doubt.unwrap_or_else(Instant::now));
     }
 
-    fn take(&mut self, note: Note, report: &Report) {
+    fn take(&mut self, note: Note, report: &mut Report) {
         match note {
             Note::Outcome {
                 rpc,
@@ -406,7 +414,13 @@ impl Session {
                 if !found.on_demand {
                     self.resynced = true;
                 }
-                // What it shows of the position is judged as any other reading is: it may lag.
+                let differs = |check: &PositionCheck| matches!(check, PositionCheck::Desync { inst, .. } if *inst == INST);
+                // A first reading that disagrees like any other. One already waiting is read again anyway.
+                if self.watch.is_none() && found.checks.iter().any(differs) {
+                    let (at, held) = (self.now(), self.inventory());
+                    let fills = self.fills as usize;
+                    self.judge(resync_reading(&found, INST, at, held, fills), report);
+                }
                 self.compare_soon();
             }
             Note::ResyncRefused(why) => {
@@ -487,11 +501,59 @@ impl Session {
         }
     }
 
+    /// Judges a reading of GRVT's position against the one the fills add up to: one that disagrees is read
+    /// once more [`REREAD`] later, and nothing is placed meanwhile.
+    pub fn judge(&mut self, reading: Reading, report: &mut Report) {
+        if !reading.agrees() {
+            // On the terminal alone.
+            let read = match &reading.venue {
+                Ok(lots) => format!("{} lots", lots.0),
+                Err(why) => format!("as nothing: {why}"),
+            };
+            report.line(format_args!(
+                "NOTE GRVT's position reads {read}, and the fills add up to {} lots",
+                reading.registry.0
+            ));
+        }
+        let mut watch = match self.watch.take() {
+            Some(watch) => watch,
+            None => PositionWatch::new(REREAD).expect("not zero"),
+        };
+        match watch.judge(reading) {
+            Next::ReadAgainAt(_) => {
+                self.check_at = Instant::now() + REREAD;
+                self.watch = Some(watch);
+            }
+            Next::Done(Verdict::Agrees(_)) => report.lag(POSITIONS, Some(Duration::ZERO)),
+            Next::Done(Verdict::Cleared(..)) => report.lag(POSITIONS, Some(REREAD)),
+            Next::Done(Verdict::Persists(_, last)) => {
+                report.missed(POSITIONS, REREAD);
+                self.stops(if last.venue.is_ok() {
+                    "GRVT's position differs from the one the fills add up to, and still did when read again \
+                     10 s later"
+                } else {
+                    "GRVT's position could not be read, nor 10 s later"
+                });
+            }
+        }
+    }
+
+    /// Something of another market was heard on the reading socket: nothing there is the session's.
+    pub fn elsewhere(&mut self) {
+        if !std::mem::replace(&mut self.stranger, true) {
+            self.stops("an order or a trade on another market is on the sub-account");
+        }
+    }
+
     fn answered(&mut self, cancel: bool, outcome: &SubmitOutcome, report: &Report) {
         match outcome {
             SubmitOutcome::Accepted { .. } => {}
             // The ladder asks about it, and it is never sent again.
-            SubmitOutcome::Unknown => report.line(format_args!("NOTE a request was not answered")),
+            SubmitOutcome::Unknown => {
+                report.line(format_args!("NOTE a request was not answered"));
+                // A sweep under way sends no such cancel again: it begins again.
+                self.sweep_due |= cancel && self.sweep.is_some();
+            }
             SubmitOutcome::NotSent(why) => self.not_sent(*why, report),
             SubmitOutcome::Rejected(reject) => self.refused(cancel, reject, report),
         }
@@ -569,20 +631,38 @@ impl Session {
     pub fn clear(&mut self) {
         if self.sweep_due && self.resynced {
             self.sweep_due = false;
-            self.begin_sweep(SweepEnd::BeforePlaces);
+            let end = if self.stopping {
+                SweepEnd::AtStop
+            } else {
+                SweepEnd::BeforePlaces
+            };
+            let mut link = self.link.borrow_mut();
+            let (sweep, _) = Sweep::start(&mut link, &self.orders, ACCT, INST, end);
+            // One that begins again has the time that is left.
+            let since = self
+                .sweep
+                .take()
+                .map_or_else(Instant::now, |(_, since)| since);
+            self.sweep = Some((sweep, since));
         }
         self.poll_sweep();
     }
 
-    /// Cancels every order of ours on the market; [`Session::poll_sweep`] sees it through.
-    pub fn begin_sweep(&mut self, end: SweepEnd) {
-        let mut link = self.link.borrow_mut();
-        let (sweep, _) = Sweep::start(&mut link, &self.orders, ACCT, INST, end);
-        self.sweep = Some((sweep, Instant::now()));
+    /// Turns the kill switch on; [`Session::clear`] then cancels every order of ours on the market, on the
+    /// connection there is or the next one.
+    pub fn kill(&mut self) {
+        self.link.borrow_mut().reg().kill(INST);
+        self.stopping = true;
+        self.sweep_due = true;
+        self.sweep = None;
     }
 
-    /// Whether no sweep is under way any more.
-    pub fn poll_sweep(&mut self) -> bool {
+    /// Whether every order of ours was seen to end, and no cancel waits for its answer.
+    pub fn cleared(&self) -> bool {
+        self.sweep.is_none() && self.live().is_empty()
+    }
+
+    fn poll_sweep(&mut self) {
         let now = self.now();
         let over = self.sweep.as_mut().is_none_or(|(sweep, _)| {
             let mut link = self.link.borrow_mut();
@@ -591,7 +671,6 @@ impl Session {
         if over {
             self.sweep = None;
         }
-        over
     }
 
     /// Whether orders may be placed or moved now: connected behind the timer, nothing of an earlier
