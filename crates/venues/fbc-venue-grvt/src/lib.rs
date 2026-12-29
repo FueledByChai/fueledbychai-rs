@@ -16,11 +16,11 @@
 //!   dead-man timer runs out. Its length is the consumer's, 2 s to 300 s; 90 s alone was seen to work.
 //! - A position GRVT states that differs from the consumer's, and still does at one more reading, is a
 //!   reason to Stop and place nothing after it.
-//! - The settle time given to fbc-oms's Unknown ladder must outlast every order's signed expiry
-//!   ([`exec::KEY_ORDER_EXPIRY`]) by a minute: 10 s for GRVT's lag, and the codec's reads. An order GRVT
-//!   never received is then ended once that expiry has passed (decision 0198). With a shorter settle time
-//!   its absence from GRVT's lists ends it first, as Lost, and its size stays on the inventory cap until a
-//!   restart. A lost closing order can then keep the position from being closed (decision 0187).
+//! - The settle time given to fbc-oms's Unknown ladder must be `Duration::MAX`, so that no order ends because
+//!   GRVT's lists leave it out. The codec reads each order in doubt by itself, and ends one GRVT never
+//!   received once its signed expiry has passed (decision 0198). An absence that counted could end that
+//!   order first, as Lost, and its size would stay on the inventory cap until a restart. A lost closing
+//!   order can then keep the position from being closed (decision 0187).
 //!
 //! What the factory does:
 //!

@@ -43,9 +43,9 @@ use fbc_journal::{
     SinkConfig, WriteRes, journal_queue,
 };
 use fbc_oms::{
-    CancelChoice, CodProbeRun, FillLedger, LadderConfig, LeaseKeys, Leases, LedgerConfig,
-    MarketCapsConfig, OrdState, OrderRecord, PermittedCommand, PreTradeCaps, Registry,
-    TerminalKind,
+    CancelChoice, CodProbeRun, FillLedger, LadderConfig, LadderConfigError, LeaseKeys, Leases,
+    LedgerConfig, MarketCapsConfig, OrdState, OrderRecord, PermittedCommand, PreTradeCaps,
+    Registry, TerminalKind,
 };
 use fbc_runtime::{
     Connector, DeadManAuthority, DeadManSettings, DrainBound, ExecControl, ExecOrders, ExecSession,
@@ -896,7 +896,7 @@ impl<'a> Run<'a> {
             inventory: Some(Lots::ZERO),
             resting: Some(Lots::ZERO),
         };
-        let link = link(caps, &keys, &order_caps, opts.long_expiry, wall())?;
+        let link = link(caps, &keys, &order_caps, wall())?;
         Ok(Run {
             opts,
             lookup,
@@ -1374,13 +1374,7 @@ impl<'a> Run<'a> {
         let stops = keep.is_some();
         let next = match keep {
             Some(link) => link,
-            None => link(
-                self.caps,
-                &self.keys,
-                &self.order_caps,
-                self.opts.long_expiry,
-                (self.wall)(),
-            )?,
+            None => link(self.caps, &self.keys, &self.order_caps, (self.wall)())?,
         };
         let former = std::mem::replace(&mut self.link, next);
         self.links.push(former);
@@ -2919,13 +2913,7 @@ impl<'a> Run<'a> {
             did = self.cancel_on(link, &held).await;
         }
         if !given_up.is_empty() {
-            let fresh = link(
-                self.caps,
-                &self.keys,
-                &self.order_caps,
-                self.opts.long_expiry,
-                (self.wall)(),
-            );
+            let fresh = link(self.caps, &self.keys, &self.order_caps, (self.wall)());
             let on_it = match fresh {
                 Ok(fresh) => self.cancel_on(fresh, &given_up).await,
                 Err(why) => Err(why.into()),
@@ -3410,7 +3398,6 @@ fn link(
     caps: MarketCapsConfig,
     keys: &LeaseKeys,
     order_caps: &OrderCaps,
-    long_expiry: Duration,
     now: WallNs,
 ) -> Result<Rc<RefCell<Link>>, String> {
     let caps = PreTradeCaps::new()
@@ -3425,18 +3412,28 @@ fn link(
     };
     let ledger =
         FillLedger::new(bounds, now).map_err(|e| in_words("the fill ledger", &format!("{e:?}")))?;
-    let intent = RPC + Duration::from_secs(1);
-    // Past every order's expiry and the codec's own look for one GRVT never had (decision 0201 item 2).
-    let settle = long_expiry + Duration::from_secs(60);
-    let ladder = LadderConfig::new(intent, settle, Duration::from_secs(60), 2)
-        .map_err(|e| in_words("the Unknown ladder", &format!("{e:?}")))?;
+    let ladder = ladder().map_err(|e| in_words("the Unknown ladder", &format!("{e:?}")))?;
     let link = Link::new(reg, ledger, order_caps.clone(), ladder);
     Ok(Rc::new(RefCell::new(link)))
+}
+
+/// The Unknown ladder's numbers. Its settle time never passes, so no order ends because a list of GRVT's
+/// leaves it out (decision 0201 item 2).
+fn ladder() -> Result<LadderConfig, LadderConfigError> {
+    let secs = Duration::from_secs;
+    LadderConfig::new(RPC + secs(1), Duration::MAX, secs(60), 2)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision 0201 item 2: on what the adapter declares, no absence ever counts.
+    #[test]
+    fn no_absence_ends_an_order() {
+        let caps = fbc_venue_grvt::exec::caps().order;
+        assert_eq!(ladder().unwrap().absence_settle(&caps), Duration::MAX);
+    }
 
     /// 0200 item 8, at each side of the timer's time: an end known before it, or that may have come before it,
     /// never counts as the timer's.
