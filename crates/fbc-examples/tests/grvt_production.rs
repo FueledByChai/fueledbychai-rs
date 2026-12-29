@@ -878,6 +878,26 @@ async fn an_early_end_hidden_by_a_lost_socket_is_not_the_timers() {
     }
 }
 
+/// The same, and the socket opened again is then told of the end as an event too, after the timer's time: the
+/// snapshot said it first, so when it ended is still not known.
+#[tokio::test(start_paused = true)]
+async fn an_event_after_a_snapshot_does_not_say_when_an_order_ended() {
+    let knobs = Knobs {
+        timer: Timer::Early(Duration::from_millis(200)),
+        loses_before_timer: Some(Duration::from_millis(250)),
+        repeats_end: Some(Duration::from_millis(500)),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, NO_FILL).await;
+    ended_in(&ran, "8-timer", "whether before its time was not seen");
+    assert_eq!(ran.evidence["timer_runs"][0]["fired"], false);
+    let orders = ran.evidence["orders"].as_array().expect("the orders");
+    let last = orders.last().expect("an order");
+    assert_eq!(last["end_known_by"], "its event", "{last}");
+    left_clean(&venue, &ran);
+}
+
 /// One that keeps its time is seen to, though the reading socket is lost just before.
 #[tokio::test(start_paused = true)]
 async fn a_timer_is_seen_to_fire_over_a_socket_opened_again() {
@@ -926,6 +946,225 @@ async fn client_ids_sent_as_numbers_are_not_taken_for_each_other() {
     ids.dedup();
     assert!(ids.len() < state.places.len(), "{ids:?}");
     drop(state);
+    left_clean(&venue, &ran);
+}
+
+/// The words for an order that may be the run's, as the steps end on it.
+const MAY_BE: &str = "an order that may be the run's is on the sub-account";
+
+/// An order taken for never had that rests after all, its client id sent as a number: it may be the run's, so
+/// the steps end with no order placed beside it, and Stop finds it by its id and cancels it.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_may_be_the_runs_ends_the_steps() {
+    // It comes in another step each time: beside an order that rests, and beside none.
+    for after in [45, 60, 75].map(Duration::from_secs) {
+        let knobs = Knobs {
+            numbers: true,
+            places: vec![(2, Place::Haunts(after))],
+            ..Knobs::default()
+        };
+        let venue = Venue::start(knobs).await;
+        let ran = go(&venue, None, NO_FILL).await;
+        assert!(!ran.ok, "{after:?}: {}", ran.printed);
+        assert!(ran.report.contains(MAY_BE), "{after:?}: {}", ran.report);
+        let placed = venue.state().places.len();
+        assert_eq!(
+            venue.state().placed_before_it,
+            Some(placed),
+            "{}",
+            ran.printed
+        );
+        left_clean(&venue, &ran);
+    }
+}
+
+/// An order GRVT refused and that rests, its client id sent as a number and GRVT finding it by no id: the
+/// program cannot tell that it is its own, and says so instead of all clear.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_may_be_the_runs_is_named_at_stop() {
+    let knobs = Knobs {
+        numbers: true,
+        hides: true,
+        places: vec![(1, Place::RefusedRests(2064))],
+        timer: Timer::Never,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, "--short-expiry-s 59").await;
+    assert!(!ran.ok, "{}", ran.printed);
+    assert_eq!(venue.state().places.len(), 1);
+    assert_eq!(venue.state().resting(), 1);
+    let owner = ran.owner();
+    assert!(
+        owner.contains("1 order on BTC_USDT_Perp may be the run's"),
+        "{owner}"
+    );
+    assert!(owner.contains("did not cancel it"), "{owner}");
+    for clear in [
+        "every order of the run was seen to end",
+        "every order of the run was cancelled",
+    ] {
+        assert!(!ran.report.contains(clear), "{clear}: {}", ran.report);
+    }
+    assert!(ran.printed.contains("OWNER GRVT's id"), "{}", ran.printed);
+}
+
+/// What the streams tell of an order under such a client id before its place is answered is that order's: it
+/// ends nothing, and its trade counts once the answer gives GRVT's id.
+#[tokio::test(start_paused = true)]
+async fn a_place_waiting_for_its_answer_explains_what_is_told_of_it() {
+    let late = Place::AnswersLate(Duration::from_secs(1));
+    let knobs = Knobs {
+        numbers: true,
+        places: (1..=8).map(|n| (n, late)).collect(),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, FILL).await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    assert!(!ran.printed.contains(MAY_BE), "{}", ran.printed);
+    ran.says(&[
+        ("6-fill", "a buy IOC filled whole"),
+        ("6-fill", ", 1 trade"),
+    ]);
+    for order in ran.evidence["orders"].as_array().expect("the orders") {
+        // One refused never gets an id of GRVT's.
+        if order["end_known_by"] == "the answer" {
+            continue;
+        }
+        let heard = order["event_ms"].as_u64().expect("an event");
+        assert!(heard < 1000, "heard of only after its answer: {order}");
+    }
+    left_clean(&venue, &ran);
+}
+
+/// A live trade that may be the run's by its client id, and is of no order the run waits for: the steps end,
+/// nothing is sent beside it, the position the run holds is left to the owner, and nothing says all clear.
+#[tokio::test(start_paused = true)]
+async fn a_trade_that_may_be_the_runs_ends_the_steps() {
+    for (at, flags) in [(3, NO_FILL), (5, FILL)] {
+        let knobs = Knobs {
+            numbers: true,
+            // GRVT never gives this one an id, so that the trade may be its.
+            places: vec![(2, Place::Vanishes)],
+            trades_beside: Some(at),
+            ..Knobs::default()
+        };
+        let venue = Venue::start(knobs).await;
+        let ran = go(&venue, None, flags).await;
+        assert!(!ran.ok, "{}", ran.printed);
+        assert_eq!(venue.state().places.len(), at, "{}", ran.printed);
+        assert_eq!(venue.state().resting(), 0);
+        assert!(ran.owner().contains("may be the run's"), "{}", ran.report);
+        if at == 3 {
+            assert!(ran.report.contains(MAY_BE), "{}", ran.report);
+        } else {
+            assert!(ran.owner().contains("position"), "{}", ran.report);
+        }
+        for clear in [
+            "every order of the run was seen to end",
+            "every order of the run was cancelled",
+        ] {
+            assert!(!ran.report.contains(clear), "{clear}: {}", ran.report);
+        }
+    }
+}
+
+/// A trade of someone else's told live ends the steps, though nothing is told of its order.
+#[tokio::test(start_paused = true)]
+async fn a_trade_that_is_not_the_runs_ends_the_steps() {
+    let knobs = Knobs {
+        trades_beside: Some(3),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, NO_FILL).await;
+    ended_in(&ran, "4-cancel", "an order that is not the run's");
+    assert!(
+        ran.owner()
+            .contains("1 order or trade on BTC_USDT_Perp is not the run's"),
+        "{}",
+        ran.report
+    );
+    assert_eq!(venue.state().places.len(), 3);
+    left_clean(&venue, &ran);
+}
+
+/// A reading by an order's id that is answered with another order says nothing of the one asked for.
+#[tokio::test(start_paused = true)]
+async fn a_reading_answered_with_another_order_is_none() {
+    let knobs = Knobs {
+        answers_another: Some(1),
+        silent_ends: true,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, NO_FILL).await;
+    // The first order is over by its expiry, not filled as the other was.
+    let first = &ran.evidence["orders"][0];
+    assert_eq!(first["end"], "EXPIRED", "{first}");
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    left_clean(&venue, &ran);
+}
+
+/// An order GRVT refused and then lists as not taken yet is not over: it is not said to be.
+#[tokio::test(start_paused = true)]
+async fn an_order_refused_and_listed_as_pending_is_not_over() {
+    let knobs = Knobs {
+        hides: true,
+        silent_ends: true,
+        pending: true,
+        places: vec![(1, Place::RefusedLists(2064))],
+        timer: Timer::Never,
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, "--short-expiry-s 59").await;
+    assert!(!ran.ok);
+    let shown = "GRVT showed the order of step 2-expiry open";
+    assert!(ran.report.contains(shown), "{}", ran.report);
+}
+
+/// A second buy beside one that rests is refused where every order is sent.
+#[tokio::test(start_paused = true)]
+async fn no_order_is_sent_beside_one_that_rests() {
+    run::TWICE.set(true);
+    let venue = Venue::start(Knobs::default()).await;
+    let ran = go(&venue, None, NO_FILL).await;
+    run::TWICE.set(false);
+    ended_in(
+        &ran,
+        "2-expiry",
+        "an earlier order of the run is open or in doubt",
+    );
+    assert_eq!(venue.state().places.len(), 1);
+    left_clean(&venue, &ran);
+}
+
+/// A reading socket opened again that GRVT does not let follow every stream is not taken for one: it is
+/// opened once more.
+#[tokio::test(start_paused = true)]
+async fn a_socket_that_follows_not_every_stream_is_opened_again() {
+    // Three for the reading socket and three for the session, then the second of the socket opened again.
+    let knobs = Knobs {
+        loses: Some((0, 1)),
+        refuses_follow: Some(8),
+        ..Knobs::default()
+    };
+    let venue = Venue::start(knobs).await;
+    let ran = go(&venue, None, NO_FILL).await;
+    assert!(ran.ok, "{}\n{}", ran.printed, ran.report);
+    for said in [
+        "did not reopen: the v1.fill stream",
+        "the reading socket was opened again",
+    ] {
+        assert_eq!(
+            ran.printed.matches(said).count(),
+            1,
+            "{said}\n{}",
+            ran.printed
+        );
+    }
     left_clean(&venue, &ran);
 }
 

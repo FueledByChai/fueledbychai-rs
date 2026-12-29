@@ -468,6 +468,34 @@ fn order_of<'a>(
     found
 }
 
+/// An order GRVT showed open, or a trade it told of, that may be the run's: its client id may have been
+/// rounded, and no order of the run is known by GRVT's id for it.
+#[derive(Default)]
+struct Maybe {
+    inst: String,
+    /// The run's orders whose client ids it may carry, by their place in the run's record.
+    may_be: BTreeSet<usize>,
+    /// Whether it was then told of as over with nothing traded, before it ended the steps: it leaves nothing.
+    gone: bool,
+    /// What GRVT told of it, for the run's order that it may turn out to be.
+    told: Vec<Heard>,
+}
+
+/// How many of `rows` the orders the run waits for leave unexplained. A row may be any order in `waits` it
+/// says `may_be` it, and an order is one row's alone. Ids that round to one number are all the same here, so
+/// that the first order that fits a row will do.
+fn unexplained<R, O>(
+    rows: impl Iterator<Item = R>,
+    mut waits: Vec<O>,
+    may_be: impl Fn(&R, &O) -> bool,
+) -> usize {
+    rows.filter(|row| {
+        let by = waits.iter().position(|order| may_be(row, order));
+        by.map(|by| waits.remove(by)).is_none()
+    })
+    .count()
+}
+
 /// Why no order may be placed now, if none may: another of the run's is `open` or in doubt, or, for a buy, the
 /// run Stops or holds a position, by its trades (`held`) or by the registry (`inventory`).
 fn kept_back(
@@ -631,6 +659,9 @@ thread_local! {
     /// Whether the registries hold a resting cap of one lot, which no order of a run fits under: a test's way
     /// to a refusal of theirs, since the caps are judged before every order is built.
     pub static ONE_LOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether each buy that rests is followed by another at once, which no step asks for: a test's way to
+    /// [`kept_back`] through [`Run::place`].
+    pub static TWICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs the program: refusals first, before anything connects, then the steps, Stop and the files. An error
@@ -713,6 +744,10 @@ struct Run<'a> {
     /// The orders and positions seen that are not the run's, by market.
     foreign_orders: BTreeMap<String, BTreeSet<String>>,
     foreign_positions: BTreeSet<String>,
+    /// Those that may be the run's, by GRVT's id for the order.
+    maybe: BTreeMap<String, Maybe>,
+    /// Whether one of them was ever there that no order the run waited for explained.
+    unsure: bool,
     /// Whether an order of the run's traded while no session was open.
     filled_alone: bool,
     /// How many reduce-only IOCs were sent.
@@ -904,6 +939,8 @@ impl<'a> Run<'a> {
             since: None,
             foreign_orders: BTreeMap::new(),
             foreign_positions: BTreeSet::new(),
+            maybe: BTreeMap::new(),
+            unsure: false,
             filled_alone: false,
             closes: 0,
             first: None,
@@ -944,6 +981,7 @@ impl<'a> Run<'a> {
                     .line(format_args!("NOTE on the reading socket: {why}")),
             }
         }
+        self.sort_out();
         let mut barred = Barred::default();
         for (_, failure) in self.link.borrow_mut().take_login_failures() {
             barred.region |= failure.class == LoginRefusal::Region;
@@ -976,8 +1014,7 @@ impl<'a> Run<'a> {
     fn note_row(&mut self, row: &OrderRow, at: Instant, seen: Seen) {
         match self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)) {
             Whose::Ours(i) => self.note_ours(i, row, at, seen),
-            // One of ours, by an id that does not say which. A reading by its own id tells.
-            Whose::Unsure => {}
+            Whose::Unsure => self.note_unsure(row, at, seen),
             // An order that was over before anyone looked is the account's past.
             Whose::Other if row.over() && matches!(seen, Seen::Snapshot | Seen::History) => {}
             Whose::Other => {
@@ -986,6 +1023,98 @@ impl<'a> Run<'a> {
                 others.insert(id);
             }
         }
+    }
+
+    /// Takes in a row of an order that may be the run's.
+    fn note_unsure(&mut self, row: &OrderRow, at: Instant, seen: Seen) {
+        let id = row.vid.as_deref().unwrap_or_default();
+        // Over with nothing traded, it leaves nothing at GRVT. One that ended the steps is still named.
+        let gone = row.over() && row.traded.is_zero() && !self.unsure;
+        if row.over() {
+            if let Some(kept) = self.maybe.get_mut(id) {
+                kept.gone |= gone;
+            }
+            if seen != Seen::Event {
+                // In a snapshot or a history it may be the account's past, and the position shows what it left.
+                return;
+            }
+        } else if !row.rests() && seen != Seen::List {
+            // Not taken yet, and GRVT may still refuse it: the next event tells, or the list of open orders.
+            return;
+        }
+        let told = match seen {
+            Seen::Event => Some(Told::Live),
+            Seen::Snapshot => Some(Told::Snapshot),
+            _ => None,
+        };
+        let told = told.map(|told| Heard::Order(row.clone(), at, told));
+        let known = self.maybe.contains_key(id);
+        self.may_be_ours(row.vid.as_deref(), &row.inst, |wire| row.is_of(wire), told);
+        if let Some(kept) = self.maybe.get_mut(id) {
+            if !known {
+                kept.gone = gone;
+            } else if !row.over() && seen != Seen::Snapshot {
+                // It is there after all. A snapshot does not say of when it is.
+                kept.gone = false;
+            }
+        }
+    }
+
+    /// Keeps an order that may be the run's, by GRVT's id for it, and what was `told` of it.
+    fn may_be_ours(
+        &mut self,
+        vid: Option<&str>,
+        inst: &str,
+        is_of: impl Fn(&str) -> Same,
+        told: Option<Heard>,
+    ) {
+        // GRVT has no id for it yet. While any order that it may be is not over, it is taken for that one's:
+        // the next row has an id.
+        let orders = self.orders.iter().enumerate();
+        let may_be = orders.filter(|(_, o)| is_of(&o.wire) == Same::Perhaps);
+        let may_be: BTreeSet<usize> = may_be.map(|(i, _)| i).collect();
+        if vid.is_none() && may_be.iter().any(|i| self.orders[*i].end.is_none()) {
+            return;
+        }
+        let kept = self.maybe.entry(vid.unwrap_or_default().to_owned());
+        let kept = kept.or_default();
+        kept.inst = inst.to_owned();
+        kept.may_be.extend(may_be);
+        kept.told.extend(told);
+    }
+
+    /// Goes through the orders that may be the run's: one whose id is by now known for an order of the run's
+    /// is that, and what was told of it counts; one that no order the run waits for explains ends the steps.
+    fn sort_out(&mut self) {
+        for i in 0..self.orders.len() {
+            let vid = self.orders[i].vid.as_ref();
+            let Some(kept) = vid.and_then(|vid| self.maybe.remove(vid)) else {
+                continue;
+            };
+            for heard in kept.told {
+                match heard {
+                    Heard::Order(row, at, Told::Live) => self.note_ours(i, &row, at, Seen::Event),
+                    Heard::Order(row, at, Told::Snapshot) => {
+                        self.note_ours(i, &row, at, Seen::Snapshot);
+                    }
+                    Heard::Fill(row, at, told) => self.note_fill(&row, at, told == Told::Live),
+                    Heard::Lost(_) => {}
+                }
+            }
+        }
+        self.unsure |= self.unexplained() > 0;
+    }
+
+    /// How many of the orders that may be the run's no order explains that is not over and that GRVT gave no
+    /// id yet.
+    fn unexplained(&self) -> usize {
+        let mut waits = self.left();
+        waits.retain(|i| self.orders[*i].vid.is_none());
+        unexplained(
+            self.maybe.values().filter(|kept| !kept.gone),
+            waits,
+            |kept, i| kept.may_be.contains(i),
+        )
     }
 
     fn note_ours(&mut self, i: usize, row: &OrderRow, at: Instant, seen: Seen) {
@@ -1006,12 +1135,14 @@ impl<'a> Run<'a> {
         if by == By::Stream {
             order.heard.get_or_insert(at - order.sent);
         }
-        if row.rests() {
+        // One not taken yet is not over either, and a reading that shows it is of the order as it stands.
+        let stands = !row.over() && matches!(seen, Seen::ById | Seen::List | Seen::History);
+        if row.rests() || stands {
             // A snapshot may be from before anything known since: a reading by the order's id decides.
             if seen == Seen::Snapshot {
                 return;
             }
-            if seen == Seen::ById {
+            if seen == Seen::ById && row.rests() {
                 order.read_open = order.read_open.max(Some(at));
             }
             // A row read may have been sent before the order's end was. Later it undoes an end that GRVT's own
@@ -1023,7 +1154,7 @@ impl<'a> Run<'a> {
             if undone {
                 order.doubted = order.end.take().map(|end| end.by);
             }
-            if order.end.is_none() {
+            if order.end.is_none() && row.rests() {
                 if order.rested.is_none() {
                     self.since = Some(at);
                 }
@@ -1075,6 +1206,11 @@ impl<'a> Run<'a> {
                 others.insert(format!("trade {}", row.id));
                 return;
             }
+            Whose::Unsure if live => {
+                let told = Some(Heard::Fill(row.clone(), at, Told::Live));
+                self.may_be_ours(row.vid.as_deref(), &row.inst, |wire| row.is_of(wire), told);
+                return;
+            }
             Whose::Other | Whose::Unsure => return,
         };
         let alone = self.live.is_none();
@@ -1121,6 +1257,12 @@ impl<'a> Run<'a> {
         }
         if !self.foreign_orders.is_empty() {
             return Some("an order that is not the run's is on the sub-account".to_owned());
+        }
+        if self.unsure {
+            return Some(
+                "an order that may be the run's is on the sub-account, and no order the run waits for is it"
+                    .to_owned(),
+            );
         }
         if !self.foreign_positions.is_empty() {
             return Some("a position that is not the run's is on the sub-account".to_owned());
@@ -1632,7 +1774,7 @@ impl<'a> Run<'a> {
         } else {
             Side::Buy
         };
-        let open = self.left().len();
+        let open = self.left().len() + self.unexplained();
         let kept = kept_back(side, open, self.stopping, self.held(), self.inventory());
         if let Some(why) = kept {
             return Err(why.into());
@@ -1750,6 +1892,10 @@ impl<'a> Run<'a> {
         let px = self.resting(touch)?;
         let i = self.place(step, How::PostOnly, px, self.qty)?;
         self.accepted(i).await?;
+        #[cfg(test)]
+        if TWICE.get() {
+            self.place(step, How::PostOnly, px, self.qty)?;
+        }
         // Its event may have been lost with the reading socket, which has 30 s to come back.
         let until = Instant::now() + PATIENCE + LOOK;
         loop {
@@ -1858,6 +2004,8 @@ impl<'a> Run<'a> {
                 Whose::Other => true,
             };
             if another {
+                // It is not what was asked for, and open it is still there.
+                self.note_row(&row, asked, Seen::History);
                 return Err(Miss::Odd("it is of another order".to_owned()));
             }
             self.note_ours(i, &row, asked, Seen::ById);
@@ -2013,6 +2161,7 @@ impl<'a> Run<'a> {
                 let asked = Instant::now();
                 let rows = self.reader.open_orders().await?;
                 let mut shown = BTreeSet::new();
+                let mut unsure = false;
                 self.still_listed.clear();
                 for row in &rows {
                     match self.whose_row(row.vid.as_deref(), |cid| row.is_of(cid)) {
@@ -2031,11 +2180,13 @@ impl<'a> Run<'a> {
                                 self.still_listed.push(i);
                             }
                         }
-                        // Noted as an order that is not the run's, unless it may be.
-                        Whose::Unsure | Whose::Other => self.note_row(row, asked, Seen::List),
+                        whose => {
+                            unsure |= whose == Whose::Unsure;
+                            self.note_row(row, asked, Seen::List);
+                        }
                     }
                 }
-                Ok(shown == self.left().into_iter().collect())
+                Ok(!unsure && shown == self.left().into_iter().collect())
             }
             POSITIONS => {
                 let rows = self.reader.positions().await?;
@@ -2682,7 +2833,7 @@ impl<'a> Run<'a> {
         left.retain(|i| !held.contains(i));
         cancelled |= !left.is_empty();
         self.cancel_left(&left).await;
-        if cancelled && self.left().is_empty() {
+        if cancelled && self.left().is_empty() && self.unexplained() == 0 {
             self.report.fact(format_args!(
                 "every order of the run was cancelled, or had ended"
             ));
@@ -2840,7 +2991,7 @@ impl<'a> Run<'a> {
             "--allow-fill was not given"
         } else if self.wire.borrow().barred.region {
             "GRVT takes no order from where this runs"
-        } else if !self.left().is_empty() {
+        } else if !self.left().is_empty() || self.unexplained() > 0 {
             "an order of the run is still open or in doubt"
         } else if self.filled_alone {
             "it was filled while no session was open"
@@ -2946,7 +3097,35 @@ impl<'a> Run<'a> {
             self.report
                 .line(format_args!("OWNER its client id is {}", order.wire));
         }
-        let all_ended = left.is_empty() && self.still_listed.is_empty();
+        let unsure = self.unexplained();
+        if unsure > 0 {
+            self.report.fail(format!(
+                "{unsure} order{} that may be the run's seen open or trading, and not known for one of its own",
+                plural(unsure)
+            ));
+            let markets: BTreeSet<&str> = self
+                .maybe
+                .values()
+                .filter(|kept| !kept.gone)
+                .map(|kept| &*kept.inst)
+                .collect();
+            self.report.owner(format_args!(
+                "{unsure} order{} on {} may be the run's, and this program did not cancel {}: GRVT sent {} \
+                 client id in a form that does not say. Look for {} on GRVT's site, and cancel by hand what \
+                 rests there (GRVT's id is on the terminal)",
+                plural(unsure),
+                markets.into_iter().collect::<Vec<_>>().join(" and "),
+                if unsure == 1 { "it" } else { "them" },
+                if unsure == 1 { "its" } else { "each" },
+                if unsure == 1 { "it" } else { "them" },
+            ));
+            for (vid, _) in self.maybe.iter().filter(|(_, kept)| !kept.gone) {
+                self.report.line(format_args!(
+                    "OWNER GRVT's id for one that may be the run's is {vid}"
+                ));
+            }
+        }
+        let all_ended = left.is_empty() && self.still_listed.is_empty() && unsure == 0;
         if all_ended && !self.orders.is_empty() {
             self.report
                 .fact(format_args!("every order of the run was seen to end"));
@@ -3301,6 +3480,20 @@ mod tests {
             // The order that closes a position is a sell.
             assert_eq!(kept_back(Side::Sell, 0, stopping, held, inventory), None);
         }
+    }
+
+    /// Each row that may be the run's needs an order of its own that the run waits for.
+    #[test]
+    fn an_order_the_run_waits_for_explains_one_row() {
+        let left = |rows: &[u8], waits: &[u8]| {
+            unexplained(rows.iter(), waits.to_vec(), |row, order| **row == *order)
+        };
+        assert_eq!(left(&[], &[1]), 0);
+        assert_eq!(left(&[1], &[1]), 0);
+        assert_eq!(left(&[1], &[]), 1);
+        assert_eq!(left(&[1], &[2]), 1);
+        assert_eq!(left(&[1, 1], &[1]), 1);
+        assert_eq!(left(&[1, 1], &[2, 1, 1]), 0);
     }
 
     /// GRVT's id says whose a row is, before ours: orders of one run whose client ids a reader cannot tell

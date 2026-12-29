@@ -1236,6 +1236,11 @@ What the report rests on:
   steps end, with the timer not seen to fire.
 - Orders that were over, and trades, from before the run are the account's past. An open order or a new
   trade that is not the run's ends the steps.
+- While the reading socket is down, or when a frame of it is lost or cannot be read, another program's order
+  that was placed and ended, or its trade, is seen only by what it leaves: an open order or a position.
+- GRVT may send a client id as a number that lost its last digits. An open order or a new trade under one that
+  no order the run waits for explains may be the run's: it ends the steps, and unless GRVT then finds it by
+  its id, it is not cancelled, is named for you as one that may be the run's, and the run fails.
 - A place that is never answered is not sent again (decision 0005).
 - After each step the open orders, the positions and, once something traded, the fills are read until
   they agree with the stream. The table gives how far behind each was seen, and the report says how fine

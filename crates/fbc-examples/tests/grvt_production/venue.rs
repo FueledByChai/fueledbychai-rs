@@ -55,11 +55,16 @@ pub enum Place {
     Refused(u64),
     /// It is refused under this code, and rests all the same.
     RefusedRests(u64),
+    /// The same, and the stream says nothing of it.
+    RefusedLists(u64),
     /// The stream tells that it was refused for crossing, and its answer, under this code, comes this much
     /// later.
     RefusedLate(u64, Duration),
     /// It is lost, and rests all the same this much later.
     Haunts(Duration),
+    /// All goes well, and its answer comes this much later, as does what the session's own streams tell: the
+    /// reading socket hears of it first.
+    AnswersLate(Duration),
     /// It is answered, and then trades: this part of it, after so long.
     Trades(Decimal, Duration),
 }
@@ -140,6 +145,18 @@ pub struct Knobs {
     pub numbers: bool,
     /// The event of this place's order never reaches the reading connection.
     pub drops: Option<usize>,
+    /// The reading connection that ends by [`Knobs::loses_before_timer`] is opened again only at the second
+    /// try. The new one is told the last end as an event too, this long after its snapshot.
+    pub repeats_end: Option<Duration>,
+    /// The subscription numbered so, over all connections, is refused.
+    pub refuses_follow: Option<usize>,
+    /// A trade of an order that is not the run's is told as this place comes, and nothing of the order. Where
+    /// client ids are [`Knobs::numbers`], its order has the client id of the run's second, and the reading socket alone is told.
+    pub trades_beside: Option<usize>,
+    /// The order read numbered so is answered with another order.
+    pub answers_another: Option<usize>,
+    /// Orders are shown as not taken yet for as long as they rest.
+    pub pending: bool,
     /// Answers and frames have members no page names.
     pub added_members: bool,
 }
@@ -177,6 +194,11 @@ impl Default for Knobs {
             stale: Duration::ZERO,
             numbers: false,
             drops: None,
+            repeats_end: None,
+            refuses_follow: None,
+            trades_beside: None,
+            answers_another: None,
+            pending: false,
             added_members: false,
         }
     }
@@ -206,8 +228,13 @@ pub struct Model {
     pub places: Vec<Value>,
     pub cancels: Vec<Value>,
     pub refreshes: Vec<Value>,
+    /// How many places had come when an order taken for lost rested.
+    pub placed_before_it: Option<usize>,
     order_reads: usize,
     touch_reads: usize,
+    follows: usize,
+    /// The next login is refused, and the connection after it told the last end again.
+    slow: (bool, bool),
     /// When the timer was last set and what for; none once it ran out.
     timer: Option<(Instant, Duration)>,
     /// The orders placed since.
@@ -275,8 +302,11 @@ impl Model {
             places: Vec::new(),
             cancels: Vec::new(),
             refreshes: Vec::new(),
+            placed_before_it: None,
             order_reads: 0,
             touch_reads: 0,
+            follows: 0,
+            slow: (false, false),
             timer: None,
             later: Vec::new(),
             due: Vec::new(),
@@ -337,6 +367,7 @@ impl Model {
     /// Tells every connection that follows `stream`.
     fn tell(&mut self, stream: usize, row: &Value) {
         let at = Instant::now() + EVENT;
+        let late = self.answers_late().unwrap_or_default();
         for (conn, seqs) in self.conns.iter_mut().enumerate() {
             let Some(seq) = &mut seqs[stream] else {
                 continue;
@@ -350,8 +381,31 @@ impl Model {
                 "stream": STREAMS[stream], "selector": MARKET, "sequence_number": seq.to_string(),
                 "feed": row, "prev_sequence_number": (*seq - 1).to_string(),
             });
+            let at = if conn == 0 { at } else { at + late };
             self.due.push((at, conn, frame));
         }
+    }
+
+    /// How late the last place is answered, if it is.
+    fn answers_late(&self) -> Option<Duration> {
+        self.knobs.places.iter().find_map(|(at, goes)| match goes {
+            Place::AnswersLate(after) if *at == self.places.len() => Some(*after),
+            _ => None,
+        })
+    }
+
+    /// The frames for `conn` that go with an answer: what is due by now, a snapshot among it.
+    fn with_answer(&mut self, conn: usize) -> Vec<Value> {
+        let now = Instant::now();
+        let (due, later) = std::mem::take(&mut self.due)
+            .into_iter()
+            .partition(|(at, to, _)| *to == conn && *at <= now);
+        self.due = later;
+        let due: Vec<(Instant, usize, Value)> = due;
+        let frames = due.into_iter();
+        frames
+            .map(|(_, _, frame)| self.dressed(conn, frame))
+            .collect()
     }
 
     /// Tells `conn` what `stream` holds, as it begins: how many frames.
@@ -362,7 +416,7 @@ impl Model {
             1 => books.fills.clone(),
             _ => vec![self.position_row()],
         };
-        let at = Instant::now() + EVENT;
+        let at = Instant::now();
         for row in &rows {
             let frame = json!({
                 "stream": STREAMS[stream], "selector": MARKET, "sequence_number": "0", "feed": row,
@@ -470,6 +524,24 @@ impl Model {
             self.changed();
             self.tell(0, &stranger());
         }
+        if self.knobs.trades_beside == Some(n) {
+            let mut row = past().1;
+            row["trade_id"] = "209361-1".into();
+            row["order_id"] = stranger()["order_id"].clone();
+            row["client_order_id"] = if self.knobs.numbers {
+                self.places[1]["params"]["order"]["metadata"]["client_order_id"].clone()
+            } else {
+                "12345".into()
+            };
+            // The session, sent client ids whole, would take it for the run's own.
+            let session = self.conns.split_off(if self.knobs.numbers {
+                1
+            } else {
+                self.conns.len()
+            });
+            self.tell(1, &row);
+            self.conns.extend(session);
+        }
         if self.knobs.elsewhere == Some(n) {
             self.knobs.theirs.1 = true;
         }
@@ -535,7 +607,9 @@ impl Model {
         }
         self.books.open.push(order.clone());
         self.changed();
-        self.tell(0, &order);
+        if !matches!(goes, Place::RefusedLists(_)) {
+            self.tell(0, &order);
+        }
         if let Some((_, by)) = self.knobs.moves.filter(|(at, _)| *at == n) {
             self.move_touch(by);
         }
@@ -544,7 +618,7 @@ impl Model {
         }
         match goes {
             Place::RestsUnanswered => None,
-            Place::RefusedRests(code) => Some(refused(code)),
+            Place::RefusedRests(code) | Place::RefusedLists(code) => Some(refused(code)),
             _ => Some(result(order)),
         }
     }
@@ -588,14 +662,39 @@ impl Model {
             "subscribe" => {
                 let stream = STREAMS.iter().position(|s| params["stream"] == *s);
                 let stream = stream.ok_or("no such stream")?;
+                self.follows += 1;
+                if self.knobs.refuses_follow == Some(self.follows) {
+                    let mut answer = refused(1002);
+                    answer["id"] = frame["id"].clone();
+                    return Ok(Some(answer));
+                }
                 self.conns[conn][stream] = Some(0);
+                if stream == 0 && std::mem::take(&mut self.slow.1) {
+                    self.conns[conn][stream] = Some(1);
+                    let again = json!({
+                        "stream": STREAMS[0], "selector": MARKET, "sequence_number": "1",
+                        "feed": self.books.ended[0], "prev_sequence_number": "0",
+                    });
+                    let after = self.knobs.repeats_end.expect("the knob");
+                    self.due.push((Instant::now() + after, conn, again));
+                }
                 let mut answer = fixture("private/subscribed");
                 answer["result"]["stream"] = params["stream"].clone();
                 answer["result"]["num_snapshots"] = json!([self.snapshot(conn, stream)]);
                 answer["result"]["first_sequence_number"] = json!(["1"]);
                 Some(answer)
             }
-            "v1/create_order" => self.place(frame),
+            "v1/create_order" => {
+                let answer = self.place(frame);
+                match (self.answers_late(), answer) {
+                    (Some(after), Some(mut answer)) => {
+                        answer["id"] = frame["id"].clone();
+                        self.due.push((Instant::now() + after, conn, answer));
+                        None
+                    }
+                    (_, answer) => answer,
+                }
+            }
             "v1/cancel_order" => self.cancel(frame),
             "v1/cancel_on_disconnect" => self.refresh(conn, frame),
             "v1/open_orders" | "v1/positions"
@@ -608,6 +707,11 @@ impl Model {
             }
             "v1/open_orders" => {
                 let mut rows = self.listed().open.clone();
+                if self.knobs.pending {
+                    for row in &mut rows {
+                        row["state"]["status"] = "PENDING".into();
+                    }
+                }
                 if let Some(n) = self.knobs.lingers.filter(|n| self.places.len() >= *n) {
                     let id = &self.places[n - 1]["params"]["order"]["metadata"]["client_order_id"];
                     let ended = self.books.ended.iter();
@@ -656,6 +760,9 @@ impl Model {
                 match self.knobs.read.filter(|(n, _)| *n == self.order_reads) {
                     Some((_, code)) => Some(refused(code)),
                     None if self.knobs.hides => Some(refused(1004)),
+                    None if self.knobs.answers_another == Some(self.order_reads) => {
+                        Some(result(past().0))
+                    }
                     None => Some(found.map_or(refused(1004), |order| result(order.clone()))),
                 }
             }
@@ -708,6 +815,7 @@ impl Model {
         self.haunting = later;
         let due: Vec<(Instant, Value)> = due;
         for (_, order) in due {
+            self.placed_before_it = Some(self.places.len());
             self.books.open.push(order.clone());
             self.changed();
             self.tell(0, &order);
@@ -716,6 +824,8 @@ impl Model {
             let lost = |before: &mut Duration| set + length - *before <= now;
             if self.knobs.loses_before_timer.take_if(lost).is_some() {
                 self.closing.push(0);
+                let again = self.knobs.repeats_end.is_some();
+                self.slow = (again, again);
             }
             let fires = match self.knobs.timer {
                 Timer::Late(by) => Some(set + length + by),
@@ -849,11 +959,11 @@ impl Venue {
                         return Err("a binary frame".into());
                     };
                     let frame = serde_json::from_str(text).map_err(|e| e.to_string())?;
-                    let answer = model.lock().expect("the model").answer(conn, &frame)?;
-                    Ok(answer
-                        .map(|a| Frame::text(a.to_string()))
-                        .into_iter()
-                        .collect())
+                    let mut model = model.lock().expect("the model");
+                    let answer = model.answer(conn, &frame)?;
+                    let mut frames: Vec<Value> = answer.into_iter().collect();
+                    frames.extend(model.with_answer(conn));
+                    Ok(frames.iter().map(|f| Frame::text(f.to_string())).collect())
                 })
             }
         });
@@ -923,6 +1033,12 @@ fn router(model: &Arc<Mutex<Model>>) -> HttpRouter {
             move |_| {
                 let mut model = logins.lock().expect("the model");
                 model.logins += 1;
+                if std::mem::take(&mut model.slow.0) {
+                    return StubLogin::Refuses {
+                        reply: reply(500, "{}"),
+                        headers: Vec::new(),
+                    };
+                }
                 match model.knobs.logins.filter(|(n, _)| model.logins >= *n) {
                     Some((_, Login::Never)) => StubLogin::Never,
                     Some((_, Login::Status(status))) => StubLogin::Refuses {

@@ -2372,6 +2372,9 @@ holds two of them for one pull request. The rules after the three roles bind all
     id, asked for after the timer's time, still showed it open. An order that was over, or a trade, in a
     snapshot or a history and not the run's is the account's past. A row is matched by GRVT's id before ours,
     and by ours as a JSON number only when no reader can have rounded it (0197).
+    An open row or a live trade that may be the run's by a rounded one is kept (`Maybe`) and must be
+    explained by an order the run still waits for, one for one, or the steps end, no order goes out and Stop
+    names it.
     `Run::trouble` is the one list of what ends the steps early (item 9). An end that GRVT's own row did not
     tell (its place refused, never had, the session alone) is undone once GRVT shows the order open, and only
     its row ends it then. Step 3 names a winner, and step 7 takes an end for the drop's, only by the
