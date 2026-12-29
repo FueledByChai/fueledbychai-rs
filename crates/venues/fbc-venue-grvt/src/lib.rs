@@ -1,14 +1,22 @@
 //! The GRVT venue adapter: its configuration, instrument discovery, public market data and order
-//! entry, the last to a loopback host, or for the owner's first run to GRVT's production behind a fence
-//! (decisions 0194 and 0200).
+//! entry, the last on GRVT's production or a loopback host (decisions 0194, 0200 and 0201).
 //!
 //! With no [`KEY_EXEC_MODE`] its capabilities declare `exec: None` (decision 0015), and [`Grvt`]
 //! builds no order-entry codec, plans no order-entry connection and takes no credential. With
-//! [`MODE_ORDERS`] it does all three, and refuses every origin that is not a loopback host's, by its
-//! key. With [`MODE_PRODUCTION_PROBE`] it does so on GRVT's four production origins, or on four loopback
-//! ones, any other and any mix refused by its key; and the codec refuses unsent every place that is
+//! [`MODE_ORDERS`] it does all three, on GRVT's four production origins or on four loopback ones, any
+//! other and any mix refused by its key; the consumer's caps alone bound an order's size there (decision
+//! 0201). With [`MODE_PRODUCTION_PROBE`] it does the same, and the codec refuses unsent every place that is
 //! neither a small buy, at most [`exec::probe_fence`], nor a reduce-only IOC sell (decision 0200). The
-//! capabilities are the same in both modes: none can say it. In every mode it stands at [`Readiness::Record`](fbc_core::Readiness) (decision 0194 item 9).
+//! capabilities are the same in both modes: none can say it. In every mode it stands at
+//! [`Readiness::Record`](fbc_core::Readiness) (decision 0194 item 9).
+//!
+//! What a consumer must know of order entry on GRVT (decision 0201):
+//!
+//! - GRVT does not cancel orders as a connection drops. An order rests, and may fill, until the account's
+//!   dead-man timer runs out. Its length is the consumer's, 2 s to 300 s; 90 s alone was seen to work.
+//! - A position GRVT states that differs from the consumer's, and still does at one more reading, is a
+//!   reason to Stop and place nothing after it.
+//!
 //! What the factory does:
 //!
 //! - [`caps`](VenueFactory::caps): the feeds the codec decodes, the matching values and the rate

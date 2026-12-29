@@ -62,8 +62,8 @@ const REST_PER_MINUTE: u32 = 500;
 /// GRVT's capabilities.
 pub(crate) fn caps() -> VenueCaps {
     VenueCaps {
-        // Market data only: order entry is gated on its own build (decision 0194 item 9), so no
-        // order or fill capability is declared (0015).
+        // Market data only: no order or fill capability is declared (0015) unless the configuration turns
+        // order entry on (`exec::caps`).
         exec: None,
         matching: MatchingCaps {
             // Every order that is not post-only is held, whether or not it would take [TRADE].
@@ -156,7 +156,7 @@ pub(crate) fn caps() -> VenueCaps {
                 units: SUBSCRIPTIONS_PER_MINUTE,
             },
         ],
-        // Recording only: no order path exists (0194 item 9).
+        // Market data only, as `exec` is; the factory adds `exec::limits` with it.
         exec_limits: None,
         readiness_ceiling: Readiness::Record,
     }

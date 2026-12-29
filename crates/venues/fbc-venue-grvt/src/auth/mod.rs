@@ -9,8 +9,9 @@
 //! line or `Debug` here shows it. Monaco's owner id is a field because its journal must show it
 //! (decision 0184 item 5); nothing asks that of this one.
 //!
-//! What the factory refuses, order entry on production above all (decision 0194 item 9), is not
-//! decided here: this module checks each value's form alone, and the chain id is the caller's.
+//! What the factory refuses, order entry anywhere but on GRVT's production or a loopback host above all
+//! (decision 0201 item 1), is not decided here: this module checks each value's form alone, and the
+//! chain id is the caller's.
 //!
 //! The API key's `Secret` wipes itself. The bytes of the login's request, which hold a copy of it,
 //! and of its answer are not wiped (decision 0195 item 5). Nothing here logs in with a wallet or

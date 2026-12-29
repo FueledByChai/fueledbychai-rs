@@ -157,6 +157,8 @@ pub struct Knobs {
     pub answers_another: Option<usize>,
     /// Orders are shown as not taken yet for as long as they rest.
     pub pending: bool,
+    /// The list of positions shows one on the market to every connection but the reading one.
+    pub held_in_session: bool,
     /// Answers and frames have members no page names.
     pub added_members: bool,
 }
@@ -199,6 +201,7 @@ impl Default for Knobs {
             trades_beside: None,
             answers_another: None,
             pending: false,
+            held_in_session: false,
             added_members: false,
         }
     }
@@ -729,6 +732,11 @@ impl Model {
                 if !self.listed().position.is_zero() {
                     let mut row = self.position_row();
                     row["size"] = self.listed().position.normalize().to_string().into();
+                    rows.push(row);
+                }
+                if self.knobs.held_in_session && conn != 0 {
+                    let mut row = self.position_row();
+                    row["size"] = "0.5".into();
                     rows.push(row);
                 }
                 if self.knobs.theirs.1 {

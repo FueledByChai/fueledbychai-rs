@@ -2,12 +2,14 @@
 //! source). Where the pages leave a value open the cautious one is declared, and the comment says it
 //! is a reading.
 //!
-//! Sources cited, each read 2026-12-26 but the last, read 2026-12-27:
+//! Sources cited, each page read 2026-12-26 but the last, read 2026-12-27:
 //!
 //! - [TRADE] GRVT's trading API, <https://api-docs.grvt.io/trading_api/>.
 //! - [STREAMS] GRVT's trading streams, <https://api-docs.grvt.io/trading_streams/>.
 //! - [API] GRVT's overview, <https://api-docs.grvt.io/>.
 //! - [RATE] GRVT's rate limits, <https://help.grvt.io/en/articles/9636566>.
+//! - [RUN] The owner's run on production of 2026-12-29, `fixtures/grvt/exec-recorded/run-production/`
+//!   (decision 0201).
 
 use core::time::Duration;
 
@@ -25,7 +27,8 @@ pub(super) const TIMER: [Duration; 2] = [Duration::from_secs(2), Duration::from_
 pub(super) const CLIENT_ID: ClientIdFormat = ClientIdFormat::U64;
 
 /// How far a read, or a refusal after a `PENDING` answer, may lag what GRVT has done. A reading: no
-/// page bounds either. It is well past what an order takes, until the owner's run measures it.
+/// page bounds either. [RUN] saw no list behind the stream, on one quiet market, and that is no reason to
+/// shorten it (decision 0201 item 2).
 pub(super) const LAG: Duration = Duration::from_secs(10);
 
 /// What GRVT's order entry can do. The factory declares it where the configuration turns order entry on
@@ -75,7 +78,8 @@ pub fn caps() -> ExecCaps {
             cancel_all_account: Support::Unsupported,
             cancel_all_instrument: Support::Unsupported,
             // `cancel_on_disconnect` "will cancel all open orders for the specified Sub Account ID"
-            // [TRADE] (decision 0196). Its answer says only that it was received, and is taken as
+            // [TRADE] (decision 0196), and [RUN] saw it cancel twice, under a second after its time, at the
+            // one length used, 90 s. Its answer says only that it was received, and is taken as
             // the acceptance (0196 item 7).
             cancel_on_disconnect: CancelOnDisconnect::DeadMan {
                 scope: DeadManScope::Account,
@@ -102,12 +106,11 @@ pub fn caps() -> ExecCaps {
             // state and every order read [TRADE]. A stream's sequence number is the gateway's and an
             // order read has none.
             ordering_key: OrderingKey::VenueTs,
-            // No page says how far `open_orders` lags, or that it is complete: an order's absence
-            // proves nothing until the owner's run measures it.
-            // Nor is trusting it enough by itself: an order that ends by its absence keeps what it
-            // may have filled on the inventory cap until a read shows it ended (decision 0187), and
-            // no read ever shows one GRVT never received.
-            snapshot_source: SnapshotSource::Untrustworthy,
+            // No page says how far `open_orders` and `positions` lag, or that they are whole. In [RUN]
+            // each agreed with the stream at every one of 12 readings (decision 0201 item 2). An order
+            // that ends by its absence keeps what it may have filled on the inventory cap until a read
+            // shows it ended (decision 0187).
+            snapshot_source: SnapshotSource::Trustworthy,
             // Orders and positions are two requests [TRADE].
             snapshot_reads: SnapshotReads::Separate,
             snapshot_lag_bound: LAG,

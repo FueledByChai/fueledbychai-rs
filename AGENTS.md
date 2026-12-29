@@ -2358,8 +2358,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     never set. The size is judged by `sizes.rs` (the fence, and worth enough to close after the owner's
     fall) at every price before the first session and again before each buy, never changed, the sizes
     that would do printed. `run.rs` runs the steps, each session that may place on a registry of its own,
-    declared `CodProbeRun::owner_supervised_places` and seeded flat only once the sub-account and every
-    earlier order were read again: an order left to its own expiry; a place and its cancel by our id at
+    declared `CodProbeRun::owner_supervised_places` and Started only once the sub-account and every
+    earlier order were read again and the session's own first reading shows the market flat (0201): an order left to its own expiry; a place and its cancel by our id at
     once, one GRVT never had waited out (0198); a cancel by GRVT's id; a post-only that crosses; behind
     `--allow-fill` an IOC and its reduce-only close; the socket dropped with an order resting, and that
     order found by a new session; the timer left to fire over an order placed before its last refresh and
@@ -2829,7 +2829,7 @@ holds two of them for one pull request. The rules after the three roles bind all
     (limit orders, good till time or IOC, post-only and reduce-only, no amend, batch or cancel-all,
     a cancel and a query by GRVT's id or ours, a cancel before the acknowledgement, one `DeadMan`
     timer for the account of 2 s to 300 s, `ClientIdFormat::U64`, random nonces, the snapshot
-    untrustworthy, a resync on demand `Native`) and `exec::limits` (260 places a pair, 2,600 cancels in
+    trustworthy on the owner's production run (0201), a resync on demand `Native`) and `exec::limits` (260 places a pair, 2,600 cancels in
     10 s, the timer counted with them, 50 order reads and 25 other reads of the account in 10 s and 30
     subscriptions a minute, tier 1's), its two required settings (`exec::FIELDS`: `grvt.order_expiry`,
     30 days at most, and `grvt.rpc_timeout`), and `GrvtOrders`, which turns a
@@ -2855,11 +2855,10 @@ holds two of them for one pull request. The rules after the three roles bind all
     (`tests/exec_encode.rs`, its goldens matched byte for byte, and `tests/exec_replies.rs`, through a
     real `RateLimiter` and an fbc-oms registry's Unknown ladder and caps, `fbc-oms` a dev-dependency)
     and in `tests/no_leak.rs`; and the codec that joins them (FBC-ry5q), `exec::GrvtExec`
-    (`src/exec/codec.rs`), which the factory builds only where `grvt.exec.mode` is `orders` and every
-    origin, `grvt.trade_ws_url` among them, is a loopback host's, any other refused by its key, GRVT's
-    production host included, or is `production_probe` (FBC-o7bh, 0200) and the four are GRVT's
-    production hosts, over TLS on its default port, or all loopback, never a mix (`config::order_entry`,
-    `tests/factory.rs`), the probe's codec refusing unsent, `Unsupported`, any place but a post-only or
+    (`src/exec/codec.rs`), which the factory builds only where `grvt.exec.mode` is `orders` or
+    `production_probe` (FBC-o7bh, 0200) and the four origins, `grvt.trade_ws_url` among them, are GRVT's
+    production hosts, over TLS on its default port, or all loopback, any other and any mix refused by its
+    key (`config::order_entry`, 0201, `tests/factory.rs`), the probe's codec refusing unsent, `Unsupported`, any place but a post-only or
     IOC buy no larger than `exec::probe_fence` (the fewest size steps worth twice the smallest order
     value at its limit) and a reduce-only IOC sell (`src/exec/fence.rs`, `tests/exec_encode.rs`), its
     caps otherwise the same: one connection to `/ws/full`,
@@ -2975,6 +2974,11 @@ holds two of them for one pull request. The rules after the three roles bind all
   the oracle was run. `fixtures/grvt/private/` (marked `SYNTHETIC`) holds hand-built private stream
   frames and answers to the account's reads, one per file, in the shapes of GRVT's trading streams and
   API pages, its README citing each.
+  `fixtures/grvt/exec-recorded/run-production/` holds the report and evidence of `grvt_production`'s run
+  on GRVT's production (FBC-12p1, 0200, 0201), as the program wrote them, and a README saying what each
+  figure showed and what was not shown; it holds no frame, and the journal stays with the owner.
+  `tests/run_production.rs` in `fbc-venue-grvt` holds the README, and the capabilities that rest on the
+  run, to that evidence. Being recorded, it carries no `SYNTHETIC` marker.
   `fixtures/qfex/private/` (marked `SYNTHETIC`) holds hand-built QFEX trade-socket frames in the
   shapes its trade AsyncAPI gives (an order, a fill, a page of open orders, a position, a
   balance, a stop order and the `get_order_response` that answers an order query, which no
