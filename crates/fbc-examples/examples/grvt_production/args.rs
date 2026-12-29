@@ -7,28 +7,13 @@ use std::time::Duration;
 use fbc_runtime::ProxyConfig;
 use rust_decimal::Decimal;
 
+pub use crate::grvt_samples::{
+    DATA_REST, DATA_WS, EDGE, GRVT_RESUBSCRIBE_WAIT_MS, GrvtOpts, TRADE, symbol,
+};
 use crate::testnet::{
     Target, UNSHOWN, absolute, bounded, direct_to_stub, flag_name, lease_dir_named, positive,
     socks5,
 };
-
-/// GRVT's production origins, the only ones beside a loopback stub's that the adapter admits.
-pub const DATA_REST: &str = "https://market-data.grvt.io";
-pub const DATA_WS: &str = "wss://market-data.grvt.io";
-pub const EDGE: &str = "https://edge.grvt.io";
-pub const TRADE: &str = "wss://trades.grvt.io";
-
-/// The wait the market's read is configured with; nothing here subscribes market data.
-pub const GRVT_RESUBSCRIBE_WAIT_MS: u64 = 2_000;
-
-/// What md_watch's read of the market takes (`examples/md_watch/grvt.rs`, included by path).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GrvtOpts {
-    pub symbol: String,
-    pub rest: String,
-    pub ws: String,
-    pub timeout_ms: u64,
-}
 
 /// The help text `--help` prints.
 pub const USAGE: &str = "\
@@ -277,16 +262,4 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     };
     direct_to_stub(target, &opts.proxy)?;
     Ok(Parsed::Run(Box::new(opts)))
-}
-
-/// A market's name as GRVT spells a perpetual.
-fn symbol(value: &str) -> Result<String, String> {
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    if value.len() <= 40 && value.ends_with("_Perp") && value.bytes().all(plain) {
-        Ok(value.to_owned())
-    } else {
-        Err(format!(
-            "--symbol: not a perpetual as GRVT names it, e.g. BTC_USDT_Perp{UNSHOWN}"
-        ))
-    }
 }

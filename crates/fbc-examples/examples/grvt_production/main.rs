@@ -21,6 +21,8 @@ mod counting;
 #[allow(dead_code)]
 #[path = "../md_watch/grvt.rs"]
 mod grvt;
+#[path = "../../src/grvt_samples.rs"]
+mod grvt_samples;
 #[allow(dead_code)]
 #[path = "../md_watch/read.rs"]
 mod read;
@@ -75,7 +77,7 @@ fn main() -> ExitCode {
     // timer's refreshes and the cancels run on.
     let (writer, printing) = testnet::detached(io::stdout());
     let out: testnet::Out = Rc::new(RefCell::new(writer));
-    let wall: run::Wall = Arc::new(testnet::wall_now);
+    let wall: grvt_samples::Wall = Arc::new(testnet::wall_now);
     let lookup = |var: &str| std::env::var(var).ok();
     // The first Ctrl-C Stops; tokio keeps the later ones from ending the program half way.
     let interrupt = async {
