@@ -4,6 +4,9 @@
 //!
 //! It runs on tokio's clock, which the test pauses: [`Venue::start`]'s pump sends each event when it is due
 //! and looks at the timer and the expiries every 50 ms. [`Knobs`] says what goes wrong.
+//!
+//! The sub-account has a past, an order that was filled before the run began, and each stream begins with a
+//! snapshot of what it holds, that past among it.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -129,6 +132,16 @@ pub struct Knobs {
     pub forgets: bool,
     /// A post-only buy that crosses rests.
     pub crosses_rest: bool,
+    /// The reading connection, the first of all, ends this long before the timer's time.
+    pub loses_before_timer: Option<Duration>,
+    /// The snapshots show what was so this long ago.
+    pub stale: Duration,
+    /// The reading connection is sent client ids as numbers, as a reader that holds 53 bits writes them.
+    pub numbers: bool,
+    /// The event of this place's order never reaches the reading connection.
+    pub drops: Option<usize>,
+    /// Answers and frames have members no page names.
+    pub added_members: bool,
 }
 
 impl Default for Knobs {
@@ -160,6 +173,11 @@ impl Default for Knobs {
             read: None,
             forgets: false,
             crosses_rest: false,
+            loses_before_timer: None,
+            stale: Duration::ZERO,
+            numbers: false,
+            drops: None,
+            added_members: false,
         }
     }
 }
@@ -238,7 +256,12 @@ fn result(value: Value) -> Value {
 
 impl Model {
     fn new(knobs: Knobs) -> Model {
-        let mut books = Books::default();
+        let (order, fill) = past();
+        let mut books = Books {
+            ended: vec![order],
+            fills: vec![fill],
+            ..Books::default()
+        };
         if knobs.theirs.0 {
             books.open.push(stranger());
         }
@@ -279,8 +302,13 @@ impl Model {
 
     /// What the lists show now.
     fn listed(&self) -> &Books {
+        self.ago(self.knobs.lag)
+    }
+
+    /// What there was `lag` ago.
+    fn ago(&self, lag: Duration) -> &Books {
         let at = Instant::now();
-        let old = |(since, _): &&(Instant, Books)| *since + self.knobs.lag <= at;
+        let old = |(since, _): &&(Instant, Books)| *since + lag <= at;
         let shown = self.shown.iter().rev().find(old);
         &shown.unwrap_or(&self.shown[0]).1
     }
@@ -314,12 +342,35 @@ impl Model {
                 continue;
             };
             *seq += 1;
+            if conn == 0 && stream == 0 && self.knobs.drops == Some(self.places.len()) {
+                self.knobs.drops = None;
+                continue;
+            }
             let frame = json!({
                 "stream": STREAMS[stream], "selector": MARKET, "sequence_number": seq.to_string(),
                 "feed": row, "prev_sequence_number": (*seq - 1).to_string(),
             });
             self.due.push((at, conn, frame));
         }
+    }
+
+    /// Tells `conn` what `stream` holds, as it begins: how many frames.
+    fn snapshot(&mut self, conn: usize, stream: usize) -> usize {
+        let books = self.ago(self.knobs.stale);
+        let rows: Vec<Value> = match stream {
+            0 => books.ended.iter().chain(&books.open).cloned().collect(),
+            1 => books.fills.clone(),
+            _ => vec![self.position_row()],
+        };
+        let at = Instant::now() + EVENT;
+        for row in &rows {
+            let frame = json!({
+                "stream": STREAMS[stream], "selector": MARKET, "sequence_number": "0", "feed": row,
+                "prev_sequence_number": "0",
+            });
+            self.due.push((at, conn, frame));
+        }
+        rows.len()
     }
 
     // -- orders
@@ -540,7 +591,7 @@ impl Model {
                 self.conns[conn][stream] = Some(0);
                 let mut answer = fixture("private/subscribed");
                 answer["result"]["stream"] = params["stream"].clone();
-                answer["result"]["num_snapshots"] = json!([0]);
+                answer["result"]["num_snapshots"] = json!([self.snapshot(conn, stream)]);
                 answer["result"]["first_sequence_number"] = json!(["1"]);
                 Some(answer)
             }
@@ -587,7 +638,8 @@ impl Model {
             "v1/order_history" => {
                 let mut rows = self.books.ended.clone();
                 if self.knobs.forgets {
-                    rows.pop();
+                    let first = format!("0x0d0e{:028x}", 1);
+                    rows.retain(|row| row["order_id"] != *first);
                 }
                 Some(page(&rows, params, |row| &row["state"]["update_time"]))
             }
@@ -617,8 +669,20 @@ impl Model {
         Ok(answer.map(|mut answer| {
             answer["id"] = frame["id"].clone();
             answer["method"] = frame["method"].clone();
-            answer
+            self.dressed(conn, answer)
         }))
+    }
+
+    /// `frame` as `conn` is sent it.
+    fn dressed(&self, conn: usize, mut frame: Value) -> Value {
+        if self.knobs.numbers && conn == 0 {
+            as_numbers(&mut frame);
+        }
+        if self.knobs.added_members {
+            frame["addedLater"] = json!([]);
+            frame["0x5a5a5a5a"] = "5a5a5a5a".into();
+        }
+        frame
     }
 
     /// What the time brings.
@@ -649,6 +713,10 @@ impl Model {
             self.tell(0, &order);
         }
         if let Some((set, length)) = self.timer {
+            let lost = |before: &mut Duration| set + length - *before <= now;
+            if self.knobs.loses_before_timer.take_if(lost).is_some() {
+                self.closing.push(0);
+            }
             let fires = match self.knobs.timer {
                 Timer::Late(by) => Some(set + length + by),
                 Timer::Early(by) => Some(set + length - by),
@@ -693,6 +761,41 @@ fn named(order: &Value, params: &Value) -> bool {
     let (vid, cid) = (&params["order_id"], &params["client_order_id"]);
     (!vid.is_null() && order["order_id"] == *vid)
         || (!cid.is_null() && order["metadata"]["client_order_id"] == *cid)
+}
+
+/// Every client id in `value` as a number, rounded as a double holds it.
+fn as_numbers(value: &mut Value) {
+    match value {
+        Value::Object(all) => {
+            for (name, value) in all {
+                let id = value.as_str().and_then(|id| id.parse::<u64>().ok());
+                match id.filter(|_| name == "client_order_id") {
+                    Some(id) => *value = (id as f64 as u64).into(),
+                    None => as_numbers(value),
+                }
+            }
+        }
+        Value::Array(all) => all.iter_mut().for_each(as_numbers),
+        _ => {}
+    }
+}
+
+/// An order that was filled 1 s before the run began, and its trade: the histories the run reads hold both.
+fn past() -> (Value, Value) {
+    let at = (START - 1_000_000_000).to_string();
+    let vid = "0x0d0eeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let mut order = fixture("private/order")["feed"].clone();
+    order["order_id"] = vid.into();
+    order["metadata"]["client_order_id"] = "54321".into();
+    order["state"]["status"] = "FILLED".into();
+    order["state"]["traded_size"] = json!([order["legs"][0]["size"]]);
+    order["state"]["update_time"] = at.clone().into();
+    let mut fill = fixture("private/fill")["feed"].clone();
+    fill["trade_id"] = "209360-1".into();
+    fill["order_id"] = vid.into();
+    fill["client_order_id"] = "54321".into();
+    fill["event_time"] = at.into();
+    (order, fill)
 }
 
 /// An order no program of ours sent.
@@ -853,7 +956,10 @@ async fn pump(model: Arc<Mutex<Model>>, pusher: Pusher, conns: fbc_conformance::
                 .into_iter()
                 .partition(|(at, ..)| *at <= now);
             model.due = later;
-            let due: Vec<(Instant, usize, Value)> = due;
+            let mut due: Vec<(Instant, usize, Value)> = due;
+            for (_, conn, frame) in &mut due {
+                *frame = model.dressed(*conn, frame.take());
+            }
             (due, std::mem::take(&mut model.closing))
         };
         for (_, conn, frame) in due {

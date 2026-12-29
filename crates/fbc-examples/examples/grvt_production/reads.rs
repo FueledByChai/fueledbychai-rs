@@ -7,8 +7,11 @@
 //! own reads keep their room; those two are how fine any lag the report gives can be.
 //!
 //! What GRVT sends is read as a tolerant reader reads it (decision 0186): a member not used here is passed
-//! over, one that is used and is missing or malformed makes the reading fail, and a list that may not be
-//! whole is no reading. Nothing here prints a row.
+//! over, and named once when it is beside an envelope's own; one that is used and is missing or malformed
+//! makes the reading fail, and a list that may not be whole is no reading. Nothing here prints a row.
+//!
+//! A stream begins with snapshots, numbered 0. No page says how old one is, so each is told apart from an
+//! event ([`Heard`]): it may show that an order is over, never when it ended.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -21,11 +24,12 @@ use fbc_runtime::ws::{Message, WebSocket};
 use fbc_runtime::{Connector, RateLimiter};
 use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use crate::auth_grvt::{Ask, Door, Refused, failed};
+use crate::unread::name_others;
 
 /// The reading socket's place in the run's limits: no session of the run's has this number.
 pub const READER: ConnKey = ConnKey {
@@ -40,6 +44,25 @@ pub const ORDER_PACE: Duration = Duration::from_millis(500);
 const ANSWER: Duration = Duration::from_secs(5);
 /// The streams followed.
 const STREAMS: [&str; 3] = ["v1.order", "v1.fill", "v1.position"];
+/// The members read, or known, of an answer.
+const ANSWER_HAS: [&str; 6] = ["jsonrpc", "result", "next", "id", "method", "error"];
+/// Those of what a subscription's answer holds.
+const FOLLOWED_HAS: [&str; 6] = [
+    "stream",
+    "subs",
+    "unsubs",
+    "num_snapshots",
+    "first_sequence_number",
+    "latest_sequence_number",
+];
+/// Those of a stream's frame.
+const FRAME_HAS: [&str; 5] = [
+    "stream",
+    "selector",
+    "sequence_number",
+    "feed",
+    "prev_sequence_number",
+];
 /// The most bytes of the ticker's answer read.
 const MAX_BODY: usize = 1 << 16;
 
@@ -86,6 +109,7 @@ pub async fn touch(
     }
     let body: Value =
         serde_json::from_slice(answer.body()).map_err(|_| other("the ticker is not JSON"))?;
+    name_others("GRVT", "the ticker's answer", &body, &ANSWER_HAS);
     let best = |key: &str| -> Result<Ticks, Refused> {
         let price = body["result"][key].as_str();
         let price: Option<PxExact> = price.and_then(|px| px.parse().ok());
@@ -126,11 +150,8 @@ impl OrderRow {
         };
         let state = &row["state"];
         let leg = &row["legs"][0];
-        let vid = text(&row["order_id"], "id")?;
-        // GRVT's id for an order its matching engine has not taken is all zeros.
-        let known = vid.trim_start_matches("0x").bytes().any(|b| b != b'0');
         Ok(OrderRow {
-            vid: known.then_some(vid),
+            vid: known(text(&row["order_id"], "id")?),
             cid: row["metadata"]["client_order_id"].clone(),
             inst: text(&leg["instrument"], "market")?,
             status: text(&state["status"], "status")?,
@@ -140,9 +161,8 @@ impl OrderRow {
         })
     }
 
-    /// Whether it carries our client id `cid`. A JSON number may have been rounded on the way (decision
-    /// 0197), so it is compared as such a reader would hold both.
-    pub fn is_of(&self, cid: &str) -> bool {
+    /// Whether it carries our client id `cid`.
+    pub fn is_of(&self, cid: &str) -> Same {
         same_client(&self.cid, cid)
     }
 
@@ -177,7 +197,7 @@ impl FillRow {
                 .as_str()
                 .ok_or_else(|| bad("id"))?
                 .to_owned(),
-            vid: row["order_id"].as_str().map(str::to_owned),
+            vid: row["order_id"].as_str().map(str::to_owned).and_then(known),
             cid: row["client_order_id"].clone(),
             inst: row["instrument"]
                 .as_str()
@@ -189,7 +209,7 @@ impl FillRow {
         })
     }
 
-    pub fn is_of(&self, cid: &str) -> bool {
+    pub fn is_of(&self, cid: &str) -> Same {
         same_client(&self.cid, cid)
     }
 }
@@ -223,22 +243,58 @@ fn instant(value: &Value) -> Option<i64> {
     value.as_str()?.parse().ok()
 }
 
-fn same_client(value: &Value, ours: &str) -> bool {
-    match value {
-        Value::String(id) => id == ours,
-        Value::Number(id) => {
-            let (id, ours) = (id.as_f64(), ours.parse::<f64>().ok());
-            id.is_some() && id == ours
+/// GRVT's id for an order; it is all zeros while its matching engine has not taken the order.
+fn known(vid: String) -> Option<String> {
+    let known = vid.trim_start_matches("0x").bytes().any(|b| b != b'0');
+    known.then_some(vid)
+}
+
+/// Whether a client id sent back is one of ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Same {
+    Yes,
+    No,
+    /// It is a number that a reader which holds 53 bits may have changed, and as such a reader holds them
+    /// the two are one. Ids of one run are often closer to each other than that, so it names none.
+    Perhaps,
+}
+
+/// Compares `value`, a client id GRVT sent back, with `ours`, as the adapter does (decision 0197).
+fn same_client(value: &Value, ours: &str) -> Same {
+    let same = |same| if same { Same::Yes } else { Same::No };
+    let id = match value {
+        Value::String(id) => return same(id == ours),
+        Value::Number(id) => id,
+        _ => return Same::No,
+    };
+    let as_a_reader = |id: Option<f64>| id.is_some() && id == ours.parse::<f64>().ok();
+    if let Some(id) = id.as_u64() {
+        let double = id as f64;
+        let rounded = double as u64 == id || double.to_string() == id.to_string();
+        if id < 1 << 53 || !rounded {
+            return same(id.to_string() == ours);
         }
-        _ => false,
     }
+    match as_a_reader(id.as_f64()) {
+        true => Same::Perhaps,
+        false => Same::No,
+    }
+}
+
+/// How a stream's frame tells what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    /// As it happens.
+    Live,
+    /// In a snapshot, sent as the stream begins: it is from some time before.
+    Snapshot,
 }
 
 /// What a stream told, and when it arrived here.
 #[derive(Clone, Debug)]
 pub enum Heard {
-    Order(OrderRow, Instant),
-    Fill(FillRow, Instant),
+    Order(OrderRow, Instant, Told),
+    Fill(FillRow, Instant, Told),
     /// A frame that could not be read, or one that shows another was lost: the lists have to tell.
     Lost(String),
 }
@@ -391,7 +447,9 @@ impl Reader {
         self.task = Some(tokio::task::spawn_local(listening));
         for stream in STREAMS {
             let answer = self.ask(&Ask::Follow(stream)).await;
-            answer.map_err(|miss| format!("the {stream} stream: {miss}"))?;
+            let answer = answer.map_err(|miss| format!("the {stream} stream: {miss}"))?;
+            let followed = &answer["result"];
+            name_others("GRVT", "a subscription's answer", followed, &FOLLOWED_HAS);
         }
         Ok(())
     }
@@ -484,6 +542,7 @@ impl Reader {
     }
 
     fn taken(&self, answer: Value) -> Result<Value, Miss> {
+        name_others("GRVT", "an answer", &answer, &ANSWER_HAS);
         let error = &answer["error"];
         if error.is_null() {
             return Ok(answer);
@@ -496,13 +555,13 @@ impl Reader {
     /// Every open order of the sub-account.
     pub async fn open_orders(&mut self) -> Result<Vec<OrderRow>, Miss> {
         let answer = self.ask(&Ask::OpenOrders).await?;
-        rows(&answer, OrderRow::read).map_err(Miss::Odd)
+        whole(&answer, OrderRow::read).map_err(Miss::Odd)
     }
 
     /// Every position of the sub-account that is not flat.
     pub async fn positions(&mut self) -> Result<Vec<PositionRow>, Miss> {
         let answer = self.ask(&Ask::Positions).await?;
-        let mut held = rows(&answer, PositionRow::read).map_err(Miss::Odd)?;
+        let mut held = whole(&answer, PositionRow::read).map_err(Miss::Odd)?;
         held.retain(|row| !row.size.is_zero());
         Ok(held)
     }
@@ -516,7 +575,10 @@ impl Reader {
         let row = &answer["result"];
         // GRVT's own SDK records a second envelope within the first.
         let row = match row.get("result") {
-            Some(within) => within,
+            Some(within) => {
+                name_others("GRVT", "an answer", row, &ANSWER_HAS);
+                within
+            }
             None => row,
         };
         OrderRow::read(row).map(Some).map_err(Miss::Odd)
@@ -543,40 +605,64 @@ impl Reader {
         // The run places a few orders: a history that goes on past this is not the run's alone.
         for _ in 0..10 {
             let answer = self.ask(&ask(cursor.clone())).await?;
-            let list = answer["result"]
-                .as_array()
-                .ok_or(Miss::Odd("it holds no list".to_owned()))?;
-            for row in list {
-                all.push(read(row).map_err(Miss::Odd)?);
-            }
-            let next = answer["next"].as_str().unwrap_or_default();
+            let (rows, next) = page(&answer, &read).map_err(Miss::Odd)?;
+            all.extend(rows);
             if next.is_empty() {
                 return Ok(all);
             }
             if next == cursor {
                 return Err(Miss::Odd("its next page is the same one".to_owned()));
             }
-            cursor = next.to_owned();
+            cursor = next;
         }
         Err(Miss::Odd("it goes on past ten pages".to_owned()))
     }
 }
 
+/// The list an answer holds, and the object it is in: the answer, or its `result`, since GRVT's own SDK
+/// records a second envelope within the first.
+fn list(answer: &Value) -> Result<(&Vec<Value>, &Value), String> {
+    let within = &answer["result"];
+    if let Some(rows) = within.as_array() {
+        return Ok((rows, answer));
+    }
+    let rows = within["result"].as_array().ok_or("it holds no list")?;
+    name_others("GRVT", "an answer", within, &ANSWER_HAS);
+    Ok((rows, within))
+}
+
+/// The rows of a page of a history, and where the next one starts: empty on the last. A page that does not
+/// say may not be the last.
+fn page<T>(
+    answer: &Value,
+    read: impl Fn(&Value) -> Result<T, String>,
+) -> Result<(Vec<T>, String), String> {
+    let (rows, holder) = list(answer)?;
+    let next = answer.get("next").or(holder.get("next"));
+    let next = next.and_then(Value::as_str);
+    let next = next.ok_or("a page does not say whether another follows")?;
+    let rows: Result<_, _> = rows.iter().map(read).collect();
+    Ok((rows?, next.to_owned()))
+}
+
 /// The rows of a whole list. One that says there is more, or holds another list beside it that may be part
 /// of it, is not whole.
-fn rows<T>(answer: &Value, read: impl Fn(&Value) -> Result<T, String>) -> Result<Vec<T>, String> {
-    let more = |members: &Map<String, Value>| {
-        members.iter().any(|(name, value)| {
-            name != "result" && value.as_array().is_some_and(|rows| !rows.is_empty())
-        })
-    };
-    let members = answer.as_object().ok_or("it is no object")?;
-    let whole = answer["next"].as_str().unwrap_or_default().is_empty();
-    if !whole || more(members) {
-        return Err("the list may not be whole".to_owned());
+fn whole<T>(answer: &Value, read: impl Fn(&Value) -> Result<T, String>) -> Result<Vec<T>, String> {
+    let (rows, holder) = list(answer)?;
+    for held in [answer, holder] {
+        let ends = match held.get("next") {
+            None | Some(Value::Null) => true,
+            Some(next) => next == "",
+        };
+        let second = |(name, value): (&String, &Value)| {
+            !ANSWER_HAS.contains(&name.as_str())
+                && value.as_array().is_some_and(|rows| !rows.is_empty())
+        };
+        if !ends || held.as_object().is_some_and(|all| all.iter().any(second)) {
+            return Err("the list may not be whole".to_owned());
+        }
     }
-    let list = answer["result"].as_array().ok_or("it holds no list")?;
-    list.iter().map(read).collect()
+    rows.iter().map(read).collect()
 }
 
 /// Reads the socket and writes what is asked, until either ends.
@@ -641,6 +727,8 @@ impl Shared {
         };
         let number = frame["sequence_number"].as_str();
         let number = number.and_then(|n| n.parse::<u64>().ok());
+        let number = number.or(frame["sequence_number"].as_u64());
+        name_others("GRVT", "a stream's frame", &frame, &FRAME_HAS);
         // A snapshot is numbered 0.
         if let Some(number) = number.filter(|n| *n > 0) {
             let last = self.seqs[n].replace(number);
@@ -653,9 +741,18 @@ impl Shared {
             }
         }
         let feed = &frame["feed"];
+        let told = match number {
+            Some(0) => Told::Snapshot,
+            Some(_) => Told::Live,
+            None => {
+                let why = format!("a frame of the {stream} stream with no number");
+                self.heard.push(Heard::Lost(why));
+                return;
+            }
+        };
         let heard = match n {
-            0 => OrderRow::read(feed).map(|row| Some(Heard::Order(row, at))),
-            1 => FillRow::read(feed).map(|row| Some(Heard::Fill(row, at))),
+            0 => OrderRow::read(feed).map(|row| Some(Heard::Order(row, at, told))),
+            1 => FillRow::read(feed).map(|row| Some(Heard::Fill(row, at, told))),
             // Followed so that a position not the run's is heard of; the lists judge it.
             _ => PositionRow::read(feed).map(|_| None),
         };
@@ -663,5 +760,114 @@ impl Shared {
             Ok(heard) => self.heard.extend(heard),
             Err(why) => self.heard.push(Heard::Lost(why)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list that may lack rows is no reading: none may be missing from one that is.
+    #[test]
+    fn a_list_that_may_not_be_whole_is_refused() {
+        let row = json!({"instrument": "BTC_USDT_Perp", "size": "1"});
+        let read = |answer: &Value| whole(answer, PositionRow::read).map(|rows| rows.len());
+        for good in [
+            json!({"jsonrpc": "2.0", "result": [row], "id": 1, "method": "v1/positions"}),
+            json!({"result": [row], "next": ""}),
+            json!({"result": [row], "next": null, "added": 5, "empty": []}),
+            json!({"result": {"result": [row], "next": ""}}),
+        ] {
+            assert_eq!(read(&good), Ok(1), "{good}");
+        }
+        for bad in [
+            json!({"result": [row], "next": "more"}),
+            json!({"result": [row], "next": 5}),
+            json!({"result": [row], "others": [row]}),
+            json!({"result": {"result": [row], "next": "more"}}),
+            json!({"result": {"result": [row], "others": [row]}}),
+            json!({"result": {"result": [row]}, "others": [row]}),
+        ] {
+            assert_eq!(
+                read(&bad),
+                Err("the list may not be whole".to_owned()),
+                "{bad}"
+            );
+        }
+        for none in [
+            json!({"result": null}),
+            json!({"result": {"orders": [row]}}),
+        ] {
+            assert_eq!(read(&none), Err("it holds no list".to_owned()), "{none}");
+        }
+    }
+
+    /// A history's page says whether another follows, or is refused.
+    #[test]
+    fn a_page_says_whether_another_follows() {
+        let read = |answer: Value| page(&answer, PositionRow::read).map(|(_, next)| next);
+        assert_eq!(read(json!({"result": [], "next": ""})), Ok(String::new()));
+        assert_eq!(read(json!({"result": [], "next": "c"})), Ok("c".to_owned()));
+        let nested = json!({"result": {"result": [], "next": "c"}});
+        assert_eq!(read(nested), Ok("c".to_owned()));
+        for silent in [
+            json!({"result": []}),
+            json!({"result": [], "next": null}),
+            json!({"result": [], "next": 5}),
+        ] {
+            let said = read(silent.clone()).expect_err("refused");
+            assert_eq!(
+                said, "a page does not say whether another follows",
+                "{silent}"
+            );
+        }
+    }
+
+    /// A client id sent back as a number names an order of ours only when no reader can have rounded it.
+    #[test]
+    fn a_number_that_may_have_been_rounded_names_no_order() {
+        let (ours, next) = ("9224360184359682641", "9224360184359683295");
+        let as_double = json!(9_224_360_184_359_682_641_u64 as f64 as u64);
+        for (id, is) in [
+            (json!(ours), Same::Yes),
+            (json!(next), Same::No),
+            (json!(9_224_360_184_359_682_641_u64), Same::Yes),
+            (json!(9_224_360_184_359_683_295_u64), Same::No),
+            (as_double, Same::Perhaps),
+            (json!(9.224360184359683e18), Same::Perhaps),
+            (json!(12_345), Same::No),
+            (json!(9_300_000_000_000_000_000_u64 as f64 as u64), Same::No),
+            (Value::Null, Same::No),
+        ] {
+            assert_eq!(same_client(&id, ours), is, "{id}");
+        }
+        assert_eq!(same_client(&json!(12_345), "12345"), Same::Yes);
+    }
+
+    /// A number that a stream skipped is a lost frame, and one sent again is told once.
+    #[test]
+    fn a_gap_in_a_stream_is_heard_of() {
+        let mut shared = Shared::default();
+        let mut take = |number: Value| {
+            let feed = json!({"instrument": "BTC_USDT_Perp", "size": "1", "trade_id": "a", "is_buyer": true});
+            let frame = json!({"stream": "v1.fill", "sequence_number": number, "feed": feed});
+            shared.take(&frame.to_string(), Instant::now());
+            std::mem::take(&mut shared.heard)
+        };
+        let told = |heard: &[Heard]| match heard {
+            [Heard::Fill(_, _, told)] => Some(*told),
+            _ => None,
+        };
+        assert_eq!(told(&take(json!("0"))), Some(Told::Snapshot));
+        assert_eq!(told(&take(json!("7"))), Some(Told::Live));
+        assert!(take(json!("7")).is_empty());
+        assert_eq!(told(&take(json!("8"))), Some(Told::Live));
+        let heard = take(json!("10"));
+        let [Heard::Lost(why), Heard::Fill(_, _, Told::Live)] = &heard[..] else {
+            panic!("{heard:?}");
+        };
+        assert_eq!(why, "a gap in the v1.fill stream");
+        let heard = take(Value::Null);
+        assert!(matches!(&heard[..], [Heard::Lost(_)]), "{heard:?}");
     }
 }

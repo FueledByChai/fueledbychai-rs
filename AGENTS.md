@@ -2366,7 +2366,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     over one placed after; and both histories. `reads.rs` is the run's own login and socket, which only
     read: what GRVT did is judged by it, its reads paced and charged to the session's limiter. The timer
     counts as fired only by GRVT's reason and no sooner than its length after the last refresh was
-    written, on the steady clock (`fired`), an end never taken for later than it was first known.
+    written, on the steady clock (`fired`), an end never taken for later than it was first known. What a stream
+    sends as it begins (numbered 0, `Told::Snapshot`) is of unknown age: it may show that an order is over,
+    never when, and an end known by it or by a reading alone is the timer's only when a reading by the order's
+    id, asked for after the timer's time, still showed it open. An order that was over, or a trade, in a
+    snapshot or a history and not the run's is the account's past. A row is matched by GRVT's id before ours,
+    and by ours as a JSON number only when no reader can have rounded it (0197).
     `Run::trouble` is the one list of what ends the steps early (item 9). An end that GRVT's own row did not
     tell (its place refused, never had, the session alone) is undone once GRVT shows the order open, and only
     its row ends it then. Step 3 names a winner, and step 7 takes an end for the drop's, only by the
@@ -2379,9 +2384,12 @@ holds two of them for one pull request. The rules after the three roles bind all
     fills add up to nothing, and whatever is not the run's; what could not be read is said to be unknown. The report and the evidence hold no id,
     size, price, cap or amount, an error of ours by its names alone (`Run::says`); the journal beside them
     holds account data and stays with the owner. Its credentials, its login and its frames that name the sub-account are in `src/auth_grvt.rs`, a review
-    path. It shares Monaco's `report.rs`, md_watch's market read and `src/testnet.rs` by path.
+    path. It shares Monaco's `report.rs`, md_watch's market read, `src/testnet.rs` and, with
+    `monaco_testnet`, `src/unread.rs` (`name_others`, a member the sample does not read named once at WARN,
+    0186) by path.
     `tests/grvt_production.rs` runs it whole on a paused clock against a model of GRVT on the stub
-    (`tests/grvt_production/venue.rs`), with a Stop from each step, and asserts that every origin is a
+    (`tests/grvt_production/venue.rs`; its account has a past, and its streams begin with snapshots), with a
+    Stop from each step, and asserts that every origin is a
     loopback one.
     They share `src/testnet.rs` (guard and wiring), `testnet_trade`, `testnet_quote` and
     `mainnet_smoke` `src/positions.rs` (`PositionCheck`, their own `GET /positions` read over

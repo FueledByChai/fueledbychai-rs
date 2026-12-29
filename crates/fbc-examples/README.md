@@ -1231,6 +1231,11 @@ What the report rests on:
   an order by its client id, are not shown, and the report says so with GRVT's reason.
 - The timer counts as fired only when GRVT gives that reason and the end came no sooner than the timer's
   length after the last refresh was sent, by this machine's steady clock. GRVT's own times are beside it.
+- A stream begins with a snapshot, which says nothing of when. An end known only so, or only by a reading,
+  counts as the timer's when a reading asked for after its time still showed the order open; otherwise the
+  steps end, with the timer not seen to fire.
+- Orders that were over, and trades, from before the run are the account's past. An open order or a new
+  trade that is not the run's ends the steps.
 - A place that is never answered is not sent again (decision 0005).
 - After each step the open orders, the positions and, once something traded, the fills are read until
   they agree with the stream. The table gives how far behind each was seen, and the report says how fine
