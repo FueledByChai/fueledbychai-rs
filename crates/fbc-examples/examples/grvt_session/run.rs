@@ -501,8 +501,7 @@ impl<'a> Run<'a> {
                 if session.started && self.reader.up() && Instant::now() >= session.check_at {
                     self.compare(session).await;
                 }
-                // Nothing is placed that the positions could not be compared after.
-                if self.reader.up() && session.may_plan() {
+                if self.may_plan(session) {
                     self.requote(session).await;
                 }
             }
@@ -569,6 +568,11 @@ impl<'a> Run<'a> {
             .line(format_args!("NOTE the reading socket {opened}"));
     }
 
+    /// Whether orders may be placed or moved now: nothing is that the positions could not be compared after.
+    fn may_plan(&self, session: &mut Session) -> bool {
+        self.reader.up() && session.may_plan()
+    }
+
     /// Reads the touch and plans behind it, unless something came meanwhile that forbids it.
     async fn requote(&mut self, session: &mut Session) {
         let read = self.touch().await;
@@ -589,7 +593,7 @@ impl<'a> Run<'a> {
             }
         };
         self.blind = None;
-        if self.trouble(session).is_none() && session.may_plan() {
+        if self.trouble(session).is_none() && self.may_plan(session) {
             session.plan(&self.quoting, touch, &self.report);
         }
     }
