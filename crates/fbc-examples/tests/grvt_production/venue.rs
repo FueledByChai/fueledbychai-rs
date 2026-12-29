@@ -361,6 +361,11 @@ impl Model {
         self.books.open.len()
     }
 
+    /// Answers the next reading of an order with another one, which is over.
+    pub fn answer_with_another(&mut self) {
+        self.knobs.answers_another = Some(self.order_reads + 1);
+    }
+
     /// Ends the connection numbered so, from 0.
     pub fn lose(&mut self, conn: usize) {
         self.closing.push(conn);
