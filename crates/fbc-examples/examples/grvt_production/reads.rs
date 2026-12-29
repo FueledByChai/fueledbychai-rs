@@ -434,6 +434,7 @@ impl Reader {
             }
         };
         self.opens += 1;
+        let lost_at = self.shared.borrow().lost_at;
         {
             let mut shared = self.shared.borrow_mut();
             shared.up = true;
@@ -446,12 +447,26 @@ impl Reader {
         let listening = listen(ws, frames, Rc::clone(&self.shared), Rc::clone(&self.wake));
         self.task = Some(tokio::task::spawn_local(listening));
         for stream in STREAMS {
-            let answer = self.ask(&Ask::Follow(stream)).await;
-            let answer = answer.map_err(|miss| format!("the {stream} stream: {miss}"))?;
-            let followed = &answer["result"];
-            name_others("GRVT", "a subscription's answer", followed, &FOLLOWED_HAS);
+            if let Err(miss) = self.follow(stream).await {
+                // One that does not follow every stream would keep what the others tell to itself. It has
+                // been lost for as long as the one before it.
+                self.shut();
+                let mut shared = self.shared.borrow_mut();
+                shared.lost_at = lost_at.or(shared.lost_at);
+                return Err(format!("the {stream} stream: {miss}"));
+            }
         }
         Ok(())
+    }
+
+    async fn follow(&mut self, stream: &'static str) -> Result<(), Miss> {
+        let answer = self.ask(&Ask::Follow(stream)).await?;
+        let followed = &answer["result"];
+        name_others("GRVT", "a subscription's answer", followed, &FOLLOWED_HAS);
+        match followed["subs"].as_array() {
+            Some(subs) if !subs.is_empty() => Ok(()),
+            _ => Err(Miss::Odd("it is not followed".to_owned())),
+        }
     }
 
     /// Drops the socket.
@@ -720,9 +735,13 @@ impl Shared {
         let Some(stream) = frame["stream"].as_str() else {
             // An error naming no request may still say that nothing more is taken.
             self.barred = self.barred.or(Barred::of(&frame["error"]));
+            let why = "a frame that answers nothing and is of no stream".to_owned();
+            self.heard.push(Heard::Lost(why));
             return;
         };
         let Some(n) = STREAMS.iter().position(|s| *s == stream) else {
+            let why = "a frame of a stream it did not ask for".to_owned();
+            self.heard.push(Heard::Lost(why));
             return;
         };
         let number = frame["sequence_number"].as_str();
@@ -753,7 +772,7 @@ impl Shared {
         let heard = match n {
             0 => OrderRow::read(feed).map(|row| Some(Heard::Order(row, at, told))),
             1 => FillRow::read(feed).map(|row| Some(Heard::Fill(row, at, told))),
-            // Followed so that a position not the run's is heard of; the lists judge it.
+            // The lists judge it: what changed it is told as a trade, and what is left stays in them.
             _ => PositionRow::read(feed).map(|_| None),
         };
         match heard {
@@ -869,5 +888,18 @@ mod tests {
         assert_eq!(why, "a gap in the v1.fill stream");
         let heard = take(Value::Null);
         assert!(matches!(&heard[..], [Heard::Lost(_)]), "{heard:?}");
+    }
+
+    /// A frame that is of nothing asked for is told, since it may hold what the owner should know.
+    #[test]
+    fn a_frame_of_nothing_asked_for_is_heard_of() {
+        for frame in [
+            json!({"order": {}}),
+            json!({"stream": "v1.state", "feed": {}}),
+        ] {
+            let mut shared = Shared::default();
+            shared.take(&frame.to_string(), Instant::now());
+            assert!(matches!(&shared.heard[..], [Heard::Lost(_)]), "{frame}");
+        }
     }
 }
