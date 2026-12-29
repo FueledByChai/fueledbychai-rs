@@ -30,9 +30,8 @@ use fbc_core::{
 };
 use fbc_journal::{JournalWriter, NonceSourceId, RedactionKey, SinkConfig, journal_queue};
 use fbc_live::link::{Link, LinkHandler};
-use fbc_live::positions::{Next, PositionWatch, Reading, Verdict};
+use fbc_live::positions::Reading;
 use fbc_live::sizing::{LotCaps, UsdCaps, caps_in_lots};
-use fbc_live::sweep::SweepEnd;
 use fbc_oms::{
     ExecutionPlanner, FillLedger, LeaseKeys, LedgerConfig, MarketCapsConfig, PlannerConfig,
     PreTradeCaps, Registry,
@@ -56,23 +55,19 @@ use crate::grvt;
 use crate::grvt_samples::{
     ACCOUNT, Lookup, RPC, VENUE, Wall, WallOf, in_words, ladder, millis, plural, run_key, whose,
 };
-use crate::reads::{Barred, Heard, Miss, PositionRow, Reader, Touch, touch};
+use crate::reads::{Barred, Heard, Miss, OrderRow, PositionRow, Reader, Same, Told, Touch, touch};
 use crate::report::{Came, Report};
-use crate::session::{PATIENCE, Parts, Quoting, Session};
+use crate::session::{PATIENCE, POSITIONS, Parts, Quoting, REREAD, Session};
 use crate::testnet::{ACCT, HighWater, INST, Lines, Out};
 
 /// How often the touch is read and the quotes are planned.
 const PASS: Duration = Duration::from_secs(1);
 /// How often GRVT's position is compared with the one the fills add up to.
 const CHECK: Duration = Duration::from_secs(15);
-/// How long after a reading of it that disagrees it is read once more.
-const REREAD: Duration = Duration::from_secs(10);
 /// The wait between two tries to open the reading socket again.
 const REOPEN: Duration = Duration::from_secs(4);
 /// How long after the timer's time an order may still show before it is named for the owner.
 const OVERDUE: Duration = Duration::from_secs(30);
-
-const POSITIONS: &str = "positions";
 
 /// How the run ended.
 #[derive(Debug)]
@@ -96,10 +91,18 @@ pub async fn run(
         let mut run = Run::prepare(opts, lookup, out, wall).await?;
         let mut session = None;
         // Dropped at any of its waits: what it holds across one is in `run` and `session`.
-        let ended = tokio::select! {
+        let asked = tokio::select! {
             why = run.trade(&mut session) => Err(why),
             () = interrupt => Ok("you pressed Ctrl-C"),
             () = tokio::time::sleep(opts.duration) => Ok("--duration-s has passed"),
+        };
+        // What came with it, or was heard and not read yet, is a reason to Stop all the same.
+        let ended = match (asked, &mut session) {
+            (Ok(asked), Some(session)) => {
+                run.absorb(session);
+                run.trouble(session).map_or(Ok(asked), Err)
+            }
+            (ended, _) => ended,
         };
         match ended {
             Ok(why) => {
@@ -339,7 +342,9 @@ impl<'a> Run<'a> {
     fn open(&mut self, caps: LotCaps) -> Result<Session, String> {
         let (opts, ns) = (self.opts, Namespace::new(self.opts.namespace));
         // The ids of the whole session, their mark kept on disk before any is used: two a pass.
-        let persisted = self.hwm.read()?;
+        let persisted = self.hwm.read();
+        let persisted =
+            persisted.map_err(|e| self.says("the client ids' mark could not be read", &e))?;
         let lease = self.ns_lease.take().ok_or("no namespace lease")?;
         let mint = CidMint::new(
             lease,
@@ -493,10 +498,11 @@ impl<'a> Run<'a> {
             if Instant::now() >= pass {
                 pass = Instant::now() + PASS;
                 session.ladder();
-                if session.started && Instant::now() >= session.check_at {
+                if session.started && self.reader.up() && Instant::now() >= session.check_at {
                     self.compare(session).await;
                 }
-                if session.may_plan() {
+                // Nothing is placed that the positions could not be compared after.
+                if self.reader.up() && session.may_plan() {
                     self.requote(session).await;
                 }
             }
@@ -511,11 +517,22 @@ impl<'a> Run<'a> {
     }
 
     fn absorb(&mut self, session: &mut Session) {
-        session.absorb(&self.report);
+        session.absorb(&mut self.report);
+        let symbol = self.quoting.spec.venue_symbol.as_wire();
         for heard in self.reader.heard() {
-            if let Heard::Lost(why) = heard {
-                self.report
-                    .line(format_args!("NOTE on the reading socket: {why}"));
+            match heard {
+                // The session's own socket tells of its market alone. A stream begins with the past, of which
+                // only what is still open matters.
+                Heard::Order(row, _, told) if row.inst != symbol => {
+                    if told == Told::Live || !row.over() {
+                        session.elsewhere();
+                    }
+                }
+                Heard::Fill(row, _, Told::Live) if row.inst != symbol => session.elsewhere(),
+                Heard::Order(..) | Heard::Fill(..) => {}
+                Heard::Lost(why) => self
+                    .report
+                    .line(format_args!("NOTE on the reading socket: {why}")),
             }
         }
     }
@@ -580,6 +597,8 @@ impl<'a> Run<'a> {
     /// Compares GRVT's position with the one the fills add up to: read once, and once more [`REREAD`] later
     /// when the first reading disagrees.
     async fn compare(&mut self, session: &mut Session) {
+        // A fill heard while it is read asks for the next one sooner.
+        session.check_at = Instant::now() + CHECK;
         let before = session.inventory();
         let read = self.reader.positions().await;
         self.absorb(session);
@@ -600,39 +619,7 @@ impl<'a> Run<'a> {
             registry,
             fills: session.fills as usize,
         };
-        if !reading.agrees() {
-            // On the terminal alone.
-            let read = match &reading.venue {
-                Ok(lots) => format!("{} lots", lots.0),
-                Err(why) => format!("as nothing: {why}"),
-            };
-            self.report.line(format_args!(
-                "NOTE GRVT's position reads {read}, and the fills add up to {} lots",
-                reading.registry.0
-            ));
-        }
-        let mut watch = match session.watch.take() {
-            Some(watch) => watch,
-            None => PositionWatch::new(REREAD).expect("not zero"),
-        };
-        session.check_at = Instant::now() + CHECK;
-        match watch.judge(reading) {
-            Next::ReadAgainAt(_) => {
-                session.check_at = Instant::now() + REREAD;
-                session.watch = Some(watch);
-            }
-            Next::Done(Verdict::Agrees(_)) => self.report.lag(POSITIONS, Some(Duration::ZERO)),
-            Next::Done(Verdict::Cleared(..)) => self.report.lag(POSITIONS, Some(REREAD)),
-            Next::Done(Verdict::Persists(_, last)) => {
-                self.report.missed(POSITIONS, REREAD);
-                session.stops(if last.venue.is_ok() {
-                    "GRVT's position differs from the one the fills add up to, and still did when read again \
-                     10 s later"
-                } else {
-                    "GRVT's position could not be read, nor 10 s later"
-                });
-            }
-        }
+        session.judge(reading, &mut self.report);
     }
 
     /// The market's position among `rows`, flat when none is there.
@@ -655,22 +642,23 @@ impl<'a> Run<'a> {
         self.report.line(format_args!("STOPPING"));
         // What Stopped it is told already.
         session.take_trouble();
-        session.link.borrow_mut().reg().kill(INST);
-        session.begin_sweep(SweepEnd::AtStop);
+        session.kill();
         let until = Instant::now() + PATIENCE;
-        let mut swept = false;
-        while !swept && session.ended.borrow().is_none() && Instant::now() < until {
+        loop {
             self.absorb(session);
             session.ladder();
-            swept = session.poll_sweep();
-            if !swept {
-                self.rest(until).await;
+            // A connection lost meanwhile comes back within this wait, and is swept again.
+            session.clear();
+            let over = session.cleared() || session.ended.borrow().is_some();
+            if over || Instant::now() >= until {
+                break;
             }
+            self.rest(until).await;
         }
         session.close().await;
         self.absorb(session);
         let closed = Instant::now();
-        if swept {
+        if session.live().is_empty() {
             self.report.fact(format_args!(
                 "the kill switch is on, every order of the session was seen to end, and the session is closed"
             ));
@@ -731,8 +719,14 @@ impl<'a> Run<'a> {
                 (None, Err(_)) => return false,
             }
         };
+        // A row of another order says nothing of this one.
+        let is_it = |row: &OrderRow| match &ask {
+            Ask::ById(vid) => row.vid.as_ref() == Some(vid),
+            Ask::ByOurId(wire) => row.is_of(wire) == Same::Yes,
+            _ => false,
+        };
         let row = self.reader.order(&ask).await;
-        row.is_ok_and(|row| row.is_some_and(|row| row.over()))
+        row.is_ok_and(|row| row.is_some_and(|row| is_it(&row) && row.over()))
     }
 
     fn name_left(&mut self, left: usize, listed: Result<usize, Miss>) {
