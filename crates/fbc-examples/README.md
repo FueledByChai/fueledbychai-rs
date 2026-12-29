@@ -1288,7 +1288,8 @@ What Stops it, beside `--duration-s` and Ctrl-C:
   second login and socket that only read, every 15 s and soon after each fill.
 - An order in doubt for a minute. It is asked about, and never sent again (decision 0005).
 - An open order, a fill or a position on another market that is not the session's, or an order of the
-  session's cancelled by anything else.
+  session's cancelled by anything else. Another order on this market that opens and ends at once, with no
+  trade, may go unseen: it leaves nothing behind.
 - A refusal it does not expect. One for an order that would cross is placed again behind the next touch, and
   one for the rate holds everything back for a while.
 - The session, the reading socket or the touch not back in 30 s. After a reconnect every order of the

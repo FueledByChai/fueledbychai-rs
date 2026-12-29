@@ -72,8 +72,9 @@ Options:
   -h, --help                print this help
 
 What Stops it: --duration-s, Ctrl-C, a position of GRVT's that differs from the one the fills add up to
-and still does when read again, an order in doubt for a minute, an order, a fill or a position that is not
-the session's, a refusal it does not expect, or a connection that is not back in 30 s. Stop turns the kill
+and still does when read again, an order in doubt for a minute, an open order, a fill or a position that is
+not the session's, a refusal it does not expect, or a connection that is not back in 30 s. An order of
+someone else's on this market that opens and ends at once, with no trade, may go unseen. Stop turns the kill
 switch on, cancels every order of the session, closes it, and then reads the sub-account.
 
 Before you run it, look at the sub-account on GRVT's site: no position and no order, a trigger order
