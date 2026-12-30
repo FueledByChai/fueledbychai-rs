@@ -14,6 +14,7 @@
 //! begins wherever on a current-thread runtime the session runs (FBC-0imh).
 
 mod common;
+mod delivered;
 #[path = "../../fbc-conformance/src/toy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod exec_toy;
@@ -21,7 +22,7 @@ mod places;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -4862,31 +4863,6 @@ async fn an_account_stream_input_asking_before_the_drain_call_to_reconnect_the_o
 // guards hold (the independent review's mutants on PR #332).
 // ---------------------------------------------------------------------------------------------
 
-/// Two ends of a loopback connection: a byte written on one and read back on the other tells
-/// the writer that what it wrote before on another loopback socket has been delivered too,
-/// since loopback delivers in order (as `shard_host.rs` has it).
-struct Delivered {
-    tx: TcpStream,
-    rx: TcpStream,
-}
-
-impl Delivered {
-    fn new() -> Delivered {
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let tx = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        tx.set_nodelay(true).unwrap();
-        let (rx, _) = listener.accept().unwrap();
-        Delivered { tx, rx }
-    }
-
-    /// Returns once what was written on loopback before it has been delivered.
-    fn pass(&mut self) {
-        self.tx.write_all(&[1]).unwrap();
-        let mut byte = [0u8; 1];
-        self.rx.read_exact(&mut byte).unwrap();
-    }
-}
-
 /// An HTTP server on a 127.0.0.1 ephemeral port, on a thread of its own, that hands the test
 /// each connection once it has read a request's head on it, for [`answer_now`]: its base URL,
 /// and the connections.
@@ -4915,17 +4891,16 @@ fn held_http() -> (String, tokio::sync::mpsc::UnboundedReceiver<TcpStream>) {
 
 /// Answers every connection of `held` with a `200 OK` that carries a header of `header` bytes,
 /// ending each, from the caller's thread, and returns once every answer has been delivered to the
-/// session's sockets.
+/// session's sockets: its whole text, whose length it states; the connection's end may come later.
 fn answer_now(held: Vec<TcpStream>, header: usize) {
     let pad = "x".repeat(header);
     let answer = format!(
         "HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
     );
     for mut stream in held {
-        stream.write_all(answer.as_bytes()).unwrap();
+        delivered::write(&mut stream, answer.as_bytes());
         stream.shutdown(Shutdown::Write).unwrap();
     }
-    Delivered::new().pass();
 }
 
 /// The number of `records` holding an HTTP result.
@@ -5096,12 +5071,19 @@ async fn a_stop_as_a_drained_account_stream_result_is_handed_on_takes_no_more() 
     a_stop_in_the_drain_between_polls_of(ACCOUNT, Hook::StopNow).await;
 }
 
+/// An unmasked text frame, as a server sends one, of fewer than 126 bytes.
+fn text_frame(text: &str) -> Vec<u8> {
+    let len = u8::try_from(text.len()).ok().filter(|&n| n < 126);
+    let mut frame = vec![0x81, len.expect("a short text")];
+    frame.extend_from_slice(text.as_bytes());
+    frame
+}
+
 /// One WebSocket connection the test accepts and writes on without the runtime, from the thread
 /// that calls [`Plain::write`]: a frame it writes is on the session's socket before the
 /// runtime's I/O driver can have reported it.
 struct Plain {
-    ws: tokio_tungstenite::tungstenite::WebSocket<TcpStream>,
-    delivered: Delivered,
+    stream: TcpStream,
     /// The second half of the frame [`Plain::half`] began.
     second: Vec<u8>,
 }
@@ -5117,12 +5099,9 @@ impl Plain {
             stream.set_nodelay(true).unwrap();
             let mut ws = tokio_tungstenite::tungstenite::accept(stream).unwrap();
             let _first = ws.read().unwrap();
-            let delivered = Delivered::new();
-            let second = Vec::new();
             Plain {
-                ws,
-                delivered,
-                second,
+                stream: ws.get_ref().try_clone().unwrap(),
+                second: Vec::new(),
             }
         });
         (url, accepted)
@@ -5130,31 +5109,22 @@ impl Plain {
 
     /// Writes `text` and returns once it has been delivered to the session's socket.
     fn write(&mut self, text: &str) {
-        let message = tokio_tungstenite::tungstenite::Message::text(text);
-        self.ws.send(message).unwrap();
-        self.delivered.pass();
+        delivered::write(&mut self.stream, &text_frame(text));
     }
 
     /// Writes every text of `texts` as a frame, all in one write, and returns once they have
     /// been delivered to the session's socket.
     fn write_all(&mut self, texts: &[&str]) {
-        for text in texts {
-            let message = tokio_tungstenite::tungstenite::Message::text(*text);
-            self.ws.write(message).unwrap();
-        }
-        self.ws.flush().unwrap();
-        self.delivered.pass();
+        let frames: Vec<u8> = texts.iter().flat_map(|text| text_frame(text)).collect();
+        delivered::write(&mut self.stream, &frames);
     }
 
-    /// Writes the first half of an unmasked text frame of `text`, of fewer than 126 bytes, and
-    /// returns once it has been delivered, keeping the second half for [`Plain::rest`].
+    /// Writes the first half of the frame of `text` and returns once it has been delivered,
+    /// keeping the second half for [`Plain::rest`].
     fn half(&mut self, text: &str) {
-        let len = u8::try_from(text.len()).ok().filter(|&n| n < 126);
-        let mut frame = vec![0x81, len.expect("a short text")];
-        frame.extend_from_slice(text.as_bytes());
+        let mut frame = text_frame(text);
         self.second = frame.split_off(frame.len() / 2);
-        self.ws.get_mut().write_all(&frame).unwrap();
-        self.delivered.pass();
+        delivered::write(&mut self.stream, &frame);
     }
 
     /// Hands the second half [`Plain::half`] kept to a task of its own, which writes it once the
@@ -5162,11 +5132,8 @@ impl Plain {
     /// and ends once it has been delivered.
     fn rest(&mut self) {
         let second = std::mem::take(&mut self.second);
-        let mut stream = self.ws.get_ref().try_clone().unwrap();
-        tokio::spawn(async move {
-            stream.write_all(&second).unwrap();
-            Delivered::new().pass();
-        });
+        let mut stream = self.stream.try_clone().unwrap();
+        tokio::spawn(async move { delivered::write(&mut stream, &second) });
     }
 }
 

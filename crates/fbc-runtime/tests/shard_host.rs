@@ -14,20 +14,20 @@
 //! drain begins (decision 0169, FBC-0imh).
 //!
 //! The reference frames are written from the shard's own thread during the decide pass, on a
-//! socket the test holds, after the pass drained every input; a byte then sent through a second
-//! loopback connection and read back tells the test they have reached the market-data session's
-//! socket (loopback delivers in order), so the host's first poll between two commands reads
-//! them. The assertions hold wherever between two commands they are read.
+//! socket the test holds, after the pass drained every input; the write returns once the
+//! market-data session's socket holds them unread (`delivered`), so the host's first poll between
+//! two commands reads them. The assertions hold wherever between two commands they are read.
 
 mod armed_oms;
 mod common;
+mod delivered;
 #[path = "../../fbc-conformance/src/toy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod exec_toy;
 mod places;
 
 use std::cell::{Cell, RefCell};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -214,31 +214,6 @@ async fn ws_server(first: Vec<u8>) -> (String, ServerEnd) {
     (url, slot)
 }
 
-/// The two ends of a loopback connection: a byte written on one and read back on the other
-/// tells the writer that what it wrote before on another loopback socket has been delivered
-/// too, since loopback delivers in order.
-struct Delivered {
-    tx: std::net::TcpStream,
-    rx: std::net::TcpStream,
-}
-
-impl Delivered {
-    fn new() -> Delivered {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let tx = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        tx.set_nodelay(true).unwrap();
-        let (rx, _) = listener.accept().unwrap();
-        Delivered { tx, rx }
-    }
-
-    /// Returns once what was written on loopback before it has been delivered.
-    fn pass(&mut self) {
-        self.tx.write_all(&[1]).unwrap();
-        let mut byte = [0u8; 1];
-        self.rx.read_exact(&mut byte).unwrap();
-    }
-}
-
 /// The market-data session of the toy at `url`, wanting trades on `A`, stamping from `clock`.
 fn md_config(url: &str, clock: &IngestClock) -> MdSessionConfig {
     let venue = ToyVenue::leak();
@@ -381,7 +356,6 @@ async fn shard(plan: &[Kind], on_reference: OnReference) -> Shown {
     };
     let (mut md, md_control) = MdSession::new(md_config(&md_url, &clock), md_handler).unwrap();
 
-    let mut delivered = Delivered::new();
     let decide_world = Rc::clone(&world);
     // The commands reported in all: the ladder's, and the handler's cancel when it submits one.
     let expected = plan.len() + usize::from(on_reference == OnReference::Cancel);
@@ -413,8 +387,7 @@ async fn shard(plan: &[Kind], on_reference: OnReference) -> Shown {
         let socket = socket.as_mut().unwrap();
         let mut frames = text_frame(&trade(REFERENCE_PX[0], 2));
         frames.extend(text_frame(&trade(REFERENCE_PX[1], 3)));
-        socket.write_all(&frames).unwrap();
-        delivered.pass();
+        delivered::write(socket, &frames);
     };
 
     let watch = Rc::clone(&world);
@@ -937,9 +910,7 @@ async fn one_yield_to_the_runtime_polls_the_io_driver_before_the_task_resumes() 
     let mut buf = [0u8; 8];
     // Nothing to read: tokio holds the stream not readable.
     assert_eq!(stream.try_read(&mut buf).unwrap_err().kind(), WouldBlock);
-    let mut delivered = Delivered::new();
-    peer.write_all(b"frame").unwrap();
-    delivered.pass();
+    delivered::write(&mut peer, b"frame");
     // Delivered to the socket, but unseen until the driver is polled.
     assert_eq!(stream.try_read(&mut buf).unwrap_err().kind(), WouldBlock);
     tokio::task::yield_now().await;
@@ -1311,7 +1282,6 @@ fn client_text(socket: &mut std::net::TcpStream) -> String {
 /// host moves on from the command, with no timer and no other thread in it.
 struct AtOnce {
     socket: ServerEnd,
-    delivered: Delivered,
 }
 
 impl JournalSink for AtOnce {
@@ -1329,8 +1299,7 @@ impl JournalSink for AtOnce {
             } else {
                 text_frame(&format!("item|rpc={}|i=0|res=ok", rpc_of(&asked).0))
             };
-            socket.write_all(&answer).unwrap();
-            self.delivered.pass();
+            delivered::write(socket, &answer);
         }
         Recorded::Ok
     }
@@ -1415,8 +1384,7 @@ async fn answered_ladder() -> Vec<Rung> {
     config.clock = clock.clone();
     let answers = Answers::default();
     let (mut exec, control) = ExecSession::new(config, answers.clone()).unwrap();
-    let delivered = Delivered::new();
-    let venue = AtOnce { socket, delivered };
+    let venue = AtOnce { socket };
     exec.set_journal(Journal::new(Rc::new(RefCell::new(venue))));
     let climber = Rc::new(RefCell::new(Climber {
         rungs: Vec::new(),
@@ -1506,7 +1474,6 @@ async fn trades_at_each_pass() -> Vec<usize> {
     let clock = IngestClock::new();
     let trades = Rc::new(Cell::new(0));
     let handled = Rc::clone(&trades);
-    let mut delivered = Delivered::new();
     let handler = move |env: Envelope<MdEvent>| {
         if !matches!(env.body, MdEvent::Trade { .. }) {
             return;
@@ -1515,8 +1482,7 @@ async fn trades_at_each_pass() -> Vec<usize> {
         if handled.get() == 1 {
             let mut socket = socket.lock().unwrap();
             let second = text_frame(&trade(REFERENCE_PX[0], 2));
-            socket.as_mut().unwrap().write_all(&second).unwrap();
-            delivered.pass();
+            delivered::write(socket.as_mut().unwrap(), &second);
         }
     };
     let (mut md, control) = MdSession::new(md_config(&url, &clock), handler).unwrap();
@@ -1569,8 +1535,7 @@ impl Decide for DrainsWithAFrameIn {
         }
         let mut socket = self.socket.lock().unwrap();
         let mode = text_frame("mode|m=halted");
-        socket.as_mut().unwrap().write_all(&mode).unwrap();
-        Delivered::new().pass();
+        delivered::write(socket.as_mut().unwrap(), &mode);
         let bound = DrainBound::new(Duration::from_secs(3_600)).unwrap();
         self.control.drain_then_stop(bound);
     }
@@ -1599,7 +1564,6 @@ async fn drained_with_a_frame_in(planned: usize) -> (usize, (u64, u64), u64) {
     let (mut exec, control) = ExecSession::new(config, Modes(Rc::clone(&modes))).unwrap();
     let venue = AtOnce {
         socket: Arc::clone(&socket),
-        delivered: Delivered::new(),
     };
     exec.set_journal(Journal::new(Rc::new(RefCell::new(venue))));
     let mut decide = DrainsWithAFrameIn {
