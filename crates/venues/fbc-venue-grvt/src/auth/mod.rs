@@ -184,14 +184,21 @@ impl Login {
 /// One value for each header, by its name.
 type Values = Vec<(&'static str, Secret)>;
 
-/// Reads a login's answer. The status alone says whether it was refused by region (451) or for the
-/// credential (401, 403), never a text. A 200 whose body states another status than `success` is
-/// refused too, and one that lacks something, or holds it malformed, is an error and no login.
-/// The body also names the account's address and sub-account: nothing reads them.
+/// The `error` of the 403 with which GRVT refuses a login for where it came from, as decision 0201
+/// (item 6) has it. No page of GRVT's gives it.
+const LOCATION_REFUSED: &str = "Access from this location is not allowed.";
+
+/// Reads a login's answer. The status says whether it was refused by region (451) or for the
+/// credential (401, 403), but a 403 whose body gives exactly [`LOCATION_REFUSED`] is by region too
+/// (decision 0201 item 6); one with another error, or none, is for the credential. A 200 whose body
+/// states another status than `success` is refused too, and one that lacks something, or holds it
+/// malformed, is an error and no login. No text of an answer is kept or shown. The body also names
+/// the account's address and sub-account: nothing reads them.
 fn read_answer(answer: &HttpResponse<'_>) -> Result<Result<Values, LoginRefusal>, PlanError> {
     match answer.status {
         200 => {}
         451 => return Ok(Err(LoginRefusal::Region)),
+        403 if of_location(answer.body) => return Ok(Err(LoginRefusal::Region)),
         401 | 403 => return Ok(Err(LoginRefusal::Credential)),
         _ => return Ok(Err(LoginRefusal::Other)),
     }
@@ -228,6 +235,11 @@ fn read_answer(answer: &HttpResponse<'_>) -> Result<Result<Values, LoginRefusal>
         (COOKIE, Secret::new(["gravity=", cookie].concat())),
         (ACCOUNT_ID, Secret::new(account.to_owned())),
     ]))
+}
+
+/// Whether a refusal's body gives [`LOCATION_REFUSED`] as its `error`.
+fn of_location(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|body| body["error"] == LOCATION_REFUSED)
 }
 
 /// The one value of `found`. More than one is malformed, since nothing says which GRVT means, and

@@ -678,6 +678,10 @@ async fn what_it_does_not_expect_stops_it() {
             "GRVT serves no one where this runs",
         ),
         (
+            knobs(|k| k.logins = Some((2, Login::Location))),
+            "GRVT serves no one where this runs",
+        ),
+        (
             knobs(|k| k.logins = Some((2, Login::Status(401)))),
             "GRVT refused the order-entry session's login",
         ),

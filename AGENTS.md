@@ -2835,7 +2835,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     the REST origin's rules, all four in the factory's schema (`auth::FIELDS`), and gives
     the signer, the sub-account and a `Login`, whose plan is one `POST /auth/api_key/login`, the key
     redacted in its body, its answer read into the handshake's `Cookie: gravity=...` and
-    `X-Grvt-Account-Id`, 451 alone refused by region, 401 and 403 for the credential, any other
+    `X-Grvt-Account-Id`, 451 refused by region, and so a 403 whose body gives the one error GRVT's
+    edge refuses a location with (0201 item 6), 401 and any other 403 for the credential, any other
     status but 200 and a body whose `status` is not `success` as other, and a 200 without exactly
     one well-formed value of each an error; no transfer, withdrawal, wallet login or key change is
     built, and the crate's docs say it cannot check that a key may only trade; held to
