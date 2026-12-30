@@ -142,6 +142,14 @@ async fn a_server_gets_the_hybrid_key_exchange_or_the_classical_group_it_takes()
     }
 }
 
+/// Decision 0202 item 4: cargo tells aws-lc-sys' build script to build the source it bundles, so no
+/// AWS-LC installed on the machine is linked in its place.
+#[test]
+fn a_build_never_links_an_aws_lc_installed_on_the_machine() {
+    let told = std::env::var("AWS_LC_SYS_USE_SYSTEM");
+    assert_eq!(told.as_deref(), Ok("0"), "set in .cargo/config.toml");
+}
+
 fn assert_tls_refused(err: &NetError, why: &str) {
     assert_eq!(err.step(), Step::TlsHandshake, "{err:?}");
     let shown = format!("{err} {err:?}");
