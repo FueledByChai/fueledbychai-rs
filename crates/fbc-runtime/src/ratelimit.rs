@@ -1242,6 +1242,45 @@ mod tests {
         assert_eq!(refused.ready_at, Some(t3 + secs(15)));
     }
 
+    /// FBC-rzek: the room a round gives back in one bucket lets it past no other, whether the other
+    /// is of another limit with the same key or of the same limit with another key.
+    #[test]
+    fn room_prepaid_in_one_bucket_excuses_a_round_in_no_other() {
+        let ip = limit(LimitScope::Ip, &[OpKind::Rest], 10, 10);
+        let account = limit(LimitScope::Account, &[OpKind::Query], 2, 10);
+        let pair = limit(LimitScope::Pair, &[OpKind::Rest, OpKind::Query], 4, 10);
+        let one = |op, inst, weight| req(op, Some(inst), weight, N);
+        // Each round prepays three units in one bucket and one in another; as it is sent it asks two
+        // of the second, which others have filled meanwhile. `other` is that bucket's limit and key.
+        for (limits, second, other) in [
+            // Two limits, one key.
+            ([ip, account], (OpKind::Query, 1), (1, BucketKey::Shared)),
+            // One limit, two keys.
+            (
+                [pair, account],
+                (OpKind::Rest, 2),
+                (0, BucketKey::Pair(InstrumentId::new(2))),
+            ),
+        ] {
+            let units = u64::from(limits[other.0].units);
+            let rates = RateLimiter::new(&limits, SafetyReserve::percent(0).unwrap()).unwrap();
+            let round = |weight| vec![one(OpKind::Rest, 1, 3), one(second.0, second.1, weight)];
+            let t0 = Instant::now() + secs(100);
+            let mut prepaid = rates.prepay(t0, CONN, &[round(1)]).unwrap();
+            let rest = u32::try_from(units).unwrap() - 1;
+            rates
+                .charge(t0, CONN, &[one(second.0, second.1, rest)])
+                .unwrap();
+            assert_eq!(rates.used(t0, other.0, other.1), units);
+            // It gave back four units in all, three of them elsewhere.
+            let refused = prepaid.charge(t0 + secs(1), CONN, &round(2)).unwrap_err();
+            assert_eq!(refused.ready_at, Some(t0 + secs(10)), "{other:?}");
+            // What it asked of the first bucket it would have had: the same round for one unit goes.
+            assert_eq!(rates.used(t0 + secs(1), other.0, other.1), units - 1);
+            rates.charge(t0 + secs(1), CONN, &round(1)).unwrap();
+        }
+    }
+
     #[test]
     fn a_connect_counts_only_where_connect_is_listed_and_never_per_connection() {
         let limits = [
