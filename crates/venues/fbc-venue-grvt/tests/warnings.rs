@@ -1,4 +1,4 @@
-//! What discovery and the order requests' answers write to the log: a member not read, once
+//! What discovery, a refused login and the order requests' answers write to the log: a member not read, once
 //! (decision 0186), and once an answer how many markets discovery listed as halted because their
 //! status is missing or not known. The capture is the test binary's one logger, so everything it
 //! proves is in one test.
@@ -11,9 +11,14 @@ mod wire;
 use std::sync::Mutex;
 
 use fbc_core::{
-    HttpResponse, PlanStep, VenueCommand, VenueConfig, VenueFactory, dispatch_market_data,
+    HttpResponse, LoginRefusal, PlanStep, Secret, Secrets, VenueCommand, VenueConfig, VenueFactory,
+    dispatch_market_data,
+};
+use fbc_venue_grvt::auth::{
+    API_KEY, Credentials, EDGE_URL, LOGIN_TAG, SIGNING_KEY, SUB_ACCOUNT_ID,
 };
 use fbc_venue_grvt::discover::INSTRUMENTS_TAG;
+use fbc_venue_grvt::sign::PRODUCTION_CHAIN_ID;
 use fbc_venue_grvt::{
     Grvt, KEY_DATA_REST_URL, KEY_DATA_WS_URL, KEY_REST_TIMEOUT, KEY_RESUBSCRIBE_WAIT,
 };
@@ -62,6 +67,39 @@ fn run(answer: &Value) -> (bool, Vec<String>) {
         matches!(step, Ok(PlanStep::Done(_)))
     });
     (read, std::mem::take(&mut *LINES.lock().unwrap()))
+}
+
+/// How a login answered 403 with `body` was refused, and the lines logged as it was read.
+fn refused_login(body: &Value) -> (LoginRefusal, Vec<String>) {
+    let mut cfg = VenueConfig::new();
+    cfg.insert(KEY_DATA_REST_URL, "https://market-data.testnet.grvt.io");
+    cfg.insert(KEY_REST_TIMEOUT, "5000ms");
+    cfg.insert(KEY_DATA_WS_URL, "wss://market-data.testnet.grvt.io");
+    cfg.insert(KEY_RESUBSCRIBE_WAIT, "2000ms");
+    cfg.insert(EDGE_URL, "https://edge.example.com");
+    let mut creds = Secrets::new();
+    creds.insert(API_KEY, Secret::new("made-up-key".to_owned()));
+    creds.insert(
+        SIGNING_KEY,
+        Secret::new(signing_vectors::header("private_key")),
+    );
+    creds.insert(SUB_ACCOUNT_ID, Secret::new("1234567890123456".to_owned()));
+    let read = Credentials::read(&cfg, creds, PRODUCTION_CHAIN_ID).unwrap();
+    let (plan, body) = (read.login.plan().unwrap(), body.to_string());
+    let caps = Grvt.caps(&cfg).unwrap();
+    LINES.lock().unwrap().clear();
+    let step = dispatch_market_data(&caps, |scope| {
+        let answer = HttpResponse {
+            status: 403,
+            headers: &[],
+            body: body.as_bytes(),
+        };
+        plan.parse_any_status(&[(LOGIN_TAG, Ok(answer))], scope)
+    });
+    let Ok(PlanStep::Done(Err(class))) = step else {
+        panic!("not a refusal")
+    };
+    (class, std::mem::take(&mut *LINES.lock().unwrap()))
 }
 
 /// The lines logged as `answer` was read as the one to `cmd`.
@@ -122,6 +160,27 @@ fn a_member_not_read_and_a_status_not_known_are_each_said_as_they_should_be() {
     assert!(lines[0].contains("`added_later`"), "{lines:?}");
     assert!(!lines[0].contains("a-value-not-shown"), "{lines:?}");
     assert_eq!(run(&added), (true, vec![]));
+
+    // So is one of a login's 403, whichever way it is refused, the class as it is without it.
+    let location = "Access from this location is not allowed.";
+    for (error, class, name) in [
+        (location, LoginRefusal::Region, "added_to_a_region"),
+        ("another", LoginRefusal::Credential, "added_to_a_credential"),
+    ] {
+        let mut body = json!({ "error": error });
+        assert_eq!(refused_login(&body), (class, vec![]));
+        body[name] = json!("a-value-not-shown");
+        let (as_before, lines) = refused_login(&body);
+        assert_eq!((as_before, lines.len()), (class, 1), "{lines:?}");
+        let said = format!("`{name}` in a refused login's answer;");
+        assert!(
+            lines[0].starts_with("WARN ") && lines[0].contains(&said),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("a-value-not-shown"), "{lines:?}");
+        assert!(!lines[0].contains(error), "{lines:?}");
+        assert_eq!(refused_login(&body), (class, vec![]), "once");
+    }
 
     // So is one of an order request's answer, in each of the three places one is looked for.
     let [post, cancel, timer, _] = orders::each_command();
