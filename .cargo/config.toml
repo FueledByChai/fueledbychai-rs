@@ -1,0 +1,4 @@
+# aws-lc-sys builds the AWS-LC source it bundles, the version Cargo.lock fixes, and never links one
+# installed on the machine, which its build script would otherwise look for (decision 0202 item 4).
+[env]
+AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }
