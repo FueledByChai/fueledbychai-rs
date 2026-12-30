@@ -12,6 +12,8 @@ use fbc_runtime::http::{Bytes, Method, Request};
 use fbc_runtime::ws::Message;
 use fbc_runtime::{Cause, Connector, NetError, ProxyConfig, Step};
 use futures_util::{SinkExt, StreamExt};
+use rustls::crypto::aws_lc_rs::kx_group;
+use rustls::{HandshakeKind, NamedGroup};
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const DOMAINNAME: u8 = 3;
@@ -112,6 +114,32 @@ async fn wss_and_https_reach_their_servers_directly_and_the_stub_sees_no_connect
         [Some("localhost".into()), Some("localhost".into())]
     );
     assert_eq!(stub.connections(), 0);
+}
+
+/// Decision 0202: a server that takes the post-quantum hybrid gets it, and one that does not still
+/// connects, on X25519 with no second round trip, or on P-256 or P-384 after one.
+#[tokio::test]
+async fn a_server_gets_the_hybrid_key_exchange_or_the_classical_group_it_takes() {
+    let ca = TestCa::new();
+    let retried = HandshakeKind::FullWithHelloRetryRequest;
+    let cases = [
+        (
+            kx_group::X25519MLKEM768,
+            NamedGroup::X25519MLKEM768,
+            HandshakeKind::Full,
+        ),
+        (kx_group::X25519, NamedGroup::X25519, HandshakeKind::Full),
+        (kx_group::SECP256R1, NamedGroup::secp256r1, retried),
+        (kx_group::SECP384R1, NamedGroup::secp384r1, retried),
+    ];
+    for (takes, group, kind) in cases {
+        let tls = ca.server_taking(NAMES, &[takes]);
+        let ws = WsServer::start_tls(tls.clone()).await;
+        // Its own connector: one remembers the group each host name last took and offers it alone.
+        let connector = trusting(ProxyConfig::Direct, &ca);
+        echo_once(&connector, &format!("wss://localhost:{}/", ws.addr.port())).await;
+        assert_eq!(tls.exchanges(), [(group, kind)]);
+    }
 }
 
 fn assert_tls_refused(err: &NetError, why: &str) {

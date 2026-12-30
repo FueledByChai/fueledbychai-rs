@@ -4,8 +4,9 @@
 use std::sync::{Arc, Mutex};
 
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
-use rustls::ServerConfig;
+use rustls::crypto::{SupportedKxGroup, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{HandshakeKind, NamedGroup, ServerConfig};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -33,6 +34,15 @@ impl TestCa {
 
     /// The server side of TLS with a certificate this CA issued for `names` (and only those).
     pub fn server(&self, names: &[&str]) -> TlsServer {
+        self.server_taking(names, aws_lc_rs::ALL_KX_GROUPS)
+    }
+
+    /// As [`TestCa::server`], taking only the key-exchange groups given.
+    pub fn server_taking(
+        &self,
+        names: &[&str],
+        groups: &[&'static dyn SupportedKxGroup],
+    ) -> TlsServer {
         let key = KeyPair::generate().unwrap();
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let cert = CertificateParams::new(names)
@@ -40,8 +50,9 @@ impl TestCa {
             .signed_by(&key, &self.issuer)
             .unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = groups.to_vec();
+        let config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -50,24 +61,42 @@ impl TestCa {
         TlsServer {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             names: Arc::new(Mutex::new(Vec::new())),
+            exchanges: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
+
+/// The key-exchange group of a completed handshake, and whether it took a second round trip.
+pub type Exchange = (NamedGroup, HandshakeKind);
 
 /// Accepts TLS for a local server and records the server name (SNI) each client sent.
 #[derive(Clone)]
 pub struct TlsServer {
     acceptor: TlsAcceptor,
     names: Arc<Mutex<Vec<Option<String>>>>,
+    exchanges: Arc<Mutex<Vec<Exchange>>>,
 }
 
 impl TlsServer {
     /// The TLS stream, or `None` when the client gave up on the handshake.
     pub async fn accept(&self, stream: TcpStream) -> Option<TlsStream<TcpStream>> {
         let tls = self.acceptor.accept(stream).await.ok()?;
-        let sni = tls.get_ref().1.server_name().map(str::to_owned);
+        let session = tls.get_ref().1;
+        let sni = session.server_name().map(str::to_owned);
+        if let (Some(group), Some(kind)) = (
+            session.negotiated_key_exchange_group(),
+            session.handshake_kind(),
+        ) {
+            self.exchanges.lock().unwrap().push((group.name(), kind));
+        }
         self.names.lock().unwrap().push(sni);
         Some(tls)
+    }
+
+    /// The key exchange of each completed handshake, in order.
+    #[allow(dead_code)] // read by tests/tls.rs alone
+    pub fn exchanges(&self) -> Vec<Exchange> {
+        self.exchanges.lock().unwrap().clone()
     }
 
     /// The server name each completed handshake carried, in order.
