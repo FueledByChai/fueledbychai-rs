@@ -107,7 +107,6 @@ use fbc_runtime::{
     ExecReplayConfig, ExecSession, ExecSessionConfig, HttpKeep, InFlight, IngestClock, Input,
     Journal, ProxyConfig, RateLimiter, ReservedBound, SafetyReserve, WallClock,
 };
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, advance};
 
@@ -661,9 +660,9 @@ impl Thread {
         self.held.set(true);
     }
 
-    /// Until what was sent to the session before this call, the thread held by then, waits for it.
+    /// Until the one input sent to the session since the thread was held waits for it: the session's
+    /// own socket has woken it, as nothing else does while the thread is held and the clock stands.
     async fn has_input(&self) {
-        delivered().await;
         settle(|| self.woke()).await;
     }
 
@@ -687,16 +686,6 @@ async fn settle(done: impl Fn() -> bool) {
         assert!(begun.elapsed() < PATIENCE, "not settled in {PATIENCE:?}");
         tokio::task::yield_now().await;
     }
-}
-
-/// Until the runtime has told its sockets of every byte sent over the loopback before this call: a
-/// datagram the test sends itself behind them has come. One, since a connection would leave its
-/// port waiting once closed, and a run of these tests opens many.
-async fn delivered() {
-    let own = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    own.connect(own.local_addr().unwrap()).await.unwrap();
-    own.send(&[1]).await.unwrap();
-    assert_eq!(own.recv(&mut [0u8; 1]).await.unwrap(), 1);
 }
 
 /// What `wait` gives, or a panic naming `what` once [`PATIENCE`] has passed in real time, which a
@@ -1532,10 +1521,12 @@ async fn a_request_whose_kept_connection_closed_is_received_once() {
             desk.ready().await;
             let first = desk.places_anew(&mut oms).await;
             let open = desk.keeps(first).await;
-            let ends = desk.proxy.ends();
+            // The session's own socket has the close once the proxy counts it, and the runtime knows
+            // of it once it has polled its driver, which `churn` outlasts.
+            desk.proxy.close_whole();
             drop(open);
-            settle(|| desk.proxy.ends() > ends).await;
-            delivered().await;
+            settle(|| desk.proxy.closed() == 1).await;
+            churn().await;
             let [_, connects] = used(&desk.rates);
             let anew = desk.places_anew(&mut oms).await;
             assert_eq!(anew.1.conn, 2);

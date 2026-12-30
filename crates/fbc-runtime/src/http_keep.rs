@@ -288,7 +288,7 @@ impl Pool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
     use std::sync::Arc;
     use std::task::{Wake, Waker};
@@ -424,7 +424,7 @@ mod tests {
     /// server's close. Only then is it certain that whoever reads the connection finds it; nothing
     /// another socket shows says so.
     #[derive(Default)]
-    struct Told(Notify);
+    pub(crate) struct Told(Notify);
 
     impl Wake for Told {
         fn wake(self: Arc<Self>) {
@@ -435,7 +435,7 @@ mod tests {
     impl Told {
         /// Woken by what comes on `conn` from here on. It reads `conn` once, before anything has
         /// come, which leaves this waker with the socket.
-        async fn by(conn: &mut Conn) -> Arc<Told> {
+        pub(crate) async fn by(conn: &mut Conn) -> Arc<Told> {
             let told = Arc::new(Told::default());
             let waker = Waker::from(Arc::clone(&told));
             tokio::task::unconstrained(std::future::poll_fn(|_| {
@@ -456,7 +456,7 @@ mod tests {
         }
 
         /// Until the socket has something to read.
-        async fn has_come(&self) {
+        pub(crate) async fn has_come(&self) {
             soon(self.0.notified()).await;
         }
     }
@@ -528,7 +528,7 @@ mod tests {
                 Err(HttpFailure::Stale)
             }
         };
-        let accepted = async { rig.server.accept().await.unwrap().0 };
+        let accepted = soon(async { rig.server.accept().await.unwrap().0 });
         let (sent, mut stream) = tokio::join!(rig.send(Some(conn), check), accepted);
         assert_eq!((sent, asked.get()), (Err(HttpFailure::Stale), 1));
         assert_eq!(rig.admitted.get(), 1);

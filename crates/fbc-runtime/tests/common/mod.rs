@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -83,7 +84,15 @@ pub struct Socks5Stub {
     pub addr: SocketAddr,
     connections: Arc<AtomicUsize>,
     targets: Arc<Mutex<Vec<ConnectTarget>>>,
-    ends: Arc<AtomicUsize>,
+    closes: Closes,
+}
+
+/// Whether the stub closes a client's connection whole once the server closed its own, and how many
+/// it has.
+#[derive(Clone, Default)]
+struct Closes {
+    whole: Arc<AtomicBool>,
+    done: Arc<AtomicUsize>,
 }
 
 /// A CONNECT the stub has not answered: the client waits for its connection to open until the test
@@ -127,22 +136,22 @@ impl Socks5Stub {
             Arc::new(names.iter().map(|(n, ip)| (n.to_string(), *ip)).collect());
         let connections = Arc::new(AtomicUsize::new(0));
         let targets = Arc::new(Mutex::new(Vec::new()));
-        let ends = Arc::new(AtomicUsize::new(0));
-        let (count, log, ended) = (connections.clone(), targets.clone(), ends.clone());
+        let closes = Closes::default();
+        let (count, log, closing) = (connections.clone(), targets.clone(), closes.clone());
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
                 let (names, log) = (names.clone(), log.clone());
-                let (holding, ended) = (holding.clone(), ended.clone());
-                tokio::spawn(serve_socks(stream, names, answer, log, holding, ended));
+                let (holding, closing) = (holding.clone(), closing.clone());
+                tokio::spawn(serve_socks(stream, names, answer, log, holding, closing));
             }
         });
         Socks5Stub {
             addr,
             connections,
             targets,
-            ends,
+            closes,
         }
     }
 
@@ -151,9 +160,16 @@ impl Socks5Stub {
         self.connections.load(Ordering::SeqCst)
     }
 
-    /// How many times the end of what a server sends was passed on to the client.
-    pub fn ends(&self) -> usize {
-        self.ends.load(Ordering::SeqCst)
+    /// From here on, a connection whose server closes it is closed whole towards the client, not
+    /// only the half the server had, and [`Socks5Stub::closed`] counts it.
+    pub fn close_whole(&self) {
+        self.closes.whole.store(true, Ordering::SeqCst);
+    }
+
+    /// How many connections the stub closed whole, each once the client's kernel had acknowledged
+    /// the close: the client's own socket has it from then on.
+    pub fn closed(&self) -> usize {
+        self.closes.done.load(Ordering::SeqCst)
     }
 
     /// Every CONNECT target, in the order the requests arrived.
@@ -168,7 +184,7 @@ async fn serve_socks(
     answer: Answer,
     log: Arc<Mutex<Vec<ConnectTarget>>>,
     holding: Holding,
-    ends: Arc<AtomicUsize>,
+    closes: Closes,
 ) {
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await.unwrap();
@@ -245,11 +261,38 @@ async fn serve_socks(
     };
     let down = async {
         tokio::io::copy(&mut from_server, &mut to_client).await?;
-        let ended = to_client.shutdown().await;
-        ends.fetch_add(1, Ordering::SeqCst);
-        ended
+        if closes.whole.load(Ordering::SeqCst) {
+            // Ends the other half too.
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        to_client.shutdown().await
     };
-    let _ = tokio::try_join!(up, down);
+    let relayed = tokio::try_join!(up, down);
+    let aborted = |e: std::io::Error| e.kind() == std::io::ErrorKind::ConnectionAborted;
+    if relayed.is_err_and(aborted) && closes.whole.load(Ordering::SeqCst) {
+        close_acknowledged(client).await;
+        closes.done.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Closes `stream`, and returns once the other end's kernel has acknowledged the close, which it does
+/// only once that end's socket has it. A lingering close waits for just that on its own connection
+/// (`close(2)` with `SO_LINGER` returns once all that was sent, the FIN last, is acknowledged), so
+/// nothing here rests on what another socket shows. It blocks a thread of its own.
+async fn close_acknowledged(stream: TcpStream) {
+    const PATIENCE: Duration = Duration::from_secs(60);
+    // tokio deprecates it because the close then blocks its thread, which is wanted here.
+    #[allow(deprecated)]
+    stream.set_linger(Some(PATIENCE)).unwrap();
+    let stream = stream.into_std().unwrap();
+    // A non-blocking close does not linger everywhere.
+    stream.set_nonblocking(false).unwrap();
+    let closing = tokio::task::spawn_blocking(move || {
+        let begun = std::time::Instant::now();
+        drop(stream);
+        begun.elapsed()
+    });
+    assert!(closing.await.unwrap() < PATIENCE, "never acknowledged");
 }
 
 /// A WebSocket server that echoes every text and binary message.

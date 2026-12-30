@@ -2273,6 +2273,7 @@ mod tests {
     /// they were.
     #[tokio::test]
     async fn a_replacement_connection_is_charged_as_its_request_was() {
+        use crate::http_keep::tests::Told;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", server.local_addr().unwrap());
@@ -2351,16 +2352,19 @@ mod tests {
 
         // Charged as Normal, its kept connection closed: another would draw on the reserve.
         let taken = core.charge_all(vec![ask()], normal).ok().unwrap();
-        let (_, paid) = taken.0.into_iter().next().unwrap();
+        let (_, mut paid) = taken.0.into_iter().next().unwrap();
         // Charged as labelled, Safety: another may.
         let taken = core.charge_all(vec![ask()], None).ok().unwrap();
-        let (_, safety) = taken.0.into_iter().next().unwrap();
+        let (_, mut safety) = taken.0.into_iter().next().unwrap();
+        // Until each connection's own socket shows the server's close.
+        let told = [
+            Told::by(paid.kept.as_mut().expect("kept")).await,
+            Told::by(safety.kept.as_mut().expect("kept")).await,
+        ];
         drop((first, second));
-        // Until the runtime could read both closes: a datagram sent behind them has come.
-        let own = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        own.connect(own.local_addr().unwrap()).await.unwrap();
-        own.send(&[1]).await.unwrap();
-        own.recv(&mut [0; 1]).await.unwrap();
+        for told in told {
+            told.has_come().await;
+        }
         assert_eq!((used(0), used(1)), (2, 4));
         assert_eq!(status(start(Some(paid)).await), Err(HttpFailure::NotSent));
         assert_eq!(used(0), 2);
