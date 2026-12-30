@@ -1,4 +1,4 @@
-//! TLS for `wss://` and `https://`: rustls with the ring crypto provider (0020) over the stream
+//! TLS for `wss://` and `https://`: rustls with the aws-lc-rs crypto provider (0020, 0202) over the stream
 //! the connector opened, directly or through the SOCKS5 proxy, so the proxy applies to
 //! encrypted traffic exactly as to plain (0002).
 //!
@@ -9,6 +9,7 @@
 use std::io;
 use std::sync::Arc;
 
+use rustls::crypto::{SupportedKxGroup, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -68,11 +69,21 @@ impl Trust {
     }
 }
 
+/// The key-exchange groups offered, most preferred first (0202): the post-quantum hybrid, then the
+/// classical groups in the order they had before it. Named here, so moving rustls does not change them.
+const KX_GROUPS: [&dyn SupportedKxGroup; 4] = [
+    aws_lc_rs::kx_group::X25519MLKEM768,
+    aws_lc_rs::kx_group::X25519,
+    aws_lc_rs::kx_group::SECP256R1,
+    aws_lc_rs::kx_group::SECP384R1,
+];
+
 fn client_config(roots: RootCertStore) -> Arc<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = KX_GROUPS.to_vec();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
-        .expect("the ring provider supports rustls' default protocol versions")
+        .expect("the aws-lc-rs provider supports rustls' default protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
     Arc::new(config)
@@ -115,6 +126,21 @@ mod tests {
             err.to_string(),
             "TLS handshake failed: the host is not a valid TLS server name"
         );
+    }
+
+    #[test]
+    fn the_client_offers_the_hybrid_group_then_the_classical_ones_and_an_anchor_changes_none() {
+        use rustls::NamedGroup::{X25519, X25519MLKEM768, secp256r1, secp384r1};
+        let offered = |trust: &Trust| -> Vec<_> {
+            let provider = trust.config.crypto_provider();
+            provider.kx_groups.iter().map(|g| g.name()).collect()
+        };
+        let mut trust = Trust::webpki();
+        let expected = [X25519MLKEM768, X25519, secp256r1, secp384r1];
+        assert_eq!(offered(&trust), expected);
+        let ca = rcgen::generate_simple_self_signed(["venue.test".to_owned()]).unwrap();
+        trust.add(ca.cert.der()).unwrap();
+        assert_eq!(offered(&trust), expected);
     }
 
     #[test]

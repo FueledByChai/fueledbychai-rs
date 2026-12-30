@@ -492,8 +492,8 @@ holds two of them for one pull request. The rules after the three roles bind all
     floor, kernel receive timestamps, the shard host (0002). So far `ProxyConfig` (`Direct` or
     `Socks5 { host, port }`, no credentials), `Connector` (every TCP connection, directly or
     through a hand-written SOCKS5 CONNECT that sends the target's host name), TLS on that stream
-    (rustls with the ring provider, webpki-roots plus `Connector::add_trust_anchor`, hostname
-    verification always on; 0020), a WebSocket client (`ws://`, `wss://`) and an HTTP/1.1 call
+    (rustls with the aws-lc-rs provider, webpki-roots plus `Connector::add_trust_anchor`, hostname
+    verification always on; 0020, 0202), a WebSocket client (`ws://`, `wss://`) and an HTTP/1.1 call
     (`http://`, `https://`) over it, and `NetError` naming the failed step; its network
     dependencies are pinned exactly (0019, 0020). `tests/common/` holds the SOCKS5 stub,
     WebSocket server and HTTP server on 127.0.0.1 ephemeral ports, each server plain or behind

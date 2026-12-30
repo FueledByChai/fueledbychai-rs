@@ -204,3 +204,4 @@ the old one. Cite a decision by its number. `scripts/decisions.sh new "<title>"`
 - [0199](0199-the-conformance-stub-answers-dead-man-refreshes-sent-in-fram.md) The conformance stub answers dead-man refreshes sent in frames, augmenting 0188 — accepted
 - [0200](0200-grvt-s-first-order-entry-run-is-on-production-under-a-produc.md) GRVT's first order-entry run is on production, under a production_probe mode whose fence is twice the smallest order value, amending 0140, 0148 and 0196 — accepted
 - [0201](0201-grvt-s-order-entry-opens-on-production-and-its-lists-are-tru.md) GRVT's order entry opens on production, and its lists are trusted, on the owner's run — accepted
+- [0202](0202-tls-moves-from-ring-to-aws-lc-rs-offering-the-post-quantum-k.md) TLS moves from ring to aws-lc-rs, offering the post-quantum key exchange first, amending 0020 — accepted

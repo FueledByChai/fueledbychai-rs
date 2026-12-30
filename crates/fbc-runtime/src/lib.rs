@@ -11,7 +11,7 @@
 //!   DOMAINNAME), so the proxy resolves it, as `socks5h` does, and the process never resolves a
 //!   venue host itself; an IP literal goes as an IP address.
 //! - TLS for `wss://` and `https://` over the stream that connector opened, so the proxy applies
-//!   to encrypted traffic too: rustls with the ring provider, trusting webpki-roots plus any
+//!   to encrypted traffic too: rustls with the aws-lc-rs provider, trusting webpki-roots plus any
 //!   anchor the consumer adds ([`Connector::add_trust_anchor`]), with hostname verification
 //!   always on and the target's host name as the server name (SNI); see [`Transport`].
 //! - A WebSocket client for `ws://` and `wss://` URLs ([`Connector::websocket`], [`ws`]) and an
