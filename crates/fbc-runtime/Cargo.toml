@@ -41,6 +41,11 @@ nix.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "macros", "sync", "time", "test-util"] }
 tokio-tungstenite.workspace = true
+# To wait until the runtime could see what a test wrote to it (tests/delivered, FBC-hu5l): a watch
+# on a socket by its descriptor, and nix's recv, to peek at what it holds, and net, to find it by
+# its addresses.
+mio.workspace = true
+nix = { workspace = true, features = ["net"] }
 rust_decimal.workspace = true
 rcgen.workspace = true
 hmac.workspace = true

@@ -85,6 +85,9 @@ zstd = { version = "=0.13.3", default-features = false }
 # its control message through nix's safe wrappers, so fbc-runtime holds no unsafe code. Pinned
 # exactly; only the socket and uio modules. A Linux-only dependency of fbc-runtime.
 nix = { version = "=0.31.3", default-features = false, features = ["socket", "uio"] }
+# A watch on a socket of the test's own process (FBC-hu5l): dev-only, tokio's own poller, already
+# in the lockfile through it, pinned exactly; os-ext is SourceFd, which takes a descriptor. MIT.
+mio = { version = "=1.2.4", default-features = false, features = ["os-poll", "os-ext"] }
 # Property tests (FBC-iv2, decision 0037): dev-only, pinned exactly, default features off (no
 # fork, timeout or tempfile); `std` brings rand, regex-syntax and num-traits, all MIT or Apache-2.0.
 proptest = { version = "=1.11.0", default-features = false, features = ["std"] }
