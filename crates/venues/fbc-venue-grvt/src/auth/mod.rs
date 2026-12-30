@@ -188,6 +188,14 @@ type Values = Vec<(&'static str, Secret)>;
 /// (item 6) has it. No page of GRVT's gives it.
 const LOCATION_REFUSED: &str = "Access from this location is not allowed.";
 
+/// The members GRVT's page gives a login's answer.
+const DOCUMENTED: [&str; 4] = [
+    "status",
+    "location",
+    "funding_account_address",
+    "sub_account_id",
+];
+
 /// Reads a login's answer. The status says whether it was refused by region (451) or for the
 /// credential (401, 403), but a 403 whose body gives exactly [`LOCATION_REFUSED`] is by region too
 /// (decision 0201 item 6); one with another error, or none, is for the credential. A 200 whose body
@@ -198,21 +206,15 @@ fn read_answer(answer: &HttpResponse<'_>) -> Result<Result<Values, LoginRefusal>
     match answer.status {
         200 => {}
         451 => return Ok(Err(LoginRefusal::Region)),
-        403 if of_location(answer.body) => return Ok(Err(LoginRefusal::Region)),
-        401 | 403 => return Ok(Err(LoginRefusal::Credential)),
+        401 => return Ok(Err(LoginRefusal::Credential)),
+        403 => return Ok(Err(forbidden(answer.body))),
         _ => return Ok(Err(LoginRefusal::Other)),
     }
     let malformed = |what| PlanError::Decode(DecodeError::Malformed(what));
     let Ok(Value::Object(body)) = serde_json::from_slice(answer.body) else {
         return Err(malformed("login answer"));
     };
-    let documented = [
-        "status",
-        "location",
-        "funding_account_address",
-        "sub_account_id",
-    ];
-    note_others("the login's answer", &body, &documented);
+    note_others("the login's answer", &body, &DOCUMENTED);
     let status = body.get("status").ok_or(PlanError::Missing("status"))?;
     if status.as_str().ok_or(malformed("status"))? != "success" {
         return Ok(Err(LoginRefusal::Other));
@@ -237,9 +239,19 @@ fn read_answer(answer: &HttpResponse<'_>) -> Result<Result<Values, LoginRefusal>
     ]))
 }
 
-/// Whether a refusal's body gives [`LOCATION_REFUSED`] as its `error`.
-fn of_location(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body).is_ok_and(|body| body["error"] == LOCATION_REFUSED)
+/// What a 403 with this body refuses: the caller's location when its `error` is exactly
+/// [`LOCATION_REFUSED`], and otherwise, whatever the body holds, the credential.
+fn forbidden(body: &[u8]) -> LoginRefusal {
+    let Ok(Value::Object(body)) = serde_json::from_slice(body) else {
+        return LoginRefusal::Credential;
+    };
+    let [status, location, address, sub_account] = DOCUMENTED;
+    let known = ["error", status, location, address, sub_account];
+    note_others("a refused login's answer", &body, &known);
+    match body.get("error").and_then(Value::as_str) {
+        Some(LOCATION_REFUSED) => LoginRefusal::Region,
+        _ => LoginRefusal::Credential,
+    }
 }
 
 /// The one value of `found`. More than one is malformed, since nothing says which GRVT means, and
