@@ -82,6 +82,8 @@ pub enum Goes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Login {
     Status(u16),
+    /// Refused for where the caller is, as GRVT's edge does it: a 403 with its error.
+    Location,
     Never,
 }
 
@@ -1146,6 +1148,13 @@ fn router(model: &Arc<Mutex<Model>>) -> HttpRouter {
                 }
                 match model.knobs.logins.filter(|(n, _)| model.logins >= *n) {
                     Some((_, Login::Never)) => StubLogin::Never,
+                    Some((_, Login::Location)) => StubLogin::Refuses {
+                        reply: reply(
+                            403,
+                            r#"{"error":"Access from this location is not allowed."}"#,
+                        ),
+                        headers: Vec::new(),
+                    },
                     Some((_, Login::Status(status))) => StubLogin::Refuses {
                         reply: reply(status, "{}"),
                         headers: Vec::new(),

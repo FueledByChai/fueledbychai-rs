@@ -1735,8 +1735,8 @@ async fn a_market_the_session_does_not_read_as_flat_is_not_started() {
 // -- refusals by region, by rate, and a login host that is down
 
 #[tokio::test(start_paused = true)]
-async fn a_451_ends_the_steps_wherever_it_comes() {
-    let region = "GRVT serves no one where this runs (451)";
+async fn a_refusal_by_region_ends_the_steps_wherever_it_comes() {
+    let region = "GRVT serves no one where this runs";
     for (knobs, step) in [
         (
             Knobs {
@@ -1744,6 +1744,20 @@ async fn a_451_ends_the_steps_wherever_it_comes() {
                 ..Knobs::default()
             },
             "account",
+        ),
+        (
+            Knobs {
+                logins: Some((1, Login::Location)),
+                ..Knobs::default()
+            },
+            "account",
+        ),
+        (
+            Knobs {
+                logins: Some((2, Login::Location)),
+                ..Knobs::default()
+            },
+            "1-open",
         ),
         (
             Knobs {

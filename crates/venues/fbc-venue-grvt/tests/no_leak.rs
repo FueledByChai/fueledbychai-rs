@@ -38,6 +38,8 @@ const KEY: &str = "made-up-key-0123";
 const COOKIE: &str = "made-up-cookie-4567";
 const ACCOUNT: &str = "made-up-account-89";
 const SUB_ACCOUNT: &str = "7305918264415927";
+/// What GRVT's edge says as it refuses a caller's location (decision 0201 item 6).
+const LOCATION: &str = "Access from this location is not allowed.";
 
 /// Every record, with the thread that logged it.
 static LINES: Mutex<Vec<(ThreadId, String)>> = Mutex::new(Vec::new());
@@ -249,7 +251,7 @@ fn printed(bytes: &[u8]) -> Vec<(&'static str, String)> {
 /// Everything that must not show.
 fn hidden() -> Needles {
     let mut needles = Needles::default();
-    for text in [KEY, COOKIE, ACCOUNT, SUB_ACCOUNT] {
+    for text in [KEY, COOKIE, ACCOUNT, SUB_ACCOUNT, LOCATION] {
         needles.text(text);
     }
     needles.value(&SUB_ACCOUNT.parse::<u64>().unwrap().to_be_bytes());
@@ -316,6 +318,12 @@ fn answers() -> Vec<Answer> {
     let mut answers = vec![(200, good(), ok.clone())];
     for status in [301, 401, 403, 429, 451, 500] {
         answers.push((status, good(), ok.clone()));
+    }
+    // Refused for the caller's location, and for another reason that quotes what it refuses.
+    for error in [LOCATION.to_owned(), format!("{KEY} of {SUB_ACCOUNT}")] {
+        let mut refused: serde_json::Value = serde_json::from_str(&ok).unwrap();
+        refused["error"] = json!(error);
+        answers.push((403, good(), refused.to_string()));
     }
     for status in [json!(SUB_ACCOUNT), json!(1), json!(null)] {
         answers.push((200, good(), body(status)));

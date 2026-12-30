@@ -360,7 +360,7 @@ impl Barred {
     /// Why the steps end there, in words.
     pub fn why(self) -> Option<&'static str> {
         if self.region {
-            Some("GRVT serves no one where this runs (451)")
+            Some("GRVT serves no one where this runs")
         } else {
             self.rate.then_some("GRVT refused a request for its rate")
         }
@@ -423,7 +423,7 @@ impl Reader {
                 return Err(match refused {
                     Refused::Region => {
                         shared.barred.region = true;
-                        "GRVT serves no one where this runs (451)".to_owned()
+                        "GRVT serves no one where this runs".to_owned()
                     }
                     Refused::Rate => {
                         shared.barred.rate = true;

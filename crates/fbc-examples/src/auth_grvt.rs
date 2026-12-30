@@ -106,7 +106,7 @@ const NO_ROOM: &str = "the run's own limits have no room for it now";
 /// Why the reading socket did not open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// GRVT serves no one where this runs (451).
+    /// GRVT serves no one where this runs: a 451, or a login's 403 that says so (decision 0201 item 6).
     Region,
     /// GRVT refused the login for its rate (429).
     Rate,

@@ -221,6 +221,56 @@ fn each_refusal_has_its_class() {
     }
 }
 
+/// FBC-069l, decision 0201 item 6: GRVT's edge refuses a caller's location with a 403 and one error,
+/// and that alone is by region; any other 403 is a refused credential.
+#[test]
+fn a_403_for_the_caller_s_location_is_by_region() {
+    let error = "Access from this location is not allowed.";
+    let region = json!({ "error": error });
+    let mut more = region.clone();
+    more["added_later"] = json!({ "error": "another" });
+    for body in [&region, &more] {
+        let refused = Ok(Err(LoginRefusal::Region));
+        assert_eq!(answered(403, &GOOD, &body.to_string()), refused, "{body}");
+        // The error says so with that status alone.
+        for (status, class) in [
+            (400, LoginRefusal::Other),
+            (401, LoginRefusal::Credential),
+            (429, LoginRefusal::Other),
+            (500, LoginRefusal::Other),
+        ] {
+            let refused = Ok(Err(class));
+            assert_eq!(answered(status, &GOOD, &body.to_string()), refused);
+        }
+    }
+    for body in [
+        json!({ "error": "Invalid Credentials" }),
+        json!({ "error": "" }),
+        json!({ "error": null }),
+        json!({ "error": 403 }),
+        json!({ "error": [error] }),
+        json!({ "error": { "error": error } }),
+        json!({ "error": format!("{error} ") }),
+        json!({ "error": error.to_lowercase() }),
+        json!({ "message": error }),
+        json!({}),
+        json!([region]),
+        json!(error),
+    ]
+    .map(|body| body.to_string())
+    .into_iter()
+    .chain([error.to_owned(), region.to_string() + "x", String::new()])
+    {
+        let refused = Ok(Err(LoginRefusal::Credential));
+        assert_eq!(answered(403, &GOOD, &body), refused, "{body}");
+    }
+    // A login that succeeded is not undone by it.
+    let mut body = success();
+    body["error"] = json!(error);
+    let good = logged_in("gravity=made-up=cookie", "made-up-account");
+    assert_eq!(answered(200, &GOOD, &body.to_string()), good);
+}
+
 #[test]
 fn a_200_that_is_not_as_documented_is_no_login() {
     let body = |body: &str| answered(200, &GOOD, body);
