@@ -47,9 +47,10 @@ no process-wide default.
    `webpki-roots =1.0.9`, unchanged, and test-only `rcgen =0.14.10` (`aws_lc_rs`).
 4. **The C library is the one aws-lc-sys bundles**, at the version `Cargo.lock` fixes. By default its build script links
    an AWS-LC installed on the machine when it finds one, so two machines could run different versions, which is why 0020
-   rejected a system OpenSSL. `.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0` for every build of this repository,
-   over that variable's value in the environment. Only someone who sets the build script's per-target form of it, or names
-   an install in `AWS_LC_SYS_SYSTEM_DIR`, asks for another; the second fails the build.
+   rejected a system OpenSSL. `.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0` for every cargo run inside this
+   checkout, the check and CI included, over that variable's value in the environment. Three things still ask for
+   another library: cargo run from outside the checkout, which does not read that file; the build script's per-target
+   form of the variable; and an install named in `AWS_LC_SYS_SYSTEM_DIR`, which fails the build.
 5. **The tests hold** the four groups in their order, that cargo sets that variable, and that a server taking only one of them still connects: on
    X25519MLKEM768 or X25519 with one round trip, on P-256 or P-384 with a second.
 
