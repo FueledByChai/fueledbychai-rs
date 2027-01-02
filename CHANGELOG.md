@@ -3,6 +3,1531 @@
 What shipped, by release: the commits that carry a ticket id between two tags, with the
 ticket text read from Beads (scripts/release-notes.sh --archive).
 
+## v0.0.17 — 2027-01-01 (v0.0.16..04ed1797)
+
+36 tickets, PRs #374 to #409, decision records 0186 to 0202. One crate is new: fbc-venue-grvt, GRVT's
+perpetuals, with market data and order entry on GRVT's production. Monaco gains order entry, which an
+ordinary program cannot use yet. For a consumer that trades QFEX or Paradex: every encrypted
+connection moves to another TLS library, a member QFEX adds to an answer no longer stops trading, a
+failed cancel of everything is tried again, and an order that ended with no final fill count stays on
+the inventory cap. v0.0.17 is the first tag that holds v0.0.16's entry, which was not written when
+that tag was cut. Agents never push a tag or create a GitHub release.
+
+### Pin bump from v0.0.16
+
+What a consumer meets when it moves its pin from v0.0.16 to v0.0.17. A consumer on an earlier pin
+applies each earlier entry's pin bump first; this section does not repeat them.
+
+**What stops a build.** The first four reach every consumer that trades:
+
+- **Move rustls in your lock file.** A `Cargo.lock` made under v0.0.16 holds rustls at 0.23.43 and
+  the new pin is exactly 0.23.49, so cargo fails with "failed to select a version for `rustls`".
+  After editing the tags, run `cargo update -p rustls --precise 0.23.49`.
+- Add `http_keep` to every `ExecSessionConfig`, `MdSessionConfig` and `MdVenueConfig`.
+  `HttpKeep::none()` keeps v0.0.16's behaviour.
+- Add `dead_man_lease: None` to every `ExecSessionConfig`.
+- Pass the venue's client-id format to `CidMint::new`, as its second argument.
+- Remove the arm of `SweepState::Failed`, which is gone, and give the sweep a time limit of your own.
+- Add an arm for each new enum variant you match without a wildcard, `LadderResolution::Released`
+  among them. The list is under each crate.
+- An `ExecEndpoint` you build yourself, in a venue factory or a test, states its `handshake` as
+  `Handshake::NONE` where it had an empty `Vec`.
+- If your own crates pin another exact version of rustls 0.23 or tokio-rustls 0.26, move it: cargo
+  cannot satisfy two exact pins.
+
+**What to look at before you trade on it,** though it stops no build:
+
+- **Set `AWS_LC_SYS_USE_SYSTEM=0` in your own build**: read "The workspace's dependencies: TLS".
+- **A sweep before places can now wait for ever** unless you bound it: read fbc-live.
+- **A cap may refuse a place for an order that has already ended**, and your ladder passes must go on
+  while it is kept: read fbc-oms.
+- **Install a logger**, to see what a venue adds to its answers: read fbc-venue-qfex.
+- **A handler of your own that wraps `LinkHandler`** must hand on `on_login_failed` if the venue logs
+  in before each connection, as GRVT does.
+
+#### The workspace's dependencies: TLS
+
+**From ring to aws-lc-rs: FBC-oeud, PR #402; FBC-l0pf, PR #407, decision 0202.**
+
+- **The pins:** rustls goes from 0.23.43 to 0.23.49. rustls and `tokio-rustls =0.26.6` now enable
+  `aws_lc_rs` in place of `ring`. `webpki-roots` does not move.
+- **Set this in your own build:** `AWS_LC_SYS_USE_SYSTEM=0`. aws-lc-sys carries the C source of
+  AWS-LC, but by default its build script links an AWS-LC installed on the machine when it finds
+  one. This repository sets the variable in its `.cargo/config.toml`, which a consumer does not
+  inherit. Without it you still build, but two machines may run different versions of the library.
+  In your own `.cargo/config.toml`:
+
+  ```toml
+  [env]
+  AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }
+  ```
+
+  Cargo reads that file only when it runs inside that directory. The variable's per-target form
+  still overrides it, and with `AWS_LC_SYS_SYSTEM_DIR` set as well the build fails.
+- **Build tools:** a C/C++ compiler, and no cmake, Go or bindgen, for the build used here, which is
+  not the FIPS one. aws-lc-rs' README adds that Windows on x86 needs the NASM assembler or its
+  prebuilt objects; no record here covers a Windows build. The first build takes longer.
+- **Licences:** this repository's allowlist did not change. If you run a licence gate of your own,
+  it meets `aws-lc-rs` and `aws-lc-sys` for the first time.
+- **If your own code uses rustls too**, check where it gets its crypto provider. rustls picks one by
+  itself only when exactly one of `ring` and `aws_lc_rs` is enabled in the whole build. If another
+  dependency of yours enables `ring`, both now are, and `ClientConfig::builder()` panics unless you
+  install a default provider. fbc-runtime names its own and is not affected.
+- **Four advisories on rustls 0.23.43 are fixed**, by PR #402's move to 0.23.47; PR #407 then went
+  on to 0.23.49. One reaches this client, GHSA-2mjx-qc3c-rqvc: a
+  TLS 1.3 handshake message accepted at the wrong encryption level. The advisory says it cannot
+  alter or complete a handshake. v0.0.16 and earlier tags pin 0.23.43.
+
+**Also new:** `getrandom =0.3.4`, which fbc-runtime now uses directly.
+
+#### fbc-core
+
+**What stops a build.**
+
+- **`CidMint::new` takes the venue's client-id format: FBC-5mbo, PR #388, decision 0197.** It was
+  `new(lease, persisted_hwm, snapshot_max, start)`. It is now `new(lease, fmt, persisted_hwm,
+  snapshot_max, start)`. Pass the venue's own declaration, `caps.exec.order.client_id`, never one
+  you chose.
+- **`ClientIdFormat` has a new variant, `U64`** (the same ticket), for a venue whose client id is a
+  64-bit number.
+- **`CancelOnDisconnect::DeadMan` has a new field, `scope: DeadManScope`: FBC-a9ll, PR #390,
+  decision 0196.** It is `Instrument` or `Account`.
+- **`RefreshDeadMan { inst, ttl }` is now `RefreshDeadMan { timer, ttl }`** (the same ticket). Write
+  `DeadManTimer::Instrument(inst)` for what v0.0.16 called `inst`, or `DeadManTimer::Account`.
+- **`ExecEndpoint::handshake` is a `Handshake`, no longer a `Vec<HandshakeHeader>`: FBC-kxc9, PR
+  #394, decision 0195.** This touches a venue factory of your own. Write `Handshake::NONE` for an
+  empty list and `Handshake::Fixed(headers)` for the others.
+- **`PlanError` has a new variant, `NoLogin`** (the same ticket).
+- **`NonceRefused` has two new variants, `RandomnessFailed` and `RandomnessRepeats`: FBC-fxrw, PR
+  #389.**
+
+**What changes without stopping a build.**
+
+- **`CidMint` now refuses an id its format cannot carry**, `IdError::Exhausted`, instead of leaving
+  the encode to fail. Ids for QFEX and Paradex, both `Uuid`, start and count as before, and a stored
+  high-water mark stays good.
+- **A namespace stays with one format.** A mark written under another format is far too large for
+  `U64`, and the mint then refuses every id.
+- **Under `U64` the stored high-water mark matters more.** A start that has lost it may repeat ids:
+  in the same second, after the clock was set back, or after an earlier run that minted more than
+  256 a second and that the clock has not caught up with. Wait, or take another namespace.
+- **Under `U64` the check is weak.** About one in 34 million random ids from other software reads as
+  one of ours.
+
+**New:** the method `ExecCodec::login`, which has a default, with `LoginPlan`, `LoginRefusal` and
+`HttpPlan::parse_any_status` (0195); `ClientIdFormat::last_seq`.
+
+#### fbc-runtime
+
+**What stops a build.**
+
+- **`http_keep: HttpKeep` is a new field of `ExecSessionConfig`, `MdSessionConfig` and
+  `MdVenueConfig`: FBC-yfc7, PR #379, decision 0191.** It has no default.
+  - `HttpKeep::none()` keeps nothing: each request opens its own connection, as in v0.0.16. It is
+    the choice that changes nothing.
+  - `HttpKeep::new(count, idle)` keeps up to `count` idle connections, each for up to `idle`. It
+    returns a `Result`: zero of either is refused.
+- **`dead_man_lease: Option<AccountLease>` is a new field of `ExecSessionConfig`: FBC-a9ll, PR #390,
+  decision 0196.** Write `None`, unless the venue's one timer covers the whole account. `Some`
+  elsewhere is refused.
+- **New enum variants:** `ExecSessionError::LoginNeverFits` (FBC-kxc9), and seven of
+  `DeadManRefusal`: `AccountNonces`, `NamesMarkets`, `NamesAccount`, `LeaseNotTaken`, `OtherVenue`,
+  `NoLease` and `OtherLease`, beside v0.0.16's.
+- **`ExecCounters` has a new field**, `failed_logins` (FBC-kxc9).
+
+**What changes without stopping a build.**
+
+- **Every `wss://` and `https://` connection offers another key exchange: FBC-l0pf, PR #407,
+  decision 0202.** The client offers X25519MLKEM768, which joins X25519 with a post-quantum
+  exchange, then X25519, P-256 and P-384. Its first message grows from about 230 to about 1,460
+  bytes, so it may take two packets. Hostname checks and trusted roots do not change. No order's
+  signature changes. If something between you and a venue inspects TLS, connect through it once
+  before you trade.
+- **An empty POST or PUT now carries `Content-Length: 0`: FBC-s4qo, PR #381**, unless the caller set
+  a length. Paradex's login is such a POST. A GET, a DELETE and a request with a body are sent as
+  before. The journal does not show the header.
+- **If you keep HTTP connections** (`HttpKeep::new`), for QFEX or Paradex too, whose resyncs and
+  QFEX's status poll use HTTP:
+  - A request that finds an idle connection to the same host skips the handshake and is charged for
+    itself alone. It never waits for a busy one; it opens another.
+  - Each connection a session drives keeps its own, and drops them all when it reconnects.
+  - Set `idle` shorter than the venue, or anything between, keeps an idle connection. A request
+    written just as the server closes is `HttpFailure::Lost` and is never sent again. For an order
+    that means `Unknown`.
+  - A poll slower than `idle` never finds a connection to reuse.
+- **A handler that wraps another must hand on a new call**, `ExecHandler::on_login_failed`
+  (FBC-kxc9). It does nothing by default, so a wrapper that forgets it still builds and the call is
+  lost. QFEX and Paradex log in over no such request, so they never make it.
+- **Behind a dead-man timer, the venue's declared speed bump counts against the margin: FBC-rpu3, PR
+  #378, decision 0190.** A place whose request timeout plus that delay exceeds the margin is
+  `NotSent(Unencodable)`. A post-only place is exempt where the delay applies to takers alone.
+- `EndCause::DeadManLapsed` prints "a dead-man timer's protection ended".
+
+**New, and what each asks of you.**
+
+- **A dead-man timer for the whole account (FBC-a9ll, decision 0196).** Give
+  `DeadManAuthority::for_account(account, venue, name, markets)` and the `AccountLease` on that
+  venue and name. One session trades the account. The lease is a file lock: it stops a second
+  session only on the same machine and in the same lease directory, so every process that trades the
+  account must use one directory. The timer cancels every order of the account on every market.
+  After a crash, before you start under another client-id namespace, wait until the timer has run
+  out.
+- **A login before each connection (FBC-kxc9, decision 0195).** The session runs it by itself, once
+  for each attempt, within the attempt's deadline. Leave room for it in `ReconnectPacing`'s attempt
+  deadline and in the rate limits. Nothing of it is journaled. `on_login_failed` gives the step, the
+  status and the class, never the venue's text.
+- **`RandomNonces::os()` (FBC-fxrw, PR #389)**, for a venue whose nonce is a random 32-bit number.
+  It stores nothing on disk, so nonces can repeat after a restart. It remembers every nonce it
+  issued: about 69 MB at 26 million.
+- **`Connector::websocket_logged_in(url, headers)` (FBC-o7bh, PR #399)**, for a socket of your own
+  that only reads, opened with a login you made.
+
+#### fbc-journal
+
+- **The format version stays 11**, and the reader still reads 2 to 11.
+- `HttpRequestRec::blanked` is now public: FBC-gyzx, PR #377. It gives a request as the reader
+  returns it, credentials blanked. Nothing stops a build.
+
+#### fbc-oms
+
+What stops a build:
+
+- **`LadderResolution` has a new variant, `Released`** (FBC-zx23, #375, decision 0187). Add an arm
+  to an exhaustive match. It says that a kept order, described below, no longer counts.
+- **`ControlCommand::RefreshDeadMan` names a timer, not a market** (FBC-a9ll, #390, decision 0196).
+  `RefreshDeadMan { inst, ttl }` becomes `RefreshDeadMan { timer, ttl }`. The timer is
+  `DeadManTimer::Instrument(inst)` or `DeadManTimer::Account`, from fbc-core. A consumer that
+  matches `RefreshDeadMan { .. }` changes nothing.
+
+What changes without stopping a build:
+
+- **An order that ended with no final fill count stays in the exposure** (FBC-zx23, #375, decision
+  0187). The Unknown ladder can end an order without the venue saying how much of it filled. A
+  trusted snapshot no longer lists it, or the ladder's last cancel, by client id, was accepted or
+  was refused because the order had already ended. Before, such an order then counted only what the
+  venue had reported filled. Now the registry keeps it:
+  - It rests nothing, so the resting-order cap is free of it.
+  - The inventory cap, Exit's admission and the planner's sizing still count the most it may have
+    filled. A place or a reducing order that v0.0.16 admitted can be refused or made smaller.
+  - It is released when an answer to a query shows it ended with its filled total, or when the
+    fills heard reach the most it may have filled. Time, a later snapshot and a position check do
+    not release it.
+  - If a trusted resync shows an order the ladder ended as Lost open again, it is a live order
+    again, as before.
+- **Keep running the ladder pass while an order is kept.** `LadderPlan::queries` now holds queries
+  of kept orders too. The first is due once the venue's snapshot lag bound has passed since the
+  order ended, then one each `max_unknown`. Send each and record it with `Registry::query_sent`.
+  fbc-live's `Link::ladder` does both, so a consumer that calls it on a timer changes nothing. A
+  consumer that stops its passes when nothing is Unknown should go on while `held_unheard` names
+  an order. Without passes the caps stay safe, but the order can stay counted until the process
+  restarts.
+- **Some kept orders are never released by a query.** One is an order that none of the venue's
+  declared query references can name. Another is an order the venue answers it does not know. Each
+  counts until its fills are heard or the process restarts.
+- **Which venues meet this.** Paradex can: its snapshot is trusted and it cancels and queries by
+  client id. The QFEX order-entry modes that start the registry over at each connection, as
+  decisions 0166 and 0175 require, do not (decision 0187).
+
+New items:
+
+- **`Registry::held_unheard()`** lists each kept order as a `HeldUnheard { cid, inst, side, qty }`,
+  where `qty` is what it still counts. Show it to an operator when a cap refuses a place for no
+  visible reason.
+- **`Registry::awaits_query(rpc)`** says whether the registry still waits for the answer to a
+  query.
+
+Not shown live: no recorded session holds an order released this way. Tests cover it.
+
+#### fbc-live
+
+What stops a build:
+
+- **`SweepState::Failed` is gone** (FBC-ky8x, #383, decision 0192). Remove its arm. A refused cancel
+  no longer fails a sweep. Read the latest refusal from `Sweep::refusal()`, and stop on a time
+  limit of your own.
+- **`LadderNote::QueryAnswer` can carry `LadderResolution::Released`** (FBC-zx23, #375), as above.
+
+What changes without stopping a build:
+
+- **A sweep sends its cancel again after any failure, not only a rate refusal** (FBC-fcf0, #382;
+  FBC-ky8x, #383; decision 0192). This covers a cancel on the sweep's market that was not handed
+  over, came back `NotSent`, or was refused for any reason but `AlreadyTerminal` and `NotFound`.
+  The cancel may be the sweep's, the consumer's or one of the link's Safety cancels. While an
+  order it was to end still rests, the sweep sends its cancel of everything again:
+  - at the next `poll`, when the cancel's authorization had gone stale;
+  - otherwise once the wait given to `RateHold::new` has passed since the `poll` that found it;
+  - never while the rate hold holds.
+- **A sweep before places can now wait for ever.** In v0.0.16 a refusal that was not for the rate
+  ended it as `Failed`. Now it goes on trying, one cancel a wait, and no order is placed meanwhile.
+  Bound that wait yourself. `Sweep::refusal()` keeps the latest refusal even after the cancel was
+  sent again, so it may not be what the sweep waits for now.
+- **Keep calling `observe` and `poll` until the sweep ends.** Call `observe` with each note before
+  you release its request. `SweepState::Waiting { resend_at }` now gives the time of these resends
+  too, so wake at it.
+- **A sweep's explicit cancels also name orders with an amend in flight.** v0.0.16 left them out.
+- **With no sweep running, nothing sends a failed Safety cancel again.** The consumer must.
+- A cancel answered `Unknown` is still not sent again for that reason alone.
+
+New items:
+
+- **Failed logins** (FBC-kxc9, #394, decision 0195). `Link::on_login_failed` keeps each login that
+  failed before a connection opened, and `Link::take_login_failures()` hands them over. They are
+  kept apart from `Link::notes` and grow until taken. `LinkHandler` passes them on. A handler of
+  your own that wraps it still compiles, because `ExecHandler::on_login_failed` does nothing by
+  default, so add the call yourself. Only a venue that logs in before its socket opens uses this.
+  QFEX and Paradex do not.
+
+Not shown live: the new resends are proven on the conformance stub alone.
+
+#### fbc-sim
+
+- **A simulated venue can keep one dead-man timer for the account** (FBC-a9ll, #390, decision
+  0196). When the venue it stands in for declares `DeadManScope::Account`, one timer covers every
+  order, and all are cancelled when it runs out. A refresh of the other scope is refused
+  `Unsupported`. No signature of this crate changes.
+
+#### fbc-conformance
+
+This crate matters only to someone who writes an adapter. Existing setups for a venue with no
+dead-man timer need no change for these additions.
+
+- **The order-entry checks run behind a dead-man timer.** State the timer's settings with
+  `Replier::dead_man`. Then say how the session carries its requests, one way and not both:
+  - `Replier::over_http` when orders and refreshes are HTTP requests (FBC-7z00, #376, decision
+    0188), with the new `Carried` and `HttpAnswer`;
+  - `Replier::in_frames` when they are frames on the order-entry connection (FBC-pid9, #397,
+    decision 0199).
+
+  A dead-man venue that states no settings, or neither way, fails each of these checks.
+- **`signing_golden` takes a command sent as one HTTP request** (FBC-gyzx, #377, decision 0189). The
+  golden file holds the request as the journal reads it back. Credentials are blanked, so they are
+  compared by place and length only. A signature the codec marks secret is therefore not proven by
+  this check; keep a test of its bytes in the adapter. A frame's golden file is unchanged.
+- **The stub answers logins** (FBC-kxc9, #394, decision 0195): `HttpRouter::login`, with the new
+  `StubLogin`.
+- **`caps_truthful` also probes a refresh of the timer scope the venue does not declare** (FBC-a9ll,
+  #390, decision 0196) and expects it refused `Unsupported`. The toy has an account-wide form,
+  `ToyExec::account_dead_man`.
+- **A setup's bootstrap now fires zero-length timers** that the codec asks for, as the runtime does
+  (decision 0190). A codec that asks for them without end fails the check.
+
+#### fbc-venue-qfex
+
+Nothing in this crate stops a build. It now depends on the `log` facade.
+
+- **A member that QFEX adds no longer stops trading** (FBC-t7rd, #374, decision 0186). v0.0.16
+  refused an answer that held any member it did not know, except the
+  `timestamp` beside the orders of `get_user_orders` (FBC-t5mp, in v0.0.16's entry below). Now an
+  added member is passed over:
+  - Beside an answer's known members it is named once in the process, at WARN, through the `log`
+    facade. Its value is never logged. Install a logger to see it.
+  - Inside an order, a position or another row it is passed over and not named.
+- **One case still refuses the answer.** An unknown array that holds an item, beside the orders of
+  `get_user_orders` or the positions of `GET /user/positions`, may list orders or positions the
+  codec would miss. A `stop_orders` array that lists an order is one, so it still stops the
+  resync. An empty array passes.
+- **A trade frame of an unknown kind no longer ends the connection.** It is passed over and counted
+  in the new `QfexExecCounts::unknown_frames`. In v0.0.16 each was a decode error. A frame that
+  names an order, a fill, a position, a request, a status or an error, at any depth, is still a
+  decode error that ends the epoch.
+- **What is still strict.** An unknown value of a member the codec reads, such as a new order
+  status, is refused as before. The reply that arms cancel-on-disconnect must match exactly. The
+  `timestamp` of `get_user_orders` must still be a number of at least zero.
+- **Not known:** no recorded frame shows QFEX sending an unknown kind. If QFEX adds a member that
+  changes the meaning of one the codec reads, only the WARN line can show it, and inside a row
+  nothing does.
+
+#### fbc-venue-paradex
+
+- **No change in behaviour.** The factory states its handshake as `Handshake::NONE`, fbc-core's new
+  type (FBC-kxc9, #394, decision 0195). Decision 0186 needed no change here: Paradex's decoders
+  already passed over members they do not read.
+- A Paradex consumer still meets the changes of the shared crates, above: what stops a build, the TLS
+  library, `Content-Length: 0` on its login, fbc-oms's kept orders and fbc-live's sweep.
+
+#### fbc-venue-grvt (new crate)
+
+**GRVT's perpetuals: market data and order entry.** Nothing stops a build: no earlier tag has the
+crate.
+
+| Ticket | PR | What | Decision |
+| --- | --- | --- | --- |
+| FBC-tw23 | #387 | Configuration and discovery | 0194 |
+| FBC-asng | #391 | Public market data | 0194 |
+| FBC-z0mi | #395 | The order signer and the API-key login | 0194, 0195 |
+| FBC-llua | #396 | The order requests and what each answer means | 0194, 0196 to 0198 |
+| FBC-ry5q | #398 | The order-entry codec, its private streams and resync | 0194, 0198 |
+| FBC-o7bh | #399 | The fenced mode `production_probe` | 0200 |
+| FBC-12p1 | #400 | The run on production, and `orders` opened there on it | 0201 |
+| FBC-069l | #405 | A login refused for the caller's location is a refusal by region | 0201 |
+
+- **Factory `fbc_venue_grvt::Grvt`, id `GRVT`.** Without `grvt.exec.mode` it gives market data only.
+- **Discovery** lists every perpetual on GRVT's order book that is not delisted, those not trading
+  included, each with its status, so that a position can still be exited. No field states the size
+  step, so the smallest order size is taken as the step.
+- **The feeds:** the `v1.book.d` book every 50 ms, the `v1.mini.d` touch, live trades, mark, index,
+  funding, stats and trading status. A trade carries no id. One connection takes at most 75
+  subscriptions; a larger set is split by whole markets.
+- **Funding is read as a percentage an interval.** GRVT's pages disagree on the unit; a public
+  reading of 2026-12-26 supports this one. No page says who pays when the rate is positive. Its cap
+  is unknown, so a spec's funding schedule is `Unknown`.
+
+"Trading on GRVT with a program of your own", below, has the order entry, with what was shown live
+and what was not.
+
+#### fbc-venue-monaco
+
+**Order entry: FBC-rpu3, PR #378, decision 0190; FBC-es3s, PR #385, decision 0193.** It is off
+unless you set `monaco.exec.mode`. "Trading on Monaco with a program of your own", below, says how
+to use it and why an ordinary registry cannot trade there yet.
+
+What stops a build: nothing in this crate. No public item is removed or renamed. A consumer that
+builds a session, a client-id mint or a match on a capability meets the changes of fbc-core,
+fbc-runtime and fbc-oms, which their own sections give.
+
+What changes without stopping a build:
+
+- **A market-data configuration does what it did.** Without `monaco.exec.mode` the capabilities
+  still say `exec: None`, and no order key and no credential is read.
+- **`config_schema()` and `exec::FIELDS` are longer.** The schema now lists the sign-in's and the
+  orders' keys too. A settings form built from the schema shows them. None is needed for market
+  data.
+- **`exec::caps()` changed**, for whoever called it directly: `resync_on_demand` is now `Native`,
+  and the dead-man timer states its scope, `DeadManScope::Instrument` (decision 0196).
+- **A member Monaco adds is named once in the log, at WARN**, by the channel or answer it came in,
+  and passed over. The line never holds a value (decision 0186).
+
+New public items: `exec::MonacoExec`, and `exec::{KEY_EXEC_MODE, MODE_ORDERS, MODE_PRODUCTION_PROBE,
+KEY_RECHECK_WAIT}`.
+
+#### fbc-examples
+
+- **`md_watch --grvt BTC_USDT_Perp`** watches a GRVT perpetual (FBC-127k, PR #393).
+- **`grvt_production`** runs decision 0200's steps on GRVT's production, with real money, under the
+  fenced mode, and reports what GRVT did (FBC-o7bh, PR #399).
+- **`grvt_session`** runs one short supervised session on GRVT's production under your own caps: one
+  post-only order a side (FBC-pwzb, PR #401). It is a plumbing test, not a strategy, and it never
+  closes a position. It is the nearest thing here to a program of your own, so read its `session.rs`
+  and `run.rs` first.
+- **`monaco_testnet`** runs the order-entry steps on Monaco's testnet, or with `--production` on its
+  production at the pair's smallest size (FBC-hwz4, PR #384; FBC-es3s, PR #385).
+- **The older samples move with the pin**, and show what to write: `dead_man_lease: None` and
+  `http_keep: HttpKeep::none()` in `ExecSessionConfig`, the venue's client-id format as the second
+  argument of `CidMint::new`, and `on_login_failed` handed on by a handler that wraps `LinkHandler`.
+  `testnet_quote` no longer matches `SweepState::Failed`, which is gone, and wakes itself when the
+  sweep's own wait ends (decision 0192).
+
+##### What is not known
+
+- **TLS on the machine you trade from was not measured.** On one Apple silicon Mac a small message
+  cost about 10 ns more than with ring, a large one less, and a handshake about 17 µs more. Public
+  hosts of Paradex, Hibachi, Monaco, GRVT, QFEX and Binance USD-M each completed ten of ten
+  handshakes on the new key exchange (0202). Those were handshakes only, not trading sessions.
+- **How long each venue keeps an idle HTTP connection** is not recorded for QFEX or Paradex.
+- **Repeated nonces:** what GRVT does with an order under a used nonce was not shown.
+- **The account-wide timer fired twice on GRVT's production, each time within a second of its end,
+  at one length** (90 s). No other length was shown.
+- **Monaco's order entry has never been run against Monaco**, on its testnet or on its production.
+  It is tested offline alone, against a model built from Monaco's pages. Every capability is a
+  reading of those pages. FBC-u93h is the run that is to measure them.
+
+#### The crates with no source change
+
+- **fbc-book, fbc-venue-hibachi and fbc-venue-binance-usdm.**
+
+### Trading on GRVT with a program of your own
+
+#### What it can do
+
+Limit orders, good till time or IOC, post-only and reduce-only. No amend, no batch and no
+cancel-all: move an order by cancel and replace, which `ExecutionPlanner` does by itself. A
+post-only IOC is refused unsent. An order can be cancelled or asked about by GRVT's id or by ours,
+and ours works before GRVT has answered the place.
+
+#### Configuration
+
+`grvt.exec.mode` may be left out. Every other key is required where it is read, and none has a
+default. A time is written in whole
+milliseconds, as `5000ms`, and zero is refused.
+
+| Key | Meaning |
+| --- | --- |
+| `grvt.data_rest_url` | Market-data REST origin, for discovery |
+| `grvt.rest_timeout` | How long an HTTP request waits: discovery's and the login's |
+| `grvt.data_ws_url` | Market-data WebSocket origin |
+| `grvt.resubscribe_wait` | How long a market-data stream has to send its snapshot before it is asked for again |
+| `grvt.exec.mode` | Turns order entry on. See below |
+| `grvt.trade_ws_url` | Trading WebSocket origin |
+| `grvt.edge_url` | The login's origin |
+| `grvt.order_expiry` | How long after its signing each order expires, 30 days at most. No order rests longer |
+| `grvt.rpc_timeout` | How long a request on the trading socket waits for its answer |
+
+The last four are read only when `grvt.exec.mode` is set.
+
+Three credentials go in `Secrets`, never in `VenueConfig`:
+
+| Key | Meaning |
+| --- | --- |
+| `grvt.api_key` | The API key. **Make it with the trade permission alone.** The library cannot check that |
+| `grvt.signing_key` | That key's signing key, 64 hex digits, `0x` or not |
+| `grvt.sub_account_id` | The sub-account it trades. No secret, but held with them so that nothing prints it |
+
+**What each value of `grvt.exec.mode` admits:**
+
+- **Absent:** market data only. `exec: None`.
+- **`orders`:** any order the capabilities declare, of any size your own caps allow.
+- **`production_probe`:** the same connection behind a fence. It sends a post-only or IOC buy worth
+  at most about twice GRVT's smallest order value (`exec::probe_fence` gives the size), and a
+  reduce-only IOC sell. It refuses every other place unsent, as `NotSent(Unsupported)`.
+
+Under either mode the four origins must be GRVT's production ones, or all four loopback:
+`https://market-data.grvt.io`, `wss://market-data.grvt.io`, `https://edge.grvt.io` and
+`wss://trades.grvt.io`. Any other, GRVT's testnet included, or a mix, is refused by the key's name.
+
+#### What you give the session (`ExecSessionConfig`)
+
+- **The timer's settings, `dead_man: Some(DeadManSettings { length, interval, margin })`.** GRVT
+  does not cancel orders when a connection drops. It keeps one cancel-on-disconnect timer for the
+  whole sub-account, which the session sets and refreshes by itself.
+  - `length` is 2 s to 300 s in whole seconds. An order can rest, and fill, for that long after your
+    program dies. Keep it well above 10 s: a rate refusal of one refresh holds back every cancel and
+    every later refresh for 10 s, and a shorter timer runs out meanwhile and cancels every order.
+    Only 90 s was shown live.
+  - Twice `interval` plus `margin` must not exceed `length`.
+  - `interval` must be at least `grvt.rpc_timeout`, or the session ends.
+  - `margin` must be at least `grvt.rpc_timeout` plus 25 ms, GRVT's hold on an order, or every place
+    is refused unsent as `NotSent(Unencodable)`.
+- **The authority, `dead_man_authority: Some(DeadManAuthority::for_account(acct, "GRVT", name,
+  markets))`.** `markets` are those the session trades. The timer itself reaches further: when it
+  runs out it cancels every order of the sub-account on every market, one placed by hand included.
+- **The account lease, `dead_man_lease: Some(AccountLease::acquire(dir, "GRVT", name)?)`**, under
+  the same name as the authority. One session trades a sub-account. Every process that trades it
+  must use the same lease directory; the lease does not reach another machine.
+- **`account_wide_cod_authority: None`.** That one is for a venue that cancels on disconnect.
+- **The nonce source: `RandomNonces::os()`.** GRVT's nonce is a random 32-bit number. Nothing is
+  persisted.
+- **The client ids: `CidMint::new(lease, order_caps.client_id, persisted, snapshot_max, now)`**,
+  where `order_caps` is the `order` of the venue's `caps.exec`. GRVT's
+  format is `ClientIdFormat::U64`. Persist `high_water()`, since under this format a lost mark can
+  repeat ids. Give GRVT a namespace of its own: a mark written under another format is too large for
+  this one.
+- **The Unknown ladder: `LadderConfig::new(intent_timeout, Duration::MAX, max_unknown,
+  absent_snapshots)`.** The settle time must be `Duration::MAX` on GRVT. See the rules below.
+- **`liveness: Liveness::new(silence, rotation_margin)`.** Choose a silence window longer than the
+  refresh interval: on a quiet account the timer's answers may be all that arrives. GRVT states no
+  connection lifetime, so the rotation margin is never used, but it must be given and zero is
+  refused.
+- **`http_keep: HttpKeep::none()` is enough.** Orders go on the socket. The login is the only HTTP
+  request, and its connection is never kept.
+- **The spec table must hold every market the sub-account may have an order or a position on.** An
+  open order on a market it lacks fails the resync. A position on one is only counted and logged, so
+  your own position check will not see it. A place on a market the authority does not list
+  is refused unsent.
+- **The limiter, from `caps.exec_limits`.** GRVT counts its limits for the main account, across all
+  its sub-accounts. The capabilities state the lowest tier's. If you trade several sub-accounts at
+  once, divide them yourself.
+
+Beside the session you need what any venue needs: the `MarketLease` for Start, Flatten and
+Wind-down, `LeaseKeys` built from the venue's order capabilities, an fbc-oms `Registry` with your
+caps, and fbc-live's `Link`. Call `Link::take_login_failures`: the session logs in before every
+connection, and that is where a failed login shows.
+
+#### The rules (decision 0201)
+
+Do:
+
+- **Set the ladder's settle time to `Duration::MAX`.** The library cannot check this. With a shorter
+  one, an order GRVT never received could be ended as `Lost` because a list leaves it out. Its size
+  would then stay on the inventory cap until a restart, and could stop you from closing the
+  position. The codec ends such an order by itself once its signed expiry has passed and GRVT's
+  records, read whole, show no trace of it (decision 0198).
+- **Compare the position by your fills with GRVT's.** If they differ, read once more. If they still
+  differ, Stop, and place nothing after it. `fbc_live::positions::PositionWatch` judges this; the
+  read is yours.
+- **Run one supervised session of your own before any program quotes unattended.** This repository
+  holds no record of such a session.
+- **Choose `grvt.order_expiry` with care.** An order whose fate is not known counts whole on both
+  caps until it is heard of or its expiry has passed. A close behind it waits as long. A shorter
+  expiry shortens that wait.
+- **Keep the machine's clock right.** Expiries are signed from it, and a clock more than 10 s ahead
+  of GRVT's holds back the ending of an order GRVT never received.
+- **After a crash, if you start under another namespace, wait for the timer to run out first.**
+
+Do not:
+
+- **Do not read an order missing from a list as an ended one**, and never resend an order in doubt.
+- **Do not work around a refusal by region.** GRVT answers 451, or refuses the login with a 403 that
+  names the location. After a 451 to a request the codec sends no further place in that session, and
+  the session reports `VenueMode::Halted` for the account. A login refused so is a failed login of
+  class `LoginRefusal::Region`. Stopping is yours.
+- **Do not trade the sub-account by hand or from another program** while yours runs.
+- **Do not hand the journal to anyone.** It holds account data.
+
+An order that GRVT gave an id, and then shows no trace of anywhere, counts whole on the caps until a
+restart.
+
+#### What was shown live, and what was not
+
+`fixtures/grvt/exec-recorded/run-production/README.md` records one run on GRVT's production on
+2026-12-29, under `production_probe`, on one quiet market.
+
+Shown:
+
+- **The timer works, at 90 s.** With the connection gone it cancelled twice, 769 ms and 170 ms after
+  its time. It covered an order open at the last refresh and one placed after it.
+- **A dropped connection cancels nothing**: an order still rested 10 s later. A new session found it
+  by its client id and cancelled it.
+- **Open orders, positions and fills agreed with the streams at each first reading.** That is why
+  the capabilities call the snapshot trustworthy, and why a resync seeds a market's position.
+- An order ended at its signed expiry. A cancel by our id, sent right behind its place, worked. A
+  post-only that would cross was accepted, then ended with nothing filled.
+- An IOC buy and the reduce-only IOC sell that closed it each filled whole.
+- A second login and socket on the same key did not end the first.
+
+Not shown:
+
+- a partial fill, a short position, or a resting order that fills;
+- a busy market, or GRVT's rate limits;
+- what GRVT does with a nonce used before;
+- whether its list of open orders shows a stop order that has not triggered;
+- how long its histories are kept;
+- any timer length but 90 s.
+
+The capabilities' `Readiness` is `Record`.
+
+### Trading on Monaco with a program of your own
+
+**An ordinary program cannot trade on Monaco yet.** Two things hold it back, both on purpose:
+
+- **`orders` is refused on Monaco's production.** Only `production_probe` opens there, and no order
+  under it may be larger than the pair's smallest.
+- **Monaco's snapshot is declared untrustworthy**, since nothing has shown how far its lists lag. A
+  resync then seeds no position, and fbc-oms arms no market whose position is unknown. A market
+  seeded by hand arms only in a registry declared a testnet run (`Registry::for_testnet_run`,
+  decision 0067) or a supervised probe's (`Registry::for_cod_probe`, decision 0140).
+
+So what follows is for a supervised run. `monaco_testnet` is the worked example.
+
+#### What it can do
+
+Limit orders, good till cancelled or IOC, post-only and reduce-only. No amend, batch or cancel-all.
+A cancel or a query names an order by Monaco's id alone, so an order whose place was never answered
+cannot be cancelled until Monaco shows it. The dead-man timer covers it meanwhile. Orders and
+cancels go over HTTP; the WebSocket carries the account's stream.
+
+#### Configuration
+
+`monaco.exec.mode` may be left out. Every other key is required where it is read, and none has a
+default. A time is written in whole milliseconds, as `5000ms`, and zero is refused.
+
+| Key | Meaning |
+| --- | --- |
+| `monaco.rest_url` | REST origin: discovery, sign-in, orders and reads |
+| `monaco.rest_timeout` | How long an HTTP request waits |
+| `monaco.ws_url` | WebSocket origin: market data and the account's stream |
+| `monaco.resubscribe_wait` | How long a market-data channel has to send its snapshot before a reconnect |
+| `monaco.exec.mode` | Turns order entry on. See below |
+| `monaco.recheck_wait` | How long until an order or its trades, not settled by one read, are read again |
+| `monaco.leverage` | 1 to 100, sent with each order |
+| `monaco.margin_mode` | `isolated` or `cross`, sent with each order |
+| `monaco.owner_id` | The user id of the account that delegated to your agent, a lowercase UUID |
+| `monaco.client_id` | The client id Monaco issued you for that network |
+| `monaco.session_refresh_lead` | How long before its expiry a session is refreshed. Longer than `rest_timeout` and `sign_in_wait` together |
+| `monaco.sign_in_wait` | The wait before a sign-in or a refresh is tried again |
+
+All but the first four are read only when `monaco.exec.mode` is set. None is a secret.
+
+Two credentials go in `Secrets`:
+
+| Key | Meaning |
+| --- | --- |
+| `monaco.agent_wallet_key` | The delegated agent wallet's private key, `0x` and 64 hex digits. Use that wallet for nothing else |
+| `monaco.session_seed` | 32 random bytes as 64 hex digits, no `0x`. The session keys are derived from it, so guard it as you guard the wallet key, and keep it apart from the journal. A replay needs the same seed |
+
+**What each value of `monaco.exec.mode` admits:**
+
+- **Absent:** market data only.
+- **`orders`:** Monaco's testnet, `https://staging.apimonaco.xyz` and
+  `wss://ws-staging.apimonaco.xyz`, or a loopback host. Any order the capabilities declare.
+- **`production_probe`:** Monaco's production, `https://apimonaco.xyz` and `wss://ws.apimonaco.xyz`,
+  or both loopback. Any place above the pair's smallest order, a reducing one included, is refused
+  unsent as `NotSent(Unsupported)`.
+
+Any other value or origin is refused by the key's name.
+
+#### What you give the session (`ExecSessionConfig`)
+
+- **`dead_man: Some(DeadManSettings { .. })`.** `length` is 5 s to 900 s. Twice `interval` plus
+  `margin` must not exceed it. `interval` must be at least `monaco.rest_timeout`. `margin` must be
+  at least `monaco.rest_timeout` plus 100 ms; with less, every place comes back
+  `NotSent(Unencodable)` and no counter shows why (decision 0190).
+- **`dead_man_authority: Some(DeadManAuthority::new(acct, markets))`.** Monaco keeps one timer for
+  each market. It cancels every order of the account on that market, one placed by hand included.
+- **`dead_man_lease: None`.** A lease is refused here.
+- **The nonce source:** Monaco takes no nonce from you. Any `NonceSource` that counts will do.
+- **The client ids:** `CidMint::new` with `client_id` from the `order` of the venue's
+  `caps.exec`, 64 letters and digits at
+  most.
+- **`http_keep: HttpKeep::new(count, idle)?`.** Worth setting here: without it each order opens a
+  TCP and TLS connection of its own. Keep `idle` shorter than the venue's own idle limit, which is
+  not known. `monaco_testnet` keeps 4 for 20 s.
+- **`liveness`:** the codec pings every 10 s, so a silence window of several pings works. No
+  connection lifetime is stated, so the rotation margin is never used, but zero is refused.
+- **The ladder:** no list ends an order here, since the snapshot is untrustworthy.
+
+#### What to do, and not
+
+- In Monaco, set the policy of the delegated agent, and renew the delegation before it ends, 180
+  days at most. Leave the wallet's self-trade prevention at anything but `SKIP`; only the wallet's
+  owner can change it.
+- Do not read an order missing from a list as an ended one. Read it by its id.
+- After a 451 the codec sends no further place. Stop, and do not work around it.
+- Do not count on the timer for a take-profit or stop-loss that has not triggered, or for a
+  reduce-only TWAP: Monaco says it leaves those.
+- A balance is reported only for an account with one margin account and one settlement asset.
+
+#### What was shown live
+
+**Nothing of Monaco's order entry**, on its testnet or on its production. The repository holds no
+evidence of a run. The ids, the timer, the lag of its lists, its limits and its refusals are all
+read from Monaco's pages.
+
+### By crate
+
+| Crate | Ticket | PR | What | Decision |
+| --- | --- | --- | --- | --- |
+| fbc-venue-qfex | FBC-t7rd | #374 | Every venue decoder passes over members it does not read | 0186 |
+| fbc-oms, fbc-live | FBC-zx23 | #375 | An order that ended with no final fill count stays on the inventory cap | 0187 |
+| fbc-conformance | FBC-7z00 | #376 | The order-entry checks on a venue that takes orders over HTTP behind a dead-man timer | 0188 |
+| fbc-conformance, fbc-journal | FBC-gyzx | #377 | `signing_golden` holds a command written as one HTTP request | 0189 |
+| fbc-venue-monaco, fbc-runtime, fbc-conformance | FBC-rpu3 | #378 | Monaco's private stream, resync and order-entry codec | 0190 |
+| fbc-runtime | FBC-yfc7 | #379 | A session keeps idle HTTP connections | 0191 |
+| fbc-venue-monaco | FBC-3och | #380 | An unread frame that names an order in camel case is refused too | 0186 |
+| fbc-runtime | FBC-s4qo | #381 | An empty POST or PUT carries `Content-Length: 0` |  |
+| fbc-live | FBC-fcf0 | #382 | The sweep sends its cancel again after one that was not sent |  |
+| fbc-live | FBC-ky8x | #383 | The sweep sends its cancel again after one the venue refused | 0192 |
+| fbc-examples | FBC-hwz4 | #384 | `monaco_testnet`, and its offline rehearsal |  |
+| fbc-venue-monaco, fbc-examples | FBC-es3s | #385 | Monaco's `production_probe` mode | 0193 |
+| docs | FBC-1dko | #386 | GRVT's epic and the decision records its tickets rest on | 0194 to 0197 |
+| fbc-venue-grvt | FBC-tw23 | #387 | The crate, its configuration and discovery | 0194 |
+| fbc-core | FBC-5mbo | #388 | A 64-bit client-id format | 0197 |
+| fbc-runtime | FBC-fxrw | #389 | A source of random 32-bit nonces |  |
+| fbc-core, fbc-runtime, fbc-oms, fbc-sim, fbc-conformance | FBC-a9ll | #390 | A dead-man timer that covers the whole account | 0196 |
+| fbc-venue-grvt | FBC-asng | #391 | Public market data | 0194 |
+| fbc-runtime | FBC-wl5c | #392 | Tests alone: the kept-connection tests wait on the client's own socket |  |
+| fbc-examples | FBC-127k | #393 | `md_watch --grvt` |  |
+| fbc-core, fbc-runtime, fbc-live, fbc-conformance | FBC-kxc9 | #394 | A login before each opening of an order-entry connection | 0195 |
+| fbc-venue-grvt | FBC-z0mi | #395 | The order signer and the login | 0194, 0195 |
+| fbc-venue-grvt | FBC-llua | #396 | Order requests and their answers | 0194, 0196 to 0198 |
+| fbc-conformance | FBC-pid9 | #397 | The order-entry checks on a venue that refreshes its dead-man timer in frames | 0199 |
+| fbc-venue-grvt | FBC-ry5q | #398 | Private streams, resync and the order-entry codec | 0194, 0198 |
+| fbc-venue-grvt, fbc-runtime, fbc-examples | FBC-o7bh | #399 | GRVT's `production_probe` mode and `grvt_production` | 0200 |
+| fbc-venue-grvt | FBC-12p1 | #400 | The run on GRVT's production, and order entry opened there | 0201 |
+| fbc-examples | FBC-pwzb | #401 | `grvt_session` |  |
+| workspace | FBC-oeud | #402 | rustls 0.23.47 |  |
+| fbc-runtime | FBC-93jd | #403 | Tests alone: two more wait on the socket they need |  |
+| scripts | FBC-vvn2 | #404 | The loop kit moves to v0.23.1 |  |
+| fbc-venue-grvt | FBC-069l | #405 | A login refused for the caller's location is a refusal by region | 0201 |
+| fbc-runtime | FBC-rzek | #406 | Tests alone: room prepaid in one rate limit excuses a login in no other |  |
+| workspace, fbc-runtime | FBC-l0pf | #407 | TLS moves from ring to aws-lc-rs | 0202 |
+| fbc-runtime | FBC-hu5l | #408 | Tests alone: the kernel tests wait on the session's own socket |  |
+| scripts | FBC-ztwn | #409 | The loop kit moves to v0.23.2 |  |
+
+### Every ticket, in landing order (scripts/release-notes.sh)
+
+The generated list: each ticket's first commit, date and title.
+
+- **FBC-t7rd** every venue decoder is a tolerant reader; QFEX passes over members it does not read (0186) — 2026-12-21 · 0ce52952
+- **FBC-zx23** fbc-oms: an order ends Lost, and frees the caps, while its fill is unheard on a dead private stream — 2026-12-20 · 36e2a86c (an order lost with no fill count stays on the inventory cap until the venue states its fill)
+- **FBC-7z00** fbc-conformance: the suite's order-entry checks on a venue behind a dead-man timer and on one that takes orders over HTTP — 2026-12-21 · 17bb5fa8 (the suite's order-entry checks run a venue behind a dead-man timer that takes its orders over HTTP)
+- **FBC-gyzx** fbc-conformance: signing_golden holds a command written as one HTTP request to its golden — 2026-12-22 · a4d0c1ee (signing_golden holds a command written as one HTTP request to its golden)
+- **FBC-rpu3** fbc-venue-monaco: the private stream, the resync and the order-entry codec — 2026-12-22 · 0fb06d67 (Monaco's private stream, resync and order-entry codec, on its testnet alone)
+- **FBC-yfc7** fbc-runtime: reuse HTTP connections — 2026-12-22 · 41a3f436 (a session keeps its idle HTTP connections for the next requests)
+- **FBC-3och** Monaco's private stream refuses an unread frame that names an order in camel case too — 2026-12-22 · f1d9ae1b (a Monaco frame of a kind not read is refused for an order it names in camel case too)
+- **FBC-s4qo** fbc-runtime: a POST or PUT with no body is sent with Content-Length: 0 — 2026-12-23 · b77f12b1 (an empty POST or PUT is sent with Content-Length: 0)
+- **FBC-fcf0** fbc-live: the sweep builds its cancel of everything again after a cancel of it came back not sent — 2026-12-23 · 85429b6b (the sweep builds its cancel of everything again after one that was not sent)
+- **FBC-ky8x** fbc-live: the sweep sends again a cancel the venue refused while its order still rests — 2026-12-23 · a61e2864 (the sweep sends again a cancel the venue refused while its order still rests)
+- **FBC-hwz4** fbc-examples: the Monaco offline rehearsal and testnet sample (review path) — 2026-12-23 · 0cf6a9ff (monaco_testnet runs Monaco's order-entry steps on its testnet, and its rehearsal offline)
+- **FBC-es3s** fbc-venue-monaco: a production probe mode, and the sample's --production flag — 2026-12-24 · da212d28 (Monaco's first order-entry run may be on production, at the smallest size alone)
+- **FBC-1dko** docs: Epic I for GRVT (BT-901 to BT-904) and the four decision records its tickets rest on — 2026-12-26 · 81cc500c (Epic I for GRVT, and the four decision records its tickets rest on)
+- **FBC-tw23** fbc-venue-grvt: the crate, its configuration and discovery — 2026-12-26 · d2c92656 (fbc-venue-grvt, its configuration and instrument discovery from GRVT's all-instruments call)
+- **FBC-5mbo** fbc-core: a 64-bit client-id layout and a sequence floor that fits it — 2026-12-26 · 20da77e0 (a 64-bit client-id format, and a mint that knows its format)
+- **FBC-fxrw** fbc-runtime: a source of random nonces for production — 2026-12-26 · f65cbbcd (a source of random 32-bit nonces, drawn from the operating system)
+- **FBC-wl5c** fbc-runtime: the kept-connection tests wait for the bytes they need, not for a datagram sent after them — 2026-12-26 · d1355bf3 (the kept-connection tests wait for what the client's own socket shows)
+- **FBC-asng** fbc-venue-grvt: public market data (book, touch, trades, funding, status) — 2026-12-26 · af58d368 (GRVT's public market data: book, touch, trades, ticker, funding and status)
+- **FBC-a9ll** fbc-core, fbc-runtime, fbc-sim and fbc-conformance: a dead-man timer that covers the whole account — 2026-12-26 · f702d949 (a dead-man timer may cover the whole account, refreshed by the one session that trades it)
+- **FBC-127k** fbc-examples: md_watch prints a GRVT market — 2026-12-26 · 3d4f945b (md_watch watches a GRVT perpetual)
+- **FBC-kxc9** fbc-core and fbc-runtime: a login before each opening whose result the handshake carries (review path) — 2026-12-26 · 9eb9a641 (an order-entry endpoint may log in before each opening, its handshake carrying what the login gave)
+- **FBC-z0mi** fbc-venue-grvt: the EIP-712 order signer and the login (review path) — 2026-12-27 · ae42ded7 (GRVT's EIP-712 order signer and the login before each opening)
+- **FBC-llua** fbc-venue-grvt: order requests and their answers — 2026-12-27 · 01c2c627 (GRVT's order requests on its trading socket, and what each answer means)
+- **FBC-pid9** fbc-conformance: the order-entry checks run on a venue that refreshes its dead-man timer in frames — 2026-12-28 · 2504d751 (the conformance stub answers dead-man refreshes sent in frames)
+- **FBC-ry5q** fbc-venue-grvt: private streams, resync and the order-entry codec — 2026-12-28 · 0f7c2402 (GRVT's private streams, resync and order-entry codec, on a loopback host alone)
+- **FBC-o7bh** fbc-venue-grvt and fbc-examples: a production probe mode, its record, and the owner's sample (review path) — 2026-12-28 · aa43bf17 (GRVT's production_probe mode, and the owner-run program that uses it)
+- **FBC-12p1** fbc-venue-grvt: the owner's production run and its evidence record — 2026-12-29 · fd6948f4 (the owner's run on GRVT's production, and order entry opened there on it)
+- **FBC-pwzb** fbc-examples: the supervised GRVT production session (review path) — 2026-12-29 · 7ecdd00b (grvt_session, one supervised session on GRVT's production)
+- **FBC-oeud** Move the exact rustls pin past 0.23.43 through a ticket (Dependabot PR #225), with the TLS tests and licence gate — 2026-12-29 · 39de3f3d (rustls moves to 0.23.47, past four advisories)
+- **FBC-93jd** fbc-runtime: the last two tests that wait on a datagram wait for the socket they need — 2026-12-29 · 7d089501 (the last tests that waited on a datagram wait for the socket they need)
+- **FBC-vvn2** pr-readiness's ci gate fails every review-path PR on the workflow's rejected needs-review label run, which a re-run cannot clear — 2026-12-29 · ff3517e4 (the loop kit moves to v0.23.1, whose pr-readiness ignores a superseded check run)
+- **FBC-069l** fbc-venue-grvt: a login refused for its location is told as a credential refused (review path) — 2026-12-29 · 76154b0d (a GRVT login refused for the caller's location is a refusal by region)
+- **FBC-rzek** Hold with a test that room prepaid in one rate limit excuses a login round in no other — 2026-12-29 · 22affe5c (a test holds that room prepaid in one bucket excuses a login's round in no other)
+- **FBC-l0pf** fbc-runtime: decide whether TLS stays on the ring provider before rustls moves past 0.23.47 — 2026-12-30 · 8f70568c (TLS moves from ring to aws-lc-rs, offering the post-quantum key exchange first)
+- **FBC-hu5l** fbc-runtime: the shard host's and the drain's tests stop resting on the order of two loopback connections — 2026-12-30 · 3dbb4688 (the runtime's kernel tests wait on the session's own socket, not on a second connection)
+- **FBC-ztwn** The loop kit moves to v0.23.2, whose pr-readiness fails a head with an unfinished workflow run — 2027-01-01 · 04ed1797
+
+### Archived tickets: the text of each ticket, from Beads
+
+The ticket's text as Beads holds it. FBC-t7rd has no text there; its decision record and its commit say what it did.
+
+#### FBC-zx23 fbc-oms: an order ends Lost, and frees the caps, while its fill is unheard on a dead private stream — 2026-12-20 · 36e2a86c
+
+Intent: an order of ours on the Unknown ladder can end Lost, and stop counting against the caps, while its own fill is unheard because the private stream is dead and nobody has noticed yet.
+
+How it happens, on main at 8eb1900e, with no order entry over HTTP needed:
+- our order rests open, and a cancel or an amend of it goes unanswered, so it is on the ladder;
+- the WebSocket dies, and the silence window (0160) has not ended the epoch yet;
+- the order fills, and the fill is never heard;
+- an on-demand resync (0171), whose reads go over REST, shows the order absent. Its send is long past the settle and the lag bound (0109), so the absence counts, and with the configured number of absences it ends Lost;
+- its exposure is then zero and the inventory does not hold the fill, so the registry admits a place the inventory cap should refuse, until the next epoch replays the fill.
+
+Shown by a scratch test on fbc-oms's resync helpers: a buy of 11 that filled unheard ends Lost, and a place of 50 is then admitted under an inventory cap of 50, so the true worst case is 61. The same snapshot's position check already reports the Desync.
+
+The consumer's settings cannot rule it out. For a place never acknowledged, a settle of at least the silence window plus the venue's lag bound would, since its first event would have come on a live stream. For an order already open whose cancel or amend went unanswered, the stream can die at any later time, and the ladder has no wait that runs from then. A tombstone refused AlreadyTerminal ends an order Lost the same way (the registry's tombstone outcome), once it has been on the ladder for the configured maximum.
+
+FBC-4nfb, which sends orders over HTTP, makes the case likelier: orders, cancels and queries keep working while the WebSocket that carries the fills is dead.
+
+This needs a rule, so a decision record the owner approves (augmenting 0005, 0109 and 0171). Candidates to judge there:
+(a) a snapshot counts no absence on a market whose position check in that same snapshot is not Agrees. The evidence is already in the snapshot. A venue whose orders and positions are separate reads (SnapshotReads::Separate) can still straddle one fill, which a second absence would show;
+(b) an on-demand snapshot counts an absence only once the private stream has been heard again after the snapshot's watermark plus the lag bound, so that a fill before it would have arrived;
+(c) an on-demand snapshot counts no absence at all, and only an epoch's own resync ends an order Lost. This is the simplest, and it holds an order that really ended for as long as the epoch lasts.
+Decide too what a tombstone refused AlreadyTerminal does while the fill may be unheard.
+
+Found while starting FBC-4nfb, whose text asked for this case. Serves BT-402 and BT-801. Decisions: 0005, 0012, 0055, 0109, 0160, 0171, 0181.
+
+**Done when:** Done when decision record 0187 is approved and merged, and tests in crates/fbc-oms/tests/ show: an order of ours that ends in each of the three ways 0187 names (Lost by absence, Lost by a tombstone refused as already ended, Canceled by a tombstone accepted), filled while no fill is heard, keeps refused a place the inventory cap would refuse with that fill counted, after an on-demand snapshot and after an epoch's own, while its resting cap is freed; a position check made to agree by an offsetting fill releases nothing; the ladder asks the venue about such an order by a reference its caps declare, first the venue's lag bound after its stamp and not sooner, then each max_unknown, never while a query is awaited and never with no reference to name it; an answer showing the order ended releases it and keeps the fill it states, while one showing it open, not finding it or naming another order releases nothing; fills heard up to its total release it; the fill, heard before or after the release, counts once; and the planner's room for an emulated reduce-only order counts what such an order on the reducing side keeps.
+
+#### FBC-7z00 fbc-conformance: the suite's order-entry checks on a venue behind a dead-man timer and on one that takes orders over HTTP — 2026-12-21 · 17bb5fa8
+
+Intent: the named suite's order-entry checks (`crates/fbc-conformance/src/suite/live.rs`: `amend_ack`, `mixed_batch`, `unknown_on_timeout`, `resync_after_reconnect`, `two_phase_ack`, `reject_coverage`) build one `ExecSession` against the stub. They give it no dead-man settings and no authority, so a venue whose protection is a dead-man timer is refused at construction (0182 item 3), and they read every command from a WebSocket frame, so a venue that takes orders over HTTP (0181) has nothing for them to answer. Monaco is both, and FBC-rpu3 is done only when every check of the suite passes on its factory but those its caps leave nothing to check.
+
+Scope: in fbc-conformance, the adapter's setup states the timer's length, interval and margin, as the checks need them, and the checks build the authority for the markets they trade. `OrderEntryStub` can answer a command and a timer refresh carried by an HTTP request as it answers a frame, the stub server computing that answer from the request and recording it. A venue with neither keeps its setup as it is today. No venue name is branched on (0003).
+
+Found while building FBC-jy2x. Serves BT-803. Decisions: 0003, 0025, 0083, 0085, 0089, 0150, 0181, 0182.
+
+
+**Done when:** Done when the conformance toy, declaring a dead-man timer and taking its orders and refreshes over HTTP, passes every order-entry check of the named suite in crates/fbc-conformance/tests/; the same toy with a refresh that is refused, or an HTTP answer withheld, breaches the check that names it; a setup without the timer's settings for a dead-man venue fails saying so; and the Paradex and QFEX suites pass with their setups unchanged.
+
+#### FBC-gyzx fbc-conformance: signing_golden holds a command written as one HTTP request to its golden — 2026-12-22 · a4d0c1ee
+
+Intent: `signing_golden` (crates/fbc-conformance/src/suite/golden.rs) requires each golden command to be sent as exactly one frame, and breaches a command written as an HTTP request. A venue that takes its orders over HTTP (0181) therefore fails it: the conformance toy's HTTP form now, and Monaco once FBC-rpu3 gives it order entry. FBC-rpu3 is done only when every check of the named suite passes on Monaco's factory, except those its caps leave nothing to check.
+
+Scope: in fbc-conformance, a golden command encoded as exactly one HTTP request (`Effect::Http`) and no frame is held to its golden. The request's method, target, headers and body are compared with the committed bytes outside its redaction spans, as exact replay compares a request (0142): signatures are kept verbatim, and a secret header's value is compared by its length. A command written as a frame and a request, or as two requests, stays a breach. A command sent as a frame keeps its golden as it is today. The kit fixes how a golden file holds a request. No venue name is branched on (0003).
+
+Found while building FBC-7z00. Serves BT-803. Decisions: 0003, 0009, 0025, 0142, 0181.
+
+**Done when:** Done when the conformance toy's HTTP form passes `signing_golden` against goldens of its own in crates/fbc-conformance/tests/; a changed body, path or signature breaches it; a command written as a frame and a request still breaches; and the Paradex and QFEX suites pass with their goldens unchanged.
+
+#### FBC-rpu3 fbc-venue-monaco: the private stream, the resync and the order-entry codec — 2026-12-22 · 0fb06d67
+
+Intent: the `ExecCodec` and the factory's order entry: the authenticated socket with `orders`, `positions` and `balances`, the resync over REST, missed fills from `GET /api/v1/accounts/trades`, and the named conformance suite. The factory opens order entry only on testnet or loopback origins until FBC-u93h.
+
+Facts (https://docs.0xmonaco.com/reference/details/ws-account.md):
+- `version` orders one order's states. Several events can share a version, gaps are normal, and a REST row wins a tie.
+- **One taker event can cover several trades.** It then carries only the first trade's id and price, with the summed quantity and fee, while the trade history lists each trade. Counting both would count a fill twice, and the first trade's price is wrong for the sum.
+- A closed position's `size` is the quantity it traded in its life, not zero. `status` says it is closed.
+- An order missing from a snapshot is not proof that it ended, and reads can lag by an unstated time. So the snapshot is declared untrustworthy and seeds no position until FBC-u93h.
+- **A GTC that is not post-only can come to rest after the timer fired.** Monaco holds such a place before it queues it, 50 ms today and up to 100 ms by deployment, and neither a cancel nor the timer reaches it meanwhile (https://docs.0xmonaco.com/developers/market-maker-runbook.md, "Quote and reprice post-only"). `exec::caps` declares the form (FBC-7pvr), and the runtime accepts a dead-man margin equal to the REST timeout. So either such a place is refused, or a margin no longer than the REST timeout plus the declared `speed_bump.delay` is. The comment in `src/exec/caps.rs` says 50 ms and is corrected here.
+- `origin` `LIQUIDATION` and `ADL` are the venue's own fills (0120). `fee` is negative for a rebate.
+- A 1013 close lost frames, so everything is resynced after it.
+- **An order can end while the stream is down, and nothing tells us.** Monaco replays no missed frame, and the resting-order snapshot leaves an ended order out. fbc-oms keeps an Open order a snapshot omits, and each cancel of it is answered a plain 400, which ends nothing (FBC-7pvr). So the codec reads such an order itself, `GET /api/v1/orders/{orderId}`, paced: each order it holds live that a snapshot leaves out, and each order whose cancel came back a plain 400. It pushes the row as an order update. A row that says the order rests leaves it resting (https://docs.0xmonaco.com/developers/market-maker-runbook.md, "Catch what went terminal during the gap").
+
+Serves BT-803. Decisions: 0004, 0005, 0009, 0028, 0055, 0056, 0120, 0122, 0142, 0171, 0180, 0182.
+
+**Done when:** Done when `tests/exec_codec.rs` shows each event type decoded; a fill heard live and read again, a three-trade taker fill included, counted once at its exact price and fee; events of one version applied in order; a closed position read as flat; a full trade-history page followed until the last known fill; an on-demand resync served; an order that ended while the stream was down, left out of the snapshot or its cancel answered a plain 400, read by its id and ended, and one that still rests left open; a GTC that is not post-only never sent under a dead-man margin that Monaco's hold can outlast; and a production origin refused by name. Every check of the named conformance suite passes but those its caps leave nothing to check.
+
+#### FBC-yfc7 fbc-runtime: reuse HTTP connections — 2026-12-22 · 41a3f436
+
+Intent: `Connector::http_by` (`crates/fbc-runtime/src/http.rs`) opens a new connection, proxy and TLS handshake included, for every request, so each order or cancel over HTTP would pay for a handshake first. Keep connections per origin and proxy, within limits the consumer sets with no default (how many are kept, and for how long idle). A request never waits for a busy connection: it opens another.
+
+The risk is a kept connection the server has already closed. A request of which no byte was written may go out on a new connection within its own deadline. One whose bytes may have been written is `Lost`, and the runtime does not make it again (0181).
+
+Serves BT-801. Decisions: 0002, 0019, 0020, 0030, 0181.
+
+**Done when:** Done when tests in `crates/fbc-runtime/tests/` against the stub HTTP server, plain, over TLS and through the SOCKS5 stub, show: ten sequential requests on one connection and one connection charged to the buckets; two concurrent ones on two; a connection idle past its limit not used; a server that closed an idle connection receiving the next request once on a new one; a server that closes after reading a request receiving it once, the failure being `Lost`; and a response over the body limit retiring its connection.
+
+#### FBC-3och Monaco's private stream refuses an unread frame that names an order in camel case too — 2026-12-22 · f1d9ae1b
+
+names_state in crates/venues/fbc-venue-monaco/src/exec/codec.rs compares member names case-sensitively, so a frame of a kind not read that names only clientOrderId or openPositions is passed over and counted, where decision 0186 item 4 refuses one that may say of an order or a position. Monaco documents its order, position and account events in snake case, while its rfq frames on the same socket are camel case. Found by the review of FBC-rpu3's pull request.
+
+**Done when:** Done when tests/exec_codec.rs shows a frame of each kind not read refused for clientOrderId and openPositions as for order_id, and an event with no channel or a null one refused.
+
+#### FBC-s4qo fbc-runtime: a POST or PUT with no body is sent with Content-Length: 0 — 2026-12-23 · b77f12b1
+
+Intent: a `POST` or `PUT` with no body says so on the wire, with `Content-Length: 0`.
+
+Today `fbc-runtime`'s HTTP/1.1 client sends an empty `POST` with neither `Content-Length` nor `Transfer-Encoding` (captured on a loopback socket in the review of #370). RFC 9110 section 8.6 says a client should send the length there, and some servers refuse a request without it with 411.
+
+Monaco's `POST /api/v1/auth/refresh` is such a request (FBC-z72t). Refused so, the session would not be extended: the sign-in would try again until the expiry, then sign in afresh, with no session to cancel an order with in between.
+
+A request with a body, a `GET` and a `DELETE` with none are sent as today. The header is not part of what a codec gives, so nothing new is journaled.
+
+Serves BT-801. Decisions: 0002, 0019, 0027.
+
+
+**Done when:** Done when a test in crates/fbc-runtime/tests reads, at the server's socket, exactly one Content-Length: 0 on an empty POST and an empty PUT, over plain HTTP and TLS, none on an empty GET or DELETE, and an unchanged request with a body.
+
+#### FBC-fcf0 fbc-live: the sweep builds its cancel of everything again after a cancel of it came back not sent — 2026-12-23 · 85429b6b
+
+fbc-live's Sweep::observe records a NotSent answer as the request's answer, and Sweep::poll sends the cancel of everything again only after a rate refusal. So a cancel of the sweep's that was never written leaves the sweep waiting on its consumer's bound, its order resting, instead of building the cancel of everything again. It happens two ways.
+
+1. **A refusal at submit, or at an HTTP request's last check.** A cancel-all refused StaleAuthorization (0060, 0153, 0161's EpochEnded, 0181 item 2). The cancel of everything is built again, explicit while the account's view is lost. On a session of one connection the sweep never meets 0161's refusal; on a second connection's end between the sweep's submit and its send it could. Found on FBC-vkju's review; record 0161's Consequences, "fbc-live's sweep".
+2. **An HTTP connection that failed while opening (0181 item 5).** For a frame, NotSent(Disconnected) means the epoch is over, and the next epoch sweeps again. Over HTTP one failed connection gives it for one cancel while the WebSocket's epoch is healthy, so nothing sweeps again, at Stop too. The sweep sends such a cancel again, paced by the consumer's RateHold so a venue that cannot be reached is not asked in a tight loop.
+
+Look at Link::on_unprotected too: it submits its Safety cancels once for each notice. Show that a later notice or the sweep covers one that came back NotSent on a live epoch, or send it again. Found on FBC-4nfb's review.
+
+Serves BT-402 and BT-801. Decisions: 0005, 0012, 0060, 0161, 0181.
+
+
+**Done when:** Done when tests in crates/fbc-live/tests/sweep.rs show the sweep building its cancel of everything again after a refusal at submit, explicit while the view is lost, and a cancel-all again once it is restored; and, on the conformance toy's HTTP form, a sweep's cancel whose connection failed while opening on a live epoch sent again after the consumer's hold and the sweep then ending, before places and at Stop; and a test shows what becomes of a Safety cancel of Link::on_unprotected that came back NotSent on a live epoch.
+
+#### FBC-ky8x fbc-live: the sweep sends again a cancel the venue refused while its order still rests — 2026-12-23 · a61e2864
+
+Intent: fbc-live's sweep sends again a cancel the venue refused while the order still rests, so a refusal that may pass neither fails the sweep nor leaves the order resting through Stop.
+
+Today `Sweep::answered` (`crates/fbc-live/src/sweep.rs`) makes the cancel of everything due again after a rate refusal only. Any other refusal of one of its own cancels, but `AlreadyTerminal` and `NotFound`, fails a sweep before places, and is never sent again at Stop.
+
+On Monaco that refusal is ordinary. A delegated session's cancel sent moments after its place can be answered a plain 400 while the order rests, because Monaco has not stored the order yet, and it says to try again shortly (https://docs.0xmonaco.com/developers/market-maker-runbook.md). A cancel of an order that already ended is the same plain 400, and only the message tells them apart, so the adapter reports both as `RejectKind::Other` (FBC-7pvr). `VenueMode` refusals (a halted market) are refused the same way and may pass too.
+
+The order's own event says whether it ended. So an order of ours still live after such a refusal has its cancel built again, paced by the consumer's `RateHold` so that a venue that keeps refusing is not asked in a tight loop, and an order that ended needs none. Decide what ends a sweep before places that keeps being refused: today it fails at once, and the consumer must still learn of a cancel that never works (the refusal's kind kept for it to read).
+
+Beside FBC-fcf0, which covers a cancel that came back not sent: build them together if that is simpler.
+
+Serves BT-402 and BT-803. Decisions: 0005, 0012, 0155, 0180. Found while building FBC-7pvr.
+
+
+**Done when:** Done when tests in `crates/fbc-live/tests/sweep.rs`, on the conformance toy, show a sweep's cancel refused `Other` while its order still rests sent again after the consumer's hold, and the sweep then ending, before places and at Stop; no cancel sent again for an order whose end arrived first; a cancel that keeps being refused sent no more often than the hold allows, and the consumer told of it; and Paradex's and QFEX's existing sweep tests unchanged or their changes explained.
+
+#### FBC-hwz4 fbc-examples: the Monaco offline rehearsal and testnet sample (review path) — 2026-12-23 · 0cf6a9ff
+
+The owner reviews `src/auth_monaco.rs`.
+
+Intent: `examples/monaco_testnet/`, run by hand by the owner on Monaco's testnet, reusing `fbc-live` and the Paradex samples' patterns. It is not a probe harness: one program, one market, a fixed list of steps, a report. Keys come from the environment through `src/auth_monaco.rs`.
+
+Steps: sign in; arm the timer; place and cancel a resting order; a post-only that would cross; behind `--allow-fill`, an IOC fill and its reduce-only flatten; drop the socket and reconnect; stop refreshing and time the timer's cancels; compare the order snapshot, positions and trade history with the stream after each step and time how far they lag; restart with an order resting; Stop. Size, distance, caps, timer and duration are required flags. At its start and at Stop the sample says that the timer cancels every order the account has on the market, one placed by hand included, and how long to wait after Stop.
+
+Serves BT-803. Decisions: 0009, 0012, 0013, 0067, 0094, 0155, 0169, 0180.
+
+**Done when:** Done when `crates/fbc-examples/tests/monaco_testnet.rs` runs every step against a Monaco-shaped stub, offline, and shows: Stop from each step leaving nothing resting; a place never answered never sent again; a lagging snapshot recorded and not taken for a cancel; a timer that does not fire reported as a failure; a mainnet origin refused before anything connects; and no key, address or account id in the report.
+
+#### FBC-es3s fbc-venue-monaco: a production probe mode, and the sample's --production flag — 2026-12-24 · da212d28
+
+Intent: the owner chose on 2026-12-24 to make Monaco's first order-entry run on production, at very small sizes, with no testnet run first, and to do the same for later venues. 0180 item 7 and 0190 item 1 hold order entry to Monaco's testnet, so a record changes them.
+
+- fbc-venue-monaco: a second value of monaco.exec.mode, production_probe, that admits exactly Monaco's production REST and WebSocket hosts, or both loopback, and refuses unsent any place above the pair's smallest order size. The value orders keeps its rule.
+- fbc-examples: a --production flag of monaco_testnet that sets that mode, defaults to the production origins, keeps leases of its own, prints the environment and both caps before anything connects, and builds each registry with a declared probe's flat seed (0140, 0148) and no testnet declaration. The position is read flat before each seed.
+
+FBC-u93h's run then uses it.
+
+Serves BT-803. Decisions: 0003, 0067, 0113, 0140, 0148, 0180, 0182, 0190.
+
+**Done when:** Done when tests/factory.rs shows production_probe admitting exactly the production hosts or loopback, refusing every other origin by its key with orders unchanged, and a place above the smallest size refused with nothing sent; tests/monaco_testnet.rs shows a whole --production run against the stub in that mode, a size other than the pair's smallest, a testnet origin and a missing flag refused before anything is placed, a position found before a seed stopping the run, and a region refusal ending the run with no further place; and the owner has approved the decision record.
+
+#### FBC-1dko docs: Epic I for GRVT (BT-901 to BT-904) and the four decision records its tickets rest on — 2026-12-26 · 81cc500c
+
+Intent: the owner asked on 2026-12-26 for GRVT (https://api-docs.grvt.io) to be added to this library as Monaco was, and chose the full plan the same day. This docs-only ticket lands what the tickets rest on before any of them is filed: a story: label or a Decisions: clause naming something not on main fails every open pull request's check.
+
+1. docs/PRODUCT_BACKLOG.md gains Epic I: GRVT with BT-901 (a login before the handshake, and an account-wide dead-man timer), BT-902 (public market data), BT-903 (order entry, proven on production at the smallest size) and BT-904 (a supervised production session).
+2. Four decision records, each approved by the owner before the merge (0149): GRVT's place in the venue order and its first version, amending 0117; a handshake that carries what a login returned, amending 0116; a dead-man timer that covers the whole account, amending 0182; and a 64-bit numeric client id, augmenting 0004.
+
+After the merge the GRVT tickets are filed with their story: labels and Decisions: clauses. Decisions: 0004, 0116, 0117, 0121, 0149, 0180, 0182, 0193.
+
+**Done when:** Done when docs/PRODUCT_BACKLOG.md holds Epic I with BT-901 to BT-904 in the file's format, scripts/backlog-status.sh --show prints each of them, the four records are on the default branch with every section the template asks for and in the index, and scripts/decisions.sh --check and scripts/reference-check.sh pass.
+
+#### FBC-tw23 fbc-venue-grvt: the crate, its configuration and discovery — 2026-12-26 · d2c92656
+
+Intent: `crates/venues/fbc-venue-grvt` with its factory (`exec: None`, `Readiness::Record`), settings and instrument discovery from GRVT's all-instruments call (https://api-docs.grvt.io/market_data_api/).
+
+Facts: one POST returns every instrument, unpaged. A row states `kind`, `venues`, `status`, `tick_size`, `min_size`, `min_notional`, `funding_interval_hours`, `instrument_hash` and `base_decimals`; the last two go into an order's signature. No field states a size step. `min_size` is assumed to be the step, and GRVT's error 2065, "Order size too granular", is what would show it wrong. Each `PERPETUAL` on the `ORDERBOOK` venue is listed with the trading status its row states, since a position or an order on a market that is not active still has to be exited or cancelled; one GRVT calls `DELISTED` is left out. `status` is not a required field: a row without one, or with one the page does not list, is listed as halted with a warning. Every origin is configuration with no default.
+
+Serves BT-902. Decisions: 0003, 0015, 0035, 0125, 0194.
+
+**Done when:** Done when `crates/venues/fbc-venue-grvt/tests/discover.rs`, on hand-built answers in `fixtures/grvt/rest/` (marked `SYNTHETIC`, the README citing each field's page), shows: exact tick, smallest size, smallest order value and signing parameters for each perpetual; an instrument of another kind, one not on the order book and a delisted one not listed; an inactive one, and one whose status is missing or not known, listed as not trading; and any other required field that is missing or malformed, or a zero tick, size or order value, refusing the answer by its name. `README.md` and `AGENTS.md`'s Layout name the crate.
+
+#### FBC-5mbo fbc-core: a 64-bit client-id layout and a sequence floor that fits it — 2026-12-26 · 20da77e0
+
+Decision 0197 built.
+
+Intent: `ClientIdFormat::U64` (one bit set, namespace 16, sequence 38, check 9, in decimal), `CidMint::new` told its format, the floor of seconds since 2026-01-01 00:00 UTC times 256 for this format alone, and `IdError::Exhausted` where the format holds no more. `CidMint`'s documentation says when a lost high-water mark repeats an id, in 0197's words, and that a namespace stays with one format.
+
+Serves BT-901. Decisions: 0004, 0013, 0197.
+
+**Done when:** Done when `fbc-core`'s property tests show: each id reads back as the one it was made from and is at least 2^63; a number below 2^63, one with a leading zero, a wrong check value and one past 2^64 - 1 are `Unparseable`; ids stay above every earlier one after a restart that kept the mark; the mint refuses past the format's end; and a golden pins one id of every format, the others unchanged.
+
+#### FBC-fxrw fbc-runtime: a source of random nonces for production — 2026-12-26 · f65cbbcd
+
+Intent: a `NonceSource` of random 32-bit nonces for a venue whose nonce is not a sequence, drawn from the operating system's randomness. GRVT signs each order under one (https://api-docs.grvt.io/trading_api/). A failure of that randomness refuses the reservation, and never falls back to a clock or a counter. No nonce is issued twice in the source's life while the first could still be in force.
+
+The ticket reads what each page says of a repeated nonce, and says in the source's documentation what a repeat after a restart would do. If that needs a rule no record gives, it stops and asks for one. Any new dependency is pinned exactly and passes the licence gate.
+
+Serves BT-903. Decisions: 0002, 0017, 0114, 0133, 0194.
+
+**Done when:** Done when `fbc-runtime`'s tests, on an injected source of randomness, show: every value in 32 bits; a block issued whole; a draw already issued drawn again; a failed draw refusing the block with nothing reserved; and `ExecSession` ending with `ExecSessionError::NonceRefused` on that refusal, nothing written.
+
+#### FBC-wl5c fbc-runtime: the kept-connection tests wait for the bytes they need, not for a datagram sent after them — 2026-12-26 · d1355bf3
+
+Intent: `http_keep`'s unit tests wait with `delivered()`, which takes a UDP datagram sent after TCP bytes as proof that the runtime has been told of those bytes. The operating system promises no order between two sockets, so under load the test can look first. `a_connection_the_server_closed_or_spoke_on_unasked_is_not_taken` failed so in one full check and one workspace run of 2026-12-26, and twice in about 1,300 runs of the module under load, on a file neither change touched. The kept-connection code is not at fault: it looks at what has come (decision 0191), and a request written before a close is known is `Lost`, never made again.
+
+Every use of `delivered()` waits instead for what the client's own socket shows, bounded as `soon` bounds the others, and still fails when the code does not look. No code outside the tests changes, unless a test needs a `cfg(test)` way to ask the socket.
+
+Serves BT-901, whose sessions make their login over HTTP. Decisions: 0191.
+
+**Done when:** Done when no test of crates/fbc-runtime/src/http_keep.rs rests on the order of two sockets; the test named above still fails when `Conn::idle` does not read what has come, shown by a mutation named in the commit body; and the module's tests pass 2,000 times in a row under load, the count and the load stated in the commit body.
+
+#### FBC-asng fbc-venue-grvt: public market data (book, touch, trades, funding, status) — 2026-12-26 · af58d368
+
+Intent: the public WebSocket codec, over the full-name endpoint, one connection (https://api-docs.grvt.io/market_data_streams/).
+
+Facts:
+- `v1.book.d` opens with a snapshot at sequence 0. Each delta links to the one before by `prev_sequence_number`; a level of size zero is removed.
+- `v1.mini.d` at rate 0 and the ticker delta send only the fields that changed, so the codec merges them. A field left out clears nothing.
+- `v1.trade` opens with past trades at sequence 0. They are never reported as live.
+- Times are Unix nanoseconds as strings.
+- Funding units are not settled by the pages. A live cap reads 0.3 and a rate 0.01, which fits percent an interval. The ticket settles the unit from a page or a recorded value, and reports no funding until it has.
+- How trading status reaches a stream is not stated. The ticket names its source, or declares none in the caps.
+
+Unread members are passed over (0186). Serves BT-902. Decisions: 0003, 0006, 0022, 0023, 0130, 0186, 0194.
+
+**Done when:** Done when `tests/md_book.rs` and `tests/md_topics.rs`, on `fixtures/grvt/md/` (marked `SYNTHETIC`, each shape cited), show: the book built from deltas equal to a snapshot at the same event time; a broken link gapping that book alone until its next snapshot; a partial ticker frame clearing no value; history trades never reported live; and an unread member passed over. The named conformance suite passes in `tests/conformance.rs`, and `tests/md_stub.rs` replays its own journal to the same events.
+
+#### FBC-a9ll fbc-core, fbc-runtime, fbc-sim and fbc-conformance: a dead-man timer that covers the whole account — 2026-12-26 · f702d949
+
+Decision 0196 built.
+
+Intent: `CancelOnDisconnect::DeadMan` gains its mandatory scope, `Instrument` or `Account`, and the refresh says which it refreshes. On an account's timer the session holds the `AccountLease` until it is dropped, takes an authority for the whole account, and trades only the markets its consumer lists. SimVenue and the conformance toy gain an account-wide timer, `caps_truthful` checks each scope, and `ExecReplay` replays its refreshes. Monaco declares `Instrument` and behaves as before.
+
+The consumer's documentation says one thing more, from the review of FBC-1dko: after a crash, a restart under another namespace sees its own earlier orders as not ours, and each account refresh keeps them resting. The consumer lets the timer run out before such a restart.
+
+Serves BT-901. Decisions: 0013, 0080, 0121, 0181, 0182, 0196.
+
+**Done when:** Done when `crates/fbc-runtime/tests/exec_dead_man.rs`, on the toy's account-wide form, shows: no market taking a place before the epoch's first refresh is accepted nor from the margin before the protection ends, with a cancel written in each of those states; one refresh in flight for the account; the end of the protection ending the epoch; a second session for a held account refused; a missing authority, one that names markets, one for another account or venue, and a venue with a nonce per account each refused by name; and an order of ours on a market not listed told as unprotected. `fbc-sim`'s `tests/sim_venue.rs` shows a lapse cancelling every order of the account, the conformance suite passes on both scopes, and every Monaco test passes with only its declaration changed.
+
+#### FBC-127k fbc-examples: md_watch prints a GRVT market — 2026-12-26 · 3d4f945b
+
+Intent: `md_watch` gains a GRVT market, read first through the venue's discovery, with no credential, through the runtime and whatever SOCKS5 proxy the flags name.
+
+Serves BT-902. Decisions: 0002, 0194.
+
+**Done when:** Done when `crates/fbc-examples/tests/md_watch.rs` runs the sample against the conformance stub and shows a GRVT market's touch, trades, book and, where the caps declare one, trading status printed, and an instrument that is not listed refused by name.
+
+#### FBC-kxc9 fbc-core and fbc-runtime: a login before each opening whose result the handshake carries (review path) — 2026-12-26 · 9eb9a641
+
+Decision 0195 built. Credential code sits in `src/auth`, so the owner reviews the current head.
+
+Intent: `ExecEndpoint` states its handshake as fixed headers (0116) or a login that names its headers. The venue plans the login as an `HttpPlan` from an `EncodeCtx`; the runtime runs one for each connection attempt, inside the attempt's deadline and `ReconnectPacing`, puts the values in that opening's handshake alone and zeroes its own copies after. Nothing of a login is journaled. A failure is counted and reported by step, status and class. The conformance stub gains a login that answers, one that refuses and one that never answers. No venue is named.
+
+Serves BT-901. Decisions: 0002, 0009, 0027, 0048, 0116, 0195.
+
+**Done when:** Done when `fbc-runtime`'s tests against the stub show: a fresh login before each opening, its values in that handshake and in no other; a login refused, unanswered or lacking a named header failing the attempt under the pacing with nothing opened; a login URL in cleartext to another machine refused, and a redirect not followed; the charge to the limits the codec names; decoder replay unchanged; and no key, cookie or account id in the journal, a record of the log facade read at TRACE, or an error.
+
+#### FBC-z0mi fbc-venue-grvt: the EIP-712 order signer and the login (review path) — 2026-12-27 · ae42ded7
+
+The owner reviews `src/sign` and `src/auth`.
+
+Intent: `src/sign` hashes an order as EIP-712 typed data and signs it with secp256k1. `src/auth` reads the API key and the signing key from `Secrets` and builds 0195's login.
+
+Facts:
+- Production's chain id is 325 (https://api-docs.grvt.io/). The signature carries `signer`, `r`, `s`, `v` (27 or 28), `expiration` in Unix nanoseconds, at most 30 days ahead, and `nonce`.
+- An order's leg is signed by its instrument hash and with its size and price as scaled integers, so a value that does not scale exactly is refused, never rounded.
+- The login is `POST /auth/api_key/login` on the edge host. The cookie is `gravity=...` in `Set-Cookie`, the account id is in `X-Grvt-Account-Id`, and the body carries account identifiers that are never kept, logged or shown.
+- Only HTTP 451 counts as a refusal by region (0194 item 8).
+
+No code here builds a transfer, a withdrawal or a change to a key, and the crate's documentation says that the library cannot check a key's permissions (0194 item 4). Serves BT-903. Decisions: 0009, 0043, 0194, 0195.
+
+Expiry and nonces: the expiry signed is taken from `EncodeCtx.wall` to the nanosecond, never rounded or fixed. The client id is unsigned metadata, so with a rounded expiry two equal orders under a repeated nonce would be one payload, which GRVT ignores as a duplicate. A size or price that does not convert to a whole signed integer is refused, never truncated.
+
+**Done when:** Done when `tests/signing.rs` matches the typed-data hash and signature of orders in `fixtures/grvt/signing/` (marked `SYNTHETIC`), written by an independent implementation on a synthetic key, the README saying how it was run; a size or price that does not scale exactly and an expiry past 30 days are refused; `tests/auth.rs` reads a login's success, refusal, 451 and malformed answer, each to its class; and `tests/no_leak.rs` shows no key, cookie, account id, address or signature in a log line, an error or a printed form.
+
+#### FBC-llua fbc-venue-grvt: order requests and their answers — 2026-12-27 · 01c2c627
+
+Intent: `src/exec/caps.rs` with every `ExecCaps` value cited and each undocumented one declared conservatively, and the encoder and reply reader that turn one command into one JSON-RPC frame and its answer into one outcome (https://api-docs.grvt.io/trading_api/).
+
+Facts:
+- Places are post-only good-till-time or IOC limit orders, with the reduce-only flag. Bulk orders, replace, market orders, fill-or-kill, RPI and trigger orders are refused unsent. The expiry is the consumer's setting, with no default.
+- A cancel names GRVT's order id or our client id. By ours it asks for the longest time to live, 5 s, which also blocks a create that arrives after it.
+- GRVT considers only the first of successive cancels of one order whose times to live overlap. A repeat inside that window neither renews nor extends the block, so no code counts on one that does.
+- A cancel's answer says only that it was received: provisional, never final (0194 item 5).
+- Cancel-all is declared unsupported (0194 item 6). The timer takes 2 s to 300 s in whole seconds (0196 item 7).
+- A 25 ms hold covers every order that is not post-only. FBC-xmll adds the scope that says so; until then the caps overstate it.
+- Limits count by main account over all its sub-accounts (https://help.grvt.io/en/articles/9636566).
+
+Serves BT-903. Decisions: 0003, 0005, 0054, 0194, 0196, 0197.
+
+**Done when:** Done when `tests/exec_encode.rs` matches each command's frame byte for byte to a golden, twice from fresh codecs, and refuses every undeclared form unsent; `tests/exec_replies.rs`, on `fixtures/grvt/exec/` (marked `SYNTHETIC`), maps every documented order code to a reject kind or to `Unknown`, a rate refusal to its hold, 451 to a refusal by region with no place sent after it, and an undocumented code or malformed answer to `Unknown`, never to a success; and a test through an fbc-oms registry shows the Unknown ladder neither ending an order on a cancel's answer nor holding it for ever, a create that arrives after its cancel expired found and cancelled, and a second cancel inside the first's window changing none of that.
+
+#### FBC-pid9 fbc-conformance: the order-entry checks run on a venue that refreshes its dead-man timer in frames — 2026-12-28 · 2504d751
+
+Intent: the six live order-entry checks run on a venue whose session carries its dead-man refreshes, and its orders, in frames on the order-entry connection. Record 0188 limits the kit to refreshes over HTTP, since none refreshed in frames then, and names such a venue as what would show the limit wrong. GRVT is one (decisions 0194 and 0196): without this, unknown_on_timeout, resync_after_reconnect, two_phase_ack and reject_coverage cannot run on its factory.
+
+Facts:
+- The session sends a refresh on its own timer, so one may come between any two frames a check expects. The setup says which frames are refreshes. The stub answers each on its own, on the connection it came on, and never counts it as a command.
+- The clock may move only once every refresh the stub has read is answered and read by the session, as 0188 has it over HTTP, or an answer on its way would be lost to a deadline.
+- What 0188 says of an epoch its refreshes end holds unchanged.
+- Every setup that exists today stays as it is.
+
+Needs a record that augments 0188, whose text the owner approves. Serves BT-903. Decisions: 0047, 0083, 0085, 0150, 0182, 0188, 0194, 0196.
+
+**Done when:** Done when the conformance toy in its account-wide dead-man form, carrying its orders and its refreshes in frames, passes all six checks, and so does its per-instrument form; the toy twisted to post a placement again, to make up a resync, or to answer nothing to a refresh fails the check that reads it, naming why; a first refresh withheld, and a protection run out, each fail naming the epoch; a refresh arriving before, between and after a check's commands, and one whose answer a proxy holds back, changes no verdict; and every setup in the workspace passes unchanged.
+
+#### FBC-ry5q fbc-venue-grvt: private streams, resync and the order-entry codec — 2026-12-28 · 0f7c2402
+
+Intent: the codec that joins the login, the private order, order-state, cancel-status, fill and position streams, the orders, the timer and the resync on one connection (https://api-docs.grvt.io/trading_streams/), and the factory's order entry on loopback origins alone.
+
+Facts:
+- A fill carries a trade id that is unique across GRVT, a signed fee, negative for a rebate, and `is_liquidation`. A liquidation is the venue's own fill (0120).
+- How far open orders, positions and fill history lag the stream is not documented, so the caps declare a conservative bound and a snapshot that is not trusted beyond it.
+- A numeric client id may come back as a number or a string. One that a JSON reader rounded is never taken for ours.
+- Account reads go over the WebSocket. The login is the one HTTP request.
+
+Order entry on any origin but loopback stays refused here. Serves BT-903. Decisions: 0005, 0025, 0055, 0058, 0120, 0165, 0186, 0194, 0195, 0196.
+
+An open order that a read shows on a market the session's spec table does not hold is never dropped silently: it has no instrument to report it under, and the account-wide timer (decision 0196) would keep it resting with nobody told. The codec makes it visible and fails safe, as the conformance toy does by refusing the read.
+
+**Done when:** Done when `tests/exec_codec.rs`, on `fixtures/grvt/private/` (marked `SYNTHETIC`), shows: a fill counted once whether heard live, read after a reconnect, or both; an order ended by its own event, a query or a trustworthy resync and by no cancel's answer; a resync refused when a list may not be whole; and a liquidation counted as the venue's fill. The named conformance suite passes on the GRVT factory, `tests/no_leak.rs` covers the session, and `tests/factory.rs` shows every origin but loopback refused by its key.
+
+#### FBC-o7bh fbc-venue-grvt and fbc-examples: a production probe mode, its record, and the owner's sample (review path) — 2026-12-28 · aa43bf17
+
+The sample's credential code is under `src/auth*`, so the owner reviews the current head. The record needs the owner's approval of its text first.
+
+Intent: write the record that 0194 item 9 asks for, then build what it decides: a `production_probe` mode that opens order entry on GRVT's exact production hosts, the login's included, or on loopback alone; its fence on order size; and an owner-run sample with a fixed list of steps and a scrubbed report. On some GRVT markets the smallest size is worth less than the smallest order value, so the record sets a fence that satisfies both.
+
+The steps cover what the pages leave open: whether the timer cancels on time, covers orders already open and protects again once set after it fired; how far open orders, positions and fills lag the stream; how soon a place and a cancel are answered; what a cancel by our id does before the acknowledgement; and what a reconnect shows. The caps and sizes are the owner's flags, with no default, and appear in no report.
+
+Serves BT-903. Decisions: 0113, 0140, 0148, 0193, 0194, 0196.
+
+**Done when:** Done when a record accepted by the owner sets the mode and its fence; `tests/factory.rs` shows the mode refusing any other host and any mix of hosts, and the codec refusing unsent a place past the fence; and `crates/fbc-examples/tests/grvt_production.rs` runs the whole sample against a model of GRVT on the conformance stub, with a Stop from each step and an order resting, a timer that does not fire, fires early or leaves orders open, lists that lag and a place never answered, and no credential, account id or address in the report or on the terminal.
+
+#### FBC-12p1 fbc-venue-grvt: the owner's production run and its evidence record — 2026-12-29 · fd6948f4
+
+Owner-run. It needs a GRVT account the owner may use, an API key and signing key with the trade permission alone, and a small balance. The agent never handles the credentials.
+
+Intent: the owner runs the sample of the ticket before this one on production. Its scrubbed report and evidence are committed under `fixtures/grvt/exec-recorded/`, the caps cite them in place of a page where they differ, and a record says what the run showed and what it admits. Until that record merges, order entry on production stays refused outside the run's mode.
+
+Serves BT-903. Decisions: 0009, 0149, 0193, 0194, 0196.
+
+A question for the run's list: GRVT's pages say it ignores the same payload under a used nonce, and nothing of an order of a different payload under one. Their one rule against reuse is for a wallet login, whose address and nonce pair can be used only once; that login is not used here. If the run can show it at no added risk, record it; otherwise the report says it was not measured.
+
+
+**Done when:** Done when `fixtures/grvt/exec-recorded/` holds the run's scrubbed report and evidence with a README that answers each of BT-903's questions or names it as not shown; a test in `fbc-venue-grvt` holds that README to the evidence; the timer was seen to fire, or order entry stays closed; and a record accepted by the owner states what the evidence admits.
+
+#### FBC-pwzb fbc-examples: the supervised GRVT production session (review path) — 2026-12-29 · 7ecdd00b
+
+The sample's credential code is under `src/auth*`, so the owner reviews the current head.
+
+Intent: one short supervised session on GRVT under the owner's own caps, as BT-904 has it, on the shared order-safety glue of `fbc-live`. It starts only with the production flag, the sole-trader flag, both caps, a timer length and a duration, each required with no default. Stop cancels every order of ours, then reads the account. A position that disagrees with the fills after one re-read stops the session.
+
+Serves BT-904. Decisions: 0094, 0113, 0155, 0172, 0194, 0196.
+
+**Done when:** Done when the sample's test in `crates/fbc-examples/tests/` runs it against the GRVT model on the conformance stub and shows: each missing flag refused by name before anything connects; Stop leaving no order of ours resting, shown by a read made after it; a disagreeing position re-read once and then stopping the session; and no cap, size, credential or account id in what it writes.
+
+#### FBC-oeud Move the exact rustls pin past 0.23.43 through a ticket (Dependabot PR #225), with the TLS tests and licence gate — 2026-12-29 · 39de3f3d
+
+Dependabot opened PR #225 ("Bump rustls from 0.23.43 to 0.23.46 in the cargo group"), which moves the workspace's exact pin `rustls = "=0.23.43"` (Cargo.toml:49) to `=0.23.46` and updates Cargo.lock. The runtime's network dependencies are pinned exactly on purpose (decisions 0019, 0020), so a move goes through a ticket with the full check, not a bot PR merged as it stands: the PR names no ticket, so the merge gates cannot pass for it, and its CI runs only once ci:run is added.
+
+Take the bump through the loop: on a ticket branch, move rustls (and tokio-rustls only if the new rustls needs it) to the exact versions that are current when the work starts; read their release notes for anything that touches the connector's TLS (fbc-runtime's tls module: the ring provider, webpki-roots plus Connector::add_trust_anchor, hostname verification always on); run the licence gate and the full check; then close #225 as superseded with a comment naming this ticket.
+
+
+**Done when:** Done when Cargo.toml pins rustls exactly at the chosen newer version (and tokio-rustls if it must move), Cargo.lock agrees, crates/fbc-runtime's TLS tests (plain and TLS WebSocket and HTTP over the test CA, hostname verification) pass unchanged, scripts/licence-check.sh passes, scripts/check.sh passes, and Dependabot's PR #225 is closed as superseded with a comment naming this ticket.
+
+#### FBC-93jd fbc-runtime: the last two tests that wait on a datagram wait for the socket they need — 2026-12-29 · 7d089501
+
+Intent: FBC-wl5c removed a wait that takes a UDP datagram sent after TCP bytes as proof that the runtime has been told of those bytes. The operating system promises no order between two sockets, so under load a test can look first. The review of pull request 392 found the same wait in two places that ticket did not cover: the unit tests of crates/fbc-runtime/src/session_core.rs, before they count a connection the server closed, and `delivered()` in crates/fbc-runtime/tests/exec_http_orders.rs. Neither has been seen to fail so far.
+
+Each waits instead for what the client's own socket shows, or for an event of the session that can only follow it, bounded as the other waits are. In the same change, `the_last_check_is_asked_again_on_the_connection_that_replaces_a_closed_one` in crates/fbc-runtime/src/http_keep.rs bounds its second accept, so a build that opens no second connection fails it and does not hang. No code outside the tests changes, unless a test needs a `cfg(test)` way to ask the socket.
+
+Discovered from FBC-wl5c. Serves BT-901. Decisions: 0191.
+
+**Done when:** Done when neither of the two waits named above, nor any other test that waits on a datagram, rests on the order of two sockets; each repaired test still fails when the code it guards does not look at what has come, shown by a mutation named in the commit body; the named accept is bounded; and the repaired tests pass 1,000 times in a row under load, the count and the load stated in the commit body.
+
+#### FBC-vvn2 pr-readiness's ci gate fails every review-path PR on the workflow's rejected needs-review label run, which a re-run cannot clear — 2026-12-29 · ff3517e4
+
+Every pull request that touches a review path (crates/venues/*/src/sign*, crates/*/src/auth*) gets a failed "Check (scripts/check.sh)" check run on its head that scripts/pr-readiness.sh then reads as a CI failure, although the project's check never ran in it and later passed.
+
+How it happens (seen on PR #224, FBC-77aa, head e04b2095):
+- scripts/open-ticket-pr.sh adds the needs-review label when it opens a review-path PR.
+- .github/workflows/loop.yml runs on every pull_request `labeled` event. Its "Verify CI request" step rejects any event whose label is not ci:run (loop.yml:31-39), so the needs-review label event produces a failed job (run 41923271217) before ci:run is ever added.
+- After acceptance, ci:run starts the real check, which passes (run 41926661152). GitHub's ruleset reads the latest run, so the merge state is CLEAN.
+- scripts/pr-readiness.sh's ci gate (crit_ci) lists every check run on the head and fails if any did not conclude success, so it keeps reporting `ci fail`.
+- A re-run cannot clear it: a re-run replays the original event, whose label is still needs-review, and the verify step rejects it again. Only a new head drops it.
+
+On #224 the owner waived the stale run (recorded in FBC-77aa's notes). FBC-mfey and FBC-h3z1, and every later sign/auth PR, will hit the same thing.
+
+Fix, in the loop kit (scripts and workflow are kit copies; AGENTS.md says change them there, then sync with scripts/loop-kit-sync.sh): either pr-readiness's ci gate reads only the latest run of each required check, or the workflow skips rather than fails on a labeled event whose label is not ci:run (for example a job-level `if:` so the job is skipped, which neither the ruleset nor pr-readiness counts as a failure). Then bump kit_ref here.
+
+
+**Done when:** Done when, after a kit change synced here, a review-path pull request opened by scripts/open-ticket-pr.sh --draft carries no failed check run from its needs-review label event (or pr-readiness's ci gate ignores a superseded one), and scripts/pr-readiness.sh --pr <n> reports ci pass once the ci:run run succeeds, proven by the kit's self-tests for pr-readiness and the workflow's ruleset check; scripts/loop-kit-sync.sh --check and scripts/check.sh pass.
+
+#### FBC-069l fbc-venue-grvt: a login refused for its location is told as a credential refused (review path) — 2026-12-29 · 76154b0d
+
+Seen on GRVT production on 2026-12-29: `POST /auth/api_key/login` answers HTTP 403 with `{"error":"Access from this location is not allowed."}` where it refuses the caller's location, and 401 with `"Invalid Credentials"` for an empty key. GRVT's pages document neither. `src/auth` reads 403 as `LoginRefusal::Credential`, and 451 alone as `Region`, so an operator is told that the credential was refused.
+
+Intent: a login refused for its location is `LoginRefusal::Region`. A 403 needs its body for that: decide how the class is taken from it with no text of GRVT's shown, and what a 403 with another message or none is. Review path: `src/auth`. Decisions 0194 and 0195 say 451 alone is by region, so a new record amends them if the rule changes.
+
+
+**Done when:** tests/auth.rs in fbc-venue-grvt gives a hand-built 403 answer with that error and gets LoginRefusal::Region, and one with another error or none gets the class the ticket decides; tests/no_leak.rs shows no text of the answer in a log line or error; the owner approves any record it needs.
+
+#### FBC-rzek Hold with a test that room prepaid in one rate limit excuses a login round in no other — 2026-12-29 · 22affe5c
+
+Found by the independent review of PR 394 (FBC-kxc9). RateLimiter::charge_on (crates/fbc-runtime/src/ratelimit.rs) lets a login's round through for want of room in a bucket only where it asks that bucket for no more than it had prepaid there. The code matches the bucket, but no committed test fails when room given back in one bucket excuses the round in another.
+
+**Done when:** A unit test in crates/fbc-runtime/src/ratelimit.rs, a login's round charged to two limits, fails when the given-back units are summed without matching the limit and key, and passes on the code as it stands.
+
+#### FBC-l0pf fbc-runtime: decide whether TLS stays on the ring provider before rustls moves past 0.23.47 — 2026-12-30 · 8f70568c
+
+rustls 0.23.48 (2026-12-03) deprecates rustls::crypto::ring::default_provider(), because ring supports no post-quantum key exchange, and makes P-384 the first key-exchange group of the ring and aws-lc-rs providers. fbc-runtime's tls module builds its client configuration from that provider (decision 0020), and the check's clippy refuses a deprecated call, so the pin stops at 0.23.47 (FBC-oeud).
+
+Intent: decide which provider the connector uses, and in which order it offers its groups, before the pin moves again: stay on ring with the deprecation allowed in one place and the groups named explicitly, or move to aws-lc-rs, weighing its build needs, its licence and what a handshake costs. The answer supersedes or adds to decision 0020, whose text the owner approves. Release notes: https://github.com/rustls/rustls/releases/tag/v/0.23.48
+
+**Done when:** Done when a decision record approved by the owner names the provider and the order of its key-exchange groups; Cargo.toml pins the newest rustls 0.23 with that provider; fbc-runtime's TLS tests pass, one of them holding the groups the client offers; scripts/licence-check.sh and scripts/check.sh pass.
+
+#### FBC-hu5l fbc-runtime: the shard host's and the drain's tests stop resting on the order of two loopback connections — 2026-12-30 · 3dbb4688
+
+Delivered in crates/fbc-runtime/tests/shard_host.rs and tests/exec_endpoints.rs takes a byte that came back on a second loopback TCP connection as proof that what was written before on the session's connection has reached the session's socket. No operating system promises that order. No test has been seen to fail by it.
+
+The wait must block the test's own thread without polling the runtime's I/O driver, since these tests are about what the kernel holds and the driver has not reported, and the session's socket is not the test's to look at. fbc-runtime holds no unsafe code.
+
+Tried in FBC-93jd and dropped: waiting until the kernel's table of sockets (netstat on macOS, /proc/net/tcp on Linux) shows the sender's bytes acknowledged. macOS delays its acknowledgements, and hundreds of netstat calls held them back for seconds, so tests that take 0.4 s took 2 s to over 90 s. Left to look at: the receiving socket's own unread byte count, read without waiting for an acknowledgement.
+
+**Done when:** Done when no test in crates/fbc-runtime rests on the order of two sockets; the replacement polls no driver, holds no unsafe code and leaves the two files' run time within twice today's on macOS and Linux; the tests using it still fail when the drain's yield or the host's wait between two ladder commands is taken out; and they pass 1,000 times in a row under load, the count and the load stated in the commit body.
+
+#### FBC-ztwn The loop kit moves to v0.23.2, whose pr-readiness fails a head with an unfinished workflow run — 2027-01-01 · 04ed1797
+
+scripts/pr-readiness.sh judges the ci fact from the head's check runs. A newer workflow run of the head that has no check run yet (held by a concurrency group, or waiting for an approval) was not seen, so an older run's success still passed the fact. The kit fixed this as LK-52x (coding-agent-loop PR #95): any workflow run of the head that has not completed, or completed waiting for an approval, fails ci. Kit release v0.23.2 (LK-b0l) carries it. Move kit_ref in .loop.toml to v0.23.2 and run scripts/loop-kit-sync.sh. This changes a gate, so the owner reviews the head (0149).
+
+**Done when:** .loop.toml's kit_ref is v0.23.2; scripts/loop-kit-sync.sh --check passes; scripts/pr-readiness.sh --self-test, run by scripts/check.sh, holds that an unfinished workflow run of the head fails ci alone; scripts/check.sh passes.
+
+## v0.0.16 — 2026-12-21 (v0.0.15..1e16144c)
+
+8 tickets, PRs #365 to #372, decision records 0180 to 0185. One crate is new: fbc-venue-monaco, with
+market data alone. For a consumer that trades QFEX, this is the tag whose resync reads the answer
+QFEX's production has sent since about 2026-12-20; v0.0.15 and earlier refuse it and place nothing.
+An order-entry session can also trade behind a venue's dead-man timer, and send orders over HTTP.
+This entry was written after the tag was cut; v0.0.17 is the first tag that holds it.
+
+### Pin bump from v0.0.15
+
+What a consumer meets when it moves its pin from v0.0.15 to v0.0.16. A consumer on an earlier pin
+applies each earlier entry's pin bump first; this section does not repeat them.
+
+**What stops a build:**
+
+- Add `dead_man: None` and `dead_man_authority: None` to every `ExecSessionConfig` and
+  `ExecReplayConfig`.
+- Add an arm for each new enum variant you match without a wildcard: `HttpFailure::Stale`,
+  `EndCause::DeadManLapsed`, and three of `ExecSessionError`.
+- Change any code that names `CancelOnDisconnect::DeadMan` or `RefreshDeadMan`.
+
+**If you go back a pin:** v0.0.15 cannot read a journal that v0.0.16 wrote. Read fbc-journal.
+
+#### The workspace's dependencies
+
+- **No dependency an existing crate uses moved.** rustls stays at 0.23.43 with ring.
+- **New: `ed25519-dalek =3.0.0`**, for fbc-venue-monaco alone. It brings a second version of `sha2`
+  and of `signature` into the lock file of a consumer that takes that crate.
+
+#### fbc-core
+
+**A dead-man timer for each instrument: FBC-jy2x, PR #368, decision 0182.** Stops a build where you
+name these:
+
+- `CancelOnDisconnect::DeadMan { max_ttl, offers_disarm }` is now `DeadMan { min_ttl, max_ttl }`.
+  `offers_disarm()` is `false` for it, always: a session never stops such a timer.
+- `VenueCommand::RefreshDeadMan` was a unit variant. It is now `RefreshDeadMan { inst, ttl }`.
+  v0.0.17 changes it again.
+
+**Orders over HTTP: FBC-4nfb, PR #369, decision 0181.**
+
+- **New variant `HttpFailure::Stale`.** It stops a build where you match `HttpFailure` without a
+  wildcard. It means the request was never written, because its command's authorization had gone
+  stale while the connection opened.
+- **New `HttpFailure::outcome()`** gives the one right order-entry outcome for each failure:
+  `NotSent(StaleAuthorization)` for `Stale`, `NotSent(Disconnected)` for `NotSent`, and `Unknown`
+  for `TimedOut` and `Lost`. A codec of your own that sends orders over HTTP should use it.
+- Such a codec also declares `OrderCaps::cancel_before_ack` false and names no
+  `RefKind::PlacementNonce` for its cancels, since two requests can arrive in either order.
+
+#### fbc-runtime
+
+**What stops a build: FBC-jy2x, PR #368; FBC-4nfb, PR #369.**
+
+- **`ExecSessionConfig` and `ExecReplayConfig` have two new fields**, `dead_man:
+  Option<DeadManSettings>` and `dead_man_authority: Option<DeadManAuthority>`. Write `None` for both
+  on QFEX, Paradex and any other venue with no dead-man timer. `Some` there is refused as the
+  session is built, `ExecSessionError::DeadMan(DeadManRefusal::NotDeadMan)`.
+- **`ExecSessionError` has three new variants**: `DeadMan(DeadManRefusal)`,
+  `RefreshOutlastsInterval` and `RefreshNeverFits`.
+- **`EndCause` has a new variant**, `DeadManLapsed`.
+- **`ExecCounters` has three new fields**: `margin_refusals`, `dead_man_lapses` and
+  `last_check_refusals`. They matter only if you list its fields; it still has a `Default`.
+
+**What changes without stopping a build.**
+
+- `EndCause::ArmFailed` prints another text, "the cancel-on-disconnect arm or a first dead-man
+  refresh failed". Match the variant, not the text.
+- A `RefreshDeadMan` that a consumer submits is `NotSent(Unsupported)` on every venue. The session
+  alone refreshes.
+- On a venue whose commands go over HTTP, a command told as sent (`ExecHandler::on_submitted`) may
+  still come back `NotSent`, as an `ExecEvent::Outcome`. `ExecCounters::last_check_refusals` counts
+  these. No `TickToWire` is reported for such a command.
+- A codec may now send a cancel as one HTTP request on any venue. A place, a batch or an amend goes
+  so only on a venue with a dead-man timer; elsewhere it is `NotSent(Unencodable)`, as before.
+
+**To trade behind a dead-man timer (decision 0182).**
+
+- Give `DeadManSettings { length, interval, margin }`. It has no default. None may be zero, twice
+  the interval plus the margin may not exceed the length, and the length must lie in the venue's
+  range.
+- Keep each refresh's request timeout within the interval, or the session ends with
+  `RefreshOutlastsInterval`. Keep each place's within the margin, or the place is
+  `NotSent(Unencodable)`.
+- Give `DeadManAuthority::new(account, markets)`, and only with the account owner's agreement. When
+  a market's timer runs out the venue cancels every order the account has there, whoever placed it.
+- Leave room in the `InFlight` table for one refresh a market.
+- The session places nothing until every market's first refresh on that connection is accepted. It
+  places nothing on a market within the margin of its protection's end, and ends the connection when
+  the protection ends. It never holds a cancel.
+- After a crash or a lost network, orders rest until the timer runs out. After a clean Stop the
+  timer still runs out once, and cancels an order placed by hand there meanwhile.
+- In `ExecReplay`, your `commands` callback returns `None` for the request ids of the session's own
+  refreshes.
+
+**Also new:** `IngestClock::with_wall`, a shard clock with a wall clock of your own, for tests.
+
+#### fbc-journal
+
+- **The format version moves from 10 to 11: FBC-4nfb, PR #369.** Version 11 can record
+  `HttpFailure::Stale`. The reader reads 2 to 11, so older journals still read.
+- **v0.0.15 cannot read a journal written by v0.0.16.** It refuses each such segment by its version.
+  If you go back a pin, or read journals with a tool on an older pin, move the tool first.
+
+#### fbc-oms
+
+- **`ControlCommand::RefreshDeadMan` carries its market and its length** (FBC-jy2x, #368,
+  decision 0182). It was a unit variant and is now `RefreshDeadMan { inst, ttl }`. This stops a
+  build that names it: match `RefreshDeadMan { .. }`. Do not submit one yourself. fbc-runtime's
+  session sends the refreshes, and it answers a consumer's own with `NotSent(Unsupported)`.
+- **Nothing else changes.** Caps, permits, the planner and the Unknown ladder behave as in
+  v0.0.15.
+
+#### fbc-live
+
+- **No change for a consumer on QFEX or Paradex.** The source changes only to follow the new
+  `RefreshDeadMan` and in its documentation. On a venue protected by a dead-man timer, an outcome
+  noted as not ours may be one of the session's own refreshes (decision 0182).
+
+#### fbc-sim
+
+- **A simulated venue with a dead-man timer keeps one timer for each instrument** (FBC-jy2x, #368,
+  decision 0182). No signature changes. It matters only when the venue that SimVenue stands in for
+  declares `CancelOnDisconnect::DeadMan`:
+  - an arm or a disarm is refused `Unsupported`. An arm no longer starts a timer;
+  - `RefreshDeadMan` starts or restarts that instrument's timer for the length it names. A length
+    outside the venue's declared range is refused `Unencodable`;
+  - when a timer runs out, only that instrument's orders are cancelled.
+
+#### fbc-conformance
+
+- **`caps_truthful` reads a dead-man venue the new way** (FBC-jy2x, #368, decision 0182). It
+  expects an arm and a disarm refused, and a refresh sent at each end of the declared range. An
+  adapter that declares `DeadMan` and still takes an arm fails.
+- **The conformance toy has a dead-man form and an HTTP form** (FBC-jy2x, #368; FBC-4nfb, #369;
+  decisions 0181 and 0182): `ToyExec::dead_man`, `ToyExec::orders_over_http`, `dead_man_caps` and
+  `http_order_caps`, in `fbc_conformance::toy`.
+- **Not covered at this tag.** The suite's order-entry checks cannot run on a venue whose
+  protection is a dead-man timer. Each fails and says so. v0.0.17 adds this.
+
+#### fbc-venue-qfex
+
+- **The resync reads QFEX's new `timestamp`; move to this tag if you trade on QFEX** (FBC-t5mp,
+  #372, decision 0185). Since about 2026-12-20, QFEX production adds a `timestamp` beside the
+  orders in its `get_user_orders` answer. QFEX does not document it. v0.0.15 and earlier refuse
+  that answer, so no resync ends and no order is placed. v0.0.16 takes a `timestamp` that is a
+  number of at least zero and does not use it.
+- **Any other unexpected member still refuses the page**, and so does a `timestamp` that is null,
+  negative or text. v0.0.17 loosens the first of these.
+- **Nothing stops a build**, and order entry, fills and balances read as in v0.0.15.
+- **Not known:** what the `timestamp` means.
+
+#### fbc-venue-paradex
+
+- **No change in behaviour.** The source follows fbc-core's new `RefreshDeadMan` and
+  `HttpFailure::Stale`, and maps a failed request to the same outcome as before through
+  `HttpFailure::outcome` (decision 0181).
+
+#### fbc-venue-monaco (new crate)
+
+**Market data for Monaco's perpetuals: FBC-0b29, PR #366, and FBC-e25h, PR #367; decisions 0180 and
+0183.** Nothing stops a build: no earlier tag has the crate.
+
+- **Factory `fbc_venue_monaco::Monaco`, id `MONACO`.** In this tag it gives market data only. Its
+  capabilities say `exec: None`, it plans no order-entry connection and reads no credential.
+- **Four keys, each required, none with a default:** `monaco.rest_url`, `monaco.rest_timeout`,
+  `monaco.ws_url` and `monaco.resubscribe_wait`. A time is written in whole milliseconds, as
+  `5000ms`. An origin is `https://` or `wss://`; plain `http://` and `ws://` are taken for a
+  loopback host alone.
+- **Discovery** reads `GET /api/v1/market/pairs` page by page and lists each perpetual (Monaco calls
+  them `MARGIN` pairs). Spot pairs are left out. A list that changes while it is read is refused
+  whole; run discovery again.
+- **The feeds:** the `depth` book, the `bbo` touch, trades, mark, index, funding, stats, and each
+  subscribed market's trading status. A market counts as trading only once two Monaco channels both
+  say so.
+- **There is no session calendar.** Monaco lists equities, commodities and FX beside crypto and
+  states no trading hours. Read the trading status instead.
+
+**Signing, sign-in and order requests: FBC-z72t, PR #370, decision 0184, and FBC-7pvr, PR #371,
+decisions 0181 and 0182.** The modules `sign`, `auth` and `exec` are public, but the factory does
+not use them in this tag. Do not build on them: v0.0.17 has the codec that joins them.
+
+#### fbc-examples
+
+- **`md_watch` watches a Monaco perpetual**: `--monaco BTC/USDC` (FBC-e25h, PR #367). It sends no
+  order and reads no credential.
+- The samples that trade set the two new fields of `ExecSessionConfig`, `dead_man: None` and
+  `dead_man_authority: None` (FBC-jy2x, PR #368, decision 0182). Do the same for Paradex and QFEX.
+
+##### What is not known
+
+- No live venue had been traded behind a dead-man timer, or over HTTP, at this tag. The tests use
+  the conformance toy and local stubs.
+- A place that is delayed on its way until after the timer ran out can still rest at the venue with
+  no timer over it, until the next accepted refresh. A larger margin makes it rarer (0182).
+- Monaco's adapter is read from Monaco's pages and tested on hand-built
+  frames. The repository's Monaco
+  fixtures are all hand-built.
+- Monaco holds every order that is not post-only for 50 ms today, and says a deployment may set up
+  to 100 ms and that no endpoint reports it. The capabilities state 100 ms.
+
+#### The crates with no source change
+
+- **fbc-book, fbc-venue-hibachi and fbc-venue-binance-usdm.**
+
+### By crate
+
+| Crate | Ticket | PR | What | Decision |
+| --- | --- | --- | --- | --- |
+| docs | FBC-f4pf | #365 | Monaco's epic and the decision records its tickets rest on | 0180 to 0182 |
+| fbc-venue-monaco | FBC-0b29 | #366 | The crate, its configuration and discovery | 0180, 0183 |
+| fbc-venue-monaco, fbc-examples | FBC-e25h | #367 | Public market data, and `md_watch --monaco` | 0180 |
+| fbc-core, fbc-runtime, fbc-oms, fbc-sim, fbc-conformance | FBC-jy2x | #368 | An order-entry session behind a venue's dead-man timer | 0182 |
+| fbc-core, fbc-runtime, fbc-journal, fbc-conformance | FBC-4nfb | #369 | Order entry over HTTP | 0181 |
+| fbc-venue-monaco | FBC-z72t | #370 | Request signing and the delegated agent's sign-in | 0184 |
+| fbc-venue-monaco | FBC-7pvr | #371 | Order requests and their answers | 0181, 0182 |
+| fbc-venue-qfex | FBC-t5mp | #372 | QFEX's page of open orders may carry a `timestamp` | 0185 |
+
+### Every ticket, in landing order (scripts/release-notes.sh)
+
+The generated list: each ticket's first commit, date and title.
+
+- **FBC-f4pf** docs: Epic H for Monaco (BT-801 to BT-804) and the three decision records its tickets rest on — 2026-12-17 · eaae1678 (Epic H for Monaco, and the three decision records its tickets rest on)
+- **FBC-0b29** fbc-venue-monaco: the crate, its configuration and discovery — 2026-12-17 · 672cd3eb (fbc-venue-monaco, its configuration and instrument discovery from Monaco's paged pair list)
+- **FBC-e25h** fbc-venue-monaco: market data — 2026-12-17 · 694b6538 (fbc-venue-monaco market data over Monaco's public WebSocket)
+- **FBC-jy2x** fbc-core and fbc-runtime: an order-entry session behind a venue's dead-man timer — 2026-12-18 · bc985b0d (an order-entry session trades behind a venue's dead-man timer, which it alone refreshes)
+- **FBC-4nfb** fbc-runtime: order entry over HTTP — a deadline per HTTP-carried request and Unknown for one whose result its epoch's end drops — 2026-12-18 · f9c2e8a9 (an order-entry session sends orders, cancels and its dead-man refreshes over HTTP)
+- **FBC-z72t** fbc-venue-monaco: request signing and the delegated agent's sign-in (review path) — 2026-12-18 · 48070349 (fbc-venue-monaco signs requests and signs in as the owner's delegated agent)
+- **FBC-7pvr** fbc-venue-monaco: order requests and their answers — 2026-12-19 · 6312ddb2 (fbc-venue-monaco writes its order requests and reads their answers)
+- **FBC-t5mp** QFEX's get_user_orders page may carry a timestamp beside its orders and TWAPs (0185) — 2026-12-21 · 1e16144c
+
+### Archived tickets: the text of each ticket, from Beads
+
+The ticket's text as Beads holds it. FBC-t5mp has no text there; its decision record and its commit say what it did.
+
+#### FBC-f4pf docs: Epic H for Monaco (BT-801 to BT-804) and the three decision records its tickets rest on — 2026-12-17 · eaae1678
+
+Intent: the owner asked on 2026-12-17 for Monaco (docs.0xmonaco.com) to be added to this library, and confirmed a draft of the stories, records and tickets in chat the same day. This docs-only ticket lands what the tickets rest on, before any of them is filed: a story: label or a Decisions: clause naming something not on main fails every open pull request's check.
+
+1. docs/PRODUCT_BACKLOG.md gains "Epic H: Monaco" with BT-801 (order entry over HTTP, protected by a dead-man timer), BT-802 (public market data), BT-803 (order entry proven on Monaco's testnet) and BT-804 (a supervised mainnet session). Its opening paragraph names the amended venue order.
+2. Three decision records, each approved by the owner before the merge (0149): Monaco's place in the venue order, its v1 scope, the delegated agent's key and the testnet gate, amending 0117; an order-affecting command carried by exactly one HTTP request, amending 0057 and 0081; and a session behind a venue's dead-man timer, amending 0058 and 0141.
+
+After the merge the ten Monaco tickets are filed with their story: labels and Decisions: clauses, and FBC-4nfb gets its own. Decisions: 0005, 0057, 0058, 0081, 0117, 0141, 0149.
+
+**Done when:** Done when docs/PRODUCT_BACKLOG.md holds Epic H with BT-801 to BT-804 in the file's format, scripts/backlog-status.sh --show prints each of them, the three records are on main with every section the template asks for and in the index, and scripts/decisions.sh --check and scripts/reference-check.sh pass.
+
+#### FBC-0b29 fbc-venue-monaco: the crate, its configuration and discovery — 2026-12-17 · 672cd3eb
+
+Intent: `crates/venues/fbc-venue-monaco` with its factory (`exec: None`, `Readiness::Record`), settings and instrument discovery from `GET /api/v1/market/pairs` (pages of at most 100; https://docs.0xmonaco.com/build/market-data.md). The trading pair's UUID is the native id.
+
+Facts: a spot and a perpetual can share a symbol, so `marketType` `MARGIN` selects. `tickSize`, `quantityStepSize`, `minOrderSize` and `maxOrderSize` are decimal strings. No field states a minimum notional, though a release note puts it at about $10 for a perpetual, so the spec leaves it unset and the consumer supplies it. Every request needs a `User-Agent`: the crate sends a fixed generic one and takes no name from the user. Testnet and mainnet hosts are on https://docs.0xmonaco.com/testnet.md, and every origin is configuration with no default.
+
+Serves BT-802. Decisions: 0003, 0015, 0035, 0117, 0180.
+
+**Done when:** Done when `crates/venues/fbc-venue-monaco/tests/discover.rs`, on hand-built answers in `fixtures/monaco/rest/` (marked `SYNTHETIC`, the README citing each field's page), shows: two pages read as one list; a spot market sharing a perpetual's symbol left out; exact grids; an inactive pair not trading; and a missing, malformed or zero tick or step refusing the answer by field name. `README.md` and `AGENTS.md`'s Layout name the crate.
+
+#### FBC-e25h fbc-venue-monaco: market data — 2026-12-17 · 694b6538
+
+Intent: the `MdCodec` for `wss://…/ws` (https://docs.0xmonaco.com/reference/websockets.md and https://docs.0xmonaco.com/reference/details/ws-market.md): `depth`, `bbo`, `trades`, `market_stats` and `instrument` for each subscribed market, `MdCaps` with each value cited, and Monaco added to `md_watch`.
+
+Facts the codec must hold to:
+- A `depth` frame continues the book when its `prev_book_seq` is at or below the held `book_seq`. Above it, a frame was lost: gap the book, unsubscribe and subscribe again. Every `Snapshot`, mid-stream included, replaces the book. Quantities are absolute and `"0"` removes a level.
+- At most 1,000 levels a side. With `bids_complete` or `asks_complete` false, levels beyond the last are unknown, and live levels priced beyond it are ignored.
+- A REST order book read is never a base for `depth`.
+- After `SNAPSHOT_UNAVAILABLE` the subscription stays and heals itself.
+- Trades carry `(seq, match_index)` and the previous trade's key. `maker_side` is the resting side.
+- `market_status` is `TRADABLE`, `POST_ONLY`, `HALTED`, `NOT_READY` or `UNKNOWN`. Only the first is trading, and the last two are reported halted. Funding settles hourly (`funding_interval_seconds`).
+- The client sends a JSON `Ping` on its own timer. Close code 1013 means frames were dropped.
+
+Serves BT-802. Decisions: 0003, 0006, 0023, 0033, 0130, 0180.
+
+**Done when:** Done when `tests/md_book.rs` and `tests/md_topics.rs`, on hand-built frames in `fixtures/monaco/md/`, show: a book equal to each later snapshot; an overlapping frame applied, an old one ignored, a broken link gapping only its own book and recovered by the next snapshot; an incomplete side's unknown levels never shown as known; a malformed frame changing nothing; a status reported once per change; and each funding value exact. The named conformance suite passes on `fixtures/monaco/conformance/`, and a stub session's journal replays to the same events.
+
+#### FBC-jy2x fbc-core and fbc-runtime: an order-entry session behind a venue's dead-man timer — 2026-12-18 · bc985b0d
+
+Intent: `ExecSession::new` refuses `CancelOnDisconnect::DeadMan` (0058, `gate_flags` in `crates/fbc-runtime/src/exec_session.rs`), and `VenueCommand::RefreshDeadMan` names no market and no length. Monaco's only protection is such a timer (`POST /api/v1/orders/cancel-all-after`, https://docs.0xmonaco.com/build/manage-orders.md): 5 to 900 seconds, per market for a delegated agent, a fired timer stays spent until set again, and calls apply in arrival order.
+
+Scope: the `DeadMan` fields and the command's market and length in fbc-core; the consumer's timer configuration, its explicit authority for the account and each market (the timer cancels every order the account has there, ours or not), the per-market gate, the refresh on the session's own timer and the lapse in fbc-runtime; the conformance toy, `caps_truthful` and SimVenue following them. The toy's orders and refreshes are frames here. FBC-4nfb, which comes after, carries them over HTTP. Decoder replay takes the refreshes where the journal holds them. FBC-2x2o touches the same enum and is not changed here.
+
+Serves BT-801. Decisions: 0003, 0006, 0045, 0056, 0058, 0073, 0080, 0097, 0121, 0141, 0169, 0182.
+
+**Done when:** Done when tests in `crates/fbc-runtime/tests/` on a paused clock, with the conformance toy declaring `DeadMan`, show: no refresh written before the resync has ended, and no place, batch or amend on any market before every market's first refresh is accepted; each held from the instant it could be in flight as the protection ends, counted from the refresh's start and not its answer, by the wall clock alone too; a cancel written in each of those states while the epoch is authenticated; one refresh in flight per market; a refused and an unanswered refresh each leaving the earlier end standing; a connection that keeps dropping before its resync ends renewing nothing, so that the stub's timer fires; nothing refreshed once a stop or a drain begins; a place whose deadline may outlast the margin, and one on a market the authority does not name, each `NotSent(Unencodable)`; a session without the authority, or with one for another account, refused at construction; a lapse ending the epoch and the next one resyncing and refreshing before any place, and ending none once a drain has begun; a length outside the venue's range, or an interval that leaves no room for one failed refresh, refused at construction; and a replay of that journal giving the same events. SimVenue cancels a market's orders when its timer lapses.
+
+#### FBC-4nfb fbc-runtime: order entry over HTTP — a deadline per HTTP-carried request and Unknown for one whose result its epoch's end drops — 2026-12-18 · f9c2e8a9
+
+Intent: FBC-0ga's decision record (in PR #87) makes order entry WebSocket-only: an encode whose effects carry its request as Effect::Http is NotSent(Unencodable), because the RPC table only learns a request from sent_rpc on the WebSocket path, admit_http drops a result that returns after its epoch ended, and the rate pre-charge covers socket frames only (PR #87 Reviewer A P2, Reviewer B B1). A venue whose order entry is HTTP (none today; Paradex is WebSocket-only by owner decision) needs: an HTTP-carried request entered in Rpcs with a deadline when it starts, the encode's HTTP requests included in the all-or-nothing pre-charge so start_http never refuses one already reported sent, and a result that comes back after its epoch ended (or never) handed to on_rpc_timeout so the request reaches Unknown once. Scope in crates/fbc-runtime; a new decision record superseding FBC-0ga's WebSocket-only rule. The record is 0181, merged. A place, a batch or an amend goes over HTTP only where the venue's protection covers an order whatever connection brought it, which today is the dead-man timer of FBC-jy2x alone, so this comes after it and a form of the conformance toy takes its orders and its timer refreshes over HTTP. A last check runs in the poll that first writes to the connection (hyper queues a request before that): the authorization again, and for a place, a batch or an amend its epoch, its own deadline and its market's margin, by either clock. HttpFailure carries why a request was not written, and the journal's format version moves with it. One case 0181 does not name: an order gone Unknown while a dead WebSocket is unnoticed can end Lost, and stop counting against the caps, if the Unknown ladder finishes inside the silence window (0160) while its fill is unheard. That case is FBC-zx23's, not this ticket's: no bound the consumer sets rules it out, it happens on main with no order carried over HTTP, and closing it needs a rule of fbc-oms and so a decision record. FBC-zx23 blocks FBC-rpu3, so no venue that takes orders over HTTP trades before it is settled. Serves BT-801. Decisions: 0005, 0006, 0057, 0060, 0062, 0081, 0160, 0161, 0181, 0182.
+
+**Done when:** Done when tests in crates/fbc-runtime/tests/ with a toy codec show an order-entry request carried as Effect::Http given a deadline, its frames charged with the encode's so a refusal is NotSent(RateBudget) with nothing requested, an answered one never reaching on_rpc_timeout, and one whose result is dropped by its epoch's end (or never comes) reported Unknown once at its deadline and never requested again, and carries() then admitting exactly one Effect::Http for an order-affecting command, as 0181 items 1 and 2 bound it. Also: a cancel carried over HTTP may use the safety reserve a place may not; a place over HTTP on a venue that protects each connection's own orders is NotSent(Unencodable) and a cancel there goes out; a request that failed while its connection was still opening is NotSent and one lost after is Unknown; and, with the connection still opening, a place whose market is killed is NotSent(StaleAuthorization), one whose epoch ends, whose deadline passes or whose market enters the margin (the shard stalled past it, and the wall clock alone past it) writes nothing, a timer refresh writes nothing once a stop or a drain has begun, an instrument cancel-all whose market then shows an order not ours is NotSent(StaleAuthorization), and a cancel by name goes out.
+
+#### FBC-z72t fbc-venue-monaco: request signing and the delegated agent's sign-in (review path) — 2026-12-18 · 48070349
+
+The owner reviews `src/sign` and `src/auth`.
+
+Intent: `src/sign` signs with ed25519 and with the agent wallet's secp256k1 key (EIP-191). `src/auth` builds every credentialed request, on keys that arrive only as `Secrets`.
+
+Facts:
+- A signed request carries the public key, a millisecond timestamp within 30 seconds of Monaco's clock, and an ed25519 signature over four lines: method, path with query, timestamp, and the body's SHA-256 in hex (https://docs.0xmonaco.com/reference/http-message-signatures.md, with a worked example on a published test key).
+- The WebSocket `Authenticate` signs `WS-AUTH`, the public key and the timestamp.
+- Sign-in takes four rounds (0048): a challenge, the agent wallet's signature of its message verified, the owner's id from `GET /api/v1/delegated-agents/owners`, then a second session key registered with `POST /api/v1/delegated-agents/sessions` (https://docs.0xmonaco.com/developers/delegated-agents.md).
+- A session lasts 24 hours, is extended by `/auth/refresh`, and never outlives the delegation.
+
+The owner's id is configuration, and an agent with no active delegation from that owner is refused. Both session keys come from `Secrets`, so the crate draws no randomness and a replay signs alike. New dependency: an ed25519 crate, pinned exactly and passing the licence gate. `k256` and `sha3` are already in the workspace.
+
+Serves BT-803. Decisions: 0009, 0017, 0028, 0043, 0048, 0122, 0180.
+
+**Done when:** Done when `tests/signing.rs` reproduces Monaco's published signature byte for byte, RFC 8032's ed25519 vectors and a public EIP-191 vector, from a `SYNTHETIC` directory; `tests/auth.rs` runs the four rounds against canned answers, refusing a message that does not name our session key, an expired challenge and a missing delegation, and refreshes before expiry; and `tests/no_leak.rs` finds no key, signature or wallet address in any log line, error or `Debug` output. A signed request is taken again for 30 seconds, so the signature and the key headers are redacted in the journal (0028).
+
+#### FBC-7pvr fbc-venue-monaco: order requests and their answers — 2026-12-19 · 6312ddb2
+
+Intent: `src/exec/caps.rs` with every `ExecCaps` value cited and each undocumented one declared conservatively, and `src/exec/encode.rs` and `reply.rs`, which turn one command into one signed request and its answer into one outcome.
+
+Facts (https://docs.0xmonaco.com/reference/details/order-fields.md, https://docs.0xmonaco.com/reference/details/error-codes.md and https://docs.0xmonaco.com/developers/rate-limits.md):
+- A place is `POST /api/v1/orders` with `tradingMode` `MARGIN`, `LIMIT`, and GTC with `postOnly`, or IOC. `leverage` is required unless reduce-only, and both it and the margin mode are configuration with no default. `clientOrderId` carries our client id, and `idempotencyKey` repeats it.
+- Success means accepted, not filled. An IOC that fills nothing answers 2xx with `matchResult.status` `REJECTED`: an accepted order that ended, not a refused request.
+- A crossing post-only fails the request with `POST_ONLY_WOULD_CROSS` and sends no stream frame.
+- A cancel names the order id only, so an order with no id yet waits for one. A cancel of an order that already ended is a plain 400 with no code. Its message is never parsed, and order events decide.
+- A 503 `OVERLOADED`, `MARKET_UNAVAILABLE` or `OPERATIONS_BLOCKED` was not applied. Under the last, a maintenance window, cancels still work. `ORDER_SUBMISSION_UNAVAILABLE`, and any other 5xx, is `Unknown` (https://docs.0xmonaco.com/reference/errors.md).
+- Placements that are not post-only wait a short time before matching. Cancels and post-only ones do not.
+- Order, cancel and read budgets are separate, and a 429 carries `Retry-After`.
+
+Serves BT-803. Decisions: 0003, 0004, 0005, 0012, 0030, 0180, 0181, 0182.
+
+**Done when:** Done when `tests/exec_encode.rs` matches each command's request byte for byte to a golden, twice from fresh codecs, and refuses every undeclared form unsent; and `tests/exec_replies.rs`, on `fixtures/monaco/exec/`, maps every documented order code to a reject kind, or to `Unknown` where it says an order under our client id may rest (the coded 409s, `ORDER_SUBMISSION_UNAVAILABLE`), an accepted IOC with no fill to an ended order, a plain 400 on a cancel to a refusal that ends no order, each 503 as above, a 429 to its hold, `REGION_RESTRICTED` to a refusal told apart from every other with no place sent after it, and an undocumented code or malformed body to `Unknown`, never to a success.
+
 ## v0.0.15 — 2026-12-16 (v0.0.14..8b789c87)
 
 1 ticket, PR #361, decision record 0179. No crate is new. For a consumer that trades QFEX live:
